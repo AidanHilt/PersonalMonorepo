@@ -64,19 +64,19 @@ let
         protocol: TCP
     EOF
 
-    # After the cluster is up, write an RBAC-scoped kubeconfig pointed at
-    # the kind-gateway forwarder sidecar (see
-    # nix/agentic-ai-stack/compose.kind.yaml and IMPLEMENTERS.md's network
-    # model section) to the agentic-ai-stack's default kubeconfig path,
-    # overwriting any previous contents silently -- gen-kubeconfig.sh
-    # itself always overwrites $PI_SANDBOX__KUBECONFIG_PATH /
+    # After the cluster is up, write an RBAC-scoped kubeconfig to the
+    # agentic-ai-stack's default kubeconfig path, using the target
+    # context's own API server address (host-resolvable, with certificate
+    # SANs that already cover loopback). This overwrites any previous
+    # contents silently -- gen-kubeconfig.sh itself always overwrites
+    # $PI_SANDBOX__KUBECONFIG_PATH /
     # ~/.config/pi-sandbox/agent-kubeconfig.yaml.
     if [ -z "''${PERSONAL_MONOREPO_LOCATION:-}" ]; then
       echo "error: PERSONAL_MONOREPO_LOCATION is not set -- cannot locate nix/agentic-ai-stack to generate the pi-sandbox kubeconfig." >&2
       exit 1
     fi
 
-    nix run "$PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#gen-kubeconfig" -- kind-qa-cluster --yes --server https://kind-gateway:6443 --tls-server-name kubernetes
+    nix run "$PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#gen-kubeconfig" -- kind-qa-cluster --yes
   '';
 
   cluster-teardown = pkgs.writeShellScriptBin "cluster-teardown" ''

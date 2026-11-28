@@ -300,14 +300,17 @@ overwriting it silently), by running:
 
 ```sh
 nix run "$PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#gen-kubeconfig" -- \
-  kind-qa-cluster --yes --server https://kind-gateway:6443 --tls-server-name kubernetes
+  kind-qa-cluster --yes
 ```
 
 `PERSONAL_MONOREPO_LOCATION` must be set for `cluster-setup` to find this
-flake. `--server`/`--tls-server-name` are `gen-kubeconfig.sh` flags (see
-`scripts/gen-kubeconfig.sh --help`) that override the generated
-kubeconfig's cluster address/SAN. `--yes` skips the interactive
-dev/staging confirmation prompt.
+flake. No address overrides are passed: the generated kubeconfig uses the
+target context's own API server address, which is host-resolvable and
+whose certificate SANs already cover loopback. `gen-kubeconfig.sh` still
+supports `--server`/`--tls-server-name` (see
+`scripts/gen-kubeconfig.sh --help`) as optional generic overrides of the
+generated kubeconfig's cluster address/SAN, but `cluster-setup` does not
+use them. `--yes` skips the interactive dev/staging confirmation prompt.
 
 Token refresh/RBAC widening are explicitly out of scope here — re-run
 `gen-kubeconfig` (directly, or via `cluster-setup`) to refresh the 1h
