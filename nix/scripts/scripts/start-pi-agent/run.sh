@@ -48,5 +48,7 @@ print_status "Launching pi agent sandbox"
 exec "${NIX}" run .#start-agent -- \
   --secret "GITHUB_TOKEN=${GITHUB_TOKEN}" \
   --secret "EXA_API_KEY=${EXA_API_KEY}" \
+  --secret "KUBECONFIG=${HOME}/.config/pi-sandbox/agent-kubeconfig.yaml" \
   --add "${PERSONAL_MONOREPO_LOCATION}" \
+  --add "$HOME/.config/pi-sandbox/agent-kubeconfig.yaml" \
   "$@"
