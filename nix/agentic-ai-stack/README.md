@@ -212,9 +212,20 @@ export PI_SANDBOX__SECRET__GITHUB_TOKEN=ghp_...
 nix run .#start-agent
 ```
 
-If both are set for the same name, the `--secret` flag wins. `.env` has
-nothing to hold today (see `.env.example`) — secrets are never read from
-it.
+If both are set for the same name, the `--secret` flag wins. Inside the
+session every secret is visible under its **bare** name — `GITHUB_TOKEN`,
+not `PI_SANDBOX__SECRET__GITHUB_TOKEN` — because the launcher strips that
+prefix before exporting it.
+
+Each secret's NAME (never its value) is also allow-listed into that
+launch's generated nono profile (`environment.allow_vars`), so nono's own
+environment filtering doesn't strip it on the way into the sandbox. That
+list is per-launch: add a secret and its name is allow-listed automatically,
+without editing the flake-owned base profile. `--dry-run` prints the names
+that would be allow-listed (values always redacted).
+
+`.env` has nothing to hold today (see `.env.example`) — secrets are never
+read from it.
 
 OAuth: run `nix run .#start-agent` as normal, then trigger `pi`'s own
 `/login` command once inside that session — there is no separate login

@@ -80,7 +80,9 @@ end up wider than the `pi` tool itself.
   `__APPROVAL_WEBHOOK_URL__`, filled in at launch time by
   `scripts/gen-profile.sh` once the approval helper is running.
 - `scripts/gen-profile.sh` — composes a launch-ready profile from a base
-  profile plus per-launch filesystem grants. Never calls `nono` itself —
+  profile plus per-launch filesystem grants and per-launch environment
+  variable NAMES to allow-list (`--allow-var`, see "Environment variable
+  filtering" below). Never calls `nono` itself —
   it only produces the JSON `nono run --profile <out>` is later given.
   `--self-test` exercises its dedupe/substitution logic against fixture
   data with no dependency on `nix`/`nono` (`GEN_PROFILE_CLOSURE_CMD`
@@ -120,7 +122,15 @@ end up wider than the `pi` tool itself.
    daemon access" below) stay exactly where the base profile put them and
    are never resolved or reordered here — they are nono-expanded tokens,
    not paths on disk.
-6. Validates the result with `jq empty` and writes it atomically (a temp
+6. Appends every `--allow-var NAME` to the top-level
+   `environment.allow_vars`, after whatever the base profile already
+   lists there. These are environment variable NAMES only (never values)
+   — the names `start-agent.sh` exports secrets under, handed over so
+   nono's own `allow_vars` filter does not strip a bare, dynamically
+   named variable (see "Environment variable filtering" below). Skipped
+   entirely when no names are given, so a base profile without an
+   `environment` block never grows an empty `allow_vars` list.
+7. Validates the result with `jq empty` and writes it atomically (a temp
    file in `--out`'s own directory, then `mv -f` over the final path).
 
 **Exec ceiling (Linux)**: the nono read-grant list *is* the exec ceiling
@@ -189,16 +199,30 @@ that without widening the trust boundary:
 **Environment variable filtering**: `work.base.json`'s top-level
 `environment` block (and the `nix` command policy's nested
 `sandbox.environment`) allow-lists `PATH`, `HOME`, `USER`, `TERM`,
-`LANG`, `LC_*`, `TZ`, `PI_*`, `PI_SANDBOX__SECRET__*` — letting the
-`--secret`/`PI_SANDBOX__SECRET__<NAME>` convention (see "Credentials"
-below) through. `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_*`/
+`LANG`, `LC_*`, `TZ`, `PI_*`, `PI_SANDBOX__SECRET__*`.
+`GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_*`/
 `GIT_CONFIG_VALUE_*` and `SSL_CERT_FILE`/`NIX_SSL_CERT_FILE`/
 `NODE_EXTRA_CA_CERTS` are also allow-listed, for `safe.directory`
 registration plus forwarded git author identity, and CA trust
-respectively (see "Credentials" below). `allow_vars` only filters what
-is INHERITED; the `nix` sandbox's `HOME` is overwritten afterwards by
-`set_vars` (see "Nix daemon access" above), which is why `HOME` still
-appears in that block's own `allow_vars`.
+respectively (see "Credentials" below).
+
+Those entries are all STATIC, and the secret-related one only matches the
+`PI_SANDBOX__SECRET__*` host-env spelling — which never reaches the
+payload, because the launcher strips that prefix and exports each secret
+under its BARE name (see "Secrets handoff" below). So the secret NAMES in
+play are only known at launch time and are allow-listed dynamically:
+`start-agent.sh` passes one `gen-profile.sh --allow-var NAME` per distinct
+secret (from `--secret NAME=VALUE` and `PI_SANDBOX__SECRET__<NAME>` alike),
+and composition step 6 above appends them to the generated profile's own
+top-level `environment.allow_vars`. Without that handoff nono would filter
+e.g. a bare `GITHUB_TOKEN` out before the payload `pi` ever started. Values
+are never involved: only names are passed, and only names land in the
+profile. (`PI_SANDBOX__SECRET__*` stays in `work.base.json` as harmless
+leftover; nothing depends on it any more.)
+
+`allow_vars` only filters what is INHERITED; the `nix` sandbox's `HOME`
+is overwritten afterwards by `set_vars` (see "Nix daemon access" above),
+which is why `HOME` still appears in that block's own `allow_vars`.
 
 ## Launcher and approval helper
 
@@ -349,6 +373,27 @@ own argv only ever lists variable NAMES, never values, so a `ps` of the
 launcher process cannot recover a secret value. This relies on the
 NOPASSWD+SETENV sudo rule in `nix/mono-flake`'s `_pi-user-linux.nix`/
 `_pi-user-darwin.nix`.
+
+Two name-level details follow from that:
+
+- The `PI_SANDBOX__SECRET__` prefix is stripped before exporting, so both
+  spellings end up as the same BARE variable name inside the session
+  (`--secret GITHUB_TOKEN=...` wins over
+  `PI_SANDBOX__SECRET__GITHUB_TOKEN=...` and a duplicate name is only
+  exported/allow-listed once). `--secret NAME` is validated against
+  `^[A-Za-z_][A-Za-z0-9_]*$` at argument-parse time, before any grant or
+  per-run state exists, rather than failing later at `export`.
+- Those bare names would otherwise be filtered out by nono itself: the
+  payload's inherited environment is passed through the generated
+  profile's top-level `environment.allow_vars`, which the static base
+  profile can only fill with patterns. So the same deduped NAME list is
+  also turned into `gen-profile.sh --allow-var NAME` arguments, added to
+  the shared `EXTRA_GEN_ARGS` array that BOTH the foreground invocation
+  and the `--detached` supervisor's generated `GEN_ARGS_QUOTED` use — i.e.
+  the names are allow-listed in `profile.json` for that launch (see
+  "Environment variable filtering" above). Names only, again: no value
+  reaches `gen-profile.sh`, its argv, or the profile. `--dry-run` prints
+  the resulting allow-list alongside the redacted secret names.
 
 **Detached mode** splits the lifecycle across three pieces, so the
 approval helper can run as the invoking user (required for its tmux
@@ -667,7 +712,10 @@ together:
 - Static API keys / third-party secrets: `start-agent.sh --secret
   NAME=VALUE` (repeatable) or `PI_SANDBOX__SECRET__<NAME>` host env vars
   — see "Launcher" above for how they reach the sandboxed process without
-  ever appearing in argv.
+  ever appearing in argv. Both spellings land in the sandbox under the
+  bare `<NAME>`, and each name is allow-listed into that launch's
+  generated profile (`environment.allow_vars`) so nono's own environment
+  filter doesn't strip it — names only, never values.
 - OAuth: there is no separate login flow or flake app. Run
   `start-agent.sh` normally and trigger `pi`'s own `/login` command
   inside that session; `auth.json` is written straight into the one

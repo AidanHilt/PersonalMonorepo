@@ -8,7 +8,7 @@
 #   gen-profile.sh --base <work.base.json> --out <file> \
 #     --webhook-url <url> --workdir <path> \
 #     [--add <path>]... [--clone <path>]... [--state-dir <path>] \
-#     [--read <path>]... [--os linux|darwin]
+#     [--read <path>]... [--allow-var NAME]... [--os linux|darwin]
 #   gen-profile.sh --self-test
 #
 # What it does:
@@ -34,7 +34,12 @@
 #      sandbox that already has one (store paths need not be -- those
 #      sandboxes already grant /nix/store itself). Never creates an
 #      fs_read array where one doesn't already exist.
-#   6. Validates the result is well-formed JSON and writes it atomically
+#   6. Appends every --allow-var NAME to the top-level
+#      environment.allow_vars. These are NAMES only (never values): they
+#      are the environment variable names start-agent.sh exports secrets
+#      under, so nono's own allow_vars filter does not strip a bare,
+#      dynamically-named variable before the payload `pi` starts.
+#   7. Validates the result is well-formed JSON and writes it atomically
 #      (temp file + `mv` within the same directory as --out).
 #
 # A closure lookup can be overridden (for testing, or to avoid depending on
@@ -48,8 +53,13 @@ usage() {
 Usage: gen-profile.sh --base <work.base.json> --out <file> \
   --webhook-url <url> --workdir <path> \
   [--add <path>]... [--clone <path>]... [--state-dir <path>] \
-  [--read <path>]... [--os linux|darwin]
+  [--read <path>]... [--allow-var NAME]... [--os linux|darwin]
        gen-profile.sh --self-test
+
+  --allow-var NAME   Allow-list the environment variable NAME in the
+                      generated profile's top-level environment.
+                      allow_vars (repeatable). NAMES only -- values are
+                      never passed here or written to the profile.
 EOF
 }
 
@@ -62,7 +72,19 @@ OS_OVERRIDE=""
 ADD_PATHS=()
 CLONE_PATHS=()
 READ_PATHS=()
+ALLOW_VARS=()
 SELF_TEST=0
+
+# validate_var_name: rejects an --allow-var NAME that is not a plausible
+# environment variable name. Checked before anything is written, so a
+# typo can never end up as a junk entry in a real profile's allow_vars.
+validate_var_name() {
+  local name="$1"
+  if [[ ! "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+    echo "gen-profile.sh: invalid --allow-var name: $name (must match ^[A-Za-z_][A-Za-z0-9_]*$)" >&2
+    return 1
+  fi
+}
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -96,6 +118,12 @@ while [[ $# -gt 0 ]]; do
     ;;
   --read)
     READ_PATHS+=("${2:?--read requires a path argument}")
+    shift 2
+    ;;
+  --allow-var)
+    allow_var="${2:?--allow-var requires a NAME argument}"
+    validate_var_name "$allow_var" || exit 1
+    ALLOW_VARS+=("$allow_var")
     shift 2
     ;;
   --os)
@@ -160,29 +188,31 @@ detect_os() {
 #   $5 = workdir
 #   $6 = state dir (may be empty)
 #   $7+ = --read paths, then a literal "--" separator, then add paths,
-#         then a literal "--" separator, then clone paths
+#         then a literal "--" separator, then clone paths, then a third
+#         literal "--" separator (optional), then --allow-var names
 # This positional interface is only used internally (by main and
 # self_test) so a literal "--" separator is acceptable here.
 build_profile() {
   local out="$1" base="$2" webhook_url="$3" os="$4" workdir="$5" state_dir="$6"
   shift 6
 
-  local read_paths=() add_paths=() clone_paths=()
+  local read_paths=() add_paths=() clone_paths=() allow_var_names=()
   local section=read
   local arg
   for arg in "$@"; do
     if [[ "$arg" == "--" ]]; then
-      if [[ "$section" == read ]]; then
-        section=add
-      elif [[ "$section" == add ]]; then
-        section=clone
-      fi
+      case "$section" in
+      read) section=add ;;
+      add) section=clone ;;
+      clone) section=allow_var ;;
+      esac
       continue
     fi
     case "$section" in
     read) read_paths+=("$arg") ;;
     add) add_paths+=("$arg") ;;
     clone) clone_paths+=("$arg") ;;
+    allow_var) allow_var_names+=("$arg") ;;
     esac
   done
 
@@ -206,7 +236,9 @@ build_profile() {
   merged_file="$(mktemp)"
   local cp_file
   cp_file="$(mktemp)"
-  trap 'rm -f "${tmp_profile:-}" "${reads_file:-}" "${merged_file:-}" "${cp_file:-}"; trap - RETURN' RETURN
+  local allow_vars_file
+  allow_vars_file="$(mktemp)"
+  trap 'rm -f "${tmp_profile:-}" "${reads_file:-}" "${merged_file:-}" "${cp_file:-}" "${allow_vars_file:-}"; trap - RETURN' RETURN
 
   # process_read_arg: prints the grant(s) for one --read argument.
   #   - /nix/store/* paths: closure-expand via closure_of; on failure,
@@ -294,8 +326,29 @@ build_profile() {
     else . end
   ' "$merged_file" >"$cp_file"
 
-  # Step 6: validate and write atomically.
-  if ! jq empty "$cp_file" 2>/dev/null; then
+  # Step 6: --allow-var NAMEs land in the top-level environment.allow_vars,
+  # appended after whatever the base profile already lists there. This is
+  # what lets a BARE, dynamically-named secret variable (start-agent.sh
+  # exports PI_SANDBOX__SECRET__<NAME> as plain <NAME>) survive nono's own
+  # allow_vars filter -- work.base.json can only allow-list static
+  # patterns (PI_SANDBOX__SECRET__*, PATH, ...), never the bare name of a
+  # secret it has never heard of. Names only: a secret VALUE never reaches
+  # this script, this JSON, or any argv.
+  #
+  # Guarded on a non-empty list so a base profile WITHOUT an environment
+  # block never grows a bare `"environment": {"allow_vars": []}` -- an
+  # explicit, empty allow_vars could plausibly read as "inherit nothing",
+  # which is not what "this launch has no secrets" means.
+  local allow_vars_json
+  allow_vars_json="$(printf '%s\n' "${allow_var_names[@]:-}" | jq -R -s -c 'split("\n") | map(select(length > 0))')"
+  jq --argjson extra "$allow_vars_json" '
+    if (($extra | length) > 0) then
+      .environment.allow_vars = ((.environment.allow_vars // []) + $extra)
+    else . end
+  ' "$cp_file" >"$allow_vars_file"
+
+  # Step 7: validate and write atomically.
+  if ! jq empty "$allow_vars_file" 2>/dev/null; then
     echo "gen-profile.sh: generated profile is not valid JSON" >&2
     return 1
   fi
@@ -304,7 +357,7 @@ build_profile() {
   out_dir="$(dirname "$out")"
   mkdir -p "$out_dir"
   out_tmp="$(mktemp "$out_dir/.gen-profile.XXXXXX")"
-  mv "$cp_file" "$out_tmp"
+  mv "$allow_vars_file" "$out_tmp"
   mv -f "$out_tmp" "$out"
 }
 
@@ -317,7 +370,10 @@ self_test() {
   # profiles/work.base.json's "nix" command) so the non-/nix/store --read
   # -> fs_read append path has something real to exercise, plus a
   # deny-only command (a bare "deny" string, like "update"/
-  # "nixos-rebuild") to prove that shape is left untouched.
+  # "nixos-rebuild") to prove that shape is left untouched. It also
+  # carries a pre-populated environment.allow_vars (the static patterns
+  # work.base.json really lists), so the --allow-var append has
+  # something to append AFTER and to prove it never clobbers.
   local base="$tmp_dir/base.json"
   cat >"$base" <<'EOF'
 {
@@ -327,6 +383,7 @@ self_test() {
       "dialog": { "type": "webhook", "url": "__APPROVAL_WEBHOOK_URL__" }
     }
   },
+  "environment": { "allow_vars": ["PATH", "PI_*"] },
   "filesystem": { "allow": [], "read": [], "unix_socket": [] },
   "command_policies": {
     "commands": {
@@ -385,12 +442,14 @@ EOF
   local fail=0
 
   # --- Linux build: store-path closure expansion, closure-failure
-  # fallback, non-store as-is grant, and command_policies fs_read append.
+  # fallback, non-store as-is grant, command_policies fs_read append, and
+  # --allow-var names appended (in order, after the base's own entries).
   local out_linux="$tmp_dir/out-linux.json"
   GEN_PROFILE_CLOSURE_CMD="bash $fake_closure" build_profile \
     "$out_linux" "$base" "http://127.0.0.1:9999/tok" "linux" \
     "$tmp_dir/workdir" "" \
-    "/nix/store/good-closure-root" "/nix/store/bad-closure-root" "$tmp_dir/plain-read" -- -- >/dev/null
+    "/nix/store/good-closure-root" "/nix/store/bad-closure-root" "$tmp_dir/plain-read" -- -- -- \
+    "MY_FIRST_SECRET" "MY_SECOND_SECRET" "MY_THIRD_SECRET" >/dev/null
 
   local url
   url="$(jq -r '.network.approval_backends.dialog.url' "$out_linux")"
@@ -429,6 +488,17 @@ EOF
     fail=1
   fi
 
+  # --allow-var names are APPENDED, in the order given, to whatever the
+  # base profile already allow-listed -- the base's own entries must
+  # still be there, untouched and first.
+  local allow_vars
+  allow_vars="$(jq -c '.environment.allow_vars' "$out_linux")"
+  local expected_allow_vars='["PATH","PI_*","MY_FIRST_SECRET","MY_SECOND_SECRET","MY_THIRD_SECRET"]'
+  if [[ "$allow_vars" != "$expected_allow_vars" ]]; then
+    echo "self-test FAIL: environment.allow_vars mismatch: got $allow_vars want $expected_allow_vars" >&2
+    fail=1
+  fi
+
   # --- Darwin build: no closure merge at all -- every --read path
   # (store or not) is granted exactly as given, in order.
   local out_darwin="$tmp_dir/out-darwin.json"
@@ -442,6 +512,16 @@ EOF
   local expected_reads_darwin="[\"/nix/store/good-closure-root\",\"$tmp_dir/plain-read2\"]"
   if [[ "$reads_darwin" != "$expected_reads_darwin" ]]; then
     echo "self-test FAIL: darwin filesystem.read mismatch: got $reads_darwin want $expected_reads_darwin" >&2
+    fail=1
+  fi
+
+  # No --allow-var names passed at all: the base profile's own
+  # environment.allow_vars must come through completely unchanged (in
+  # particular, no duplication and no injected empty list).
+  local allow_vars_darwin
+  allow_vars_darwin="$(jq -c '.environment.allow_vars' "$out_darwin")"
+  if [[ "$allow_vars_darwin" != '["PATH","PI_*"]' ]]; then
+    echo "self-test FAIL: darwin environment.allow_vars mismatch: got $allow_vars_darwin want [\"PATH\",\"PI_*\"]" >&2
     fail=1
   fi
 
@@ -487,6 +567,12 @@ main() {
   args+=("--")
   for p in "${CLONE_PATHS[@]}"; do
     args+=("$p")
+  done
+  args+=("--")
+  local av
+  for av in "${ALLOW_VARS[@]:-}"; do
+    [ -n "$av" ] || continue
+    args+=("$av")
   done
 
   build_profile "$OUT" "$BASE" "$WEBHOOK_URL" "$os" "$WORKDIR" "$STATE_DIR" "${args[@]}"

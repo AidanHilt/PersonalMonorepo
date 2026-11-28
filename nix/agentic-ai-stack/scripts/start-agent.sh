@@ -129,6 +129,12 @@ Flags:
   --secret NAME=VALUE        Inject an already-decrypted secret as an env
                              var into the `pi` process (repeatable). Never
                              appears in argv/`ps` -- see "Secrets" below.
+                             The NAME is also allow-listed in the
+                             generated nono profile for this launch (names
+                             only, never values) so nono's own
+                             environment filter doesn't strip it --
+                             inside the session the secret is visible
+                             under its BARE name.
   --name NAME                Session name ROOT (nono's own `--name` is
                              actually NAME-<unix-timestamp>, so repeated
                              launches get distinct nono sessions), and the
@@ -264,6 +270,20 @@ add_extra() {
   if [ "$kind" = add ]; then ADD_PATHS+=("$value"); else CLONE_PATHS+=("$value"); fi
 }
 
+# validate_secret_name: a --secret NAME must be a plausible environment
+# variable name -- it is `export`ed verbatim on this process, threaded
+# through sudo's --preserve-env, AND allow-listed in the generated nono
+# profile (see ALLOW_VAR_ARGS below), so a malformed name would otherwise
+# only blow up much later, halfway through a launch. Rejected here, at
+# argument-parse time, before any grant or per-run state exists.
+validate_secret_name() {
+  local name="$1"
+  if [[ ! "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+    echo "error: --secret NAME must be a valid environment variable name (^[A-Za-z_][A-Za-z0-9_]*$), got: $name" >&2
+    exit 1
+  fi
+}
+
 handle_add() {
   local p="${1:?--add requires a PATH argument}"
   if [ ! -e "$p" ]; then
@@ -355,6 +375,7 @@ while [ $# -gt 0 ]; do
       echo "error: --secret requires a NAME=VALUE argument with a non-empty NAME (got: $secret_arg)" >&2
       exit 1
     fi
+    validate_secret_name "$secret_name"
     SECRET_ARGS+=("$secret_arg")
     shift 2
     ;;
@@ -365,6 +386,7 @@ while [ $# -gt 0 ]; do
       echo "error: --secret requires a NAME=VALUE argument with a non-empty NAME (got: $secret_arg)" >&2
       exit 1
     fi
+    validate_secret_name "$secret_name"
     SECRET_ARGS+=("$secret_arg")
     shift
     ;;
@@ -460,6 +482,29 @@ for secret_arg in "${SECRET_ARGS[@]:-}"; do
   SECRET_NAMES+=("$secret_name")
 done
 
+# ALLOW_VAR_ARGS / ALLOW_VAR_NAMES: one `--allow-var NAME` per DISTINCT
+# secret name, threaded into gen-profile.sh through EXTRA_GEN_ARGS below
+# (so the --detached supervisor's own gen-profile.sh invocation gets them
+# too, via GEN_ARGS_QUOTED). nono filters the payload's INHERITED
+# environment through the generated profile's top-level
+# environment.allow_vars, and profiles/work.base.json can only list static
+# patterns there (PI_SANDBOX__SECRET__*, PATH, ...) -- it can never name a
+# dynamic secret like GITHUB_TOKEN, which is the BARE name this launcher
+# exports each secret under (the PI_SANDBOX__SECRET__ prefix is stripped
+# above on purpose, so --secret NAME=VALUE and
+# PI_SANDBOX__SECRET__<NAME> end up identical inside the session). So the
+# NAMES are handed to gen-profile.sh to allow-list explicitly. Names only:
+# no secret VALUE ever reaches gen-profile.sh, the generated profile, or
+# any argv. Deduped (flags win, but the two sources can still name the
+# same var) in first-seen order, the same awk idiom used for the
+# shell-environment grants below.
+ALLOW_VAR_NAMES=()
+ALLOW_VAR_ARGS=()
+while IFS= read -r secret_name; do
+  ALLOW_VAR_NAMES+=("$secret_name")
+  ALLOW_VAR_ARGS+=(--allow-var "$secret_name")
+done < <(printf '%s\n' "${SECRET_NAMES[@]:-}" | awk 'NF && !seen[$0]++')
+
 PRESERVE_LIST="PI_CODING_AGENT_DIR,XDG_STATE_HOME"
 for secret_name in "${SECRET_NAMES[@]:-}"; do
   [ -n "$secret_name" ] || continue
@@ -548,6 +593,7 @@ if [ "$DRY_RUN" = "1" ]; then
   echo "  --add (live-shared): ${ADD_PATHS[*]:-<none>}" >&2
   echo "  --clone (live-shared, as --add): ${CLONE_PATHS[*]:-<none>}" >&2
   echo "  secrets (names only, values redacted): ${SECRET_NAMES[*]:-<none>}" >&2
+  echo "  allow-listed into profile.json environment.allow_vars (names only): ${ALLOW_VAR_NAMES[*]:-<none>}" >&2
   echo "  git config (GIT_CONFIG_* env): safe.directory for every shared path, plus the author identity (user.name/user.email) resolved from $WORKDIR" >&2
   echo >&2
   echo "Live-sharing actions that would be run for each of: ${SHARE_PATHS[*]}" >&2
@@ -725,6 +771,12 @@ for clone_path in "${CLONE_PATHS[@]:-}"; do
   [ -n "$clone_path" ] || continue
   EXTRA_GEN_ARGS+=(--add "$clone_path")
 done
+# Secret NAMES (never values) -- see ALLOW_VAR_ARGS's own comment above.
+# Guarded on a non-empty array so an empty launch never slips a stray empty
+# argument into gen-profile.sh's argv.
+if [ "${#ALLOW_VAR_ARGS[@]}" -gt 0 ]; then
+  EXTRA_GEN_ARGS+=("${ALLOW_VAR_ARGS[@]}")
+fi
 
 if [ "$DETACHED_FLAG" != "1" ]; then
   # --- Foreground mode: approval helper and nono share this process's
