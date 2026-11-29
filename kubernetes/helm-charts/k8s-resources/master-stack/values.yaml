@@ -12,7 +12,6 @@ configuration:
   configurationDirectory: kubernetes/argocd/configuration-data
   # If left unset, will use the value of gitRevision above
   configurationRevision: ""
-
 audiobookshelf:
   enabled: false
   gitPath: kubernetes/helm-charts/applications/audiobookshelf
@@ -157,6 +156,19 @@ knative:
   chart: knative-operator
   version: 1.21.1
   destinationNamespace: knative
+knative-config:
+  enabled: false
+  groupName: knative
+  gitPath: kubernetes/helm-charts/k8s-resources/knative-config
+  destinationNamespace: ""
+  # CRs are gated on explicit enabled flags (kubeconform has no Knative CRD
+  # schemas), so ArgoCD must turn them on here.
+  defaultValues: |
+    version: 1.21.1
+    knative-serving:
+      enabled: true
+    knative-eventing:
+      enabled: true
 kyverno:
   enabled: false
   repo: https://kyverno.github.io/kyverno
