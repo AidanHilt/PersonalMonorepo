@@ -155,7 +155,7 @@ documentation included, or an explicitly given directory) makes that flake an
 "affected flake", and its own `checks.<system>.agent-validate` aggregate
 replaces the legacy per-file LINT/BUILD_TEST checks for those paths
 (shellcheck, `bash -n`, go vet/build/test, yamllint, statix,
-`terraform validate`, hadolint, helm lint, `helm template | kubeconform`).
+`terraform validate`, hadolint, helm lint).
 FORMAT checks are never suppressed. Before any formatting, agent-validate
 resolves the current system with Nix and preflights every affected flake for
 `checks.<system>.agent-validate` with `nix eval` (checked/exposed without
