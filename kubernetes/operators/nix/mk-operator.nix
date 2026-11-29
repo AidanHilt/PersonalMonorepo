@@ -235,10 +235,22 @@ let
 
   imageTag = chartVersion;
 
+  # The image rootfs carries a CA bundle because controllers do in-process
+  # HTTPS (e.g. go-git ls-remote against github.com), which Go validates
+  # against the system root pool; a bare n2c image has no CAs at all, so
+  # every such call fails with "x509: certificate signed by unknown
+  # authority" while the Kubernetes API client still works (it uses the
+  # projected service-account ca.crt explicitly). SSL_CERT_FILE is set
+  # because nixpkgs cacert only ships ca-bundle.crt, which is not one of the
+  # paths Go probes by default on Linux; SSL_CERT_FILE is honoured first.
   image = n2c.buildImage {
     inherit name;
     tag = imageTag;
-    config.entrypoint = [ "${binary}/bin/cmd" ];
+    copyToRoot = [ pkgs.cacert ];
+    config = {
+      entrypoint = [ "${binary}/bin/cmd" ];
+      env = [ "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt" ];
+    };
   };
 
   ##############################################################################
