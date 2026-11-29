@@ -29,10 +29,9 @@ and the failure count is reset like any other successful validation.
 Checks. FORMAT (mutating formatters) runs over every classified file,
 including flake-owned ones. Every path inside an affected flake root is
 "flake-owned": its legacy LINT/BUILD_TEST checks (shellcheck, bash -n, go
-vet/build/test, yamllint, statix, terraform validate, hadolint, helm lint,
-helm template|kubeconform) are suppressed, because that flake's own
-checks.<system>.agent-validate aggregate covers them. Legacy checks still run
-for non-flake paths. Before any FORMAT/LINT/BUILD_TEST work, agent-validate
+vet/build/test, yamllint, statix, terraform validate, hadolint, helm lint)
+are suppressed, because that flake's own checks.<system>.agent-validate
+aggregate covers them. Legacy checks still run for non-flake paths. Before any FORMAT/LINT/BUILD_TEST work, agent-validate
 resolves the current system with Nix and preflights every affected flake for
 checks.<system>.agent-validate (checked/exposed with `nix eval`, not built).
 Missing contracts normally exit 24 after all gaps are listed; with
@@ -251,9 +250,6 @@ tool_version() {
     ;;
   helm)
     probe=(helm version --short)
-    ;;
-  kubeconform)
-    probe=(kubeconform -v)
     ;;
   *)
     probe=("$t" --version)

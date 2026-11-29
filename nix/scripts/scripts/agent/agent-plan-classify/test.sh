@@ -198,7 +198,7 @@ mkfile "$FLAKED/nested/notes.md"
 # Chart layout: Chart.yaml/values/crds are plain YAML, only *.yaml/*.yml/
 # *.tpl/*.gotmpl below templates/ are Helm template sources, chart-root docs
 # are ignored by traversal, yamlfmt and helmfmt each get their own set, and a
-# non-flake chart keeps its legacy lint/build checks.
+# non-flake chart keeps its legacy lint checks (helm lint, no kubeconform).
 scenario_chart_profiles() {
   reset_state
 
@@ -242,7 +242,8 @@ scenario_chart_profiles() {
   build="$(emit_build_test_phase)"
   assert_output_contains "$lint" 'run_check LINT "yamllint"' "lint: a non-flake chart keeps legacy yamllint"
   assert_output_contains "$lint" "helm lint" "lint: a non-flake chart keeps legacy helm lint"
-  assert_output_contains "$build" "helm template|kubeconform" "build: a non-flake chart keeps legacy helm template|kubeconform"
+  assert_output_not_contains "$build" "kubeconform" "build: a non-flake chart gets no kubeconform check"
+  assert_output_not_contains "$build" "helm template" "build: a non-flake chart gets no helm template check"
 }
 
 # Filenames with spaces and newlines survive classification unsplit.
@@ -339,7 +340,7 @@ scenario_tools_non_flake() {
   assert_tool_required "$tool_list" helmfmt "tools: helmfmt for chart templates"
   assert_tool_required "$tool_list" yamllint "tools: yamllint for non-flake plain YAML"
   assert_tool_required "$tool_list" helm "tools: helm for a non-flake chart"
-  assert_tool_required "$tool_list" kubeconform "tools: kubeconform for a non-flake chart"
+  assert_tool_not_required "$tool_list" kubeconform "tools: kubeconform is no longer a required tool"
   assert_tool_not_required "$tool_list" nix "tools: no affected flake, so no nix"
   assert_tool_not_required "$tool_list" nixfmt "tools: no .nix files, so no nixfmt"
   assert_tool_not_required "$tool_list" shellcheck "tools: no shell files, so no legacy shellcheck"

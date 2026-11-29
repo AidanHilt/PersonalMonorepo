@@ -427,10 +427,10 @@ change (`agent-plan-create`), implements it in an isolated worktree
   directory overrides). Any path at or below one of those roots is
   "flake-owned": its legacy `LINT`/`BUILD_TEST` checks (shellcheck,
   `bash -n`, go vet/build/test, yamllint, statix, `terraform validate`,
-  hadolint, helm lint, `helm template | kubeconform`) are suppressed,
-  because the flake's own `checks.<system>.agent-validate` aggregate covers
-  them. `FORMAT` checks are never suppressed. `required_tools_for_profiles`
-  mirrors that split: formatters are required for flake-owned files too,
+  hadolint, helm lint) are suppressed, because the flake's own
+  `checks.<system>.agent-validate` aggregate covers them. `FORMAT` checks are
+  never suppressed. `required_tools_for_profiles` mirrors that split:
+  formatters are required for flake-owned files too,
   `nix` is required for every affected flake, and legacy lint/build tools
   only when a non-flake path will actually reach them.
 - **Preflight, exit 24, and `--warn-missing-flake-checks`.** Before any

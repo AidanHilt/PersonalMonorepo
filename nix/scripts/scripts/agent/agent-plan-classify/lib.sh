@@ -12,7 +12,7 @@
 # handed, so Helm template sources (.yaml/.yml/.tpl/.gotmpl below a chart's
 # templates/ directory) never appear in it. Those live in
 # HELM_TEMPLATE_FILES, which helmfmt formats, while HELM_CHART_DIRS records
-# the chart roots needing helm lint / kubeconform.
+# the chart roots needing helm lint.
 #
 # Flake ownership is tracked separately from file type. AFFECTED_FLAKE_DIRS
 # holds the nearest flake.nix root (inside the repo) enclosing every
@@ -230,7 +230,7 @@ classify_file() {
     ;;
   Chart.yaml)
     # Chart.yaml is plain YAML -- so yamlfmt/yamllint cover it -- *and* the
-    # marker that triggers the chart-level helm/kubeconform checks.
+    # marker that triggers the chart-level helm checks.
     add_unique YAML_FILES "$f"
     add_unique HELM_CHART_DIRS "$dir"
     return
@@ -381,7 +381,7 @@ required_tools_for_profiles() {
     tools+=(yamllint)
   fi
   if any_non_flake_paths "${HELM_CHART_DIRS[@]+"${HELM_CHART_DIRS[@]}"}"; then
-    tools+=(helm kubeconform)
+    tools+=(helm)
   fi
   if any_non_flake_paths "${NIX_FILES[@]+"${NIX_FILES[@]}"}"; then
     tools+=(statix)
@@ -478,13 +478,6 @@ emit_build_test_phase() {
     for d in "${legacy[@]+"${legacy[@]}"}"; do
       printf 'run_check BUILD_TEST "go build(%s)" bash -c %s\n' "$d" "$(printf '%q' "cd $(printf '%q' "$d") && go build ./...")"
       printf 'run_check BUILD_TEST "go test(%s)" bash -c %s\n' "$d" "$(printf '%q' "cd $(printf '%q' "$d") && go test ./...")"
-    done
-  fi
-  if [[ ${#HELM_CHART_DIRS[@]} -gt 0 ]]; then
-    collect_non_flake_paths legacy "${HELM_CHART_DIRS[@]+"${HELM_CHART_DIRS[@]}"}"
-    for d in "${legacy[@]+"${legacy[@]}"}"; do
-      printf 'run_check BUILD_TEST "helm template|kubeconform(%s)" bash -c %s\n' "$d" \
-        "$(printf '%q' "set -o pipefail; helm template $(printf '%q' "$d") | kubeconform -strict -summary")"
     done
   fi
 }
