@@ -47,6 +47,13 @@ let
     cat <<EOF | kind create cluster --name qa-cluster --config=-
     kind: Cluster
     apiVersion: kind.x-k8s.io/v1alpha4
+    # Pin the API server to a fixed loopback port so the sandbox's
+    # network.open_port grant in nix/agentic-ai-stack/profiles/work.base.json
+    # matches it. Without this stanza kind random-picks the port on every
+    # cluster creation, which breaks sandboxed kubectl access.
+    networking:
+      apiServerAddress: 127.0.0.1
+      apiServerPort: 6443
     nodes:
     - role: control-plane
       kubeadmConfigPatches:

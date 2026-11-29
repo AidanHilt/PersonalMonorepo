@@ -42,6 +42,9 @@
   },
   "network": {
     "block": false,
+    "open_port": [
+      6443
+    ],
     "allow_domain": [
       "pi.dev",
       "ollama.com",

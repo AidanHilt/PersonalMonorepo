@@ -75,6 +75,7 @@
       "nixfmt *": "allow",
       "yamlfmt *": "allow",
       "helmfmt *": "allow",
+      "kubectl *": "allow",
       "python3": "deny",
       "git *": "deny",
       "nix *": "deny",

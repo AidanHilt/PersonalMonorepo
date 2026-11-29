@@ -312,6 +312,20 @@ supports `--server`/`--tls-server-name` (see
 generated kubeconfig's cluster address/SAN, but `cluster-setup` does not
 use them. `--yes` skips the interactive dev/staging confirmation prompt.
 
+`cluster-setup` also pins the cluster's API server to `127.0.0.1:6443`
+via kind's `networking.apiServerAddress`/`networking.apiServerPort` in
+the `Cluster` manifest, so the generated kubeconfig's server URL is
+deterministic (`https://127.0.0.1:6443`) instead of a fresh random port
+per cluster creation. `profiles/work.base.json` carries the matching
+`network.open_port: [6443]` grant. Both entries carry the same port:
+with domain filtering (`allow_domain`) active, nono
+restricts the child sandbox to the proxy's own localhost port, so a
+loopback API server is unreachable without an explicit `open_port`. If
+the port ever moves, change the kind `networking` stanza and the
+profile's `open_port` together; dropping the `networking` stanza makes
+kind random-pick the port again, which breaks the pairing and regresses
+sandboxed `kubectl` access.
+
 Token refresh/RBAC widening are explicitly out of scope here — re-run
 `gen-kubeconfig` (directly, or via `cluster-setup`) to refresh the 1h
 token; widen the Role in `scripts/gen-kubeconfig.sh` deliberately if an
