@@ -32,6 +32,7 @@ in
       go
       helmfmtPackage
       kubebuilder
+      kubeconform
       nodejs_24
       nss
       openbao
