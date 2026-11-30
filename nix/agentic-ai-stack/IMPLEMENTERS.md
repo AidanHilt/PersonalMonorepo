@@ -80,9 +80,11 @@ end up wider than the `pi` tool itself.
   `__APPROVAL_WEBHOOK_URL__`, filled in at launch time by
   `scripts/gen-profile.sh` once the approval helper is running.
 - `scripts/gen-profile.sh` — composes a launch-ready profile from a base
-  profile plus per-launch filesystem grants and per-launch environment
+  profile plus per-launch filesystem grants, per-launch environment
   variable NAMES to allow-list (`--allow-var`, see "Environment variable
-  filtering" below). Never calls `nono` itself —
+  filtering" below) and per-launch exec directories for multi-call tools
+  (`--exec-dir`, see "Exec gate under command mediation" below). Never
+  calls `nono` itself —
   it only produces the JSON `nono run --profile <out>` is later given.
   `--self-test` exercises its dedupe/substitution logic against fixture
   data with no dependency on `nix`/`nono` (`GEN_PROFILE_CLOSURE_CMD`
@@ -130,7 +132,17 @@ end up wider than the `pi` tool itself.
    named variable (see "Environment variable filtering" below). Skipped
    entirely when no names are given, so a base profile without an
    `environment` block never grows an empty `allow_vars` list.
-7. Validates the result with `jq empty` and writes it atomically (a temp
+7. Appends every `--exec-dir` path to the top-level
+   `command_policies.executable_dirs` array, keeping any entries the base
+   profile already lists (in order) ahead of the new ones and passing the
+   merged list through the same order-preserving dedupe as step 2, so
+   re-listing an existing entry never duplicates it. The array is created
+   when absent; nothing is written when no `--exec-dir` is given, so a
+   base profile without the field never grows an empty list. These are
+   multi-call tools' libexec directories (`git`'s `libexec/git-core`),
+   which nono's tool sandbox denies for exec unless they are listed there
+   — see "Exec gate under command mediation" below.
+8. Validates the result with `jq empty` and writes it atomically (a temp
    file in `--out`'s own directory, then `mv -f` over the final path).
 
 **Exec ceiling (Linux)**: the nono read-grant list *is* the exec ceiling
@@ -140,6 +152,32 @@ profile, recomputed at each launch so grants track `update`, plus this
 stack's own tools (`pi`, `agent-validate`/`agent-plan-create` if present).
 This is defence in depth, not a hard guarantee: interpreters already
 present in the baseline closure can still run agent-written scripts.
+
+**Exec gate under command mediation (`command_policies.executable_dirs`)**:
+`work.base.json` declares `command_policies.commands`, so nono's tool
+sandbox is always active for this stack, and that gate builds the
+session's EXECUTE grant from every trusted directory on `PATH` (see nono's
+[Tool Sandbox](https://nono.sh/docs/cli/features/tool-sandbox) docs): a
+binary living outside `PATH` is denied unless it is reachable through
+`PATH`, added to `command_policies.executable_dirs`, or modeled as a
+command-policy hop of its own. Read grants do NOT satisfy it:
+`nono why --self` reports both paths as read-allowed while exec is still
+refused.
+Multi-call tools break on this because they re-exec their own helpers by
+ABSOLUTE path: `git worktree add` re-runs
+`<git-pkg>/libexec/git-core/git` and failed with `fatal: cannot exec
+reset: Permission denied`, which blocked every worktree-isolated
+`IMPLEMENT` dispatch in this repo (`gawk`'s `libexec/awk` is the same
+class of issue but currently blocks nothing). So `start-agent.sh`
+resolves `git` at every launch, takes its package root (`dirname` twice of
+the resolved `bin/git`) and passes `<pkg>/libexec/git-core` to
+`gen-profile.sh --exec-dir`, which merges it into the generated profile's
+top-level `command_policies.executable_dirs` (composition step 7 above).
+It must be recomputed per launch, because those store paths churn on
+`update`, and it is only added when the directory actually exists on the
+host, so a missing/relocated `git` degrades to no exec-dir entry rather
+than a broken launch. The mechanism generalizes to any other multi-call
+tool that needs it; nothing else is granted this way today.
 
 **Nix daemon access**: the daemon socket plus read access on the store
 paths actually needed. `nix` is mediated via `command_policies`'

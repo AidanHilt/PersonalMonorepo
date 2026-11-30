@@ -8,7 +8,8 @@
 #   gen-profile.sh --base <work.base.json> --out <file> \
 #     --webhook-url <url> --workdir <path> \
 #     [--add <path>]... [--clone <path>]... [--state-dir <path>] \
-#     [--read <path>]... [--allow-var NAME]... [--os linux|darwin]
+#     [--read <path>]... [--allow-var NAME]... [--exec-dir <path>]... \
+#     [--os linux|darwin]
 #   gen-profile.sh --self-test
 #
 # What it does:
@@ -39,7 +40,18 @@
 #      are the environment variable names start-agent.sh exports secrets
 #      under, so nono's own allow_vars filter does not strip a bare,
 #      dynamically-named variable before the payload `pi` starts.
-#   7. Validates the result is well-formed JSON and writes it atomically
+#   7. Appends every --exec-dir path to the top-level
+#      command_policies.executable_dirs array, creating it when absent.
+#      These are the libexec directories of multi-call tools (git's
+#      libexec/git-core) that re-exec their own helpers by ABSOLUTE path:
+#      nono's tool sandbox builds the session's execute grant from the
+#      directories on PATH, so a helper outside PATH is denied unless it is
+#      listed here (see nono's "Tool Sandbox" docs, and IMPLEMENTERS.md's
+#      "Exec ceiling (Linux)" section). Merged with the same
+#      order-preserving dedupe used for the store-path closure above, and
+#      only when at least one --exec-dir is given, so a base profile
+#      without command_policies.executable_dirs never grows an empty list.
+#   8. Validates the result is well-formed JSON and writes it atomically
 #      (temp file + `mv` within the same directory as --out).
 #
 # A closure lookup can be overridden (for testing, or to avoid depending on
@@ -53,13 +65,21 @@ usage() {
 Usage: gen-profile.sh --base <work.base.json> --out <file> \
   --webhook-url <url> --workdir <path> \
   [--add <path>]... [--clone <path>]... [--state-dir <path>] \
-  [--read <path>]... [--allow-var NAME]... [--os linux|darwin]
+  [--read <path>]... [--allow-var NAME]... [--exec-dir <path>]... \
+  [--os linux|darwin]
        gen-profile.sh --self-test
 
   --allow-var NAME   Allow-list the environment variable NAME in the
                       generated profile's top-level environment.
                       allow_vars (repeatable). NAMES only -- values are
                       never passed here or written to the profile.
+  --exec-dir PATH    Append PATH to the generated profile's top-level
+                      command_policies.executable_dirs array (repeatable),
+                      creating that array if the base profile has none.
+                      Used for multi-call tools' libexec directories (e.g.
+                      git's libexec/git-core), which nono's tool sandbox
+                      denies for exec unless they are reachable through
+                      PATH or listed in executable_dirs.
 EOF
 }
 
@@ -73,6 +93,7 @@ ADD_PATHS=()
 CLONE_PATHS=()
 READ_PATHS=()
 ALLOW_VARS=()
+EXEC_DIRS=()
 SELF_TEST=0
 
 # validate_var_name: rejects an --allow-var NAME that is not a plausible
@@ -124,6 +145,10 @@ while [[ $# -gt 0 ]]; do
     allow_var="${2:?--allow-var requires a NAME argument}"
     validate_var_name "$allow_var" || exit 1
     ALLOW_VARS+=("$allow_var")
+    shift 2
+    ;;
+  --exec-dir)
+    EXEC_DIRS+=("${2:?--exec-dir requires a path argument}")
     shift 2
     ;;
   --os)
@@ -189,7 +214,9 @@ detect_os() {
 #   $6 = state dir (may be empty)
 #   $7+ = --read paths, then a literal "--" separator, then add paths,
 #         then a literal "--" separator, then clone paths, then a third
-#         literal "--" separator (optional), then --allow-var names
+#         literal "--" separator (optional), then --allow-var names, then
+#         a fourth literal "--" separator (optional), then --exec-dir
+#         paths
 # This positional interface is only used internally (by main and
 # self_test) so a literal "--" separator is acceptable here.
 build_profile() {
@@ -197,6 +224,7 @@ build_profile() {
   shift 6
 
   local read_paths=() add_paths=() clone_paths=() allow_var_names=()
+  local exec_dir_paths=()
   local section=read
   local arg
   for arg in "$@"; do
@@ -205,6 +233,7 @@ build_profile() {
       read) section=add ;;
       add) section=clone ;;
       clone) section=allow_var ;;
+      allow_var) section=exec_dir ;;
       esac
       continue
     fi
@@ -213,6 +242,7 @@ build_profile() {
     add) add_paths+=("$arg") ;;
     clone) clone_paths+=("$arg") ;;
     allow_var) allow_var_names+=("$arg") ;;
+    exec_dir) exec_dir_paths+=("$arg") ;;
     esac
   done
 
@@ -238,7 +268,11 @@ build_profile() {
   cp_file="$(mktemp)"
   local allow_vars_file
   allow_vars_file="$(mktemp)"
-  trap 'rm -f "${tmp_profile:-}" "${reads_file:-}" "${merged_file:-}" "${cp_file:-}" "${allow_vars_file:-}"; trap - RETURN' RETURN
+  local exec_dirs_file
+  exec_dirs_file="$(mktemp)"
+  local exec_dirs_profile
+  exec_dirs_profile="$(mktemp)"
+  trap 'rm -f "${tmp_profile:-}" "${reads_file:-}" "${merged_file:-}" "${cp_file:-}" "${allow_vars_file:-}" "${exec_dirs_file:-}" "${exec_dirs_profile:-}"; trap - RETURN' RETURN
 
   # process_read_arg: prints the grant(s) for one --read argument.
   #   - /nix/store/* paths: closure-expand via closure_of; on failure,
@@ -347,8 +381,41 @@ build_profile() {
     else . end
   ' "$cp_file" >"$allow_vars_file"
 
-  # Step 7: validate and write atomically.
-  if ! jq empty "$allow_vars_file" 2>/dev/null; then
+  # Step 7: --exec-dir paths land in the top-level
+  # command_policies.executable_dirs array. nono's tool sandbox builds the
+  # session's EXECUTE grant from the directories on PATH: a binary that
+  # lives outside PATH is denied unless it is reachable through PATH or
+  # listed in command_policies.executable_dirs. Multi-call tools re-exec
+  # their own helpers by ABSOLUTE path (git runs
+  # <pkg>/libexec/git-core/git), so those libexec directories have to be
+  # granted here explicitly -- without it, `git worktree add` fails with
+  # "fatal: cannot exec reset: Permission denied" whenever nono command
+  # mediation is active (it always is for this stack: work.base.json
+  # declares command_policies.commands). The directories are resolved by
+  # start-agent.sh at every launch, since store paths churn on `update`.
+  #
+  # Any executable_dirs the base profile already lists are kept, in order,
+  # and the new paths are appended after them -- the whole merged list goes
+  # through the same order-preserving dedupe as the store-path closure
+  # above, so re-listing an existing entry never duplicates it. Guarded on
+  # a non-empty --exec-dir list so a base profile WITHOUT the field never
+  # grows an empty `executable_dirs: []` (the base profile's own value, if
+  # any, is passed through untouched).
+  if [[ "${#exec_dir_paths[@]}" -gt 0 ]]; then
+    {
+      jq -r '(.command_policies.executable_dirs // []) | .[]' "$allow_vars_file"
+      printf '%s\n' "${exec_dir_paths[@]}"
+    } | order_preserving_dedupe >"$exec_dirs_file"
+    jq --rawfile exec_dirs "$exec_dirs_file" '
+      .command_policies.executable_dirs =
+        ($exec_dirs | split("\n") | map(select(length > 0)))
+    ' "$allow_vars_file" >"$exec_dirs_profile"
+  else
+    cp "$allow_vars_file" "$exec_dirs_profile"
+  fi
+
+  # Step 8: validate and write atomically.
+  if ! jq empty "$exec_dirs_profile" 2>/dev/null; then
     echo "gen-profile.sh: generated profile is not valid JSON" >&2
     return 1
   fi
@@ -357,7 +424,7 @@ build_profile() {
   out_dir="$(dirname "$out")"
   mkdir -p "$out_dir"
   out_tmp="$(mktemp "$out_dir/.gen-profile.XXXXXX")"
-  mv "$allow_vars_file" "$out_tmp"
+  mv "$exec_dirs_profile" "$out_tmp"
   mv -f "$out_tmp" "$out"
 }
 
@@ -373,7 +440,11 @@ self_test() {
   # "nixos-rebuild") to prove that shape is left untouched. It also
   # carries a pre-populated environment.allow_vars (the static patterns
   # work.base.json really lists), so the --allow-var append has
-  # something to append AFTER and to prove it never clobbers.
+  # something to append AFTER and to prove it never clobbers. It
+  # deliberately carries NO command_policies.executable_dirs (again like
+  # work.base.json), so the --exec-dir path has to CREATE that array; the
+  # already-populated case is covered by a jq-derived copy of this
+  # fixture further below.
   local base="$tmp_dir/base.json"
   cat >"$base" <<'EOF'
 {
@@ -442,14 +513,18 @@ EOF
   local fail=0
 
   # --- Linux build: store-path closure expansion, closure-failure
-  # fallback, non-store as-is grant, command_policies fs_read append, and
-  # --allow-var names appended (in order, after the base's own entries).
+  # fallback, non-store as-is grant, command_policies fs_read append,
+  # --allow-var names appended (in order, after the base's own entries),
+  # and --exec-dir paths creating command_policies.executable_dirs (the
+  # base fixture has no such field) with the duplicate below deduped.
   local out_linux="$tmp_dir/out-linux.json"
   GEN_PROFILE_CLOSURE_CMD="bash $fake_closure" build_profile \
     "$out_linux" "$base" "http://127.0.0.1:9999/tok" "linux" \
     "$tmp_dir/workdir" "" \
     "/nix/store/good-closure-root" "/nix/store/bad-closure-root" "$tmp_dir/plain-read" -- -- -- \
-    "MY_FIRST_SECRET" "MY_SECOND_SECRET" "MY_THIRD_SECRET" >/dev/null
+    "MY_FIRST_SECRET" "MY_SECOND_SECRET" "MY_THIRD_SECRET" -- \
+    "/nix/store/git-pkg/libexec/git-core" \
+    "/nix/store/git-pkg/libexec/git-core" >/dev/null
 
   local url
   url="$(jq -r '.network.approval_backends.dialog.url' "$out_linux")"
@@ -499,6 +574,17 @@ EOF
     fail=1
   fi
 
+  # --exec-dir paths are merged into command_policies.executable_dirs:
+  # created here (the base fixture has no such field), and the duplicate
+  # argument above appears only once.
+  local exec_dirs_linux
+  exec_dirs_linux="$(jq -c '.command_policies.executable_dirs' "$out_linux")"
+  local expected_exec_dirs_linux='["/nix/store/git-pkg/libexec/git-core"]'
+  if [[ "$exec_dirs_linux" != "$expected_exec_dirs_linux" ]]; then
+    echo "self-test FAIL: command_policies.executable_dirs not created/deduped: got $exec_dirs_linux want $expected_exec_dirs_linux" >&2
+    fail=1
+  fi
+
   # --- Darwin build: no closure merge at all -- every --read path
   # (store or not) is granted exactly as given, in order.
   local out_darwin="$tmp_dir/out-darwin.json"
@@ -522,6 +608,40 @@ EOF
   allow_vars_darwin="$(jq -c '.environment.allow_vars' "$out_darwin")"
   if [[ "$allow_vars_darwin" != '["PATH","PI_*"]' ]]; then
     echo "self-test FAIL: darwin environment.allow_vars mismatch: got $allow_vars_darwin want [\"PATH\",\"PI_*\"]" >&2
+    fail=1
+  fi
+
+  # No --exec-dir given at all: a base profile with no
+  # command_policies.executable_dirs must not grow the field (in
+  # particular not an empty list).
+  local exec_dirs_darwin
+  exec_dirs_darwin="$(jq -c '.command_policies.executable_dirs' "$out_darwin")"
+  if [[ "$exec_dirs_darwin" != "null" ]]; then
+    echo "self-test FAIL: command_policies.executable_dirs was added without any --exec-dir: $exec_dirs_darwin" >&2
+    fail=1
+  fi
+
+  # --- Base profile that ALREADY lists command_policies.executable_dirs:
+  # --exec-dir values are appended AFTER the base's own entries, in the
+  # order given, through the same order-preserving dedupe as everything
+  # else -- re-listing an entry the base already had never duplicates it.
+  local base_with_exec="$tmp_dir/base-with-exec-dirs.json"
+  jq '.command_policies.executable_dirs = ["/opt/already-there", "/nix/store/git-pkg/libexec/git-core"]' \
+    "$base" >"$base_with_exec"
+
+  local out_exec_append="$tmp_dir/out-exec-append.json"
+  GEN_PROFILE_CLOSURE_CMD="bash $fake_closure" build_profile \
+    "$out_exec_append" "$base_with_exec" "http://127.0.0.1:9999/tok" "darwin" \
+    "$tmp_dir/workdir" "" \
+    -- -- -- -- \
+    "/nix/store/git-pkg/libexec/git-core" \
+    "/nix/store/new-pkg/libexec/helpers" >/dev/null
+
+  local exec_dirs_append
+  exec_dirs_append="$(jq -c '.command_policies.executable_dirs' "$out_exec_append")"
+  local expected_exec_dirs_append='["/opt/already-there","/nix/store/git-pkg/libexec/git-core","/nix/store/new-pkg/libexec/helpers"]'
+  if [[ "$exec_dirs_append" != "$expected_exec_dirs_append" ]]; then
+    echo "self-test FAIL: command_policies.executable_dirs append mismatch: got $exec_dirs_append want $expected_exec_dirs_append" >&2
     fail=1
   fi
 
@@ -573,6 +693,12 @@ main() {
   for av in "${ALLOW_VARS[@]:-}"; do
     [ -n "$av" ] || continue
     args+=("$av")
+  done
+  args+=("--")
+  local ed
+  for ed in "${EXEC_DIRS[@]:-}"; do
+    [ -n "$ed" ] || continue
+    args+=("$ed")
   done
 
   build_profile "$OUT" "$BASE" "$WEBHOOK_URL" "$os" "$WORKDIR" "$STATE_DIR" "${args[@]}"

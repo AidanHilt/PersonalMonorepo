@@ -533,8 +533,10 @@ PI_BIN="$(resolve_stack_bin PI_STACK_PI_BIN pi)"
 JQ_BIN="$(resolve_stack_bin PI_STACK_JQ_BIN jq)"
 APPROVAL_HELPER_BIN="$(resolve_stack_bin PI_STACK_APPROVAL_HELPER_BIN approval-helper)"
 
-# --read candidates for gen-profile.sh's Linux exec-ceiling closure --
-# this stack's own tools (pi, the nix/scripts tools). node's own files
+# --read candidates for gen-profile.sh's Linux exec-ceiling closure
+# (read implies exec on Linux), and --exec-dir candidates for its
+# command_policies.executable_dirs merge (see EXEC_DIRS below) -- this
+# stack's own tools (pi, the nix/scripts tools). node's own files
 # come from the `node_runtime` nono group instead (see
 # profiles/work.base.json), not from here. agent-validate/
 # agent-plan-create are optional -- only added if found, since a plain
@@ -575,6 +577,37 @@ for root in "${READ_ROOTS[@]}"; do
   READ_ROOT_ARGS+=(--read "$root")
 done
 
+# --- exec-dir candidates for command_policies.executable_dirs -----------
+# nono's tool sandbox (active here because profiles/work.base.json declares
+# command_policies.commands) builds the session's EXECUTE grant from every
+# trusted directory on PATH: a binary that lives outside PATH is denied
+# unless it is reachable through PATH or listed in
+# command_policies.executable_dirs. Multi-call tools re-exec their own
+# helpers by ABSOLUTE path -- git runs <pkg>/libexec/git-core/git -- so
+# those libexec directories have to be granted explicitly. Without this,
+# `git worktree add` fails with "fatal: cannot exec reset: Permission
+# denied", which is exactly what the IMPLEMENT subagents' worktree
+# isolation needs. Resolved fresh at every launch (the store paths churn
+# on `update`), and only appended when the directory actually exists, so a
+# minimal context (or a future git layout change) degrades to no exec-dir
+# entry instead of a broken launch. git may be absent entirely -- tolerate
+# an empty list. The mechanism generalizes to other multi-call tools if one
+# ever needs it; see IMPLEMENTERS.md's "Exec ceiling (Linux)" section.
+EXEC_DIRS=()
+if GIT_BIN="$(command -v git 2>/dev/null)"; then
+  GIT_BIN="$(readlink -f "$GIT_BIN")"
+  GIT_PKG_DIR="$(dirname "$(dirname "$GIT_BIN")")"
+  if [ -d "$GIT_PKG_DIR/libexec/git-core" ]; then
+    EXEC_DIRS+=("$GIT_PKG_DIR/libexec/git-core")
+  fi
+fi
+
+EXEC_DIR_ARGS=()
+for exec_dir in "${EXEC_DIRS[@]:-}"; do
+  [ -n "$exec_dir" ] || continue
+  EXEC_DIR_ARGS+=(--exec-dir "$exec_dir")
+done
+
 PRESERVE_LIST="$PRESERVE_LIST,SSL_CERT_FILE,NIX_SSL_CERT_FILE,NODE_EXTRA_CA_CERTS,GOCACHE,GOPATH"
 
 if [ "$DRY_RUN" = "1" ]; then
@@ -589,6 +622,7 @@ if [ "$DRY_RUN" = "1" ]; then
   echo "  read roots:          ${READ_ROOTS[*]}" >&2
   echo "  CA bundle:           $CA_BUNDLE (parent dir $CA_BUNDLE_DIR read-granted)" >&2
   echo "  extra packages:      ${EXTRA_PKGS:-<none>}" >&2
+  echo "  exec dirs (command_policies.executable_dirs): ${EXEC_DIRS[*]:-<none>}" >&2
   echo "  extra PATH prefix:   ${EXTRA_PATH:-<none>}" >&2
   echo "  --add (live-shared): ${ADD_PATHS[*]:-<none>}" >&2
   echo "  --clone (live-shared, as --add): ${CLONE_PATHS[*]:-<none>}" >&2
@@ -832,7 +866,7 @@ if [ "$DETACHED_FLAG" != "1" ]; then
   # further down, nothing hardcoded or foreground-only left here.
   "$GEN_PROFILE_SH" --base "$BASE_PROFILE" --out "$TMP_PROFILE" \
     --webhook-url "$WEBHOOK_URL" --workdir "$WORKDIR" --state-dir "$STATE_DIR" \
-    "${EXTRA_GEN_ARGS[@]}" "${READ_ROOT_ARGS[@]}"
+    "${EXTRA_GEN_ARGS[@]}" "${READ_ROOT_ARGS[@]}" "${EXEC_DIR_ARGS[@]}"
   write_as_pi "$RUN_DIR/profile.json" "$TMP_PROFILE"
   rm -f "$TMP_PROFILE"
 
@@ -930,7 +964,7 @@ sudo -v
 # --- 1. supervisor.sh (pi-owned, runs as `pi`) -------------------------
 SUPERVISOR_SCRIPT="$RUN_DIR/supervisor.sh"
 TMP_SUPERVISOR="$(mktemp)"
-GEN_ARGS_QUOTED="$(printf '%q ' "${EXTRA_GEN_ARGS[@]}" "${READ_ROOT_ARGS[@]}")"
+GEN_ARGS_QUOTED="$(printf '%q ' "${EXTRA_GEN_ARGS[@]}" "${READ_ROOT_ARGS[@]}" "${EXEC_DIR_ARGS[@]}")"
 # Precomputed as plain strings (rather than inline conditionals inside the
 # heredoc below) so the generated script never needs a conditional
 # line-continuation -- much easier to get right than juggling printf/
