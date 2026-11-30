@@ -42,6 +42,12 @@
       enable = true;
       alsa.enable = true;
       pulse.enable = true;
+
+      wireplumber.extraConfig."51-bt-disable-aac" = {
+        "monitor.bluez.properties" = {
+          bluez5.codecs = [ "sbc_xq" ];
+        };
+      };
     };
 
     sunshine = {

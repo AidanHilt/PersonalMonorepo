@@ -1,5 +1,5 @@
 {
-  "shellPath": "/bin/bash",
+  "shellPath": "/run/current-system/sw/bin/bash",
   "defaultProvider": "ollama-cloud",
   "defaultModel": "glm-5.3-flash",
   "thinking": {
