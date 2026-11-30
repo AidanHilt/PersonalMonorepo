@@ -43,6 +43,14 @@
       alsa.enable = true;
       pulse.enable = true;
 
+      # Drop AAC (and every other A2DP codec) so Bluetooth headsets land on
+      # SBC-XQ instead. AAC causes constant audio delay on at least one
+      # headset here; a live switch to a2dp-sink-sbc_xq fixed it.
+      # Upstream: https://gitlab.freedesktop.org/pipewire/pipewire/-/work_items/5253
+      # and https://github.com/NixOS/nixpkgs/issues/528030.
+      # Note the list order does NOT set a default codec -- only removing the
+      # unwanted codecs is a lever. Widen this list if a device that needs
+      # aptX/LDAC/AAC shows up.
       wireplumber.extraConfig."51-bt-disable-aac" = {
         "monitor.bluez.properties" = {
           bluez5.codecs = [ "sbc_xq" ];
