@@ -122,6 +122,19 @@ Notes:
   trigger mechanism.
 - A failed build leaves the previously successful revision serving
   unchanged — `status.image` only ever reflects a successful build.
+- A build is not started until the effective registry push secret
+  (`build.pushSecretRef.name`, else the operator-wide
+  `--default-push-secret`) exists and carries its `.dockerconfigjson`
+  key. Otherwise `Built` is `False` with reason `PushSecretNotFound`
+  (the secret is absent, or no push secret is configured at all) or
+  `PushSecretKeyMissing` (the secret exists but has no
+  `.dockerconfigjson` key), no build `Job` is created, and no
+  `status.builds` entry is recorded. The reconciler re-checks on an
+  exponential backoff — 30s to start with, capped at 5m, so a log-storm
+  of per-poll messages is not produced — and the build resumes on its
+  own once the secret/key appears. While blocked, behavior is otherwise
+  identical to a failed build: the previously built image keeps serving
+  (or, if there is none yet, the first build simply stays pending).
 - The build `Job` is cleaned up automatically via
   `ttlSecondsAfterFinished`; `status.builds[].jobName` may therefore
   reference a `Job` that no longer exists.
@@ -175,7 +188,8 @@ Notes:
 Condition types (`metav1.Condition`):
 
 - `SourceResolved` — reasons: `Resolved`, `RefNotFound`, `AuthFailed`
-- `Built` — reasons: `Building`, `Succeeded`, `Failed`
+- `Built` — reasons: `Building`, `Succeeded`, `Failed`,
+  `PushSecretNotFound`, `PushSecretKeyMissing`
 - `Routed` — only present when `triggers.http` is set
 - `AuthConfigured` — only present when `triggers.http.auth.mode: Jwt`
 - `Ready` — reasons include `Paused` (set False while `spec.paused` is
@@ -257,6 +271,11 @@ changed after creation and are reconciled in place.
   `kubernetes.io/dockerconfigjson` Secret, and only its `.dockerconfigjson`
   key is read (mounted into the build `Job` as `$DOCKER_CONFIG/config.json`,
   which `ko`/the underlying go-containerregistry keychain reads directly).
+  The CRD schema can't check that, so the reconciler does: it looks the
+  Secret up before creating the build `Job` and blocks the build with
+  `PushSecretNotFound`/`PushSecretKeyMissing` when the Secret or its
+  `.dockerconfigjson` key is missing (see the notes above), rather than
+  creating a `Job` whose Pod can never start.
   `source.secretRef` (private repository support) remains undecided — it
   is out of scope for this round's reconciler, which only resolves and
   clones public repositories.

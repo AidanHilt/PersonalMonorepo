@@ -35,6 +35,11 @@ const (
 	pushSecretVolumeName = "push-secret"
 	dockerConfigMountDir = "/docker-config"
 
+	// dockerConfigKey is the push Secret key projected to config.json
+	// under $DOCKER_CONFIG; it is also the key the reconciler requires
+	// to exist before it starts a build Job.
+	dockerConfigKey = ".dockerconfigjson"
+
 	buildResultBuilding  = "Building"
 	buildResultSucceeded = "Succeeded"
 	buildResultFailed    = "Failed"
@@ -42,7 +47,112 @@ const (
 	// requeueBuildPoll is how often an in-progress build Job's status is
 	// re-checked.
 	requeueBuildPoll = 5 * time.Second
+
+	// pushSecretRetryInitial is the first delay before a build blocked on
+	// a missing or unusable registry push Secret is re-checked. The
+	// delay doubles from there (see blockBuildOnPushSecret), so a Secret
+	// created shortly after the block is noticed quickly, while a typo
+	// left unfixed for a long time doesn't produce a 5s-interval log
+	// storm forever.
+	pushSecretRetryInitial = 30 * time.Second
+	// pushSecretRetryMax caps that backoff. The controller does not watch
+	// Secrets, so this timer is the only thing that notices a Secret
+	// appearing or gaining its .dockerconfigjson key.
+	pushSecretRetryMax = 5 * time.Minute
 )
+
+// effectivePushSecret returns the name of the Secret the build Job
+// projects into $DOCKER_CONFIG: spec.build.pushSecretRef.name when set,
+// otherwise the operator-wide --default-push-secret, otherwise "" (no
+// push Secret configured at all). Both the push-secret preflight below
+// and desiredBuildJob call it, so the Secret that is checked and the
+// Secret that is mounted can't drift apart.
+func (r *FunctionReconciler) effectivePushSecret(fn *miurav1alpha1.Function) string {
+	if fn.Spec.Build.PushSecretRef != nil && fn.Spec.Build.PushSecretRef.Name != "" {
+		return fn.Spec.Build.PushSecretRef.Name
+	}
+	return r.Config.DefaultPushSecret
+}
+
+// pushSecretBlocker checks whether fn's effective push Secret can
+// actually be mounted by a build Job. It returns a Built condition
+// reason and message when the build must be blocked ("" when the Secret
+// is usable), and an error only for a transient API failure, which is
+// reported the same way as every other API error in the reconciler.
+//
+// Without this preflight the Job would be created regardless: a missing
+// push Secret (or a missing key) leaves the projected volume unresolved,
+// so the Pod never leaves ContainerCreating, Built stays Building, and
+// the reconciler polls forever — or, if the volume does resolve but
+// holds no credentials, ko pushes unauthenticated and fails opaquely.
+func (r *FunctionReconciler) pushSecretBlocker(ctx context.Context, fn *miurav1alpha1.Function) (reason, message string, err error) {
+	name := r.effectivePushSecret(fn)
+	if name == "" {
+		return miurav1alpha1.ReasonPushSecretNotFound,
+			"no registry push secret is configured (spec.build.pushSecretRef is unset and the operator has no default push secret); no build job was started",
+			nil
+	}
+
+	var secret corev1.Secret
+	if err := r.Get(ctx, client.ObjectKey{Namespace: fn.Namespace, Name: name}, &secret); err != nil {
+		if apierrors.IsNotFound(err) {
+			return miurav1alpha1.ReasonPushSecretNotFound,
+				fmt.Sprintf("push secret %s/%s does not exist; no build job was started", fn.Namespace, name),
+				nil
+		}
+		return "", "", fmt.Errorf("get push secret %s/%s: %w", fn.Namespace, name, err)
+	}
+	if _, ok := secret.Data[dockerConfigKey]; !ok {
+		return miurav1alpha1.ReasonPushSecretKeyMissing,
+			fmt.Sprintf("push secret %s/%s has no %s key; no build job was started", fn.Namespace, name, dockerConfigKey),
+			nil
+	}
+	return "", "", nil
+}
+
+// blockBuildOnPushSecret sets Built=False with reason/message and returns
+// how soon to re-check the push Secret.
+//
+// The backoff is derived statelessly from the Built condition's
+// LastTransitionTime, i.e. from when this block began: the delay is
+// twice the elapsed time, clamped to [pushSecretRetryInitial,
+// pushSecretRetryMax]. Nothing is kept in memory, so a controller
+// restart continues the ladder rather than resetting it.
+// meta.SetStatusCondition only advances LastTransitionTime when Status
+// changes (a Reason change alone doesn't move it), so a fresh block sets
+// it explicitly here — the condition clock is the only state the ladder
+// has. A stable reason/message then leaves that timestamp fixed for the
+// whole block, and once the Secret is usable a build Job is created and
+// Built moves to Building, so a later block starts over at
+// pushSecretRetryInitial.
+func blockBuildOnPushSecret(fn *miurav1alpha1.Function, reason, message string) time.Duration {
+	previous := meta.FindStatusCondition(fn.Status.Conditions, miurav1alpha1.ConditionBuilt)
+	starting := previous == nil || previous.Reason != reason
+
+	meta.SetStatusCondition(&fn.Status.Conditions, metav1.Condition{
+		Type:               miurav1alpha1.ConditionBuilt,
+		Status:             metav1.ConditionFalse,
+		Reason:             reason,
+		Message:            message,
+		ObservedGeneration: fn.Generation,
+	})
+
+	if starting {
+		if current := meta.FindStatusCondition(fn.Status.Conditions, miurav1alpha1.ConditionBuilt); current != nil {
+			current.LastTransitionTime = metav1.Now()
+		}
+		return pushSecretRetryInitial
+	}
+
+	delay := 2 * time.Since(previous.LastTransitionTime.Time)
+	if delay < pushSecretRetryInitial {
+		delay = pushSecretRetryInitial
+	}
+	if delay > pushSecretRetryMax {
+		delay = pushSecretRetryMax
+	}
+	return delay
+}
 
 // buildSpecHash derives a deterministic, name-safe hash from the
 // resolved commit and the parts of the Function's spec that affect the
@@ -93,7 +203,9 @@ func buildJobName(fn *miurav1alpha1.Function, hash string) string {
 // reconcileBuild ensures a build Job exists for fn's currently resolved
 // commit and build spec, and updates the Built condition and
 // status.image/status.builds from that Job's observed state. It returns
-// a requeue duration while a build is still in progress.
+// a requeue duration while a build is still in progress, or while the
+// build is blocked on the registry push Secret (see
+// pushSecretBlocker).
 func (r *FunctionReconciler) reconcileBuild(ctx context.Context, fn *miurav1alpha1.Function) (time.Duration, error) {
 	logger := log.FromContext(ctx)
 
@@ -105,6 +217,15 @@ func (r *FunctionReconciler) reconcileBuild(ctx context.Context, fn *miurav1alph
 	err := r.Get(ctx, client.ObjectKey{Namespace: fn.Namespace, Name: jobName}, &job)
 	switch {
 	case apierrors.IsNotFound(err):
+		reason, message, checkErr := r.pushSecretBlocker(ctx, fn)
+		if checkErr != nil {
+			return 0, checkErr
+		}
+		if reason != "" {
+			logger.Info("build blocked on registry push secret", "reason", reason, "message", message)
+			return blockBuildOnPushSecret(fn, reason, message), nil
+		}
+
 		newJob := r.desiredBuildJob(fn, jobName, commit)
 		if err := controllerutil.SetControllerReference(fn, newJob, r.Scheme); err != nil {
 			return 0, fmt.Errorf("set owner reference on build job %s: %w", jobName, err)
@@ -283,10 +404,7 @@ func (r *FunctionReconciler) desiredBuildJob(fn *miurav1alpha1.Function, jobName
 	if baseImage == "" {
 		baseImage = r.Config.DefaultBaseImage
 	}
-	pushSecret := r.Config.DefaultPushSecret
-	if fn.Spec.Build.PushSecretRef != nil && fn.Spec.Build.PushSecretRef.Name != "" {
-		pushSecret = fn.Spec.Build.PushSecretRef.Name
-	}
+	pushSecret := r.effectivePushSecret(fn)
 	sourcePath := fn.Spec.Source.Path
 	if sourcePath == "" {
 		sourcePath = "."
@@ -350,7 +468,7 @@ func (r *FunctionReconciler) desiredBuildJob(fn *miurav1alpha1.Function, jobName
 								Secret: &corev1.SecretVolumeSource{
 									SecretName: pushSecret,
 									Items: []corev1.KeyToPath{
-										{Key: ".dockerconfigjson", Path: "config.json"},
+										{Key: dockerConfigKey, Path: "config.json"},
 									},
 								},
 							},

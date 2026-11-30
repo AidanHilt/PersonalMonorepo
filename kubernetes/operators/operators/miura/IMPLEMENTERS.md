@@ -180,7 +180,9 @@ notes) and a small `backoffLimit`. Pod spec:
   - `DOCKER_CONFIG` pointing at a volume mounted from the push Secret
     (`build.pushSecretRef` or `--default-push-secret`), with only its
     `.dockerconfigjson` key projected to `config.json` — the shape
-    `ko`'s underlying go-containerregistry keychain expects.
+    `ko`'s underlying go-containerregistry keychain expects. The Secret
+    is preflighted before the Job is created; see "Push secret
+    preflight" below.
   - `terminationMessagePolicy: File` (the default, set explicitly for
     clarity): the container's script captures `ko build`'s stdout (the
     resulting `image@digest` on success) and writes it to
@@ -194,6 +196,43 @@ notes) and a small `backoffLimit`. Pod spec:
 - A failed build (Job `Failed` condition true, i.e. `backoffLimit`
   exhausted) never touches `status.image` — the previous successful
   image keeps serving, per docs/function.md.
+
+### Push secret preflight
+
+Before creating a build `Job`, the reconciler `Get`s the effective push
+Secret (`build.pushSecretRef.name`, else `--default-push-secret`, else
+nothing configured) and requires it to exist and to carry the
+`.dockerconfigjson` key the Job projects into `DOCKER_CONFIG`. Without
+that check the Job is accepted happily and then never runs: a projected
+Secret volume that can't be resolved leaves the Pod stuck in
+`ContainerCreating`, so `Built` sits at `Building` while the reconciler
+polls every 5s forever — or, when the volume does resolve but holds no
+credentials, `ko` pushes unauthenticated and fails opaquely. A blocked
+build is reported as `Built=False` with reason `PushSecretNotFound` or
+`PushSecretKeyMissing`, creates no Job, and records no
+`status.builds` entry. Otherwise it behaves like a failed build: the
+previously built image keeps serving (or, with no successful build yet,
+the first build simply stays pending). `effectivePushSecret` is shared
+with `desiredBuildJob`, so the Secret that is checked and the Secret
+that is mounted can't drift.
+
+The requeue while blocked is an exponential backoff (30s initial, 5m
+cap) derived **statelessly** from the `Built` condition's
+`LastTransitionTime`: twice the elapsed time since the block began,
+clamped to that range. No in-memory state exists, so a controller
+restart mid-block continues the ladder from the persisted condition
+timestamp instead of resetting it (and there is nothing to leak between
+Functions). Note that `meta.SetStatusCondition` in apimachinery v0.29
+only advances `LastTransitionTime` when the condition's `Status` flips —
+a `Reason` change alone does not move it — so the block path sets the
+timestamp explicitly when a push-secret block starts; a stable
+reason/message then leaves it fixed for the length of the block, which
+is exactly the clock the ladder reads. Recovery is automatic: once the
+Secret is usable a Job is created and the reason becomes `Building`
+(fresh transition time), so a later block starts over at 30s. A `Secret`
+watch would make recovery immediate and is deliberately out of scope for
+this round, as is parsing the `.dockerconfigjson` payload or checking
+that it has an `auths` entry for the target registry.
 
 ### Why unstructured, not a typed client
 

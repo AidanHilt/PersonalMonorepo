@@ -50,6 +50,14 @@ const (
 	// ReasonBuildFailed is set on Built when the most recent build
 	// failed.
 	ReasonBuildFailed = "Failed"
+	// ReasonPushSecretNotFound is set on Built when the build cannot be
+	// started because the effective registry push Secret does not exist
+	// (or no push Secret is configured at all).
+	ReasonPushSecretNotFound = "PushSecretNotFound"
+	// ReasonPushSecretKeyMissing is set on Built when the build cannot
+	// be started because the effective registry push Secret exists but
+	// has no .dockerconfigjson key.
+	ReasonPushSecretKeyMissing = "PushSecretKeyMissing"
 	// ReasonReadyPaused is set on Ready (status False) when
 	// spec.paused is true.
 	ReasonReadyPaused = "Paused"
