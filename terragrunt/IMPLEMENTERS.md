@@ -97,11 +97,11 @@ mechanics and gotchas.
   [IMPROVEMENTS.md](IMPROVEMENTS.md)).
 - **Legacy / non-generated modules**: a few directories skip `root.hcl`
   entirely and use a plain `terraform { source = "<path>" }` block instead
-  of `include "root"`, pointing at a plain Terraform module (under
-  `terraform/` at the repo root) rather than a `nix/terraform`-generated
-  one. These don't get the nix-build generation step, the
-  `basename(dirname(...))` environment flag, or any `env.hcl` merge —
-  they're a separate, older flow.
+  of `include "root"`, pointing at a plain Terraform module (by relative
+  path, e.g. `terraform { source = "../../../terraform/<module>" }`) rather
+  than a `nix/terraform`-generated one. These don't get the nix-build
+  generation step, the `basename(dirname(...))` environment flag, or any
+  `env.hcl` merge — they're a separate, older flow.
 - **State**: no `remote_state` block is configured anywhere in this
   directory, so each module directory's Terraform state is local
   (`.terraform/`, `terraform.tfstate*`, all gitignored) — it lives only on

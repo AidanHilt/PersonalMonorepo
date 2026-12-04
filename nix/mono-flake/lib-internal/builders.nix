@@ -66,14 +66,12 @@ let
           # home-manager modules get their special args from
           # `home-manager.extraSpecialArgs`, not from the host's own
           # specialArgs above, so the pkgs-<name> extra package sets have to be
-          # threaded in here too. This is a third place `extraSpecialArgs` gets
-          # assembled (the other two are `_home-manager.nix` and the
-          # duplicated inline home-manager blocks in the staging-cluster
-          # machine configs -- see IMPLEMENTERS.md/IMPROVEMENTS.md); it's kept
-          # inline and separate rather than threaded through those because all
-          # three are plain attrsets that NixOS merges harmlessly by key, and
-          # this is the one place a new extraPkgsInputs entry needs to be wired
-          # up without touching every host's module.
+          # threaded in here too. This is a second place `extraSpecialArgs` gets
+          # assembled (the other is `_home-manager.nix`); it's kept inline and
+          # separate rather than threaded through that one because both are
+          # plain attrsets that NixOS merges harmlessly by key, and this is the
+          # one place a new extraPkgsInputs entry needs to be wired up without
+          # touching every host's module.
           { home-manager.extraSpecialArgs = extraSpecialArgs; }
         ]
         ++ platformModules;

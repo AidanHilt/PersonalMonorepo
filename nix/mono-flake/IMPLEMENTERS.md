@@ -81,12 +81,10 @@ discovers and builds every host.
   input itself. `mkSystem` also sets `home-manager.extraSpecialArgs` to the
   same `pkgs-<name>` attrs inline, since home-manager modules read their
   special args from `home-manager.extraSpecialArgs`, not from the host's own
-  `specialArgs` above — this is a third place `extraSpecialArgs` gets
-  assembled, alongside `_home-manager.nix` and the duplicated inline
-  home-manager blocks in the `staging-cluster-*` machine configs (see
-  "Duplicated config" in [IMPROVEMENTS.md](IMPROVEMENTS.md)); all three merge
-  harmlessly as plain attrsets, which is why it's kept inline in
-  `builders.nix` rather than threaded through the other two.
+  `specialArgs` above — this is a second place `extraSpecialArgs` gets
+  assembled, alongside `_home-manager.nix`; both merge harmlessly as plain
+  attrsets, which is why it's kept inline in `builders.nix` rather than
+  threaded through the other one.
 
 ### Values / `machine-config` merge
 
@@ -96,8 +94,7 @@ discovers and builds every host.
 
 1. The shared values file named by the host's `values.nix`
    `defaultValues` attribute (if set) —
-   `modules/shared-values/<defaultValues>.nix` (currently
-   `prod-cluster`, `staging-cluster`).
+   `modules/shared-values/<defaultValues>.nix` (currently `prod-cluster`).
 2. `hostname = <host name>` and `userBase` (`/Users` on
    `aarch64-darwin`, `/home` otherwise).
 3. The host's own `machines/<system>/<name>/values.nix`.
@@ -244,8 +241,7 @@ filled in by whoever next has the access to actually build it.
 `secrets/secrets.nix` defines age recipient groups (lists of SSH public
 keys) and, at the bottom, which group can decrypt each `*.age` file:
 per-user/dev machines (`user-machines`), and per-cluster machine groups
-(`staging-cluster-machines`, `prod-cluster-machines`,
-`external-user-1-machines`) composed into each
+(`prod-cluster-machines`, `external-user-1-machines`) composed into each
 secret's `publicKeys` list (e.g. `hosts.age`, `github-config.age`,
 `rclone-config.age`, `kubeconfig.age`, `adguardhome.age`, and one
 `rke-config-<cluster>.age` per cluster).
@@ -344,13 +340,6 @@ stays lazy/acyclic because `fixtureChecks` never references `checks` or
 - `discovery.getAllHosts` is broken (see "How it works") — don't build
   on it; use `getConfigsForSystem` (what `configs.nix` actually calls)
   if you need the host list for a system.
-- Several `machines/x86_64-linux/staging-cluster-*/configuration.nix`
-  files inline a `home-manager = { ... }` block that duplicates what
-  `universal-base.nix` → `_home-manager.nix` already provides for every
-  host; harmless (NixOS module merge), but don't copy it into new hosts.
-- `modules/shared-values/staging-cluster.nix` commits a
-  `mkpasswd`-hashed password in plaintext to the repo (not agenix); keep
-  this in mind if you're basing a new shared-values file on it.
 - `modules/shared-machine-configs/bootstrap-image.nix` (the ISO image
   config) permits root SSH login with an empty password — intentional
   for an unattended installer image, but don't reuse the module for

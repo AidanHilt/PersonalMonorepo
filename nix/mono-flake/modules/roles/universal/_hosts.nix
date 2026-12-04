@@ -17,17 +17,8 @@
     "192.168.86.6" = [ "laptop-node.lan" ];
 
     # =========================
-    # 3-node VM staging cluster
-    # =========================
-    "192.168.86.24" = [ "staging-cluster-1.lan" ];
-    "192.168.86.25" = [ "staging-cluster-2.lan" ];
-    "192.168.86.26" = [ "staging-cluster-3.lan" ];
-
-    # =========================
     # Load Balancers (wildcard)
     # =========================
-    "192.168.86.22" = [ "*.staging-cluster-node-lb.lan" ];
-    "192.168.86.23" = [ "*.staging-cluster-lb.lan" ];
     "172.18.255.200" = [ "*.qa-cluster-lb.lan" ];
     "192.168.86.201" = [
       "staging-cluster-lb.lan"

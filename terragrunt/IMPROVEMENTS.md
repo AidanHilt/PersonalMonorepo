@@ -53,13 +53,6 @@ actually reads and merges it
 `kubeconfig_context` inline instead, so a shared-input change via
 `env.hcl` only actually affects `seaweedfs`.
 
-## `staging-cluster/vms` hardcodes an absolute, user-specific ISO path
-
-`staging-cluster/vms/vms.hcl` sets
-`iso_path = "/home/aidan/PersonalMonorepo/result/iso-image-x86_64/iso/atils-nixos-bootstrap-x86_64.iso"`
-— an absolute path tied to one user's home directory and one checkout
-location, which won't resolve on another machine or checkout.
-
 ## Empty/blank `env.hcl` files
 
 `prod-cluster/env.hcl` is present but its `inputs = {}` block is empty, and

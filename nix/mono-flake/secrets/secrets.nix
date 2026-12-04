@@ -36,18 +36,7 @@ let
   # Our various server clusters
   # ===========================
 
-  # Our main staging cluster, in the form of NixOS machines running on x86 hardware
-  staging-cluster-1-system = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDzecfHCtriWXe8jFday4wS8rFT8C+4dnBsBxRXyv4OV noname";
-  staging-cluster-2-system = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOQM756toRHP3kLR6lH38SghskvIufdClWlgUnlLcQgh noname";
-  staging-cluster-3-system = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG0/JkUIUmRIkrc3wDTNTX/vv0BrDNXeTOeAy2D+pNFI noname";
-
-  staging-cluster-machines = [
-    staging-cluster-1-system
-    staging-cluster-2-system
-    staging-cluster-3-system
-  ];
-
-  # Prod cluster! These are x86 machines (for now) running NixOS. Their config should closely match the staging cluster
+  # Prod cluster! These are x86 machines (for now) running NixOS. Their config should closely match each other
   laptop-node-system = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAwilocb+pCiqq38V2srqTlCcgfQrOaZTBOo+YiEl+M noname";
   optiplex-node-system = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICjerdOUN7KvpYel2ab/DwY2UTO6wJ5FV6v4TL+BfR/7 noname";
   gaming-pc-node-system = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOfwBzV5uvJlEQgNk/uYloYY1sP+IuwZK67Zaj3M713i noname";
@@ -71,9 +60,7 @@ in
   "rclone-config.age".publicKeys = user-machines;
   "kubeconfig.age".publicKeys = user-machines;
 
-  "adguardhome.age".publicKeys = user-machines ++ staging-cluster-machines ++ prod-cluster-machines;
-
-  "rke-config-staging-cluster.age".publicKeys = user-machines ++ staging-cluster-machines;
+  "adguardhome.age".publicKeys = user-machines ++ prod-cluster-machines;
 
   "rke-config-prod-cluster.age".publicKeys = user-machines ++ prod-cluster-machines;
 
