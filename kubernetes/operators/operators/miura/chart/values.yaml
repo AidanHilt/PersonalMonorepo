@@ -11,7 +11,7 @@
 # default for a registry, push secret, or domain across environments.
 manager:
   args:
-    - --default-registry=ghcr.io/CHANGEME
+    - --default-registry=ghcr.io/aidanhilt
     - --default-push-secret=miura-config-secret
     - --default-domain=apps.example.internal
     - --default-gateway-name=knative-ingress-gateway
