@@ -1,14 +1,28 @@
 env: staging-cluster
-
 hostnames:
   - staging-cluster-lb.lan
-  - 192.168.86.23
-
-gitRevision: master
-
-flaresolverr:
+  - "192.168.86.201"
+gitRevision: project-appocalypse/knative-function-operator
+knative:
   enabled: true
-
+authentik:
+  enabled: true
+  configuration:
+    enabled: true
+bentopdf:
+  enabled: true
+prowlarr:
+  enabled: true
+  configuration:
+    enabled: true
+cert-manager:
+  enabled: true
+seaweedfs:
+  enabled: false
+  configuration:
+    enabled: true
+homepage:
+  enabled: false
 hashi-vault:
   enabled: true
   configuration:
@@ -17,60 +31,25 @@ hashi-vault:
     vault-secrets-operator:
       configuration:
         enabled: true
-
-istio:
-  enabled: true
-
-job-templates:
-  enabled: true
-
-jellyfin:
-  enabled: true
-  configuration:
-    enabled: true
-
-jellyseerr:
-  enabled: true
-  configuration:
-    enabled: true
-
-kyverno:
-  enabled: true
-
-longhorn:
-  enabled: true
-  configuration:
-    enabled: true
-
 metallb:
   enabled: true
   dependentApps:
     metallb-config:
       configuration:
         enabled: true
-
+istio:
+  enabled: true
+  configuration:
+    enabled: true
+  dependentApps:
+    kiali:
+      enabled: false
+kyverno:
+  enabled: true
+  configuration:
+    enabled: true
 postgres:
   enabled: true
-
-prowlarr:
+miura:
   enabled: true
-  configuration:
-    enabled: true
-
-radarr:
-  enabled: true
-  configuration:
-    enabled: true
-
-sonarr:
-  enabled: true
-  configuration:
-    enabled: true
-
-transmission:
-  enabled: true
-  configuration:
-    enabled: true
-
-video-stack-configuration:
-  enabled: true
+  destinationNamespace: miura-dev

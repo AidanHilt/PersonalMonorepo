@@ -12,6 +12,6 @@ inputs = {
   vault_token = get_env("VAULT_TOKEN")
   kubeconfig_context = "kind-qa-cluster"
   authentik_access_url = "https://iam.qa-cluster-lb.lan"
-  authentik_token = ""
+  authentik_token = run_cmd("--terragrunt-quiet", "sh", "-c", "kubectl --context kind-qa-cluster -n authentik get secret authentik-config-secret -o jsonpath={.data.AUTHENTIK_BOOTSTRAP_TOKEN} | base64 -d")
   basename(dirname(get_terragrunt_dir())) = true
 }
