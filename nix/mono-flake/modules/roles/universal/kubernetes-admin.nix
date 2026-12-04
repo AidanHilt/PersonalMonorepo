@@ -36,15 +36,70 @@ let
     done
   '';
 
-  # Cluster name is deliberately fixed to "qa-cluster" (kubeconfig context
-  # "kind-qa-cluster") rather than kind's bare default ("kind" / context
-  # "kind-kind") -- see nix/agentic-ai-stack/IMPLEMENTERS.md's network
-  # model section and terragrunt/qa-cluster's kubeconfig_context inputs,
-  # which hardcode "kind-qa-cluster" to match.
+  # The cluster name deliberately defaults to "qa-cluster" (kubeconfig
+  # context "kind-qa-cluster") rather than kind's bare default ("kind" /
+  # context "kind-kind") -- see nix/agentic-ai-stack/IMPLEMENTERS.md's
+  # network model section and terragrunt/qa-cluster's kubeconfig_context
+  # inputs, which hardcode "kind-qa-cluster" to match. `--cluster-name
+  # <name>` overrides it (the context then follows kind's own
+  # "kind-<name>" convention), and `--remote <ssh-target>` creates the
+  # cluster on a remote NixOS host instead of locally, with its API server
+  # exposed on that host's LAN address. See nix/mono-flake/README.md
+  # ("Local and remote kind dev clusters") for both flows.
   cluster-setup = pkgs.writeShellScriptBin "cluster-setup" ''
     set -euo pipefail
 
-    cat <<EOF | kind create cluster --name qa-cluster --config=-
+    CLUSTER_NAME="qa-cluster"
+    REMOTE_TARGET=""
+
+    usage() {
+      cat <<EOF
+    usage: cluster-setup [--cluster-name <name>] [--remote <ssh-target>]
+
+      --cluster-name <name>  kind cluster name (default: qa-cluster); the
+                             kubeconfig context is kind-<name>
+      --remote <ssh-target>  create the cluster over SSH on <ssh-target>
+                             (e.g. aidan@big-boi-desktop), with the API
+                             server exposed on that host's LAN address
+      -h, --help             show this help
+    EOF
+    }
+
+    while [ $# -gt 0 ]; do
+      case "$1" in
+      --cluster-name)
+        shift
+        CLUSTER_NAME="''${1:?--cluster-name requires a value}"
+        shift
+        ;;
+      --cluster-name=*)
+        CLUSTER_NAME="''${1#--cluster-name=}"
+        shift
+        ;;
+      --remote)
+        shift
+        REMOTE_TARGET="''${1:?--remote requires an ssh target}"
+        shift
+        ;;
+      --remote=*)
+        REMOTE_TARGET="''${1#--remote=}"
+        shift
+        ;;
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      *)
+        echo "error: unknown argument: $1" >&2
+        usage >&2
+        exit 1
+        ;;
+      esac
+    done
+
+    if [ -z "$REMOTE_TARGET" ]; then
+      # ---- local mode (default) --------------------------------------
+      cat <<EOF | kind create cluster --name "$CLUSTER_NAME" --config=-
     kind: Cluster
     apiVersion: kind.x-k8s.io/v1alpha4
     # Pin the API server to a fixed loopback port so the sandbox's
@@ -71,23 +126,241 @@ let
         protocol: TCP
     EOF
 
-    # After the cluster is up, write an RBAC-scoped kubeconfig to the
-    # agentic-ai-stack's default kubeconfig path, using the target
-    # context's own API server address (host-resolvable, with certificate
-    # SANs that already cover loopback). This overwrites any previous
-    # contents silently -- gen-kubeconfig.sh itself always overwrites
-    # $PI_SANDBOX__KUBECONFIG_PATH /
-    # ~/.config/pi-sandbox/agent-kubeconfig.yaml.
-    if [ -z "''${PERSONAL_MONOREPO_LOCATION:-}" ]; then
-      echo "error: PERSONAL_MONOREPO_LOCATION is not set -- cannot locate nix/agentic-ai-stack to generate the pi-sandbox kubeconfig." >&2
-      exit 1
-    fi
+      # After the cluster is up, write an RBAC-scoped kubeconfig to the
+      # agentic-ai-stack's default kubeconfig path, using the target
+      # context's own API server address (host-resolvable, with certificate
+      # SANs that already cover loopback). This overwrites any previous
+      # contents silently -- gen-kubeconfig.sh itself always overwrites
+      # $PI_SANDBOX__KUBECONFIG_PATH /
+      # ~/.config/pi-sandbox/agent-kubeconfig.yaml.
+      if [ -z "''${PERSONAL_MONOREPO_LOCATION:-}" ]; then
+        echo "error: PERSONAL_MONOREPO_LOCATION is not set -- cannot locate nix/agentic-ai-stack to generate the pi-sandbox kubeconfig." >&2
+        exit 1
+      fi
 
-    nix run "$PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#gen-kubeconfig" -- kind-qa-cluster --yes
+      nix run "$PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#gen-kubeconfig" -- "kind-$CLUSTER_NAME" --yes
+    else
+      # ---- remote mode -----------------------------------------------
+      # The cluster runs on <ssh-target> and its API server listens on every
+      # interface there (networking.apiServerAddress 0.0.0.0), so the caller
+      # -- and the agent sandbox -- reach it directly over the LAN instead of
+      # through a tunnel/forwarder process. Nothing beyond kind and a
+      # container runtime needs to exist on the remote host: the manifest is
+      # piped in over stdin, and the certificate SANs are resolved here, on
+      # the caller, whose resolver knows the homelab's lan dnsHosts.
+      REMOTE_HOSTNAME="''${REMOTE_TARGET#*@}"
+
+      # IPv4 SAN for the remote host, resolved caller-side. getent where it
+      # exists (NixOS), dig elsewhere (Darwin); either may be absent.
+      RESOLVED_IP=""
+      if command -v getent >/dev/null 2>&1; then
+        RESOLVED_IP="$(getent ahostsv4 "$REMOTE_HOSTNAME" 2>/dev/null | awk 'NR == 1 { print $1 }' || true)"
+      fi
+      if [ -z "$RESOLVED_IP" ] && command -v dig >/dev/null 2>&1; then
+        RESOLVED_IP="$(dig -4 +short A "$REMOTE_HOSTNAME" 2>/dev/null | grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' | head -n 1 || true)"
+      fi
+
+      CERT_SANS=("$REMOTE_HOSTNAME")
+      if [ -n "$RESOLVED_IP" ]; then
+        CERT_SANS+=("$RESOLVED_IP")
+        SERVER_HOST="$RESOLVED_IP"
+      else
+        SERVER_HOST="$REMOTE_HOSTNAME"
+        echo "warning: could not resolve $REMOTE_HOSTNAME to an IPv4 address; falling back to the hostname alone for the API server URL and certificate SAN. Make sure the resolver (nix/mono-flake's dnsHosts) knows this host, and that the sandbox's network allow-list carries it, before the sandbox tries to connect." >&2
+      fi
+      SERVER_URL="https://''${SERVER_HOST}:6443"
+
+      KIND_CONFIG="$(mktemp)"
+      FETCHED_KUBECONFIG="$(mktemp)"
+      KUBEDIR="$HOME/.kube"
+      mkdir -p "$KUBEDIR"
+      MERGED_KUBECONFIG="$(mktemp "$KUBEDIR/.config.merged.XXXXXX")"
+      trap 'rm -f "$KIND_CONFIG" "$FETCHED_KUBECONFIG" "$MERGED_KUBECONFIG"' EXIT
+
+      # Same kubelet node-labels / extraPortMappings stanza as local mode
+      # (ingress-ready=true plus host ports 80/443), differing only in where
+      # the API server listens and in the extra kubeadm certSANs patch that
+      # lets --tls-server-name and the LAN address validate.
+      {
+        cat <<EOF
+    kind: Cluster
+    apiVersion: kind.x-k8s.io/v1alpha4
+    # Remote mode: listen on every interface so the caller reaches the API
+    # server over the LAN (https://<resolved-ip>:6443) instead of the
+    # loopback pin local mode uses for the sandbox's network.open_port
+    # grant.
+    networking:
+      apiServerAddress: 0.0.0.0
+      apiServerPort: 6443
+    nodes:
+    - role: control-plane
+      kubeadmConfigPatches:
+      - |
+        kind: InitConfiguration
+        nodeRegistration:
+          kubeletExtraArgs:
+            node-labels: "ingress-ready=true"
+      - |
+        kind: ClusterConfiguration
+        apiServer:
+          certSANs:
+    EOF
+        for cert_san in "''${CERT_SANS[@]}"; do
+          printf '      - "%s"\n' "$cert_san"
+        done
+        cat <<EOF
+      extraPortMappings:
+      - containerPort: 80
+        hostPort: 80
+        protocol: TCP
+      - containerPort: 443
+        hostPort: 443
+        protocol: TCP
+    EOF
+      } >"$KIND_CONFIG"
+
+      # Client-side expansion of $CLUSTER_NAME is intended: only the
+      # manifest travels over stdin.
+      ssh "$REMOTE_TARGET" kind create cluster --name "$CLUSTER_NAME" --config=- <"$KIND_CONFIG"
+
+      # Fetch the remote admin kubeconfig WITHOUT clobbering the caller's
+      # existing one: it lands next to it as kind-<name>.yaml (mode 600) and
+      # is then merged in. ~/.kube/config is listed first in KUBECONFIG below
+      # and kubectl's merge rules give the first file precedence, so an
+      # existing current-context survives the flatten.
+      if ! ssh "$REMOTE_TARGET" 'cat $HOME/.kube/config' >"$FETCHED_KUBECONFIG"; then
+        echo "error: could not read ~/.kube/config from $REMOTE_TARGET -- is the cluster up and is the remote user's kubeconfig in the default location?" >&2
+        exit 1
+      fi
+      if [ ! -s "$FETCHED_KUBECONFIG" ]; then
+        echo "error: $REMOTE_TARGET returned an empty ~/.kube/config." >&2
+        exit 1
+      fi
+
+      REMOTE_ADMIN_KUBECONFIG="$KUBEDIR/kind-$CLUSTER_NAME.yaml"
+      install -m 600 "$FETCHED_KUBECONFIG" "$REMOTE_ADMIN_KUBECONFIG"
+
+      if [ -f "$KUBEDIR/config" ]; then
+        KUBECONFIG="$KUBEDIR/config:$REMOTE_ADMIN_KUBECONFIG" \
+          kubectl config view --flatten >"$MERGED_KUBECONFIG"
+        if [ ! -s "$MERGED_KUBECONFIG" ]; then
+          echo "error: merging the fetched kubeconfig produced an empty result; leaving $KUBEDIR/config untouched." >&2
+          exit 1
+        fi
+        chmod 600 "$MERGED_KUBECONFIG"
+        mv "$MERGED_KUBECONFIG" "$KUBEDIR/config"
+      else
+        install -m 600 "$REMOTE_ADMIN_KUBECONFIG" "$KUBEDIR/config"
+      fi
+
+      if [ -z "''${PERSONAL_MONOREPO_LOCATION:-}" ]; then
+        echo "error: PERSONAL_MONOREPO_LOCATION is not set -- cannot locate nix/agentic-ai-stack to generate the pi-sandbox kubeconfig." >&2
+        exit 1
+      fi
+
+      # The sandbox reaches the API server over the LAN, not loopback, so
+      # mint its scoped kubeconfig against the resolved LAN address and pin
+      # the certificate name to a SAN the cluster's cert actually carries
+      # (gen-kubeconfig.sh always overwrites $PI_SANDBOX__KUBECONFIG_PATH /
+      # ~/.config/pi-sandbox/agent-kubeconfig.yaml).
+      nix run "$PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#gen-kubeconfig" -- \
+        "kind-$CLUSTER_NAME" \
+        --server "$SERVER_URL" \
+        --tls-server-name "$REMOTE_HOSTNAME" \
+        --yes
+
+      cat <<EOF
+
+    Remote kind cluster "$CLUSTER_NAME" is up on $REMOTE_TARGET.
+
+      API server:            $SERVER_URL
+      Certificate SANs:      ''${CERT_SANS[*]}
+      Admin kubeconfig:      $REMOTE_ADMIN_KUBECONFIG (merged into $KUBEDIR/config)
+      Context:               kind-$CLUSTER_NAME
+      pi-sandbox kubeconfig: rewritten by gen-kubeconfig above
+
+    Reminder: the agent sandbox can only reach this API server once
+    $SERVER_HOST is on its network allow-list (allow_domain in
+    nix/agentic-ai-stack/profiles/work.base.json), and once the caller and
+    the sandbox can both resolve $REMOTE_HOSTNAME.
+    EOF
+    fi
   '';
 
   cluster-teardown = pkgs.writeShellScriptBin "cluster-teardown" ''
-    kind delete cluster --name qa-cluster
+    set -euo pipefail
+
+    CLUSTER_NAME="qa-cluster"
+    REMOTE_TARGET=""
+
+    usage() {
+      cat <<EOF
+    usage: cluster-teardown [--cluster-name <name>] [--remote <ssh-target>]
+
+      --cluster-name <name>  kind cluster name (default: qa-cluster)
+      --remote <ssh-target>  delete the cluster on <ssh-target> over SSH
+      -h, --help             show this help
+    EOF
+    }
+
+    while [ $# -gt 0 ]; do
+      case "$1" in
+      --cluster-name)
+        shift
+        CLUSTER_NAME="''${1:?--cluster-name requires a value}"
+        shift
+        ;;
+      --cluster-name=*)
+        CLUSTER_NAME="''${1#--cluster-name=}"
+        shift
+        ;;
+      --remote)
+        shift
+        REMOTE_TARGET="''${1:?--remote requires an ssh target}"
+        shift
+        ;;
+      --remote=*)
+        REMOTE_TARGET="''${1#--remote=}"
+        shift
+        ;;
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      *)
+        echo "error: unknown argument: $1" >&2
+        usage >&2
+        exit 1
+        ;;
+      esac
+    done
+
+    # A non-zero delete most often just means the cluster was already gone.
+    # Warn instead of aborting so the local kubeconfig cleanup below still
+    # runs.
+    if [ -n "$REMOTE_TARGET" ]; then
+      if ! ssh "$REMOTE_TARGET" kind delete cluster --name "$CLUSTER_NAME"; then
+        echo "warning: 'ssh $REMOTE_TARGET kind delete cluster' exited non-zero (already gone?); cleaning up local kubeconfig entries anyway." >&2
+      fi
+    elif ! kind delete cluster --name "$CLUSTER_NAME"; then
+      echo "warning: 'kind delete cluster' exited non-zero (already gone?); cleaning up local kubeconfig entries anyway." >&2
+    fi
+
+    # Drop the admin kubeconfig remote mode fetched (=~/.kube/kind-<name>.yaml)
+    # and strip the kind-<name> cluster/user/context entries it merged into the
+    # caller's default kubeconfig. A missing entry is not an error.
+    KUBEDIR="$HOME/.kube"
+    rm -f "$KUBEDIR/kind-$CLUSTER_NAME.yaml"
+    if [ -f "$KUBEDIR/config" ]; then
+      kubectl --kubeconfig "$KUBEDIR/config" config delete-cluster "kind-$CLUSTER_NAME" >/dev/null 2>&1 || true
+      kubectl --kubeconfig "$KUBEDIR/config" config delete-context "kind-$CLUSTER_NAME" >/dev/null 2>&1 || true
+      kubectl --kubeconfig "$KUBEDIR/config" config delete-user "kind-$CLUSTER_NAME" >/dev/null 2>&1 || true
+    fi
+
+    # The pi-sandbox kubeconfig ($PI_SANDBOX__KUBECONFIG_PATH, default
+    # ~/.config/pi-sandbox/agent-kubeconfig.yaml) is deliberately left alone:
+    # gen-kubeconfig owns that file and every cluster-setup run overwrites it.
+    echo "removed local kubeconfig entries for kind-$CLUSTER_NAME; the pi-sandbox kubeconfig was left untouched (re-run cluster-setup to regenerate it)."
   '';
 
   update-kubeconfig = pkgs.writeShellScriptBin "update-kubeconfig" ''

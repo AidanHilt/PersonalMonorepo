@@ -130,6 +130,89 @@ hardcoded in `flake.nix`) with a `switch` operation. See
 [IMPROVEMENTS.md](IMPROVEMENTS.md) for the branch-naming inconsistency
 this creates.
 
+## Local and remote `kind` dev clusters
+
+`cluster-setup` / `cluster-teardown` come from
+`modules/roles/universal/kubernetes-admin.nix`, installed by the
+`kubernetes-admin` role. They create/destroy the `kind` dev cluster the
+`terragrunt/qa-cluster` stack and the agent sandbox talk to. Both take:
+
+- `--cluster-name <name>` — kind cluster name, default `qa-cluster`. The
+  kubeconfig context follows kind's own `kind-<name>` convention, which
+  is why `terragrunt/qa-cluster`'s `kubeconfig_context` inputs hardcode
+  `kind-qa-cluster`.
+- `--remote <ssh-target>` — manage the cluster on another host over SSH
+  (e.g. `aidan@big-boi-desktop`) instead of locally.
+- `-h` / `--help` — usage.
+
+### Local mode (default)
+
+A bare `cluster-setup` behaves exactly as it always has: it creates
+`kind-qa-cluster` locally with the API server pinned to `127.0.0.1:6443`
+(the sandbox's `network.open_port` grant in
+`nix/agentic-ai-stack/profiles/work.base.json` matches that port, so the
+pin must move together with it), then runs `gen-kubeconfig` against
+`kind-qa-cluster` to (re)write the sandbox's scoped kubeconfig.
+`PERSONAL_MONOREPO_LOCATION` must be set for that last step.
+
+`cluster-teardown` deletes the cluster, removes the locally cached
+`~/.kube/kind-<name>.yaml` (if any) and strips the `kind-<name>`
+cluster/user/context entries from `~/.kube/config`. It deliberately
+leaves the sandbox kubeconfig alone — `gen-kubeconfig` owns that file and
+overwrites it on every `cluster-setup` run, so re-run `cluster-setup` to
+regenerate it.
+
+### Remote mode
+
+`cluster-setup --remote aidan@big-boi-desktop` creates the cluster on
+that host instead of locally. The differences from local mode:
+
+- the API server listens on every interface (`0.0.0.0:6443`), so the
+  caller — and the agent sandbox — reach it directly over the LAN at
+  `https://<lan-ip>:6443`. No tunnel or forwarder process is involved;
+- the manifest is piped in over stdin, so nothing needs to exist on the
+  remote side except `kind` and its container runtime;
+- certificate SANs are resolved on the **caller** (the host part after
+  `@`, e.g. `big-boi-desktop.lan`, plus its IPv4 via `getent`/`dig -4`),
+  and the kubeadm patch adds both to `apiServerCertSANs`; the
+  `ingress-ready=true` node label and host ports 80/443 stanza are the
+  same as local mode's;
+- the remote admin kubeconfig is fetched back to
+  `~/.kube/kind-<name>.yaml` (mode 600), then merged into `~/.kube/config`
+  with `kubectl config view --flatten`, so existing clusters/contexts are
+  kept. If `~/.kube/config` does not exist yet, the fetched file simply
+  becomes it;
+- `gen-kubeconfig` is then run against `kind-<name>` with
+  `--server https://<lan-ip>:6443 --tls-server-name big-boi-desktop.lan`,
+  which is what lets the sandbox's scoped kubeconfig validate the
+  certificate without relying on the SAN matching the address it dials.
+
+```sh
+cluster-setup --remote aidan@big-boi-desktop
+cluster-teardown --remote aidan@big-boi-desktop
+```
+
+Remote-mode prerequisites:
+
+- passwordless (key-based) `ssh <target>` from the calling machine;
+- `kind` **on the remote host**, plus the container runtime it needs.
+  This machine's `configuration.nix` has to include the `kubernetes-admin`
+  role (`modules/roles/universal/development-machine.nix` imports it) or
+  otherwise install `kind`, and be `update`d, before remote mode works;
+- a resolver entry for the target's hostname on the caller — this
+  flake's `modules/roles/universal/_hosts.nix` `dnsHosts` (installed into
+  `/etc/hosts` by `modules/roles/nixos/hosts.nix`) is what makes the
+  caller-side SAN/address resolution work. If resolution fails, the
+  script falls back to the hostname alone and warns;
+- `PERSONAL_MONOREPO_LOCATION` set on the caller;
+- the target's LAN address (and/or hostname) on the agent sandbox's
+  `allow_domain` list in
+  `nix/agentic-ai-stack/profiles/work.base.json` — the sandbox cannot
+  reach a LAN API server that is not allow-listed.
+
+`cluster-teardown --remote` deletes the cluster over SSH and then does the
+same caller-side kubeconfig cleanup as local mode.
+
 ## Common tasks
 
 Prefer these scripts (all under `nix/scripts/scripts/`, all require
