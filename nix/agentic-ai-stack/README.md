@@ -292,15 +292,16 @@ ACL/share actions without running anything. Run any script with
 
 `cluster-setup`/`cluster-teardown` (`nix/mono-flake/modules/roles/
 universal/kubernetes-admin.nix`) create/destroy a local `kind` dev
-cluster explicitly named `qa-cluster` (kubeconfig context
-`kind-qa-cluster`). `cluster-setup` also writes a scoped kubeconfig
-straight to this stack's default path
+cluster explicitly named `qa-cluster` and rename kind's own
+`kind-qa-cluster` kubeconfig entries to the bare cluster name, so the
+kubectl context is `qa-cluster`. `cluster-setup` also writes a scoped
+kubeconfig straight to this stack's default path
 (`${PI_SANDBOX__KUBECONFIG_PATH:-~/.config/pi-sandbox/agent-kubeconfig.yaml}`,
 overwriting it silently), by running:
 
 ```sh
 nix run "$PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#gen-kubeconfig" -- \
-  kind-qa-cluster --yes
+  qa-cluster --yes
 ```
 
 `PERSONAL_MONOREPO_LOCATION` must be set for `cluster-setup` to find this

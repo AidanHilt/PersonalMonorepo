@@ -30,7 +30,7 @@ show_help() {
   echo ""
   echo "OPTIONS:"
   echo "  --namespace <namespace>    Reconcile fixtures into this namespace instead of <operator>-dev"
-  echo "  --cluster-name <name>      kind cluster to target, via the 'kind-<name>' kubectl context (default: qa-cluster)"
+  echo "  --cluster-name <name>      kind cluster to target, via the '<name>' kubectl context (default: qa-cluster)"
   echo "  --repo-url <url>           Git URL substituted into fixtures as \$FIXTURE_REPO_URL (default: https://github.com/AidanHilt/PersonalMonorepo)"
   echo "  --ref <ref>                Git ref substituted into fixtures as \$FIXTURE_REF (default: current branch of \$PERSONAL_MONOREPO_LOCATION)"
   echo "  --help, -h                 Show this help"
@@ -264,7 +264,7 @@ else
 fi
 readonly REF
 
-readonly KUBECTL=(kubectl --context "kind-${CLUSTER_NAME}")
+readonly KUBECTL=(kubectl --context "${CLUSTER_NAME}")
 
 if [[ "$SYNC_MODE" == true ]]; then
   readonly STATE_DIR

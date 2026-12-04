@@ -95,6 +95,12 @@ mechanics and gotchas.
   This merge is opt-in per module — a module that doesn't do it ignores
   its cluster's `env.hcl` entirely and must set those inputs itself (see
   [IMPROVEMENTS.md](IMPROVEMENTS.md)).
+- **`kubeconfig_context`**: the kubectl context every module's provider uses.
+  It is the bare cluster name (`qa-cluster`, `staging-cluster`,
+  `prod-cluster`), never kind's own `kind-<name>` form: `cluster-setup`
+  renames kind's `kind-<name>` kubeconfig entries to `<name>` right after
+  creating the dev cluster (see
+  [nix/mono-flake/README.md](../nix/mono-flake/README.md#local-and-remote-kind-dev-clusters)).
 - **Legacy / non-generated modules**: a few directories skip `root.hcl`
   entirely and use a plain `terraform { source = "<path>" }` block instead
   of `include "root"`, pointing at a plain Terraform module (by relative

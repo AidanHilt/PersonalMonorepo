@@ -36,16 +36,22 @@ let
     done
   '';
 
-  # The cluster name deliberately defaults to "qa-cluster" (kubeconfig
-  # context "kind-qa-cluster") rather than kind's bare default ("kind" /
-  # context "kind-kind") -- see nix/agentic-ai-stack/IMPLEMENTERS.md's
-  # network model section and terragrunt/qa-cluster's kubeconfig_context
-  # inputs, which hardcode "kind-qa-cluster" to match. `--cluster-name
-  # <name>` overrides it (the context then follows kind's own
-  # "kind-<name>" convention), and `--remote <ssh-target>` creates the
-  # cluster on a remote NixOS host instead of locally, with its API server
-  # exposed on that host's LAN address. See nix/mono-flake/README.md
-  # ("Local and remote kind dev clusters") for both flows.
+  # The cluster name deliberately defaults to "qa-cluster" rather than
+  # kind's bare default ("kind" / context "kind-kind") -- see
+  # nix/agentic-ai-stack/README.md's "Kubernetes access against a local
+  # `kind` cluster" section and terragrunt/qa-cluster's kubeconfig_context
+  # inputs, which hardcode "qa-cluster" to match. `--cluster-name <name>`
+  # overrides it.
+  #
+  # kind always writes its own kubeconfig cluster/user/context entries under
+  # "kind-<name>". Both flows below rename those to the BARE cluster name
+  # right after they appear (after `kind create cluster` locally, and after
+  # fetching the admin kubeconfig in remote mode), so the context everyone
+  # types is "qa-cluster", never "kind-qa-cluster". `--remote <ssh-target>`
+  # creates the cluster on a remote NixOS host instead of locally, with its
+  # API server exposed on that host's LAN address. See
+  # nix/mono-flake/README.md ("Local and remote kind dev clusters") for both
+  # flows.
   cluster-setup = pkgs.writeShellScriptBin "cluster-setup" ''
     set -euo pipefail
 
@@ -57,7 +63,7 @@ let
     usage: cluster-setup [--cluster-name <name>] [--remote <ssh-target>]
 
       --cluster-name <name>  kind cluster name (default: qa-cluster); the
-                             kubeconfig context is kind-<name>
+                             kubeconfig context is the bare cluster name
       --remote <ssh-target>  create the cluster over SSH on <ssh-target>
                              (e.g. aidan@big-boi-desktop), with the API
                              server exposed on that host's LAN address
@@ -97,6 +103,62 @@ let
       esac
     done
 
+    # kind writes its own cluster/user/context entries under "kind-<name>"
+    # (all three share that name). Rename them to the bare cluster name, so
+    # the context people type -- and the one terragrunt/<cluster>'s
+    # kubeconfig_context inputs name -- carries no kind- prefix. No-op
+    # (exit 0, file untouched) when there are no "kind-<name>" entries, so
+    # it is safe on an already-renamed kubeconfig. Uses kubectl and jq, both
+    # installed by this module.
+    strip_kind_prefix() {
+      local kubeconfig_file="$1"
+      local prefixed="kind-$CLUSTER_NAME"
+      local current stripped rewritten
+
+      [ -f "$kubeconfig_file" ] || return 0
+
+      current="$(kubectl --kubeconfig "$kubeconfig_file" config view --raw -o json)"
+      if ! printf '%s' "$current" | jq -e --arg old "$prefixed" '
+        (.clusters // [] | any(.name == $old))
+        or (.users // [] | any(.name == $old))
+        or (.contexts // [] | any(.name == $old))
+        or ."current-context" == $old
+      ' >/dev/null; then
+        return 0
+      fi
+
+      # Rewrite the names in the JSON form (kubectl reads a JSON kubeconfig
+      # fine), then let kubectl re-serialize it as YAML so the file keeps the
+      # format kind and every other consumer wrote it in. `lastwins` collapses
+      # a duplicate name onto its LAST occurrence: re-running cluster-setup
+      # appends kind-<name> entries to a file that already holds the
+      # previously renamed <name> ones, and a kubeconfig with two entries of
+      # the same name is not usable -- the freshly created entry (appended last)
+      # is the one to keep.
+      stripped="$(mktemp)"
+      rewritten="$(mktemp)"
+      printf '%s' "$current" | jq --arg old "$prefixed" --arg new "$CLUSTER_NAME" '
+        def lastwins:
+          reduce .[] as $x ([];
+            if any(.[]; .name == $x.name) then map(if .name == $x.name then $x else . end)
+            else . + [$x] end);
+
+        .clusters = ((.clusters // []) | map(if .name == $old then .name = $new else . end) | lastwins)
+        | .users = ((.users // []) | map(if .name == $old then .name = $new else . end) | lastwins)
+        | .contexts = ((.contexts // []) | map(
+            (if .name == $old then .name = $new else . end)
+            | (if .context.cluster == $old then .context.cluster = $new else . end)
+            | (if .context.user == $old then .context.user = $new else . end)
+          ) | lastwins)
+        | (if ."current-context" == $old then ."current-context" = $new else . end)
+      ' >"$stripped"
+      kubectl --kubeconfig "$stripped" config view --raw -o yaml >"$rewritten"
+      mv "$rewritten" "$kubeconfig_file"
+      rm -f "$stripped"
+
+      echo "==> Renamed kubeconfig entries $prefixed -> $CLUSTER_NAME in $kubeconfig_file."
+    }
+
     if [ -z "$REMOTE_TARGET" ]; then
       # ---- local mode (default) --------------------------------------
       cat <<EOF | kind create cluster --name "$CLUSTER_NAME" --config=-
@@ -126,6 +188,16 @@ let
         protocol: TCP
     EOF
 
+      # Rewrite the freshly created kubeconfig's "kind-<name>" entries to
+      # the bare cluster name before generating the sandbox kubeconfig, so
+      # both carry the stripped context. kind wrote them to whatever file
+      # its own kubeconfig path resolves to ($KUBECONFIG, else
+      # ~/.kube/config); take the first KUBECONFIG component so a
+      # colon-separated list still resolves to that single file.
+      LOCAL_KUBECONFIG="''${KUBECONFIG:-$HOME/.kube/config}"
+      LOCAL_KUBECONFIG="''${LOCAL_KUBECONFIG%%:*}"
+      strip_kind_prefix "$LOCAL_KUBECONFIG"
+
       # After the cluster is up, write an RBAC-scoped kubeconfig to the
       # agentic-ai-stack's default kubeconfig path, using the target
       # context's own API server address (host-resolvable, with certificate
@@ -138,7 +210,7 @@ let
         exit 1
       fi
 
-      nix run "$PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#gen-kubeconfig" -- "kind-$CLUSTER_NAME" --yes
+      nix run "$PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#gen-kubeconfig" -- "$CLUSTER_NAME" --yes
     else
       # ---- remote mode -----------------------------------------------
       # The cluster runs on <ssh-target> and its API server listens on every
@@ -224,7 +296,7 @@ let
       ssh "$REMOTE_TARGET" kind create cluster --name "$CLUSTER_NAME" --config=- <"$KIND_CONFIG"
 
       # Fetch the remote admin kubeconfig WITHOUT clobbering the caller's
-      # existing one: it lands next to it as kind-<name>.yaml (mode 600) and
+      # existing one: it lands next to it as <name>.yaml (mode 600) and
       # is then merged in. ~/.kube/config is listed first in KUBECONFIG below
       # and kubectl's merge rules give the first file precedence, so an
       # existing current-context survives the flatten.
@@ -237,7 +309,20 @@ let
         exit 1
       fi
 
-      REMOTE_ADMIN_KUBECONFIG="$KUBEDIR/kind-$CLUSTER_NAME.yaml"
+      # `kind create cluster` with networking.apiServerAddress 0.0.0.0 bakes
+      # https://0.0.0.0:6443 into the remote admin kubeconfig, and away from
+      # the remote host 0.0.0.0 is loopback -- so a caller-side kubectl would
+      # silently hit its OWN local API server (or fail certificate
+      # validation) instead of the remote cluster. Repoint the cluster entry
+      # at the LAN address the caller actually reaches before importing it.
+      kubectl --kubeconfig "$FETCHED_KUBECONFIG" config set-cluster "kind-$CLUSTER_NAME" --server "$SERVER_URL"
+
+      # Same kind- prefix strip as local mode: the fetched cluster/user/
+      # context entries become the bare "$CLUSTER_NAME" before they are
+      # written to $KUBEDIR/<name>.yaml and merged into ~/.kube/config.
+      strip_kind_prefix "$FETCHED_KUBECONFIG"
+
+      REMOTE_ADMIN_KUBECONFIG="$KUBEDIR/$CLUSTER_NAME.yaml"
       install -m 600 "$FETCHED_KUBECONFIG" "$REMOTE_ADMIN_KUBECONFIG"
 
       if [ -f "$KUBEDIR/config" ]; then
@@ -264,7 +349,7 @@ let
       # (gen-kubeconfig.sh always overwrites $PI_SANDBOX__KUBECONFIG_PATH /
       # ~/.config/pi-sandbox/agent-kubeconfig.yaml).
       nix run "$PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#gen-kubeconfig" -- \
-        "kind-$CLUSTER_NAME" \
+        "$CLUSTER_NAME" \
         --server "$SERVER_URL" \
         --tls-server-name "$REMOTE_HOSTNAME" \
         --yes
@@ -273,10 +358,10 @@ let
 
     Remote kind cluster "$CLUSTER_NAME" is up on $REMOTE_TARGET.
 
-      API server:            $SERVER_URL
+      API server:            $SERVER_URL (rewritten from the 0.0.0.0 URL kind wrote)
       Certificate SANs:      ''${CERT_SANS[*]}
       Admin kubeconfig:      $REMOTE_ADMIN_KUBECONFIG (merged into $KUBEDIR/config)
-      Context:               kind-$CLUSTER_NAME
+      Context:               $CLUSTER_NAME (stripped of kind's own kind- prefix)
       pi-sandbox kubeconfig: rewritten by gen-kubeconfig above
 
     Reminder: the agent sandbox can only reach this API server once
@@ -346,21 +431,27 @@ let
       echo "warning: 'kind delete cluster' exited non-zero (already gone?); cleaning up local kubeconfig entries anyway." >&2
     fi
 
-    # Drop the admin kubeconfig remote mode fetched (=~/.kube/kind-<name>.yaml)
-    # and strip the kind-<name> cluster/user/context entries it merged into the
-    # caller's default kubeconfig. A missing entry is not an error.
+    # Drop the admin kubeconfig remote mode fetched (=~/.kube/<name>.yaml) and
+    # the <name> cluster/user/context entries it merged into the caller's
+    # default kubeconfig. `kind delete cluster` already removed kind's own
+    # kind-<name> entries from the remote host's kubeconfig, but a caller that
+    # has not re-run cluster-setup since the prefix-stripping convention
+    # landed can still carry them locally, so clear both forms. A missing
+    # entry is not an error.
     KUBEDIR="$HOME/.kube"
-    rm -f "$KUBEDIR/kind-$CLUSTER_NAME.yaml"
+    rm -f "$KUBEDIR/$CLUSTER_NAME.yaml"
     if [ -f "$KUBEDIR/config" ]; then
-      kubectl --kubeconfig "$KUBEDIR/config" config delete-cluster "kind-$CLUSTER_NAME" >/dev/null 2>&1 || true
-      kubectl --kubeconfig "$KUBEDIR/config" config delete-context "kind-$CLUSTER_NAME" >/dev/null 2>&1 || true
-      kubectl --kubeconfig "$KUBEDIR/config" config delete-user "kind-$CLUSTER_NAME" >/dev/null 2>&1 || true
+      for kubeconfig_name in "$CLUSTER_NAME" "kind-$CLUSTER_NAME"; do
+        kubectl --kubeconfig "$KUBEDIR/config" config delete-cluster "$kubeconfig_name" >/dev/null 2>&1 || true
+        kubectl --kubeconfig "$KUBEDIR/config" config delete-context "$kubeconfig_name" >/dev/null 2>&1 || true
+        kubectl --kubeconfig "$KUBEDIR/config" config delete-user "$kubeconfig_name" >/dev/null 2>&1 || true
+      done
     fi
 
     # The pi-sandbox kubeconfig ($PI_SANDBOX__KUBECONFIG_PATH, default
     # ~/.config/pi-sandbox/agent-kubeconfig.yaml) is deliberately left alone:
     # gen-kubeconfig owns that file and every cluster-setup run overwrites it.
-    echo "removed local kubeconfig entries for kind-$CLUSTER_NAME; the pi-sandbox kubeconfig was left untouched (re-run cluster-setup to regenerate it)."
+    echo "removed local kubeconfig entries for $CLUSTER_NAME; the pi-sandbox kubeconfig was left untouched (re-run cluster-setup to regenerate it)."
   '';
 
   update-kubeconfig = pkgs.writeShellScriptBin "update-kubeconfig" ''

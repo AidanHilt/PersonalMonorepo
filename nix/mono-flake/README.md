@@ -137,27 +137,32 @@ this creates.
 `kubernetes-admin` role. They create/destroy the `kind` dev cluster the
 `terragrunt/qa-cluster` stack and the agent sandbox talk to. Both take:
 
-- `--cluster-name <name>` — kind cluster name, default `qa-cluster`. The
-  kubeconfig context follows kind's own `kind-<name>` convention, which
-  is why `terragrunt/qa-cluster`'s `kubeconfig_context` inputs hardcode
-  `kind-qa-cluster`.
+- `--cluster-name <name>` — kind cluster name, default `qa-cluster`.
+  kind still writes its own kubeconfig cluster/user/context entries as
+  `kind-<name>`, but both modes rename them to the bare cluster name
+  right after creation (and, in remote mode, after fetching the admin
+  kubeconfig), so the context you type — and the one
+  `terragrunt/qa-cluster`'s `kubeconfig_context` inputs name — is
+  `qa-cluster`, never `kind-qa-cluster`.
 - `--remote <ssh-target>` — manage the cluster on another host over SSH
   (e.g. `aidan@big-boi-desktop`) instead of locally.
 - `-h` / `--help` — usage.
 
 ### Local mode (default)
 
-A bare `cluster-setup` behaves exactly as it always has: it creates
-`kind-qa-cluster` locally with the API server pinned to `127.0.0.1:6443`
-(the sandbox's `network.open_port` grant in
+A bare `cluster-setup` creates the `qa-cluster` dev cluster locally with
+the API server pinned to `127.0.0.1:6443` (the sandbox's
+`network.open_port` grant in
 `nix/agentic-ai-stack/profiles/work.base.json` matches that port, so the
-pin must move together with it), then runs `gen-kubeconfig` against
-`kind-qa-cluster` to (re)write the sandbox's scoped kubeconfig.
+pin must move together with it), renames kind's `kind-qa-cluster`
+kubeconfig entries to `qa-cluster`, then runs `gen-kubeconfig` against
+the `qa-cluster` context to (re)write the sandbox's scoped kubeconfig.
 `PERSONAL_MONOREPO_LOCATION` must be set for that last step.
 
 `cluster-teardown` deletes the cluster, removes the locally cached
-`~/.kube/kind-<name>.yaml` (if any) and strips the `kind-<name>`
-cluster/user/context entries from `~/.kube/config`. It deliberately
+`~/.kube/<name>.yaml` (if any) and strips the `<name>` cluster/user/
+context entries from `~/.kube/config` (plus any leftover `kind-<name>`
+ones from before the prefix-stripping convention). It deliberately
 leaves the sandbox kubeconfig alone — `gen-kubeconfig` owns that file and
 overwrites it on every `cluster-setup` run, so re-run `cluster-setup` to
 regenerate it.
@@ -177,12 +182,19 @@ that host instead of locally. The differences from local mode:
   and the kubeadm patch adds both to `apiServerCertSANs`; the
   `ingress-ready=true` node label and host ports 80/443 stanza are the
   same as local mode's;
-- the remote admin kubeconfig is fetched back to
-  `~/.kube/kind-<name>.yaml` (mode 600), then merged into `~/.kube/config`
-  with `kubectl config view --flatten`, so existing clusters/contexts are
-  kept. If `~/.kube/config` does not exist yet, the fetched file simply
-  becomes it;
-- `gen-kubeconfig` is then run against `kind-<name>` with
+- `kind` bakes `https://0.0.0.0:6443` into the remote admin kubeconfig
+  (the API server listens on `0.0.0.0`), and away from the remote host
+  `0.0.0.0` means loopback — leaving it alone would make a caller-side
+  `kubectl` silently talk to its own local API server, or fail
+  certificate validation. The fetched kubeconfig's cluster entry is
+  repointed at `https://<lan-ip>:6443` before the import;
+- that fetched kubeconfig's `kind-<name>` cluster/user/context entries
+  are renamed to `<name>` (the same strip as local mode), then it is
+  written to `~/.kube/<name>.yaml` (mode 600) and merged into
+  `~/.kube/config` with `kubectl config view --flatten`, so existing
+  clusters/contexts are kept. If `~/.kube/config` does not exist yet, the
+  fetched file simply becomes it;
+- `gen-kubeconfig` is then run against the `<name>` context with
   `--server https://<lan-ip>:6443 --tls-server-name big-boi-desktop.lan`,
   which is what lets the sandbox's scoped kubeconfig validate the
   certificate without relying on the SAN matching the address it dials.

@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # nix run .#gen-kubeconfig -- [FLAGS] <dev-or-staging-context> [service-account-name] [namespace]
 #
+# Kubeconfig context names are the BARE cluster name (`qa-cluster`,
+# `staging-cluster`): `cluster-setup` renames kind's own `kind-<name>`
+# cluster/user/context entries to `<name>` right after creating a cluster
+# (local) or fetching its admin kubeconfig (remote), so pass the stripped
+# context. This script itself just takes whatever context it is given —
+# it does no prefix handling of its own.
+#
 # Generates a dedicated, RBAC-scoped kubeconfig for the `pi` container.
 # NEVER points this at a production context — it operates
 # against whatever context you pass in, so double check `kubectl config
@@ -41,7 +48,8 @@
 #                              issued for).
 #
 # Positional arguments (in order, after flags are stripped):
-#   <kube-context>             required
+#   <kube-context>             required; the bare cluster name
+#                              (e.g. `qa-cluster`, not `kind-qa-cluster`)
 #   [service-account-name]     default: pi-sandbox-agent
 #   [namespace]                default: default
 set -euo pipefail
