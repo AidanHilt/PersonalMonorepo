@@ -360,6 +360,23 @@ relativize_paths() {
 
 # --- required tool computation ---------------------------------------------
 
+# Terraform-or-OpenTofu resolution. `.tf` directories need the Terraform CLI
+# for both `fmt` (FORMAT) and `validate` (LINT), and OpenTofu's `tofu` binary
+# is a drop-in replacement for either invocation. Prefer `terraform` when it
+# is installed and fall back to `tofu`; when neither is present, still print
+# `terraform` so a caller's preflight failure names the familiar binary
+# instead of a tool the user never heard of.
+#shellcheck disable=SC2329
+tf_binary() {
+  if command -v terraform >/dev/null 2>&1; then
+    printf 'terraform\n'
+  elif command -v tofu >/dev/null 2>&1; then
+    printf 'tofu\n'
+  else
+    printf 'terraform\n'
+  fi
+}
+
 #shellcheck disable=SC2329
 required_tools_for_profiles() {
   local tools=()
@@ -370,7 +387,9 @@ required_tools_for_profiles() {
   [[ ${#YAML_FILES[@]} -gt 0 ]] && tools+=(yamlfmt)
   [[ ${#HELM_TEMPLATE_FILES[@]} -gt 0 ]] && tools+=(helmfmt)
   [[ ${#NIX_FILES[@]} -gt 0 ]] && tools+=(nixfmt)
-  [[ ${#TF_DIRS[@]} -gt 0 ]] && tools+=(terraform)
+  # Terraform-or-OpenTofu: whichever binary tf_binary resolves is the one
+  # the FORMAT/LINT checks below invoke, so that is the one to require.
+  [[ ${#TF_DIRS[@]} -gt 0 ]] && tools+=("$(tf_binary)")
   # Legacy LINT/BUILD_TEST tools: required only when at least one path their
   # checks cover is NOT flake-owned. Flake-owned paths are covered by their
   # flake's checks.<system>.agent-validate aggregate instead.
@@ -457,9 +476,13 @@ emit_lint_phase() {
     done
   fi
   if [[ ${#TF_DIRS[@]} -gt 0 ]]; then
+    # The label stays "terraform validate" (it names the check, not the
+    # binary), while the command runs whichever of terraform/tofu exists.
+    local tf
+    tf="$(tf_binary)"
     collect_non_flake_paths legacy "${TF_DIRS[@]+"${TF_DIRS[@]}"}"
     for d in "${legacy[@]+"${legacy[@]}"}"; do
-      printf 'run_check LINT "terraform validate(%s)" bash -c %s\n' "$d" "$(printf '%q' "cd $(printf '%q' "$d") && terraform validate")"
+      printf 'run_check LINT "terraform validate(%s)" bash -c %s\n' "$d" "$(printf '%q' "cd $(printf '%q' "$d") && ${tf} validate")"
     done
   fi
   if [[ ${#DOCKERFILES[@]} -gt 0 ]]; then

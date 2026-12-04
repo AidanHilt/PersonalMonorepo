@@ -3,6 +3,8 @@
 # the formatting phase run?" question so it can evolve independently of path
 # classification: shell (shfmt), Go (go fmt), Nix (nixfmt), Terraform
 # (terraform fmt), plain YAML (yamlfmt) and Helm chart templates (helmfmt).
+# Terraform directories are handled by whichever of `terraform` or OpenTofu's
+# `tofu` is on PATH (see tf_binary in agent-plan-classify).
 #
 # Usage (from a run.sh that also declares "#include agent-plan-classify"):
 #
@@ -24,11 +26,11 @@
 #include agent-plan-classify
 
 # The classified path arrays (BASH_FILES, GO_MODULE_DIRS, NIX_FILES, TF_DIRS,
-# YAML_FILES, HELM_TEMPLATE_FILES) and the quote_list helper are provided by
-# agent-plan-classify -- shellcheck sees this file on its own, so those
-# cross-lib references are not assigned here. YAML_FILES is plain YAML only,
-# so yamlfmt and yamllint see the same set; Helm chart templates are in
-# HELM_TEMPLATE_FILES and are formatted by helmfmt alone. Flake ownership is
+# YAML_FILES, HELM_TEMPLATE_FILES) and the quote_list/tf_binary helpers are
+# provided by agent-plan-classify -- shellcheck sees this file on its own, so
+# those cross-lib references are not assigned here. YAML_FILES is plain
+# YAML only, so yamlfmt and yamllint see the same set; Helm chart templates
+# are in HELM_TEMPLATE_FILES and are formatted by helmfmt alone. Flake ownership is
 # irrelevant here: formatters run over flake-owned files too.
 #shellcheck disable=SC2154
 
@@ -37,7 +39,7 @@
 # that defines `run_check` (see agent-validate/run.sh).
 #shellcheck disable=SC2329
 agent_format_emit_phase() {
-  local d
+  local d tf
   if [[ ${#BASH_FILES[@]} -gt 0 ]]; then
     printf 'run_check FORMAT "shfmt" shfmt -i 2 -w %s\n' "$(quote_list "${BASH_FILES[@]}")"
   fi
@@ -50,8 +52,11 @@ agent_format_emit_phase() {
     printf 'run_check FORMAT "nixfmt" nixfmt %s\n' "$(quote_list "${NIX_FILES[@]}")"
   fi
   if [[ ${#TF_DIRS[@]} -gt 0 ]]; then
+    # Whichever of terraform/tofu is on PATH formats; the label keeps naming
+    # the check ("terraform fmt") rather than the resolved binary.
+    tf="$(tf_binary)"
     for d in "${TF_DIRS[@]}"; do
-      printf 'run_check FORMAT "terraform fmt(%s)" terraform fmt %s\n' "$d" "$(quote_list "$d")"
+      printf 'run_check FORMAT "terraform fmt(%s)" %s fmt %s\n' "$d" "$tf" "$(quote_list "$d")"
     done
   fi
   if [[ ${#YAML_FILES[@]} -gt 0 ]]; then

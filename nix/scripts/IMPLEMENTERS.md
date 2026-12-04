@@ -433,6 +433,13 @@ change (`agent-plan-create`), implements it in an isolated worktree
   formatters are required for flake-owned files too,
   `nix` is required for every affected flake, and legacy lint/build tools
   only when a non-flake path will actually reach them.
+- **Terraform-or-OpenTofu.** `.tf` directories are formatted and validated
+  by whichever of `terraform` or OpenTofu's `tofu` is on `PATH`:
+  `tf_binary` prefers `terraform` and falls back to `tofu` (printing
+  `terraform` when neither exists, so a preflight failure names the familiar
+  binary). `required_tools_for_profiles` requires the resolved binary, and
+  the `terraform fmt`/`terraform validate` checks invoke it -- the check
+  labels keep naming terraform because they name the check, not the binary.
 - **Preflight, exit 24, and `--warn-missing-flake-checks`.** Before any
   formatting, `agent-validate` resolves the current system with
   `nix eval --raw --impure --expr builtins.currentSystem` and checks each

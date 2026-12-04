@@ -142,6 +142,20 @@ assert_tool_not_required() {
   return 0
 }
 
+# with_path <dir> <command...>: run a lib helper in a subshell whose PATH is
+# exactly <dir>, so a `command -v` probe (tf_binary) is fully controlled and a
+# real binary in the build sandbox or on a developer's host cannot leak into an
+# expectation. Helpers run this way must be pure bash: nothing external may be
+# needed once PATH is narrowed.
+with_path() {
+  local dir="$1"
+  shift
+  (
+    PATH="$dir"
+    "$@"
+  )
+}
+
 # --- fixtures -------------------------------------------------------------
 #
 # $ROOT is the repo root for every classification below. It deliberately has
@@ -327,6 +341,66 @@ scenario_format_and_legacy_split() {
   fi
 }
 
+# Terraform directories: terraform-or-OpenTofu. tf_binary picks whichever
+# binary is on PATH and both emitted phases invoke it, while the check labels
+# keep naming terraform -- they name the check, not the binary.
+scenario_tf_or_tofu() {
+  reset_state
+
+  local tf="$PLAIN/tf"
+  local tf_bin="$PLAIN/bin-terraform"
+  local tofu_bin="$PLAIN/bin-tofu"
+  local no_bin="$PLAIN/bin-empty"
+  mkfile "$tf/main.tf"
+  mkfile "$tf_bin/terraform"
+  mkfile "$tofu_bin/tofu"
+  mkdir -p "$no_bin"
+  chmod +x "$tf_bin/terraform" "$tofu_bin/tofu"
+
+  classify_paths "$ROOT" "$tf"
+  assert_contains TF_DIRS "$tf" "tf: a .tf file records its directory"
+
+  local tool_list lint fmt tf_line
+
+  # terraform installed: the classic path.
+  tool_list="$(with_path "$tf_bin" required_tools_for_profiles)"
+  assert_tool_required "$tool_list" terraform "tf: terraform is required when it is on PATH"
+  assert_tool_not_required "$tool_list" tofu "tf: tofu is not required when terraform is on PATH"
+
+  lint="$(with_path "$tf_bin" emit_lint_phase)"
+  tf_line="$(line_with "$lint" 'run_check LINT "terraform validate(')"
+  assert_output_contains "$tf_line" "terraform validate($tf)" "tf: the LINT label keeps naming terraform"
+  # The emitted command is shell-quoted by the emitter (printf %q), so the
+  # binary and its verb appear as 'terraform\ validate', not unescaped.
+  assert_output_contains "$tf_line" 'terraform\ validate' "tf: the LINT check runs terraform when it is installed"
+
+  fmt="$(with_path "$tf_bin" agent_format_emit_phase)"
+  tf_line="$(line_with "$fmt" 'run_check FORMAT "terraform fmt(')"
+  assert_output_contains "$tf_line" "terraform fmt($tf)" "tf: the FORMAT label keeps naming terraform"
+  assert_output_contains "$tf_line" ')" terraform fmt ' "tf: the FORMAT check runs terraform when it is installed"
+
+  # Only OpenTofu installed: tofu is the resolved binary for both phases.
+  tool_list="$(with_path "$tofu_bin" required_tools_for_profiles)"
+  assert_tool_required "$tool_list" tofu "tf: tofu is required when only tofu is on PATH"
+  assert_tool_not_required "$tool_list" terraform "tf: terraform is not required when tofu is on PATH"
+
+  lint="$(with_path "$tofu_bin" emit_lint_phase)"
+  tf_line="$(line_with "$lint" 'run_check LINT "terraform validate(')"
+  assert_output_contains "$tf_line" "terraform validate($tf)" "tf: the LINT label keeps naming terraform under tofu"
+  assert_output_contains "$tf_line" 'tofu\ validate' "tf: the LINT check runs tofu when terraform is absent"
+
+  fmt="$(with_path "$tofu_bin" agent_format_emit_phase)"
+  tf_line="$(line_with "$fmt" 'run_check FORMAT "terraform fmt(')"
+  assert_output_contains "$tf_line" "terraform fmt($tf)" "tf: the FORMAT label keeps naming terraform under tofu"
+  assert_output_contains "$tf_line" ')" tofu fmt ' "tf: the FORMAT check runs tofu when terraform is absent"
+
+  # Neither installed: fall back to naming terraform, so the preflight error
+  # points at the binary a user is most likely to know.
+  tool_list="$(with_path "$no_bin" required_tools_for_profiles)"
+  assert_tool_required "$tool_list" terraform "tf: the fallback still requires terraform when neither binary exists"
+  assert_tool_not_required "$tool_list" tofu "tf: the fallback does not invent a tofu requirement"
+}
+
 # Required tools: formatters always, nix for every affected flake, legacy
 # tools only for paths that will actually reach them.
 scenario_tools_non_flake() {
@@ -405,6 +479,7 @@ scenario_array_safety
 scenario_file_docs_flake_ownership
 scenario_directory_override_flakes
 scenario_format_and_legacy_split
+scenario_tf_or_tofu
 scenario_tools_non_flake
 scenario_tools_flake_owned
 scenario_tools_mixed
