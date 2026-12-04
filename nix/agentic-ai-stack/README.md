@@ -294,10 +294,8 @@ ACL/share actions without running anything. Run any script with
 universal/kubernetes-admin.nix`) create/destroy a local `kind` dev
 cluster explicitly named `qa-cluster` and rename kind's own
 `kind-qa-cluster` kubeconfig entries to the bare cluster name, so the
-kubectl context is `qa-cluster`. `cluster-setup` also writes a scoped
-kubeconfig straight to this stack's default path
-(`${PI_SANDBOX__KUBECONFIG_PATH:-~/.config/pi-sandbox/agent-kubeconfig.yaml}`,
-overwriting it silently), by running:
+kubectl context is `qa-cluster`. `cluster-setup` also (re)writes the
+sandbox's scoped kubeconfig for that cluster, by running:
 
 ```sh
 nix run "$PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#gen-kubeconfig" -- \
@@ -312,6 +310,34 @@ supports `--server`/`--tls-server-name` (see
 `scripts/gen-kubeconfig.sh --help`) as optional generic overrides of the
 generated kubeconfig's cluster address/SAN, but `cluster-setup` does not
 use them. `--yes` skips the interactive dev/staging confirmation prompt.
+
+### Sandbox kubeconfig layout (multi-cluster)
+
+The sandbox holds one kubeconfig **file per cluster** plus a merged view,
+all under `${PI_SANDBOX__KUBECONFIG_DIR:-~/.config/pi-sandbox/kubeconfigs}`:
+
+- `kubeconfig-<context>.yaml` — that cluster's scoped credentials.
+  `gen-kubeconfig` overwrites only this file, so setting up a second
+  cluster (e.g. a remote `staging-cluster`) adds to the sandbox's view
+  instead of replacing the first one.
+- `agent-kubeconfig.yaml` — the merged `kubectl config view --flatten`
+  view over every `kubeconfig-*.yaml` in the directory, rebuilt at the
+  end of every `gen-kubeconfig` run with `current-context` set to the
+  cluster that run just generated. This is the file the sandbox's
+  `kubectl` reads (`KUBECONFIG`), and `start-pi-agent` grants the whole
+  directory, so a post-launch regeneration propagates into a running
+  session without a relaunch.
+
+Per-cluster context and user entry names are uniquified as
+`pi-sandbox-agent@<context>` (the cluster entry keeps the bare `<context>`
+name) so several clusters can coexist in the merged view — inside the
+sandbox, select one with
+`kubectl --context pi-sandbox-agent@qa-cluster ...`. The ServiceAccount
+created in-cluster is still plain `pi-sandbox-agent`. On first use the
+directory is seeded from the legacy single-file path
+(`${PI_SANDBOX__KUBECONFIG_PATH:-~/.config/pi-sandbox/agent-kubeconfig.yaml}`)
+by copying it in as `kubeconfig-legacy-migrated.yaml`; the legacy file
+itself is left untouched.
 
 `cluster-setup` also pins the cluster's API server to `127.0.0.1:6443`
 via kind's `networking.apiServerAddress`/`networking.apiServerPort` in

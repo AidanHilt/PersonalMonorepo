@@ -45,10 +45,14 @@ cd "${PERSONAL_MONOREPO_LOCATION}/nix/agentic-ai-stack"
 
 print_status "Launching pi agent sandbox"
 
+# KUBECONFIG points at the MERGED view gen-kubeconfig rebuilds on every
+# run, and the whole kubeconfig directory is granted (not just that file)
+# so per-cluster refreshes written after launch propagate into the running
+# session without a relaunch.
 exec "${NIX}" run .#start-agent -- \
   --secret "GITHUB_TOKEN=${GITHUB_TOKEN}" \
   --secret "EXA_API_KEY=${EXA_API_KEY}" \
-  --secret "KUBECONFIG=${HOME}/.config/pi-sandbox/agent-kubeconfig.yaml" \
+  --secret "KUBECONFIG=${HOME}/.config/pi-sandbox/kubeconfigs/agent-kubeconfig.yaml" \
   --add "${PERSONAL_MONOREPO_LOCATION}" \
-  --add "$HOME/.config/pi-sandbox/agent-kubeconfig.yaml" \
+  --add "$HOME/.config/pi-sandbox/kubeconfigs" \
   "$@"

@@ -199,12 +199,13 @@ let
       strip_kind_prefix "$LOCAL_KUBECONFIG"
 
       # After the cluster is up, write an RBAC-scoped kubeconfig to the
-      # agentic-ai-stack's default kubeconfig path, using the target
+      # agentic-ai-stack's default kubeconfig directory, using the target
       # context's own API server address (host-resolvable, with certificate
-      # SANs that already cover loopback). This overwrites any previous
-      # contents silently -- gen-kubeconfig.sh itself always overwrites
-      # $PI_SANDBOX__KUBECONFIG_PATH /
-      # ~/.config/pi-sandbox/agent-kubeconfig.yaml.
+      # SANs that already cover loopback). This replaces only this
+      # cluster's per-cluster file and rebuilds the merged view --
+      # gen-kubeconfig.sh owns $PI_SANDBOX__KUBECONFIG_DIR (default
+      # ~/.config/pi-sandbox/kubeconfigs) and keeps the other clusters'
+      # entries.
       if [ -z "''${PERSONAL_MONOREPO_LOCATION:-}" ]; then
         echo "error: PERSONAL_MONOREPO_LOCATION is not set -- cannot locate nix/agentic-ai-stack to generate the pi-sandbox kubeconfig." >&2
         exit 1
@@ -346,8 +347,9 @@ let
       # The sandbox reaches the API server over the LAN, not loopback, so
       # mint its scoped kubeconfig against the resolved LAN address and pin
       # the certificate name to a SAN the cluster's cert actually carries
-      # (gen-kubeconfig.sh always overwrites $PI_SANDBOX__KUBECONFIG_PATH /
-      # ~/.config/pi-sandbox/agent-kubeconfig.yaml).
+      # (gen-kubeconfig.sh writes this cluster's per-cluster file under
+      # $PI_SANDBOX__KUBECONFIG_DIR, default
+      # ~/.config/pi-sandbox/kubeconfigs, then rebuilds the merged view).
       nix run "$PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#gen-kubeconfig" -- \
         "$CLUSTER_NAME" \
         --server "$SERVER_URL" \
@@ -448,9 +450,11 @@ let
       done
     fi
 
-    # The pi-sandbox kubeconfig ($PI_SANDBOX__KUBECONFIG_PATH, default
-    # ~/.config/pi-sandbox/agent-kubeconfig.yaml) is deliberately left alone:
-    # gen-kubeconfig owns that file and every cluster-setup run overwrites it.
+    # The pi-sandbox kubeconfigs ($PI_SANDBOX__KUBECONFIG_DIR, default
+    # ~/.config/pi-sandbox/kubeconfigs: one kubeconfig-<context>.yaml per
+    # cluster plus the merged agent-kubeconfig.yaml) are deliberately left
+    # alone: gen-kubeconfig owns that directory and every cluster-setup run
+    # rewrites this cluster's file.
     echo "removed local kubeconfig entries for $CLUSTER_NAME; the pi-sandbox kubeconfig was left untouched (re-run cluster-setup to regenerate it)."
   '';
 

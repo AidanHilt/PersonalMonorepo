@@ -156,16 +156,22 @@ the API server pinned to `127.0.0.1:6443` (the sandbox's
 `nix/agentic-ai-stack/profiles/work.base.json` matches that port, so the
 pin must move together with it), renames kind's `kind-qa-cluster`
 kubeconfig entries to `qa-cluster`, then runs `gen-kubeconfig` against
-the `qa-cluster` context to (re)write the sandbox's scoped kubeconfig.
-`PERSONAL_MONOREPO_LOCATION` must be set for that last step.
+the `qa-cluster` context to (re)write the sandbox's per-cluster scoped
+kubeconfig (`kubeconfig-qa-cluster.yaml` in
+`${PI_SANDBOX__KUBECONFIG_DIR:-~/.config/pi-sandbox/kubeconfigs}`, plus
+the merged `agent-kubeconfig.yaml` view rebuilt from every
+`kubeconfig-*.yaml` there — see `nix/agentic-ai-stack/README.md`'s
+"Sandbox kubeconfig layout"). `PERSONAL_MONOREPO_LOCATION` must be set
+for that last step.
 
 `cluster-teardown` deletes the cluster, removes the locally cached
 `~/.kube/<name>.yaml` (if any) and strips the `<name>` cluster/user/
 context entries from `~/.kube/config` (plus any leftover `kind-<name>`
 ones from before the prefix-stripping convention). It deliberately
-leaves the sandbox kubeconfig alone — `gen-kubeconfig` owns that file and
-overwrites it on every `cluster-setup` run, so re-run `cluster-setup` to
-regenerate it.
+leaves the sandbox kubeconfigs alone — `gen-kubeconfig` owns that
+directory (one `kubeconfig-<context>.yaml` per cluster plus the merged
+`agent-kubeconfig.yaml`) and rewrites this cluster's file on every
+`cluster-setup` run, so re-run `cluster-setup` to regenerate it.
 
 ### Remote mode
 
