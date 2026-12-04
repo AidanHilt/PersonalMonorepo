@@ -183,11 +183,19 @@ that host instead of locally. The differences from local mode:
   `https://<lan-ip>:6443`. No tunnel or forwarder process is involved;
 - the manifest is piped in over stdin, so nothing needs to exist on the
   remote side except `kind` and its container runtime;
-- certificate SANs are resolved on the **caller** (the host part after
-  `@`, e.g. `big-boi-desktop.lan`, plus its IPv4 via `getent`/`dig -4`),
-  and the kubeadm patch adds both to `apiServerCertSANs`; the
-  `ingress-ready=true` node label and host ports 80/443 stanza are the
-  same as local mode's;
+- the API server's IPv4 address is resolved on the **remote** host over
+  SSH (`ssh <target> hostname -I`, taking the first token that is neither
+  loopback nor link-local), because the caller's resolver is not
+  authoritative for the homelab's `.lan` names — macOS answers NXDOMAIN
+  for them and `getaddrinfo` then synthesizes a loopback alias
+  (`127.0.0.2`) that nothing can dial. Caller-side `getent`/`dig -4` is
+  only a fallback, and an answer that is loopback or unspecified
+  (`127.0.0.0/8`, `0.0.0.0`, `::1`) is ignored rather than trusted. If
+  neither strategy yields a usable address the script hard-fails instead
+  of writing an unreachable URL. The kubeadm patch puts both the host
+  part after `@` (e.g. `big-boi-desktop.lan`) and that address into
+  `apiServerCertSANs`; the `ingress-ready=true` node label and host ports
+  80/443 stanza are the same as local mode's;
 - `kind` bakes `https://0.0.0.0:6443` into the remote admin kubeconfig
   (the API server listens on `0.0.0.0`), and away from the remote host
   `0.0.0.0` means loopback — leaving it alone would make a caller-side
@@ -200,6 +208,13 @@ that host instead of locally. The differences from local mode:
   `~/.kube/config` with `kubectl config view --flatten`, so existing
   clusters/contexts are kept. If `~/.kube/config` does not exist yet, the
   fetched file simply becomes it;
+- the import replaces rather than appends: before the flatten, any
+  existing `<name>` cluster/user/context entries are deleted from the
+  merged result (`kubectl config delete-cluster`/`-context`/`-user`), so
+  the freshly fetched values always win. That is what purges a stale,
+  broken entry — e.g. an earlier run's `https://127.0.0.2:6443` — on the
+  next `cluster-setup` instead of letting the first-file precedence of
+  the flatten keep it;
 - `gen-kubeconfig` is then run against the `<name>` context with
   `--server https://<lan-ip>:6443 --tls-server-name big-boi-desktop.lan`,
   which is what lets the sandbox's scoped kubeconfig validate the
@@ -217,11 +232,14 @@ Remote-mode prerequisites:
   This machine's `configuration.nix` has to include the `kubernetes-admin`
   role (`modules/roles/universal/development-machine.nix` imports it) or
   otherwise install `kind`, and be `update`d, before remote mode works;
-- a resolver entry for the target's hostname on the caller — this
-  flake's `modules/roles/universal/_hosts.nix` `dnsHosts` (installed into
-  `/etc/hosts` by `modules/roles/nixos/hosts.nix`) is what makes the
-  caller-side SAN/address resolution work. If resolution fails, the
-  script falls back to the hostname alone and warns;
+- `hostname -I` available over SSH on the target (standard on NixOS) —
+  that is where the address the kubeconfigs carry comes from. The
+  caller-side resolver entry (this flake's
+  `modules/roles/universal/_hosts.nix` `dnsHosts`, installed into
+  `/etc/hosts` by `modules/roles/nixos/hosts.nix`) is only a fallback,
+  and loopback/unspecified answers are ignored. If neither path yields a
+  usable address the script hard-fails rather than write a kubeconfig
+  nothing can dial;
 - `PERSONAL_MONOREPO_LOCATION` set on the caller;
 - the target's LAN address (and/or hostname) on the agent sandbox's
   `allow_domain` list in

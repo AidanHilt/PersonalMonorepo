@@ -219,36 +219,92 @@ let
       # -- and the agent sandbox -- reach it directly over the LAN instead of
       # through a tunnel/forwarder process. Nothing beyond kind and a
       # container runtime needs to exist on the remote host: the manifest is
-      # piped in over stdin, and the certificate SANs are resolved here, on
-      # the caller, whose resolver knows the homelab's lan dnsHosts.
+      # piped in over stdin, and the API server's address is resolved on the
+      # REMOTE host over SSH (see below), with the caller's own getent/dig
+      # only as a fallback.
       REMOTE_HOSTNAME="''${REMOTE_TARGET#*@}"
 
-      # IPv4 SAN for the remote host, resolved caller-side. getent where it
-      # exists (NixOS), dig elsewhere (Darwin); either may be absent.
+      # True when a candidate address cannot be an API server URL we may bake
+      # into a kubeconfig: empty, loopback (127.0.0.0/8, ::1), link-local
+      # (169.254.0.0/16) or unspecified (0.0.0.0, ::). Dialling any of those
+      # reaches the caller's own stack, not the remote cluster.
+      is_unusable_address() {
+        case "$1" in
+        "" | 0.0.0.0 | "::" | ::1 | 127.* | 169.254.*) return 0 ;;
+        *) return 1 ;;
+        esac
+      }
+
+      # Resolve the API server address on the REMOTE host first, because the
+      # caller's resolver is not authoritative for the homelab's .lan names:
+      # macOS's resolver answers NXDOMAIN for big-boi-desktop.lan, and
+      # getaddrinfo then synthesizes a loopback alias (127.0.0.2) that no
+      # kubeconfig can dial. `hostname -I` on the remote host lists the
+      # addresses that host actually holds; take the first IPv4 token that is
+      # neither loopback nor link-local.
       RESOLVED_IP=""
-      if command -v getent >/dev/null 2>&1; then
-        RESOLVED_IP="$(getent ahostsv4 "$REMOTE_HOSTNAME" 2>/dev/null | awk 'NR == 1 { print $1 }' || true)"
-      fi
-      if [ -z "$RESOLVED_IP" ] && command -v dig >/dev/null 2>&1; then
-        RESOLVED_IP="$(dig -4 +short A "$REMOTE_HOSTNAME" 2>/dev/null | grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' | head -n 1 || true)"
+      RESOLVE_SOURCE=""
+      REMOTE_IPS=""
+      if REMOTE_IPS="$(ssh "$REMOTE_TARGET" 'hostname -I' 2>/dev/null)"; then
+        for remote_ip in $REMOTE_IPS; do
+          case "$remote_ip" in
+          *:*) continue ;; # IPv6, including ::1
+          esac
+          printf '%s\n' "$remote_ip" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' || continue
+          is_unusable_address "$remote_ip" && continue
+          RESOLVED_IP="$remote_ip"
+          RESOLVE_SOURCE="ssh $REMOTE_TARGET hostname -I"
+          break
+        done
+      else
+        echo "warning: 'ssh $REMOTE_TARGET hostname -I' failed; trying the caller's resolver instead." >&2
       fi
 
-      CERT_SANS=("$REMOTE_HOSTNAME")
-      if [ -n "$RESOLVED_IP" ]; then
-        CERT_SANS+=("$RESOLVED_IP")
-        SERVER_HOST="$RESOLVED_IP"
-      else
-        SERVER_HOST="$REMOTE_HOSTNAME"
-        echo "warning: could not resolve $REMOTE_HOSTNAME to an IPv4 address; falling back to the hostname alone for the API server URL and certificate SAN. Make sure the resolver (nix/mono-flake's dnsHosts) knows this host, and that the sandbox's network allow-list carries it, before the sandbox tries to connect." >&2
+      # Caller-side fallback, only when SSH resolution yielded nothing usable.
+      # getent where it exists (NixOS), dig elsewhere (Darwin); either may be
+      # absent. Loopback/unspecified answers are IGNORED rather than trusted:
+      # getaddrinfo synthesizes 127.0.0.2 for a name it cannot resolve, which
+      # is exactly the unreachable address that must not reach a kubeconfig.
+      if [ -z "$RESOLVED_IP" ]; then
+        if command -v getent >/dev/null 2>&1; then
+          RESOLVED_IP="$(getent ahostsv4 "$REMOTE_HOSTNAME" 2>/dev/null | awk 'NR == 1 { print $1 }' || true)"
+        fi
+        if is_unusable_address "$RESOLVED_IP" && command -v dig >/dev/null 2>&1; then
+          RESOLVED_IP="$(dig -4 +short A "$REMOTE_HOSTNAME" 2>/dev/null | grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' | head -n 1 || true)"
+        fi
+        if is_unusable_address "$RESOLVED_IP"; then
+          RESOLVED_IP=""
+        else
+          RESOLVE_SOURCE="caller-side getent/dig for $REMOTE_HOSTNAME"
+        fi
       fi
+
+      # Hard stop rather than write a kubeconfig nobody can dial: with no
+      # usable address, everything this flow writes (the fetched admin
+      # kubeconfig, the merged view, and the pi-sandbox kubeconfig
+      # gen-kubeconfig mints from $SERVER_URL) would point at a loopback or
+      # unspecified URL. A hostname-only fallback is not good enough either --
+      # the caller may not be able to resolve it at all.
+      if is_unusable_address "$RESOLVED_IP"; then
+        echo "error: no reachable address for the API server of $REMOTE_HOSTNAME." >&2
+        echo "       tried 'ssh $REMOTE_TARGET hostname -I' (first non-loopback, non-link-local IPv4 token), then fallback resolution via the caller's getent/dig; neither produced a usable address." >&2
+        echo "       kubeconfig entries have to be reachable, so refusing to write a loopback/unspecified API server URL." >&2
+        echo "       check that the remote host holds a routable LAN address and that 'ssh $REMOTE_TARGET' works, then re-run." >&2
+        exit 1
+      fi
+
+      SERVER_HOST="$RESOLVED_IP"
       SERVER_URL="https://''${SERVER_HOST}:6443"
+      CERT_SANS=("$REMOTE_HOSTNAME" "$RESOLVED_IP")
+      echo "==> API server address $SERVER_HOST (resolved via $RESOLVE_SOURCE); certificate SANs: ''${CERT_SANS[*]}."
 
       KIND_CONFIG="$(mktemp)"
       FETCHED_KUBECONFIG="$(mktemp)"
       KUBEDIR="$HOME/.kube"
       mkdir -p "$KUBEDIR"
       MERGED_KUBECONFIG="$(mktemp "$KUBEDIR/.config.merged.XXXXXX")"
-      trap 'rm -f "$KIND_CONFIG" "$FETCHED_KUBECONFIG" "$MERGED_KUBECONFIG"' EXIT
+      PURGED_KUBECONFIG="$(mktemp "$KUBEDIR/.config.purged.XXXXXX")"
+      trap 'rm -f "$KIND_CONFIG" "$FETCHED_KUBECONFIG" "$MERGED_KUBECONFIG" "$PURGED_KUBECONFIG"' EXIT
 
       # Same kubelet node-labels / extraPortMappings stanza as local mode
       # (ingress-ready=true plus host ports 80/443), differing only in where
@@ -298,9 +354,9 @@ let
 
       # Fetch the remote admin kubeconfig WITHOUT clobbering the caller's
       # existing one: it lands next to it as <name>.yaml (mode 600) and
-      # is then merged in. ~/.kube/config is listed first in KUBECONFIG below
-      # and kubectl's merge rules give the first file precedence, so an
-      # existing current-context survives the flatten.
+      # is then merged in. A copy of ~/.kube/config is listed first in
+      # KUBECONFIG below and kubectl's merge rules give the first file
+      # precedence, so an existing current-context survives the flatten.
       if ! ssh "$REMOTE_TARGET" 'cat $HOME/.kube/config' >"$FETCHED_KUBECONFIG"; then
         echo "error: could not read ~/.kube/config from $REMOTE_TARGET -- is the cluster up and is the remote user's kubeconfig in the default location?" >&2
         exit 1
@@ -327,7 +383,21 @@ let
       install -m 600 "$FETCHED_KUBECONFIG" "$REMOTE_ADMIN_KUBECONFIG"
 
       if [ -f "$KUBEDIR/config" ]; then
-        KUBECONFIG="$KUBEDIR/config:$REMOTE_ADMIN_KUBECONFIG" \
+        # Replace-on-import: kubectl's merge gives the FIRST file precedence
+        # for a name present in both, so a stale "$CLUSTER_NAME" cluster,
+        # user or context already in ~/.kube/config would shadow the freshly
+        # fetched one -- and that stale entry can be a broken one (e.g. the
+        # https://127.0.0.2:6443 URL an earlier run resolved). Delete the
+        # entry names the import is about to add from a copy of the existing
+        # kubeconfig, then flatten that copy with the fetched file, so the
+        # refreshed values are the only ones left. Missing entries are not an
+        # error.
+        install -m 600 "$KUBEDIR/config" "$PURGED_KUBECONFIG"
+        kubectl --kubeconfig "$PURGED_KUBECONFIG" config delete-cluster "$CLUSTER_NAME" >/dev/null 2>&1 || true
+        kubectl --kubeconfig "$PURGED_KUBECONFIG" config delete-context "$CLUSTER_NAME" >/dev/null 2>&1 || true
+        kubectl --kubeconfig "$PURGED_KUBECONFIG" config delete-user "$CLUSTER_NAME" >/dev/null 2>&1 || true
+
+        KUBECONFIG="$PURGED_KUBECONFIG:$REMOTE_ADMIN_KUBECONFIG" \
           kubectl config view --flatten >"$MERGED_KUBECONFIG"
         if [ ! -s "$MERGED_KUBECONFIG" ]; then
           echo "error: merging the fetched kubeconfig produced an empty result; leaving $KUBEDIR/config untouched." >&2
@@ -368,8 +438,10 @@ let
 
     Reminder: the agent sandbox can only reach this API server once
     $SERVER_HOST is on its network allow-list (allow_domain in
-    nix/agentic-ai-stack/profiles/work.base.json), and once the caller and
-    the sandbox can both resolve $REMOTE_HOSTNAME.
+    nix/agentic-ai-stack/profiles/work.base.json). The kubeconfig entries
+    dial $SERVER_HOST directly and pin --tls-server-name $REMOTE_HOSTNAME,
+    so neither the caller nor the sandbox needs to resolve
+    $REMOTE_HOSTNAME in order to connect.
     EOF
     fi
   '';
