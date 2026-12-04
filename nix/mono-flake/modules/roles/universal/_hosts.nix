@@ -29,6 +29,9 @@
     "192.168.86.22" = [ "*.staging-cluster-node-lb.lan" ];
     "192.168.86.23" = [ "*.staging-cluster-lb.lan" ];
     "172.18.255.200" = [ "*.qa-cluster-lb.lan" ];
-    "192.168.86.201" = [ "staging-cluster-lb.lan" ];
+    "192.168.86.201" = [
+      "staging-cluster-lb.lan"
+      "*.staging-cluster-lb.lan"
+    ];
   };
 }
