@@ -12,7 +12,7 @@
 manager:
   args:
     - --default-registry=ghcr.io/CHANGEME
-    - --default-push-secret=miura-push-secret
+    - --default-push-secret=miura-config-secret
     - --default-domain=apps.example.internal
     - --default-gateway-name=knative-ingress-gateway
     - --default-gateway-namespace=istio-system

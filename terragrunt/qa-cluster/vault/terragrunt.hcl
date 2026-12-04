@@ -17,4 +17,6 @@ inputs = {
   hwr_hmac = run_cmd("--terragrunt-quiet", "keepass-retrieve-secret", "--secret-path", "Server/MyScript")
   open_subtitles_username = run_cmd("--terragrunt-quiet", "keepass-retrieve-secret", "--secret-path", "Internet/OpenSubtitles", "--key-name", "Username")
   open_subtitles_password = run_cmd("--terragrunt-quiet", "keepass-retrieve-secret", "--secret-path", "Internet/OpenSubtitles")
+  miura_username = run_cmd("--terragrunt-quiet", "keepass-retrieve-secret", "--secret-path", "Server/Miura Dev Push Secret", "--key-name", "Username")
+  miura_password = run_cmd("--terragrunt-quiet", "keepass-retrieve-secret", "--secret-path", "Server/Miura Dev Push Secret")
 }

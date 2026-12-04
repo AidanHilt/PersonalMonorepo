@@ -122,6 +122,17 @@ lidarr:
 miura:
   enabled: false
   secretDestinationNamespace: miura-dev
+  mount: miura
+  namespaces: miura-dev
+  serviceAccounts: default
+  serviceAccount:
+    name: default
+  destination:
+    type: kubernetes.io/dockerconfigjson
+    transformation:
+      templates:
+        .dockerconfigjson:
+          text: '{"auths":{"ghcr.io":{"username":"{{ get .Secrets "username" }}","password":"{{ get .Secrets "password" }}"}}}'
   data:
     username:
       tfVar:

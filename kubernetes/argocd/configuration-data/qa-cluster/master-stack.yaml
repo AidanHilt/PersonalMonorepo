@@ -6,7 +6,7 @@ gitRevision: project-appocalypse/knative-function-operator
 knative:
   enabled: true
 authentik:
-  enabled: false
+  enabled: true
   configuration:
     enabled: true
 bentopdf:
@@ -31,6 +31,9 @@ hashi-vault:
     vault-secrets-operator:
       configuration:
         enabled: true
+    vault-config:
+      configuration:
+        enabled: true
 metallb:
   enabled: true
   dependentApps:
@@ -49,4 +52,6 @@ kyverno:
   configuration:
     enabled: true
 postgres:
+  enabled: true
+miura:
   enabled: true
