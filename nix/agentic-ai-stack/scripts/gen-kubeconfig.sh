@@ -8,19 +8,22 @@
 #
 # This creates:
 #   - a ServiceAccount in the target namespace
-#   - a Role with a minimal, explicit verb/resource allowlist (edit as
-#     needed for the actual operator work in question — start narrow
-#     and widen deliberately, not the other way around)
-#   - a RoleBinding
+#   - a ClusterRole that is intentionally wildcard READ-ONLY: get/list/watch
+#     on every resource in every API group, current and future (CRDs
+#     included), so no per-CRD edit is ever needed here. That necessarily
+#     covers Secrets cluster-wide WITH VALUES readable — owner-approved,
+#     since RBAC has no deny rules and no metadata-only mode
+#   - a ClusterRoleBinding
 #   - a short-lived (1h, auto-renew by re-running this script) token
 #     bound into a standalone kubeconfig at $PI_SANDBOX__KUBECONFIG_PATH
 #     (default: ~/.config/pi-sandbox/agent-kubeconfig.yaml), same default
 #     path start-agent.sh / compose.kube.yaml look for it at.
 #
-# Deny-by-default at the RBAC layer is the real backstop — the
-# permission-extension `deny` rules on kubectl apply/delete/exec
-# (config/agent/permission-system.config.json) are defense in depth on
-# top of this, not a substitute for it.
+# The RBAC layer is the real backstop for anything mutating: the role
+# grants no write verbs at all, so create/update/patch/delete stay denied
+# cluster-wide. The permission-extension `deny` rules on kubectl
+# apply/delete/exec (config/agent/permission-system.config.json) are
+# defense in depth on top of that, not a substitute for it.
 #
 # Flags (may appear anywhere among the arguments, before/after/between the
 # positional ones):
@@ -118,15 +121,15 @@ kind: ClusterRole
 metadata:
   name: ${SA_NAME}-role
 rules:
-  # Start narrow. Add verbs/resources deliberately as the operator work
-  # requires them — this is a starting point (the acceptance criteria in
-  # scripts/verify-acceptance.sh assume a working stack, not a specific
-  # RBAC shape).
-  - apiGroups: [""]
-    resources: ["pods", "pods/log", "services", "configmaps", "events", "namespaces", "nodes"]
-    verbs: ["get", "list", "watch"]
-  - apiGroups: ["apps"]
-    resources: ["deployments", "replicasets", "statefulsets"]
+  # Intentionally wildcard and READ-ONLY: get/list/watch on every resource
+  # in every API group, current and future (including CRDs such as
+  # serving.knative.dev or miura.io, so new API groups need no edit here).
+  # There is no way in RBAC to exempt a resource from a wildcard, so this
+  # does make Secrets readable cluster-wide WITH their values — an
+  # owner-approved trade-off, not an oversight. Write verbs are still not
+  # granted anywhere, which is what keeps the sandbox read-only.
+  - apiGroups: ["*"]
+    resources: ["*"]
     verbs: ["get", "list", "watch"]
 EOF
 
@@ -185,7 +188,8 @@ EOF
 # World-readable, not owner-only: the bind mount into the pi container
 # (compose.kube.yaml) keeps this file's host owner/mode, and the
 # container's `pi` user (UID 10001) is never that owner. Safe to widen
-# because the token inside is RBAC-scoped, read-only, and short-lived (1h).
+# because the token inside is read-only (no write verbs are granted) and
+# short-lived (1h) — though note it does read Secrets cluster-wide.
 chmod 644 "$OUT_FILE"
 
 echo "==> Wrote $OUT_FILE, overwriting any previous contents (mounted read-only into the pi container by compose.yaml)."
