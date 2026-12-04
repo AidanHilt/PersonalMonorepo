@@ -146,6 +146,9 @@ this creates.
   `qa-cluster`, never `kind-qa-cluster`.
 - `--remote <ssh-target>` — manage the cluster on another host over SSH
   (e.g. `aidan@big-boi-desktop`) instead of locally.
+- `--remote-ip <addr>` — `cluster-setup` only: pin the remote host's LAN
+  IPv4 address instead of discovering it over SSH. `cluster-teardown`
+  takes no such flag, since it resolves nothing.
 - `-h` / `--help` — usage.
 
 ### Local mode (default)
@@ -183,9 +186,12 @@ that host instead of locally. The differences from local mode:
   `https://<lan-ip>:6443`. No tunnel or forwarder process is involved;
 - the manifest is piped in over stdin, so nothing needs to exist on the
   remote side except `kind` and its container runtime;
-- the API server's IPv4 address is resolved on the **remote** host over
-  SSH (`ssh <target> hostname -I`, taking the first token that is neither
-  loopback nor link-local), because the caller's resolver is not
+- the API server's IPv4 address is enumerated on the **remote** host over
+  SSH, preferring `ip -4 -o addr show scope global` and falling back to
+  `hostname -I` (legacy, and not portable — some hosts reject `-I`), taking
+  the first candidate that is neither loopback nor link-local;
+  `--remote-ip <addr>` pins the address instead of discovering it. The
+  remote host is asked first because the caller's resolver is not
   authoritative for the homelab's `.lan` names — macOS answers NXDOMAIN
   for them and `getaddrinfo` then synthesizes a loopback alias
   (`127.0.0.2`) that nothing can dial. Caller-side `getent`/`dig -4` is
@@ -222,6 +228,8 @@ that host instead of locally. The differences from local mode:
 
 ```sh
 cluster-setup --remote aidan@big-boi-desktop
+# or pin the address (authoritative when the host has bonded/odd interfaces):
+cluster-setup --remote aidan@big-boi-desktop --remote-ip 192.168.86.40
 cluster-teardown --remote aidan@big-boi-desktop
 ```
 
@@ -232,9 +240,10 @@ Remote-mode prerequisites:
   This machine's `configuration.nix` has to include the `kubernetes-admin`
   role (`modules/roles/universal/development-machine.nix` imports it) or
   otherwise install `kind`, and be `update`d, before remote mode works;
-- `hostname -I` available over SSH on the target (standard on NixOS) —
-  that is where the address the kubeconfigs carry comes from. The
-  caller-side resolver entry (this flake's
+- an address enumeration that works over SSH on the target: `ip`
+  (iproute2, preferred) with `hostname -I` as a legacy fallback — that is
+  where the address the kubeconfigs carry comes from, unless `--remote-ip`
+  pins it. The caller-side resolver entry (this flake's
   `modules/roles/universal/_hosts.nix` `dnsHosts`, installed into
   `/etc/hosts` by `modules/roles/nixos/hosts.nix`) is only a fallback,
   and loopback/unspecified answers are ignored. If neither path yields a

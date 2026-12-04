@@ -49,7 +49,8 @@ let
   # fetching the admin kubeconfig in remote mode), so the context everyone
   # types is "qa-cluster", never "kind-qa-cluster". `--remote <ssh-target>`
   # creates the cluster on a remote NixOS host instead of locally, with its
-  # API server exposed on that host's LAN address. See
+  # API server exposed on that host's LAN address; `--remote-ip <addr>` pins
+  # that address instead of discovering it over SSH. See
   # nix/mono-flake/README.md ("Local and remote kind dev clusters") for both
   # flows.
   cluster-setup = pkgs.writeShellScriptBin "cluster-setup" ''
@@ -57,16 +58,20 @@ let
 
     CLUSTER_NAME="qa-cluster"
     REMOTE_TARGET=""
+    REMOTE_IP=""
 
     usage() {
       cat <<EOF
     usage: cluster-setup [--cluster-name <name>] [--remote <ssh-target>]
+                         [--remote-ip <addr>]
 
       --cluster-name <name>  kind cluster name (default: qa-cluster); the
                              kubeconfig context is the bare cluster name
       --remote <ssh-target>  create the cluster over SSH on <ssh-target>
                              (e.g. aidan@big-boi-desktop), with the API
                              server exposed on that host's LAN address
+      --remote-ip <addr>     pin the remote host's LAN IPv4 address instead
+                             of discovering it over SSH (requires --remote)
       -h, --help             show this help
     EOF
     }
@@ -91,6 +96,15 @@ let
         REMOTE_TARGET="''${1#--remote=}"
         shift
         ;;
+      --remote-ip)
+        shift
+        REMOTE_IP="''${1:?--remote-ip requires an IPv4 address}"
+        shift
+        ;;
+      --remote-ip=*)
+        REMOTE_IP="''${1#--remote-ip=}"
+        shift
+        ;;
       -h | --help)
         usage
         exit 0
@@ -102,6 +116,13 @@ let
         ;;
       esac
     done
+
+    # --remote-ip only has a meaning for a cluster that lives on another
+    # host: local mode pins the API server to loopback on purpose.
+    if [ -n "$REMOTE_IP" ] && [ -z "$REMOTE_TARGET" ]; then
+      echo "error: --remote-ip requires --remote <ssh-target>; local mode always uses the loopback pin." >&2
+      exit 1
+    fi
 
     # kind writes its own cluster/user/context entries under "kind-<name>"
     # (all three share that name). Rename them to the bare cluster name, so
@@ -235,32 +256,92 @@ let
         esac
       }
 
-      # Resolve the API server address on the REMOTE host first, because the
-      # caller's resolver is not authoritative for the homelab's .lan names:
-      # macOS's resolver answers NXDOMAIN for big-boi-desktop.lan, and
-      # getaddrinfo then synthesizes a loopback alias (127.0.0.2) that no
-      # kubeconfig can dial. `hostname -I` on the remote host lists the
-      # addresses that host actually holds; take the first IPv4 token that is
-      # neither loopback nor link-local.
+      # Where the API server address comes from, in priority order:
+      #
+      # 1. An explicit `--remote-ip <addr>`. It is THE address: every probe
+      #    below is skipped, which is what makes it usable when the remote
+      #    host holds several (or oddly named) interfaces.
+      # 2. Enumeration ON the remote host, because the caller's resolver is
+      #    not authoritative for the homelab's .lan names: macOS's resolver
+      #    answers NXDOMAIN for big-boi-desktop.lan, and getaddrinfo then
+      #    synthesizes a loopback alias (127.0.0.2) that no kubeconfig can
+      #    dial. The probe is portable: prefer `ip -4 -o addr show scope
+      #    global` (iproute2) and only fall back to `hostname -I` when that
+      #    produced nothing -- `hostname -I` is not universally supported
+      #    (big-boi-desktop's hostname rejects the flag).
+      # 3. The caller's own getent/dig (see below).
+      #
+      # Whichever wins, the address is the first IPv4 candidate that is
+      # neither loopback nor link-local, and the strategy that produced it is
+      # recorded in $RESOLVE_SOURCE for the summary.
       RESOLVED_IP=""
       RESOLVE_SOURCE=""
-      REMOTE_IPS=""
-      if REMOTE_IPS="$(ssh "$REMOTE_TARGET" 'hostname -I' 2>/dev/null)"; then
-        for remote_ip in $REMOTE_IPS; do
-          case "$remote_ip" in
-          *:*) continue ;; # IPv6, including ::1
-          esac
-          printf '%s\n' "$remote_ip" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' || continue
-          is_unusable_address "$remote_ip" && continue
-          RESOLVED_IP="$remote_ip"
-          RESOLVE_SOURCE="ssh $REMOTE_TARGET hostname -I"
-          break
-        done
-      else
-        echo "warning: 'ssh $REMOTE_TARGET hostname -I' failed; trying the caller's resolver instead." >&2
+      if [ -n "$REMOTE_IP" ]; then
+        case "$REMOTE_IP" in
+        *:*)
+          echo "error: --remote-ip $REMOTE_IP is not an IPv4 address; pass the remote host's LAN IPv4 address (e.g. 192.168.86.40)." >&2
+          exit 1
+          ;;
+        esac
+        if is_unusable_address "$REMOTE_IP"; then
+          echo "error: --remote-ip $REMOTE_IP is not a usable API server address: loopback, link-local and unspecified addresses reach the caller's own stack, not the remote cluster." >&2
+          echo "       pass the remote host's routable LAN address, or drop --remote-ip to discover it over SSH." >&2
+          exit 1
+        fi
+        RESOLVED_IP="$REMOTE_IP"
+        RESOLVE_SOURCE="--remote-ip override"
       fi
 
-      # Caller-side fallback, only when SSH resolution yielded nothing usable.
+      REMOTE_PROBE=""
+      REMOTE_STRATEGY=""
+      if [ -z "$RESOLVED_IP" ]; then
+        # The probe's first line names the strategy that produced output
+        # ("strategy: <name>"); every following line is raw probe output --
+        # an `ip -o` line such as `2: eth0    inet 192.168.86.40/24 brd
+        # ... scope global eth0`, or `hostname -I`'s space-separated
+        # addresses -- that the token loop below reduces to IPv4 candidates.
+        # No shell parameter expansion with braces appears in the remote
+        # script on purpose: it is a plain POSIX shell snippet run by
+        # whatever shell the target's ssh gives it.
+        if REMOTE_PROBE="$(ssh "$REMOTE_TARGET" '
+          if command -v ip >/dev/null 2>&1; then
+            remote_probe_ips="$(ip -4 -o addr show scope global 2>/dev/null || true)"
+          else
+            remote_probe_ips=""
+          fi
+          if [ -n "$remote_probe_ips" ]; then
+            echo "strategy: ip -o addr"
+            printf "%s\n" "$remote_probe_ips"
+          else
+            echo "strategy: hostname -I"
+            hostname -I 2>/dev/null || true
+          fi
+        ' 2>/dev/null)"; then
+          case "$REMOTE_PROBE" in
+          "strategy: "*)
+            REMOTE_STRATEGY="$(printf '%s\n' "$REMOTE_PROBE" | head -n 1)"
+            REMOTE_STRATEGY="''${REMOTE_STRATEGY#strategy: }"
+            REMOTE_PROBE="$(printf '%s\n' "$REMOTE_PROBE" | tail -n +2)"
+            ;;
+          esac
+          for remote_ip in $REMOTE_PROBE; do
+            remote_ip="''${remote_ip%%/*}" # `ip -o` prints 192.168.86.40/24
+            case "$remote_ip" in
+            *:*) continue ;; # IPv6, including ::1
+            esac
+            printf '%s\n' "$remote_ip" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' || continue
+            is_unusable_address "$remote_ip" && continue
+            RESOLVED_IP="$remote_ip"
+            RESOLVE_SOURCE="ssh $REMOTE_TARGET $REMOTE_STRATEGY"
+            break
+          done
+        else
+          echo "warning: 'ssh $REMOTE_TARGET' address probe failed; trying the caller's resolver instead." >&2
+        fi
+      fi
+
+      # Caller-side fallback, only when neither --remote-ip nor the SSH-side
+      # enumeration yielded anything usable.
       # getent where it exists (NixOS), dig elsewhere (Darwin); either may be
       # absent. Loopback/unspecified answers are IGNORED rather than trusted:
       # getaddrinfo synthesizes 127.0.0.2 for a name it cannot resolve, which
@@ -287,9 +368,9 @@ let
       # the caller may not be able to resolve it at all.
       if is_unusable_address "$RESOLVED_IP"; then
         echo "error: no reachable address for the API server of $REMOTE_HOSTNAME." >&2
-        echo "       tried 'ssh $REMOTE_TARGET hostname -I' (first non-loopback, non-link-local IPv4 token), then fallback resolution via the caller's getent/dig; neither produced a usable address." >&2
+        echo "       tried 'ssh $REMOTE_TARGET ip -4 -o addr show scope global', then 'ssh $REMOTE_TARGET hostname -I' as a legacy fallback (first non-loopback, non-link-local IPv4 candidate), then the caller's getent/dig; none produced a usable address." >&2
         echo "       kubeconfig entries have to be reachable, so refusing to write a loopback/unspecified API server URL." >&2
-        echo "       check that the remote host holds a routable LAN address and that 'ssh $REMOTE_TARGET' works, then re-run." >&2
+        echo "       check that the remote host holds a routable LAN address and that 'ssh $REMOTE_TARGET' works, or pass --remote-ip <addr> to pin the address, then re-run." >&2
         exit 1
       fi
 
