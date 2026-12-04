@@ -31,9 +31,6 @@ hashi-vault:
     vault-secrets-operator:
       configuration:
         enabled: true
-    vault-config:
-      configuration:
-        enabled: true
 metallb:
   enabled: true
   dependentApps:
@@ -55,3 +52,4 @@ postgres:
   enabled: true
 miura:
   enabled: true
+  destinationNamespace: miura-dev
