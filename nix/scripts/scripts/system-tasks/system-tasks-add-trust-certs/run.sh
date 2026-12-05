@@ -18,7 +18,36 @@ require_env() {
   fi
 }
 
+# Prints the configuration-data root of the local monorepo checkout when
+# PERSONAL_MONOREPO_LOCATION points at an existing directory, and nothing
+# otherwise. Callers use this to prefer the working tree (which is what
+# terragrunt builds the PKI mounts from) over the GitHub master branch, which
+# can drift; GitHub stays as the fallback when no local checkout is usable.
+local_config_root() {
+  if [[ -n "${PERSONAL_MONOREPO_LOCATION:-}" ]] && [[ -d "${PERSONAL_MONOREPO_LOCATION}" ]]; then
+    echo "${PERSONAL_MONOREPO_LOCATION}/${CONFIG_ROOT_PATH}"
+  fi
+}
+
 list_clusters() {
+  local CONFIG_ROOT
+  local dir
+
+  CONFIG_ROOT="$(local_config_root)"
+
+  if [[ -n "${CONFIG_ROOT}" ]] && [[ -d "${CONFIG_ROOT}" ]]; then
+    print_debug "Listing clusters from local checkout: ${CONFIG_ROOT}" >&2
+
+    for dir in "${CONFIG_ROOT}"/*/; do
+      if [[ -d "${dir}" ]]; then
+        basename "${dir}"
+      fi
+    done | sort
+
+    return 0
+  fi
+
+  print_debug "No usable local checkout, listing clusters from GitHub" >&2
   curl -sf "${GITHUB_API_URL}" | jq -r '.[] | select(.type == "dir") | .name'
 }
 
@@ -49,6 +78,23 @@ select_cluster() {
 fetch_hostnames() {
   local cluster="$1"
   local STACK_URL="${RAW_BASE_URL}/${cluster}/master-stack.yaml"
+  local CONFIG_ROOT
+  local STACK_FILE
+
+  CONFIG_ROOT="$(local_config_root)"
+  if [[ -n "${CONFIG_ROOT}" ]]; then
+    STACK_FILE="${CONFIG_ROOT}/${cluster}/master-stack.yaml"
+
+    if [[ -f "${STACK_FILE}" ]]; then
+      print_debug "Reading hostnames from local checkout: ${STACK_FILE}" >&2
+      yq -r '.hostnames[]' "${STACK_FILE}"
+      return 0
+    fi
+
+    print_debug "No ${STACK_FILE} in local checkout, falling back to GitHub" >&2
+  else
+    print_debug "No usable local checkout, reading hostnames from GitHub" >&2
+  fi
 
   curl -s "${STACK_URL}" | yq -r '.hostnames[]'
 }
