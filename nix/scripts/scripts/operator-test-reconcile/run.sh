@@ -20,6 +20,12 @@ show_help() {
   echo "This script is operator-agnostic: it only reads whatever fixtures"
   echo "exist under the given operator's test/fixtures/ directory."
   echo ""
+  echo "Every kubectl call follows the ambient kubeconfig current-context"
+  echo "(whatever 'kubectl config current-context' reports, so set it with"
+  echo "'kubectl config use-context' -- or KUBECONFIG -- before starting this"
+  echo "loop), exactly like operator-reconcile. There is deliberately no"
+  echo "context flag: the loop talks to the cluster you are already pointed at."
+  echo ""
   echo "Building the fixture functions under test/functions/ with ko requires"
   echo "the current branch to already be pushed to --repo-url, since ko"
   echo "clones source.url at source.ref rather than using the local working"
@@ -30,7 +36,6 @@ show_help() {
   echo ""
   echo "OPTIONS:"
   echo "  --namespace <namespace>    Reconcile fixtures into this namespace instead of <operator>-dev"
-  echo "  --cluster-name <name>      kind cluster to target, via the '<name>' kubectl context (default: qa-cluster)"
   echo "  --repo-url <url>           Git URL substituted into fixtures as \$FIXTURE_REPO_URL (default: https://github.com/AidanHilt/PersonalMonorepo)"
   echo "  --ref <ref>                Git ref substituted into fixtures as \$FIXTURE_REF (default: current branch of \$PERSONAL_MONOREPO_LOCATION)"
   echo "  --help, -h                 Show this help"
@@ -169,7 +174,6 @@ cleanup() {
 }
 
 NAMESPACE_OVERRIDE=""
-CLUSTER_NAME="qa-cluster"
 REPO_URL="https://github.com/AidanHilt/PersonalMonorepo"
 REF_OVERRIDE=""
 SYNC_MODE=false
@@ -180,10 +184,6 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
   --namespace)
     NAMESPACE_OVERRIDE=$2
-    shift 2
-    ;;
-  --cluster-name)
-    CLUSTER_NAME=$2
     shift 2
     ;;
   --repo-url)
@@ -227,7 +227,6 @@ if [[ -z "$OPERATOR_NAME" ]]; then
   exit 1
 fi
 
-readonly CLUSTER_NAME
 readonly REPO_URL
 readonly SYNC_MODE
 
@@ -264,7 +263,13 @@ else
 fi
 readonly REF
 
-readonly KUBECTL=(kubectl --context "${CLUSTER_NAME}")
+# Deliberately ambient: no --context/--kubeconfig is pinned, so every kubectl
+# call follows the kubeconfig current-context the developer has selected --
+# the same rule operator-reconcile follows. A pinned default context silently
+# drifted to a cluster the developer did not mean (qa-cluster while they were
+# working against staging-cluster), so context selection is left to
+# 'kubectl config use-context' or KUBECONFIG instead.
+readonly KUBECTL=(kubectl)
 
 if [[ "$SYNC_MODE" == true ]]; then
   readonly STATE_DIR
@@ -283,4 +288,4 @@ print_debug "Watching ${TEST_DIR} for changes"
 watchexec \
   --watch "$TEST_DIR" \
   -- "$0" "$OPERATOR_NAME" --sync --state-dir "$STATE_DIR" --namespace "$NAMESPACE" \
-  --cluster-name "$CLUSTER_NAME" --repo-url "$REPO_URL" --ref "$REF"
+  --repo-url "$REPO_URL" --ref "$REF"
