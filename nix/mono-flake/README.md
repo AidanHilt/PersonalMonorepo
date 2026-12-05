@@ -151,8 +151,10 @@ this creates.
   takes no such flag, since it resolves nothing.
 - `--lb-route <addr-or-range>` — `cluster-setup` only, repeatable: route
   that address (or `a-b` range inside one `/24`) from the remote host to
-  the cluster. It overrides the range `cluster-setup` otherwise takes from
-  the cluster's own `metallb-config.yaml`; see [Remote mode](#remote-mode).
+  the cluster, by naming it in the intent file the host's
+  `kind-lb-reconciler` service reads. It overrides the range
+  `cluster-setup` otherwise takes from the cluster's own
+  `metallb-config.yaml`; see [Remote mode](#remote-mode).
 - `-h` / `--help` — usage.
 
 ### Local mode (default)
@@ -238,25 +240,67 @@ that host instead of locally. The differences from local mode:
   `kubernetes/argocd/configuration-data/<name>/metallb-config.yaml`
   `addresses:` list (single addresses or `a-b` ranges, expanded; no `yq`
   needed), drops what the host cannot own (loopback, link-local,
-  unspecified, and the host's own API server address), and installs **on
-  the remote host**: `net.ipv4.ip_forward=1`,
-  `net.ipv4.conf.<lan-if>.proxy_arp=1` on the interface holding the API
-  server address, and one
-  `ip route replace <pool-address>/32 via <kind-node-container-ip>` per
-  pool address. The routes are **per `/32`, never a covering prefix**:
-  `proxy_arp` makes the host answer ARP for every address it routes, so a
-  prefix would take over LAN traffic for addresses the pool does not own.
-  A cluster whose config has no `addresses:` list (or no config file at
-  all) skips routing with a notice rather than failing;
-  `--lb-route <addr-or-range>` overrides the config-file discovery and
-  fails the run on unusable values instead. Routing needs passwordless
-  `sudo` on the remote host (`wheel`, per the bootstrap's `security.sudo`
-  settings), and — because the next hop is the kind node container's
-  bridge address, minted fresh on every cluster recreate — the commands
-  that were applied are recorded there in
-  `~/.local/state/kind-<name>-lb-routes.txt` for teardown to reverse.
-  Both sysctls are runtime-only (not persisted) and stay in place after
-  teardown, where they are harmless without the routes.
+  unspecified, and the host's own API server address), and then **writes an
+  intent file — and nothing else**. Nothing in either script runs a
+  privileged command: both reach the remote host as an ordinary user over
+  plain `ssh` (no tty, so no `sudo` password could be supplied anyway), and
+  `sysctl`, `ip route` and `docker inspect` are never invoked from the
+  caller's side. The intent file is `~/.local/state/kind-<name>-lb.yaml` on
+  the remote host and is a flat, hand-editable two-key format:
+
+  ```yaml
+  cluster: <name>
+  ip: <pool address>
+  ip: <pool address>
+  ```
+
+  It is consumed by that host's **`kind-lb-reconciler`** service
+  (`kubernetesAdmin.lbReconciler.enable` in
+  `modules/roles/universal/kubernetes-admin.nix`), which converges it as root
+  every 15s:
+
+  - `net.ipv4.ip_forward=1`, and `net.ipv4.conf.<if>.proxy_arp=1` on the
+    interface holding the default route — the LAN segment the pool has to be
+    answered on. Both are runtime-only (no `sysctl.d` entry), so a reboot
+    clears them and the next pass sets them again;
+  - one `ip route replace <pool-address>/32 via <kind-node-container-ip>` per
+    address, with the node container's bridge address re-read from
+    `docker inspect kind-<name>-control-plane` on **every** pass, so a
+    cluster recreated with a new bridge address converges instead of
+    black-holing. The routes are per `/32`, never a covering prefix:
+    `proxy_arp` makes the host answer ARP for every address it routes, so a
+    prefix would take over LAN traffic for addresses the pool does not own;
+  - the installed set is recorded in
+    `/run/kind-lb-reconciler/installed.txt` and anything no longer asked for
+    is withdrawn with `ip route del`. That is what makes cleanup automatic:
+    deleting the intent file (all `cluster-teardown` does), a cluster whose
+    container is gone, and a reboot all end with the routes either removed or
+    re-created to match the intent files that still exist;
+  - it logs one line per pass to the journal, so
+    `journalctl -u kind-lb-reconciler -f` shows both convergence and
+    warnings.
+
+  The service is opt-in — `kubernetesAdmin.lbReconciler.enable`, default
+  `false` — because only a host that serves clusters to another machine wants
+  to be a router. Enable it in **that host's** `configuration.nix` and
+  `update`:
+
+  ```nix
+  kubernetesAdmin.lbReconciler.enable = true;
+  ```
+
+  If it is not enabled there, the intent file is simply never read: routing
+  does nothing, and does it silently. `cluster-setup` prints that as a
+  reminder, and `ssh <target> systemctl status kind-lb-reconciler` answers
+  it. A cluster whose config has no `addresses:` list (or no config file at
+  all) skips routing with a notice rather than failing; `--lb-route
+  <addr-or-range>` overrides the config-file discovery and fails the run on
+  unusable values instead.
+
+  The remote host's sudo policy is untouched by all of this, which is the
+  point of the split: the caller only ever writes or deletes a file, and the
+  privileged work runs in a root unit that the host's own configuration
+  declares.
 
 ```sh
 cluster-setup --remote aidan@big-boi-desktop
@@ -282,19 +326,25 @@ Remote-mode prerequisites:
   usable address the script hard-fails rather than write a kubeconfig
   nothing can dial;
 - `PERSONAL_MONOREPO_LOCATION` set on the caller;
-- passwordless `sudo` on the remote host (the `wheel` group the bootstrap
-  sets up), used by the LoadBalancer routing above for `sysctl`,
-  `ip route` and `docker inspect`. When it is unavailable the routing is
-  skipped with a warning, unless `--lb-route` was passed explicitly;
+- nothing privileged on the remote host: no passwordless `sudo` is needed
+  (or wanted) — the LoadBalancer routing above is delegated to that host's
+  `kind-lb-reconciler` service. That service does have to be enabled in the
+  **remote host's** configuration (`kubernetesAdmin.lbReconciler.enable =
+  true`; it runs `iproute2`/`procps` itself and reaches the docker socket as
+  root, so `virtualisation.docker.enable` plus `kind` is all the host has to
+  provide). Without it the intent file is ignored and the pool is simply not
+  routed;
 - the target's LAN address (and/or hostname) on the agent sandbox's
   `allow_domain` list in
   `nix/agentic-ai-stack/profiles/work.base.json` — the sandbox cannot
   reach a LAN API server that is not allow-listed.
 
-`cluster-teardown --remote` deletes the cluster over SSH, reverses the
-LoadBalancer routes recorded on the host (`ip route del <pool-address>/32`
-per entry, then the state file is removed), and then does the same
-caller-side kubeconfig cleanup as local mode.
+`cluster-teardown --remote` deletes the cluster over SSH, then removes the
+intent file `~/.local/state/kind-<name>-lb.yaml` on the host — no `sudo`, no
+route commands — and `kind-lb-reconciler` withdraws that cluster's routes
+within ~15s. The two sysctls are runtime-only host state and stay, which is
+harmless once no route points anywhere. It then does the same caller-side
+kubeconfig cleanup as local mode.
 
 ## Common tasks
 

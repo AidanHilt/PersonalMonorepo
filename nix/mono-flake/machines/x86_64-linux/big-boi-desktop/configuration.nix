@@ -45,6 +45,11 @@
 
   #boot.kernelPackages = pkgs.cachyosKernels.linuxPackages-cachyos-latest;
 
+  # Route the LoadBalancer pools of the kind clusters managed from another
+  # machine (cluster-setup --remote) onto the LAN, per the intent files that
+  # script writes to ~/.local/state/kind-<cluster>-lb.yaml on this host.
+  kubernetesAdmin.lbReconciler.enable = true;
+
   # `pi` group/user and `aidan`'s membership in it are now provisioned by
   # modules/roles/universal/_pi-user.nix (imported via universal-base.nix),
   # not per-host.

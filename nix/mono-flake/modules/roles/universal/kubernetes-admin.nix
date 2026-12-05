@@ -5,12 +5,24 @@
   inputs,
   globals,
   pkgs,
+  lib,
   machine-config,
+  machineDir,
   config,
   ...
 }:
 
 let
+  # Whether this host is a NixOS one. lib-internal/builders.nix builds
+  # `aarch64-darwin` with darwinSystem and everything else with nixosSystem,
+  # and machineDir is "<system>/<name>", so this is equivalent to asking
+  # "is stdenv darwin?" without the two things that cannot be consulted here:
+  # `pkgs` and `config` are both infinite-recursion traps when a module's
+  # `config` shape depends on them (nix/mono-flake/IMPLEMENTERS.md), and this
+  # has to be a shape question -- see the kubernetesAdmin.lbReconciler option
+  # below, whose unit may not even be *defined* on a host without systemd.
+  isNixOS = !(lib.hasPrefix "aarch64-darwin/" machineDir);
+
   clear-namespace = pkgs.writeShellScriptBin "clear-namespace" ''
     # Get the namespace to delete resources from
     NAMESPACE="$1"
@@ -50,11 +62,16 @@ let
   # types is "qa-cluster", never "kind-qa-cluster". `--remote <ssh-target>`
   # creates the cluster on a remote NixOS host instead of locally, with its
   # API server exposed on that host's LAN address; `--remote-ip <addr>` pins
-  # that address instead of discovering it over SSH. Remote mode also makes
-  # the remote host route the cluster's metallb LoadBalancer pool onto the LAN
+  # that address instead of discovering it over SSH. Remote mode also asks the
+  # remote host to route the cluster's metallb LoadBalancer pool onto the LAN
   # (see the "LAN routing for the LoadBalancer pool" comment in the script),
   # taking the range from the cluster's own metallb-config.yaml unless
-  # `--lb-route <addr-or-range>` overrides it. See
+  # `--lb-route <addr-or-range>` overrides it. Nothing privileged happens on
+  # the caller's side of that: cluster-setup only writes an intent file over
+  # plain ssh, and the kind-lb-reconciler service the remote host can enable
+  # (kubernetesAdmin.lbReconciler.enable, defined below and scheduled only on
+  # NixOS hosts) converges that intent into host state -- sysctls, /32
+  # routes -- as root, on a 15s loop. See
   # nix/mono-flake/README.md ("Local and remote kind dev clusters") for both
   # flows.
   cluster-setup = pkgs.writeShellScriptBin "cluster-setup" ''
@@ -474,25 +491,30 @@ let
       # on, and kind's "nodes" are containers on a private docker bridge: the
       # speakers can never ARP for a pool address out on the host's LAN NIC,
       # so the pool (configuration-data/<cluster>/metallb-config.yaml's
-      # `addresses:`) answers inside the remote host and nowhere else. Make
-      # the remote host the L2 router for it instead: ip_forward so it may
-      # pass the traffic on, proxy_arp on the LAN interface so it answers ARP
-      # for addresses it only routes, and one host route per pool address
-      # pointing at the kind node container, which is where the speakers
-      # actually run.
+      # `addresses:`) answers inside the remote host and nowhere else.
       #
-      # The routes are per-/32, never a covering prefix: with proxy_arp on,
-      # the host answers ARP for every address it routes, so a prefix would
-      # take over the LAN's traffic for addresses the pool does not own.
+      # Making the host route it is privileged work -- ip_forward and
+      # proxy_arp on the LAN interface, plus one host route per pool address
+      # pointing at the kind node container -- and this script never has the
+      # rights for it: it reaches the remote host as an ordinary user over
+      # ssh, with no tty, so a sudo password prompt is not even possible.
+      # So it stays an INTENT writer: it writes
+      # ~/.local/state/kind-<cluster>-lb.yaml on the remote host, naming the
+      # cluster and the addresses that belong to it, and the host's own
+      # kind-lb-reconciler service (kubernetesAdmin.lbReconciler.enable, below)
+      # converges that intent into routes as root, on a 15s loop, re-reading
+      # the node container address on every pass. Teardown is the mirror
+      # image: delete the intent file, and the reconciler drops the routes on
+      # its next pass. Nothing here needs sudo, so the remote host's sudo
+      # policy stays untouched.
       #
-      # The next hop (the node container's bridge address) is minted fresh on
-      # every cluster create, and teardown runs after the cluster is already
-      # gone -- no container left to inspect. So the commands that were
-      # applied are recorded on the remote host and replayed (reversed) by
-      # cluster-teardown instead of being recomputed there.
-      LB_STATE_DIR=".local/state"
-      LB_STATE_NAME="kind-$CLUSTER_NAME-lb-routes.txt"
-      LB_STATE_DISPLAY="~/$LB_STATE_DIR/$LB_STATE_NAME"
+      # The routes the reconciler installs are per-/32, never a covering
+      # prefix: with proxy_arp on, the host answers ARP for every address it
+      # routes, so a prefix would take over the LAN's traffic for addresses
+      # the pool does not own.
+      LB_INTENT_DIR=".local/state"
+      LB_INTENT_NAME="kind-$CLUSTER_NAME-lb.yaml"
+      LB_INTENT_DISPLAY="~/$LB_INTENT_DIR/$LB_INTENT_NAME"
       LB_SUMMARY="skipped (no LoadBalancer pool for $CLUSTER_NAME)"
 
       # Read the pool addresses out of the cluster's own ArgoCD values, the
@@ -611,98 +633,30 @@ let
         fi
         echo "==> no metallb LoadBalancer pool to route for $CLUSTER_NAME (no usable addresses in $LB_ROUTE_SOURCE); skipping LAN routing."
       else
-        # The kind node container is the next hop for every pool address: the
-        # metallb speakers run in it and answer on its bridge address. `sudo`
-        # is required because the remote user is not necessarily in the docker
-        # group, and the inspect output is filtered below rather than trusted
-        # -- a failing ssh or a missing container both come back as unusable
-        # text.
-        LB_NODE_IP="$(ssh "$REMOTE_TARGET" "sudo docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' kind-$CLUSTER_NAME-control-plane" 2>/dev/null | head -n 1 || true)"
-        # A single IPv4 address or nothing: the template above concatenates
-        # every attached network's address, so anything that is not exactly
-        # one address is treated as "no next hop" rather than guessed at.
-        if ! printf '%s\n' "$LB_NODE_IP" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$'; then
-          LB_NODE_IP=""
-        fi
-
-        if [ -z "$LB_NODE_IP" ]; then
-          if [ "$LB_ROUTE_EXPLICIT" -eq 1 ]; then
-            echo "error: could not discover $CLUSTER_NAME's node container address on $REMOTE_TARGET, which is the next hop for every LoadBalancer route." >&2
-            echo "       'ssh $REMOTE_TARGET sudo docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' kind-$CLUSTER_NAME-control-plane' has to print that address; check that sudo and docker both work for that user (docker group), then re-run." >&2
-            exit 1
-          fi
-          echo "warning: could not discover $CLUSTER_NAME's node container address on $REMOTE_TARGET; skipping LAN routing of $LB_POOL." >&2
-          echo "         once the address is known, the manual equivalent is 'sudo ip route replace <pool-address>/32 via <node-container-address>' per address." >&2
-          LB_SUMMARY="skipped (no $CLUSTER_NAME node container address on $REMOTE_TARGET)"
-        else
-          # The LAN interface is the one holding the address the caller dials
-          # for the API server: that is the segment the pool has to be
-          # answered on. Derived from the remote host's own address list
-          # because interface naming differs per machine.
-          REMOTE_ADDRS="$(ssh "$REMOTE_TARGET" 'ip -4 -o addr show scope global' 2>/dev/null || true)"
-          LAN_IF="$(printf '%s\n' "$REMOTE_ADDRS" | awk -v api="$RESOLVED_IP" '$3 == "inet" { split($4, address, "/"); if (address[1] == api) { print $2; exit } }')"
-          if [ -z "$LAN_IF" ]; then
-            echo "warning: could not identify the $REMOTE_TARGET interface holding $RESOLVED_IP; only net.ipv4.ip_forward will be enabled." >&2
-            echo "         set proxy_arp by hand on that interface ('sudo sysctl -w net.ipv4.conf.<lan-if>.proxy_arp=1') or the pool stays unreachable from the LAN." >&2
-          fi
-
-          # Runtime only, deliberately not persisted: forwarding and proxy_arp
-          # only matter while the routes below exist, and neither those nor
-          # these survive a reboot. A failure here is a warning, not an exit:
-          # the routes are still worth installing for a sysctl set later.
-          LB_SYSCTL_ARGS="net.ipv4.ip_forward=1"
-          if [ -n "$LAN_IF" ]; then
-            LB_SYSCTL_ARGS="$LB_SYSCTL_ARGS net.ipv4.conf.$LAN_IF.proxy_arp=1"
-          fi
-          if ! ssh "$REMOTE_TARGET" sudo sysctl -w $LB_SYSCTL_ARGS; then
-            echo "warning: could not apply the sysctls on $REMOTE_TARGET ('sudo sysctl -w $LB_SYSCTL_ARGS'); the routes below will not reach the cluster until they are set by hand." >&2
-            LB_SYSCTL_ARGS=""
-          fi
-
-          # One /32 per pool address. `ip route replace` on purpose: re-running
-          # cluster-setup against an existing cluster (the node address is
-          # unchanged then) must not fail on an already-present route.
-          LB_ROUTED=""
+        # The intent file's format is deliberately flat and hand-editable so
+        # the remote host's reconciler can parse it with a shell loop: a
+        # `cluster:` line naming which node container the addresses point at,
+        # and one `ip:` line per routable pool address. Written to a temp
+        # name and moved into place, because the reconciler re-reads it every
+        # 15s and must never see half a file.
+        if {
+          echo "# Written by cluster-setup --remote for kind cluster $CLUSTER_NAME."
+          echo "# Consumed by the kind-lb-reconciler systemd service on this host,"
+          echo "# which routes each address below to that cluster's node container,"
+          echo "# and re-reads the node container's address on every pass."
+          echo "# Deleting this file (cluster-teardown does) makes the service drop the"
+          echo "# routes on its next pass, ~15s later."
+          echo "cluster: $CLUSTER_NAME"
           for lb_address in $LB_POOL; do
-            if ssh "$REMOTE_TARGET" sudo ip route replace "$lb_address/32" via "$LB_NODE_IP" >/dev/null 2>&1; then
-              LB_ROUTED="$LB_ROUTED $lb_address"
-            else
-              echo "warning: could not install the route for $lb_address on $REMOTE_TARGET ('sudo ip route replace $lb_address/32 via $LB_NODE_IP'); that address stays unreachable from the LAN." >&2
-            fi
+            echo "ip: $lb_address"
           done
-          LB_ROUTED="''${LB_ROUTED# }"
-
-          # Record the exact commands that were applied, one per line, so
-          # teardown can reverse the routes without knowing anything about the
-          # cluster it has already deleted (the next hop is gone by then, and
-          # this file is the only place it was written down).
-          LB_STATE_WRITTEN=0
-          if [ -n "$LB_SYSCTL_ARGS" ] || [ -n "$LB_ROUTED" ]; then
-            if {
-              if [ -n "$LB_SYSCTL_ARGS" ]; then
-                echo "sysctl -w $LB_SYSCTL_ARGS"
-              fi
-              for lb_address in $LB_ROUTED; do
-                echo "ip route replace $lb_address/32 via $LB_NODE_IP"
-              done
-            } | ssh "$REMOTE_TARGET" "mkdir -p \$HOME/$LB_STATE_DIR && cat > \$HOME/$LB_STATE_DIR/$LB_STATE_NAME"; then
-              LB_STATE_WRITTEN=1
-            else
-              echo "warning: could not write $LB_STATE_DISPLAY on $REMOTE_TARGET; cluster-teardown cannot reverse these LoadBalancer routes, so remove them by hand with 'sudo ip route del <pool-address>/32'." >&2
-            fi
-          fi
-
-          if [ -n "$LB_ROUTED" ]; then
-            LB_STATE_NOTE="teardown state $LB_STATE_DISPLAY"
-            if [ "$LB_STATE_WRITTEN" -ne 1 ]; then
-              LB_STATE_NOTE="state file not written, remove the routes by hand after teardown"
-            fi
-            LB_SUMMARY="$LB_ROUTED (via kind node $LB_NODE_IP; $LB_STATE_NOTE)"
-            echo "==> LoadBalancer pool routed by $REMOTE_TARGET: $LB_ROUTED via $LB_NODE_IP."
-            echo "    Reverse it with 'cluster-teardown --remote $REMOTE_TARGET' ($LB_STATE_NOTE)."
-          else
-            LB_SUMMARY="skipped (no route could be installed on $REMOTE_TARGET)"
-          fi
+        } | ssh "$REMOTE_TARGET" "mkdir -p \$HOME/$LB_INTENT_DIR && cat > \$HOME/$LB_INTENT_DIR/.$LB_INTENT_NAME && mv \$HOME/$LB_INTENT_DIR/.$LB_INTENT_NAME \$HOME/$LB_INTENT_DIR/$LB_INTENT_NAME"; then
+          LB_SUMMARY="$LB_POOL (intent file $LB_INTENT_DISPLAY; kind-lb-reconciler on $REMOTE_HOSTNAME converges it within ~15s)"
+          echo "==> LoadBalancer pool $LB_POOL delegated to $REMOTE_TARGET's kind-lb-reconciler service via $LB_INTENT_DISPLAY."
+        else
+          echo "warning: could not write $LB_INTENT_DISPLAY on $REMOTE_TARGET; the pool stays unreachable from the LAN." >&2
+          echo "         that file is what the remote host's kind-lb-reconciler service reads (see nix/mono-flake/README.md, 'Local and remote kind dev clusters')." >&2
+          LB_SUMMARY="skipped (could not write $LB_INTENT_DISPLAY on $REMOTE_TARGET)"
         fi
       fi
 
@@ -789,7 +743,16 @@ let
       Admin kubeconfig:      $REMOTE_ADMIN_KUBECONFIG (merged into $KUBEDIR/config)
       Context:               $CLUSTER_NAME (stripped of kind's own kind- prefix)
       pi-sandbox kubeconfig: rewritten by gen-kubeconfig above
-      LoadBalancer routes:   $LB_SUMMARY
+      LoadBalancer routing:  $LB_SUMMARY
+
+    LoadBalancer routing is delegated to $REMOTE_HOSTNAME's
+    kind-lb-reconciler systemd service (kubernetesAdmin.lbReconciler.enable
+    in this module), which converges within ~15s of this run: this script
+    only wrote the intent file named above and ran no privileged command.
+    If that service is NOT enabled on $REMOTE_HOSTNAME the intent file is
+    simply never read -- routing does nothing at all, and silently: no
+    error is reported here, and the pool stays unreachable from the LAN.
+    Check with 'ssh $REMOTE_TARGET systemctl status kind-lb-reconciler'.
 
     Reminder: the agent sandbox can only reach this API server once
     $SERVER_HOST is on its network allow-list (allow_domain in
@@ -857,32 +820,17 @@ let
         echo "warning: 'ssh $REMOTE_TARGET kind delete cluster' exited non-zero (already gone?); cleaning up local kubeconfig entries anyway." >&2
       fi
 
-      # Reverse the LoadBalancer LAN routing cluster-setup installed (see its
-      # "LAN routing for the LoadBalancer pool" block). Every /32 there points
-      # at a kind node container that is gone now, which would black-hole the
-      # pool -- and with proxy_arp still on, the host would keep answering ARP
-      # for it. The state file records the commands that were actually
-      # applied, because the next hop it names cannot be recovered after the
-      # delete; replay them as deletions. A route that is already gone (a
-      # reboot drops them) is not an error.
-      LB_STATE_DIR=".local/state"
-      LB_STATE_NAME="kind-$CLUSTER_NAME-lb-routes.txt"
-      LB_STATE_CONTENT="$(ssh "$REMOTE_TARGET" "cat \$HOME/$LB_STATE_DIR/$LB_STATE_NAME" 2>/dev/null || true)"
-      if [ -z "$LB_STATE_CONTENT" ]; then
-        echo "no recorded LoadBalancer routes for $CLUSTER_NAME on $REMOTE_TARGET; nothing to reverse."
-      else
-        LB_REMOVED=0
-        LB_UNDO_ADDRESSES="$(printf '%s\n' "$LB_STATE_CONTENT" | awk '$1 == "ip" && $2 == "route" && $3 == "replace" && $4 ~ /\/32$/ { sub(/\/32$/, "", $4); print $4 }')"
-        for lb_address in $LB_UNDO_ADDRESSES; do
-          if ssh "$REMOTE_TARGET" sudo ip route del "$lb_address/32" 2>/dev/null; then
-            LB_REMOVED=$((LB_REMOVED + 1))
-          fi
-        done
-        if ! ssh "$REMOTE_TARGET" rm -f "\$HOME/$LB_STATE_DIR/$LB_STATE_NAME"; then
-          echo "warning: could not delete ~/$LB_STATE_DIR/$LB_STATE_NAME on $REMOTE_TARGET; remove it by hand once the routes above are gone." >&2
-        fi
-        echo "removed $LB_REMOVED LoadBalancer route(s) from $REMOTE_TARGET and deleted ~/$LB_STATE_DIR/$LB_STATE_NAME; net.ipv4.ip_forward and proxy_arp were left in place (runtime-only, and harmless without the routes)."
-      fi
+      # Drop the LoadBalancer routing intent file cluster-setup wrote (see
+      # its "LAN routing for the LoadBalancer pool" block). Nothing
+      # privileged happens here: the /32 routes -- which point at the kind
+      # node container the delete above just removed, and with proxy_arp on
+      # would otherwise keep black-holing the pool -- belong to the remote
+      # host's kind-lb-reconciler service, which drops them on its next pass
+      # once the intent is gone. Not having the file is not an error.
+      LB_INTENT_DIR=".local/state"
+      LB_INTENT_NAME="kind-$CLUSTER_NAME-lb.yaml"
+      ssh "$REMOTE_TARGET" "rm -f \$HOME/$LB_INTENT_DIR/$LB_INTENT_NAME" || true
+      echo "removed ~/$LB_INTENT_DIR/$LB_INTENT_NAME on $REMOTE_TARGET (if present); the kind-lb-reconciler service there drops the LoadBalancer routes within ~15s."
     elif ! kind delete cluster --name "$CLUSTER_NAME"; then
       echo "warning: 'kind delete cluster' exited non-zero (already gone?); cleaning up local kubeconfig entries anyway." >&2
     fi
@@ -910,6 +858,245 @@ let
     # alone: gen-kubeconfig owns that directory and every cluster-setup run
     # rewrites this cluster's file.
     echo "removed local kubeconfig entries for $CLUSTER_NAME; the pi-sandbox kubeconfig was left untouched (re-run cluster-setup to regenerate it)."
+  '';
+
+  # Privileged half of cluster-setup --remote's LoadBalancer routing; the
+  # kubernetesAdmin.lbReconciler option below is what schedules it. It exists
+  # so that NEITHER cluster-setup NOR cluster-teardown needs sudo on the kind
+  # host: both reach it over plain ssh as an ordinary user and only add or
+  # delete an intent file, and this loop (root, every 15s) turns whatever the
+  # intent files currently ask for into host state:
+  #
+  #   * net.ipv4.ip_forward and proxy_arp on the default-route interface,
+  #     which is the segment the pool has to be answered on;
+  #   * one /32 route per pool address, via the kind node container that runs
+  #     the cluster's metallb speakers.
+  #
+  # Per-/32 and never a covering prefix: with proxy_arp on, the host answers
+  # ARP for every address it routes, so a prefix would take over the LAN's
+  # traffic for addresses the pool does not own.
+  #
+  # All of that state is runtime-only (no sysctl.d, no persisted routes): a
+  # reboot clears it, and the next pass reinstalls whatever the intent files
+  # still ask for. Every operation is idempotent, so an unconditional loop is
+  # simpler -- and more robust -- than watching the files for changes: it also
+  # heals a flushed route, or a cluster recreated with a new node container
+  # address.
+  kind-lb-reconciler = pkgs.writeShellScript "kind-lb-reconciler" ''
+    set -u
+
+    # One intent file per remote-managed kind cluster, written and deleted over
+    # plain ssh by cluster-setup/cluster-teardown respectively.
+    INTENT_DIR="${machine-config.userBase}/${machine-config.username}/.local/state"
+    INTENT_GLOB="$INTENT_DIR/kind-*-lb.yaml"
+
+    # What this loop believes it has installed: one "<ip> <nodeip>" line per
+    # route. Under /run because that is exactly as persistent as the routes it
+    # describes, and it is what makes the routes withdrawable once nothing
+    # asks for them any more.
+    STATE_DIR=/run/kind-lb-reconciler
+    STATE_FILE="$STATE_DIR/installed.txt"
+
+    log() {
+      echo "kind-lb-reconciler: $*"
+    }
+
+    # The interface carrying the default route: `ip route show default` prints
+    # e.g. "default via 192.168.86.1 dev enp5s0 proto dhcp ...", so the LAN
+    # segment is whatever follows "dev". Interface naming differs per machine,
+    # hence deriving it rather than hardcoding one.
+    default_if() {
+      ip route show default 2>/dev/null |
+        awk '$1 == "default" { for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }'
+    }
+
+    # Both sysctls are runtime-only and idempotent; a failure is a warning, not
+    # a reason to stop, because the routes below are still worth converging for
+    # a sysctl somebody sets by hand later.
+    enable_forwarding() {
+      local lan_if
+      lan_if="$(default_if)"
+
+      if ! sysctl -q -w net.ipv4.ip_forward=1; then
+        log "warning: could not set net.ipv4.ip_forward=1; routed pool addresses will not reach the cluster"
+      fi
+
+      if [ -z "$lan_if" ]; then
+        log "warning: no default-route interface found; leaving proxy_arp unset"
+      elif ! sysctl -q -w "net.ipv4.conf.$lan_if.proxy_arp=1"; then
+        log "warning: could not set net.ipv4.conf.$lan_if.proxy_arp=1; the pool will not answer ARP on the LAN"
+      fi
+    }
+
+    # Read one intent file into CLUSTER and IPS (space-delimited). The format is
+    # flat and hand-editable:
+    #
+    #   cluster: <kind cluster name>
+    #   ip: <pool address>
+    #
+    # Comment and blank lines are ignored, so the file is free to carry the
+    # explanatory header cluster-setup writes. A file that names no cluster is
+    # reported and dropped by the caller: there is no node container to route
+    # to.
+    read_intent() {
+      local line value
+      CLUSTER=""
+      IPS=""
+      while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+        cluster:*) value="''${line#cluster:}" ;;
+        ip:*) value="''${line#ip:}" ;;
+        *) continue ;;
+        esac
+        # Strip surrounding whitespace, plus any trailing CR from a file edited
+        # on a machine that writes CRLF.
+        value="$(printf '%s' "$value" | tr -d '[:space:]')"
+        [ -n "$value" ] || continue
+        case "$line" in
+        cluster:*)
+          [ -n "$CLUSTER" ] || CLUSTER="$value"
+          ;;
+        ip:*)
+          IPS="$IPS $value"
+          ;;
+        esac
+      done <"$1"
+      IPS="''${IPS# }"
+    }
+
+    # One pass: converge forwarding, the desired route set, and /run's record of
+    # what is installed. Idempotent, so it is safe to run at any time.
+    reconcile() {
+      local intent cluster ips address node_ip old_node
+      local old_state desired_state desired_ips installed removed routed stale
+      local intent_files=()
+
+      shopt -s nullglob
+      intent_files=("$INTENT_GLOB")
+      shopt -u nullglob
+
+      old_state=""
+      if [ -f "$STATE_FILE" ]; then
+        old_state="$(cat "$STATE_FILE" 2>/dev/null || true)"
+      fi
+
+      # Nothing asks for routing and nothing is installed: skip the whole pass,
+      # sysctls and docker inspect included.
+      #
+      # The "and nothing is installed" half is not redundant: with the last
+      # intent file gone (cluster-teardown deletes it) the pass still has to
+      # run to withdraw the routes, which is what makes teardown automatic. The
+      # check is on the recorded state rather than on the glob alone, so a host
+      # that has never been asked to route anything idles silently instead of
+      # logging a pass every 15s.
+      if [ "''${#intent_files[@]}" -eq 0 ] && [ -z "$old_state" ]; then
+        return 0
+      fi
+
+      enable_forwarding
+
+      desired_state=""
+      desired_ips=" "
+      routed=0
+      stale=""
+      for intent in "''${intent_files[@]}"; do
+        read_intent "$intent"
+        cluster="$CLUSTER"
+        ips="$IPS"
+
+        if [ -z "$cluster" ]; then
+          log "warning: $intent carries no 'cluster:' line; ignoring it"
+          continue
+        fi
+        if [ -z "$ips" ]; then
+          log "warning: $intent asks for no addresses for cluster $cluster"
+          continue
+        fi
+
+        # The next hop for every pool address is the cluster's control-plane
+        # container: the metallb speakers run inside it and answer on its
+        # bridge address. Running as root means the docker socket is reachable
+        # without sudo, and the address is re-read on every pass, so a cluster
+        # recreated with a new bridge address converges instead of
+        # black-holing. A missing container (cluster deleted, or not created
+        # yet) leaves its addresses out of desired_state below, which is what
+        # marks them stale and withdraws them.
+        node_ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "kind-$cluster-control-plane" 2>/dev/null | head -n 1 || true)"
+        # A single IPv4 address or nothing: that template concatenates every
+        # attached network's address, so anything that is not exactly one
+        # address is treated as "no next hop" rather than guessed at.
+        if ! printf '%s' "$node_ip" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$'; then
+          node_ip=""
+        fi
+        if [ -z "$node_ip" ]; then
+          stale="$stale $cluster"
+          log "warning: no node container address for cluster $cluster (kind-$cluster-control-plane gone?); withdrawing its routes"
+          continue
+        fi
+
+        routed=$((routed + 1))
+        for address in $ips; do
+          # Same "one IPv4 address or nothing" guard as the node address: an
+          # intent file is hand-editable, so a typo is reported rather than
+          # passed to `ip route`.
+          if ! printf '%s' "$address" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$'; then
+            log "warning: $intent asks for '$address', which is not an IPv4 address; ignoring it"
+            continue
+          fi
+          case "$desired_ips" in
+          *" $address "*) continue ;;
+          esac
+          desired_ips="$desired_ips$address "
+          desired_state="$desired_state$address $node_ip"$'\n'
+        done
+      done
+
+      # Withdraw routes whose address nothing wants any more: one dropped from
+      # an intent file, a whole cluster whose container is gone, or every
+      # address because the intent file was deleted. A route that is already
+      # gone (a reboot drops them all) is not an error.
+      removed=0
+      while read -r address old_node; do
+        [ -n "$address" ] || continue
+        case "$desired_ips" in
+        *" $address "*) continue ;;
+        esac
+        if ip route del "$address/32" 2>/dev/null; then
+          removed=$((removed + 1))
+        fi
+      done <<<"$old_state"
+
+      # Install or repair the desired routes. `ip route replace` is idempotent,
+      # but a route already correct in the state file is only skipped when
+      # `ip route show` agrees: a route can vanish from under the state file
+      # (someone flushed it, or a reboot) and has to come back.
+      installed=0
+      while read -r address node_ip; do
+        [ -n "$address" ] || continue
+        if printf '%s\n' "$old_state" | grep -qxF "$address $node_ip" &&
+          ip route show "$address/32" 2>/dev/null | grep -qF "via $node_ip"; then
+          continue
+        fi
+        if ip route replace "$address/32" via "$node_ip"; then
+          installed=$((installed + 1))
+        else
+          log "warning: could not route $address/32 via $node_ip"
+        fi
+      done <<<"$desired_state"
+
+      # Rewrite the record atomically (temp file plus rename) so neither the
+      # next pass nor a human reading it ever sees half a file.
+      mkdir -p "$STATE_DIR"
+      printf '%s' "$desired_state" | LC_ALL=C sort -u >"$STATE_FILE.tmp"
+      mv -f "$STATE_FILE.tmp" "$STATE_FILE"
+
+      log "pass: $routed cluster(s) routed, $installed route(s) installed, $removed withdrawn''${stale:+, stale:$stale}"
+    }
+
+    while true; do
+      reconcile
+      sleep 15
+    done
   '';
 
   update-kubeconfig = pkgs.writeShellScriptBin "update-kubeconfig" ''
@@ -1003,37 +1190,100 @@ let
 in
 
 {
-  environment.systemPackages = with pkgs; [
-    k9s
-    kind
-    kubecm
-    kubectl
-    kubernetes-helm
+  # The privileged half of cluster-setup --remote's LoadBalancer routing (see
+  # the kind-lb-reconciler script above and "LAN routing for the LoadBalancer
+  # pool" in cluster-setup). Opt-in, and only a host that kinds clusters FROM
+  # another machine wants it: enabling it makes this host a LAN router for
+  # those clusters' pools.
+  #
+  # Putting the whole privileged half here is the point of the design: the unit
+  # runs as root, so cluster-setup and cluster-teardown never need sudo (over
+  # ssh, without a tty, a sudo password cannot even be supplied) and the remote
+  # host's sudo policy stays exactly as it is. Those two scripts only write or
+  # delete ~/.local/state/kind-<cluster>-lb.yaml, and this service converges
+  # whatever intent files exist into sysctls and /32 routes every 15s -- which
+  # also means teardown, a reboot, or a recreated cluster all converge without
+  # anyone running anything privileged by hand.
+  options.kubernetesAdmin.lbReconciler.enable = lib.mkEnableOption "the kind-lb-reconciler service, which routes the LoadBalancer pools of kind clusters managed from another machine (cluster-setup --remote) onto this host's LAN; NixOS hosts only, and only a host that serves clusters to another machine wants it";
 
-    # Dependencies for update-kubeconfig
-    age
-    jq
+  config = lib.mkMerge [
+    # `systemd` does not exist on nix-darwin, so on a darwin host the unit must
+    # not be *defined* at all -- an mkIf-disabled definition still has its
+    # attribute name checked against the options tree, which is also why this
+    # is lib.optionalAttrs (shape) with the option as an mkIf *value* rather
+    # than one combined condition: the shape may not depend on `config` either
+    # (that recurses), so isNixOS is the only thing allowed in it.
+    (lib.optionalAttrs isNixOS {
+      systemd.services.kind-lb-reconciler = lib.mkIf config.kubernetesAdmin.lbReconciler.enable {
+        description = "Route the LoadBalancer pools of remote-managed kind clusters onto the LAN";
+        wantedBy = [ "multi-user.target" ];
+        wants = [ "network-online.target" ];
+        # The routes point at kind node containers, so the docker daemon has to
+        # be reachable (root reaches /run/docker.sock directly, no sudo and no
+        # docker group); network-online so the default route the proxy_arp
+        # sysctl is derived from exists by the first pass. Neither is a hard
+        # requirement: every pass re-reads the containers, so a daemon restart
+        # or a cluster recreate converges without restarting this unit.
+        after = [
+          "docker.service"
+          "network-online.target"
+        ];
+        path = with pkgs; [
+          coreutils
+          docker
+          gawk
+          gnugrep
+          iproute2
+          procps
+        ];
+        # Deliberately no hardening knobs: this unit's whole job is host-global
+        # state (sysctls, routes under /proc and /run, the docker socket), so
+        # anything that sandboxes it is a restriction it would have to undo.
+        startLimitIntervalSec = 0;
+        serviceConfig = {
+          Type = "simple";
+          ExecStart = "${kind-lb-reconciler}";
+          # The pass loop never exits on its own; restart it if it ever does.
+          Restart = "always";
+          RestartSec = 5;
+        };
+      };
+    })
 
-    clear-namespace
-    cluster-setup
-    cluster-teardown
-    update-kubeconfig
+    {
+      environment.systemPackages = with pkgs; [
+        k9s
+        kind
+        kubecm
+        kubectl
+        kubernetes-helm
 
-    # REASON We need to access config, which is not available in the let statement
-    # TODO(scripts-lib): migrate to scripts.lib.mkScript (nix/scripts flake) so shared libs/#include can be used
-    (pkgs.writeShellScriptBin "sync-kubeconfig" ''
-      KUBECONFIG=''${KUBECONFIG:-$HOME/.kube/config}
-      if [[ ! -d $(dirname $KUBECONFIG) ]]; then
-        mkdir $(dirname $KUBECONFIG)
-      fi
-      cp ${config.age.secrets.kubeconfig.path} $KUBECONFIG
-      chmod 600 $KUBECONFIG
-    '')
+        # Dependencies for update-kubeconfig
+        age
+        jq
+
+        clear-namespace
+        cluster-setup
+        cluster-teardown
+        update-kubeconfig
+
+        # REASON We need to access config, which is not available in the let statement
+        # TODO(scripts-lib): migrate to scripts.lib.mkScript (nix/scripts flake) so shared libs/#include can be used
+        (pkgs.writeShellScriptBin "sync-kubeconfig" ''
+          KUBECONFIG=''${KUBECONFIG:-$HOME/.kube/config}
+          if [[ ! -d $(dirname $KUBECONFIG) ]]; then
+            mkdir $(dirname $KUBECONFIG)
+          fi
+          cp ${config.age.secrets.kubeconfig.path} $KUBECONFIG
+          chmod 600 $KUBECONFIG
+        '')
+      ];
+
+      age.secrets.kubeconfig = {
+        file = ../../../secrets/kubeconfig.age;
+        mode = "400";
+        owner = "${machine-config.username}";
+      };
+    }
   ];
-
-  age.secrets.kubeconfig = {
-    file = ../../../secrets/kubeconfig.age;
-    mode = "400";
-    owner = "${machine-config.username}";
-  };
 }

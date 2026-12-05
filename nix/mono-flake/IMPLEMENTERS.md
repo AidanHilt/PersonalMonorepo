@@ -74,7 +74,9 @@ discovers and builds every host.
   modules, whether or not the host actually uses them.
 - `specialArgs` passed to every host module: `machine-config` (see
   below), `inputs`, `globals`, `machineDir = "<system>/<name>"` (used
-  only by `_home-manager.nix`, to resolve `machines/<machineDir>/home.nix`),
+  by `_home-manager.nix`, to resolve `machines/<machineDir>/home.nix`, and
+  by `roles/universal/kubernetes-admin.nix` as a config-free way to tell a
+  NixOS host from a darwin one — see the `isNixOS` comment there),
   and one `pkgs-<name>` entry per `flake.nix` `extraPkgsInputs` entry (see
   "Overlays and pinned inputs" below) — e.g. `pkgs-unstable`, so any
   NixOS/darwin module can take it as an argument without re-declaring the
