@@ -119,6 +119,31 @@ lidarr:
     postgresUsername: lidarr
   namespace: music
   mount: music
+miura:
+  enabled: false
+  secretDestinationNamespace: miura-dev
+  mount: miura
+  namespaces: miura-dev
+  serviceAccounts: default
+  serviceAccount:
+    name: default
+  destination:
+    type: kubernetes.io/dockerconfigjson
+    transformation:
+      templates:
+        .dockerconfigjson:
+          text: '{"auths":{"ghcr.io":{"username":"{{ get .Secrets "username" }}","password":"{{ get .Secrets "password" }}"}}}'
+  data:
+    username:
+      tfVar:
+        name: miura_username
+        type: string
+        default: ""
+    password:
+      tfVar:
+        name: miura_password
+        type: string
+        default: ""
 n8n-config:
   enabled: false
   secretDestinationNamespace: n8n
@@ -294,26 +319,6 @@ video-stack-configuration:
   resourceName: setup-job
   serviceAccount:
     create: true
-your-spotify:
-  enabled: false
-  secretDestinationNamespace: your-spotify
-  mount: misc
-  serviceAccount:
-    name: default
-  namespace: your-spotify
-  service_account: default
-  data:
-    spotifyPublic:
-      tfVar:
-        name: spotify_public
-        type: string
-        default: XXXX
-    spotifyPrivate:
-      tfVar:
-        name: spotify_private
-        type: string
-        default: XXXXXXXX
-    mongodbPassword: {}
 video_stack_configuration:
   serviceAccounts:
     - argocd-repo-server
@@ -369,3 +374,23 @@ vpn:
   namespace: videos
   serviceAccounts:
     - transmission
+your-spotify:
+  enabled: false
+  secretDestinationNamespace: your-spotify
+  mount: misc
+  serviceAccount:
+    name: default
+  namespace: your-spotify
+  service_account: default
+  data:
+    spotifyPublic:
+      tfVar:
+        name: spotify_public
+        type: string
+        default: XXXX
+    spotifyPrivate:
+      tfVar:
+        name: spotify_private
+        type: string
+        default: XXXXXXXX
+    mongodbPassword: {}

@@ -1,12 +1,10 @@
 jellyseerr:
   configSecret:
     existingSecret: jellyseerr-config-secret
-
 persistence:
   config:
-    enabled: true
+    enabled: false
     mountPath: /app/config
-
 serviceAccount:
   create: true
   name: jellyseerr

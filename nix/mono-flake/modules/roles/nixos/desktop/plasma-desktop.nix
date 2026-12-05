@@ -1,4 +1,11 @@
-{ inputs, globals, pkgs, machine-config, lib, ...}:
+{
+  inputs,
+  globals,
+  pkgs,
+  machine-config,
+  lib,
+  ...
+}:
 
 {
   services = {
@@ -12,6 +19,10 @@
   environment.systemPackages = with pkgs; [
     kdePackages.kcalc
     kdePackages.kcharselect
+    # kdialog is what nix/agentic-ai-stack/approval-helper auto-detects for its
+    # approval prompts on this desktop; without it on system PATH the helper
+    # errors out and falls back to tmux.
+    kdePackages.kdialog
     kdePackages.kcolorchooser
     kdePackages.kolourpaint
     kdePackages.ksystemlog

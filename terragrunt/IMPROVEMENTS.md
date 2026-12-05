@@ -30,13 +30,17 @@ resources (see
 [nix/terraform/IMPLEMENTERS.md](../nix/terraform/IMPLEMENTERS.md)'s
 Gotchas) — an empty token will fail at apply time.
 
-## `kind-kind` kubeconfig context hardcoded in `qa-cluster`
+## `qa-cluster` kubeconfig context hardcoded in `qa-cluster`
 
 `qa-cluster/env.hcl` and `qa-cluster/authentik/terragrunt.hcl` /
 `qa-cluster/vault-pki/terragrunt.hcl` / `qa-cluster/vault/terragrunt.hcl`
-all hardcode `kubeconfig_context = "kind-kind"`, suggesting `qa-cluster` is
-currently wired to a local `kind` cluster rather than a dedicated QA
-environment.
+all hardcode `kubeconfig_context = "qa-cluster"` (the kind cluster
+`cluster-setup` creates is explicitly named `qa-cluster`, and its
+kubeconfig context is the bare cluster name — see
+`nix/mono-flake/modules/roles/universal/kubernetes-admin.nix` and
+`nix/agentic-ai-stack/README.md`'s "Kubernetes access against a local
+`kind` cluster" section), suggesting `qa-cluster` is currently wired to a
+local `kind` cluster rather than a dedicated QA environment.
 
 ## `qa-cluster` modules repeat inputs instead of merging `env.hcl`
 
@@ -49,13 +53,6 @@ actually reads and merges it
 `vault_url = get_env(...)`, `vault_token = get_env(...)`, and a literal
 `kubeconfig_context` inline instead, so a shared-input change via
 `env.hcl` only actually affects `seaweedfs`.
-
-## `staging-cluster/vms` hardcodes an absolute, user-specific ISO path
-
-`staging-cluster/vms/vms.hcl` sets
-`iso_path = "/home/aidan/PersonalMonorepo/result/iso-image-x86_64/iso/atils-nixos-bootstrap-x86_64.iso"`
-— an absolute path tied to one user's home directory and one checkout
-location, which won't resolve on another machine or checkout.
 
 ## Empty/blank `env.hcl` files
 

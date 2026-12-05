@@ -1,22 +1,18 @@
 prowlarr:
   urlBase: prowlarr
-
   configSecret:
     existingSecret: prowlarr-config-secret
-
   externalAuth: true
-
   postgres:
-    enabled: true
+    enabled: false
     setupJob:
-      setupJobServiceAccount: setup-job
-
+      enabled: false
 serviceAccount:
   create: true
   name: prowlarr
   annotations:
     "helm.sh/hook": pre-install
     "helm.sh/hook-weight": "-2"
-
-nodeSelector:
-  kubernetes.io/hostname: staging-cluster-2
+persistence:
+  config:
+    enabled: false
