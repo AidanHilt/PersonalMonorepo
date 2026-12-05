@@ -149,6 +149,10 @@ this creates.
 - `--remote-ip <addr>` — `cluster-setup` only: pin the remote host's LAN
   IPv4 address instead of discovering it over SSH. `cluster-teardown`
   takes no such flag, since it resolves nothing.
+- `--lb-route <addr-or-range>` — `cluster-setup` only, repeatable: route
+  that address (or `a-b` range inside one `/24`) from the remote host to
+  the cluster. It overrides the range `cluster-setup` otherwise takes from
+  the cluster's own `metallb-config.yaml`; see [Remote mode](#remote-mode).
 - `-h` / `--help` — usage.
 
 ### Local mode (default)
@@ -224,7 +228,35 @@ that host instead of locally. The differences from local mode:
 - `gen-kubeconfig` is then run against the `<name>` context with
   `--server https://<lan-ip>:6443 --tls-server-name big-boi-desktop.lan`,
   which is what lets the sandbox's scoped kubeconfig validate the
-  certificate without relying on the SAN matching the address it dials.
+  certificate without relying on the SAN matching the address it dials;
+- the **LoadBalancer pool is routed to the cluster by the remote host**,
+  which acts as an L2 router for it. metallb's L2 mode announces onto the
+  segment its speakers sit on, and kind's nodes are containers on a private
+  docker bridge — the speakers can never ARP for a pool address out on the
+  host's LAN NIC, so the pool only answers inside the remote host. Remote
+  mode therefore reads the pool from the cluster's own
+  `kubernetes/argocd/configuration-data/<name>/metallb-config.yaml`
+  `addresses:` list (single addresses or `a-b` ranges, expanded; no `yq`
+  needed), drops what the host cannot own (loopback, link-local,
+  unspecified, and the host's own API server address), and installs **on
+  the remote host**: `net.ipv4.ip_forward=1`,
+  `net.ipv4.conf.<lan-if>.proxy_arp=1` on the interface holding the API
+  server address, and one
+  `ip route replace <pool-address>/32 via <kind-node-container-ip>` per
+  pool address. The routes are **per `/32`, never a covering prefix**:
+  `proxy_arp` makes the host answer ARP for every address it routes, so a
+  prefix would take over LAN traffic for addresses the pool does not own.
+  A cluster whose config has no `addresses:` list (or no config file at
+  all) skips routing with a notice rather than failing;
+  `--lb-route <addr-or-range>` overrides the config-file discovery and
+  fails the run on unusable values instead. Routing needs passwordless
+  `sudo` on the remote host (`wheel`, per the bootstrap's `security.sudo`
+  settings), and — because the next hop is the kind node container's
+  bridge address, minted fresh on every cluster recreate — the commands
+  that were applied are recorded there in
+  `~/.local/state/kind-<name>-lb-routes.txt` for teardown to reverse.
+  Both sysctls are runtime-only (not persisted) and stay in place after
+  teardown, where they are harmless without the routes.
 
 ```sh
 cluster-setup --remote aidan@big-boi-desktop
@@ -250,13 +282,19 @@ Remote-mode prerequisites:
   usable address the script hard-fails rather than write a kubeconfig
   nothing can dial;
 - `PERSONAL_MONOREPO_LOCATION` set on the caller;
+- passwordless `sudo` on the remote host (the `wheel` group the bootstrap
+  sets up), used by the LoadBalancer routing above for `sysctl`,
+  `ip route` and `docker inspect`. When it is unavailable the routing is
+  skipped with a warning, unless `--lb-route` was passed explicitly;
 - the target's LAN address (and/or hostname) on the agent sandbox's
   `allow_domain` list in
   `nix/agentic-ai-stack/profiles/work.base.json` — the sandbox cannot
   reach a LAN API server that is not allow-listed.
 
-`cluster-teardown --remote` deletes the cluster over SSH and then does the
-same caller-side kubeconfig cleanup as local mode.
+`cluster-teardown --remote` deletes the cluster over SSH, reverses the
+LoadBalancer routes recorded on the host (`ip route del <pool-address>/32`
+per entry, then the state file is removed), and then does the same
+caller-side kubeconfig cleanup as local mode.
 
 ## Common tasks
 

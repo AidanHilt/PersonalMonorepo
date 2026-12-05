@@ -50,7 +50,11 @@ let
   # types is "qa-cluster", never "kind-qa-cluster". `--remote <ssh-target>`
   # creates the cluster on a remote NixOS host instead of locally, with its
   # API server exposed on that host's LAN address; `--remote-ip <addr>` pins
-  # that address instead of discovering it over SSH. See
+  # that address instead of discovering it over SSH. Remote mode also makes
+  # the remote host route the cluster's metallb LoadBalancer pool onto the LAN
+  # (see the "LAN routing for the LoadBalancer pool" comment in the script),
+  # taking the range from the cluster's own metallb-config.yaml unless
+  # `--lb-route <addr-or-range>` overrides it. See
   # nix/mono-flake/README.md ("Local and remote kind dev clusters") for both
   # flows.
   cluster-setup = pkgs.writeShellScriptBin "cluster-setup" ''
@@ -59,11 +63,18 @@ let
     CLUSTER_NAME="qa-cluster"
     REMOTE_TARGET=""
     REMOTE_IP=""
+    # Space-separated `--lb-route` values, in the order they were given; the
+    # flag is repeatable. LB_ROUTE_EXPLICIT stays 0 until one is seen, which
+    # is what separates "the caller asked for these exactly" (bad value =
+    # hard failure) from "the cluster's own metallb-config.yaml supplied
+    # them" (bad value = ignored with a warning).
+    LB_ROUTE_ARGS=""
+    LB_ROUTE_EXPLICIT=0
 
     usage() {
       cat <<EOF
     usage: cluster-setup [--cluster-name <name>] [--remote <ssh-target>]
-                         [--remote-ip <addr>]
+                         [--remote-ip <addr>] [--lb-route <addr-or-range>]...
 
       --cluster-name <name>  kind cluster name (default: qa-cluster); the
                              kubeconfig context is the bare cluster name
@@ -72,6 +83,12 @@ let
                              server exposed on that host's LAN address
       --remote-ip <addr>     pin the remote host's LAN IPv4 address instead
                              of discovering it over SSH (requires --remote)
+      --lb-route <addr-or-range>
+                             remote mode only, repeatable: make the remote
+                             host route this LoadBalancer address (or an a-b
+                             range inside one /24) to the cluster, instead of
+                             taking the range from the cluster's
+                             metallb-config.yaml addresses list
       -h, --help             show this help
     EOF
     }
@@ -105,6 +122,17 @@ let
         REMOTE_IP="''${1#--remote-ip=}"
         shift
         ;;
+      --lb-route)
+        shift
+        LB_ROUTE_ARGS="$LB_ROUTE_ARGS ''${1:?--lb-route requires an IPv4 address or an a-b range}"
+        LB_ROUTE_EXPLICIT=1
+        shift
+        ;;
+      --lb-route=*)
+        LB_ROUTE_ARGS="$LB_ROUTE_ARGS ''${1#--lb-route=}"
+        LB_ROUTE_EXPLICIT=1
+        shift
+        ;;
       -h | --help)
         usage
         exit 0
@@ -121,6 +149,14 @@ let
     # host: local mode pins the API server to loopback on purpose.
     if [ -n "$REMOTE_IP" ] && [ -z "$REMOTE_TARGET" ]; then
       echo "error: --remote-ip requires --remote <ssh-target>; local mode always uses the loopback pin." >&2
+      exit 1
+    fi
+
+    # Same reasoning for --lb-route: a LoadBalancer route is installed on the
+    # host the cluster lives on, and local mode's metallb pool already sits
+    # on the same docker bridge as its kind nodes, so nothing needs routing.
+    if [ -n "$LB_ROUTE_ARGS" ] && [ -z "$REMOTE_TARGET" ]; then
+      echo "error: --lb-route requires --remote <ssh-target>; local mode's LoadBalancer pool is already reachable on the docker bridge." >&2
       exit 1
     fi
 
@@ -433,6 +469,243 @@ let
       # manifest travels over stdin.
       ssh "$REMOTE_TARGET" kind create cluster --name "$CLUSTER_NAME" --config=- <"$KIND_CONFIG"
 
+      # ---- LAN routing for the LoadBalancer pool -----------------------
+      # metallb's L2 mode announces a pool on the segment its speakers sit
+      # on, and kind's "nodes" are containers on a private docker bridge: the
+      # speakers can never ARP for a pool address out on the host's LAN NIC,
+      # so the pool (configuration-data/<cluster>/metallb-config.yaml's
+      # `addresses:`) answers inside the remote host and nowhere else. Make
+      # the remote host the L2 router for it instead: ip_forward so it may
+      # pass the traffic on, proxy_arp on the LAN interface so it answers ARP
+      # for addresses it only routes, and one host route per pool address
+      # pointing at the kind node container, which is where the speakers
+      # actually run.
+      #
+      # The routes are per-/32, never a covering prefix: with proxy_arp on,
+      # the host answers ARP for every address it routes, so a prefix would
+      # take over the LAN's traffic for addresses the pool does not own.
+      #
+      # The next hop (the node container's bridge address) is minted fresh on
+      # every cluster create, and teardown runs after the cluster is already
+      # gone -- no container left to inspect. So the commands that were
+      # applied are recorded on the remote host and replayed (reversed) by
+      # cluster-teardown instead of being recomputed there.
+      LB_STATE_DIR=".local/state"
+      LB_STATE_NAME="kind-$CLUSTER_NAME-lb-routes.txt"
+      LB_STATE_DISPLAY="~/$LB_STATE_DIR/$LB_STATE_NAME"
+      LB_SUMMARY="skipped (no LoadBalancer pool for $CLUSTER_NAME)"
+
+      # Read the pool addresses out of the cluster's own ArgoCD values, the
+      # same file that feeds the metallb chart -- so the routed range matches
+      # the advertised one without anyone repeating it on the command line.
+      # That file is a single-key YAML list, so a small awk reader is enough;
+      # yq is not a dependency of this module and is not worth pulling in for
+      # two lines.
+      read_metallb_addresses() {
+        [ -f "$1" ] || return 0
+        awk '
+          /^addresses:[[:space:]]*$/ { in_addresses = 1; next }
+          in_addresses && /^[^[:space:]#-]/ { in_addresses = 0 }
+          in_addresses && /^[[:space:]]*-/ {
+            value = $0
+            sub(/^[[:space:]]*-[[:space:]]*/, "", value)
+            sub(/[[:space:]]+#.*$/, "", value)
+            gsub(/["\047]/, "", value)
+            if (value != "") print value
+          }
+        ' "$1"
+      }
+
+      # Turn one pool entry into individual addresses: a bare IPv4 passes
+      # through, an "a-b" range expands octet-wise. A range crossing an octet
+      # boundary is rejected (exit 1, "not a pool entry") rather than
+      # half-expanded -- no real metallb pool uses one.
+      expand_lb_address() {
+        local spec="$1"
+        local first last prefix octet last_octet
+        local ipv4_re='^[0-9]{1,3}(\.[0-9]{1,3}){3}$'
+
+        case "$spec" in
+        *-*)
+          first="''${spec%%-*}"
+          last="''${spec#*-}"
+          printf '%s\n' "$first" | grep -Eq "$ipv4_re" || return 1
+          printf '%s\n' "$last" | grep -Eq "$ipv4_re" || return 1
+          [ "''${first%.*}" = "''${last%.*}" ] || return 1
+          prefix="''${first%.*}"
+          octet="$((10#''${first##*.}))"
+          last_octet="$((10#''${last##*.}))"
+          while [ "$octet" -le "$last_octet" ]; do
+            printf '%s.%s\n' "$prefix" "$octet"
+            octet=$((octet + 1))
+          done
+          ;;
+        *)
+          printf '%s\n' "$spec" | grep -Eq "$ipv4_re" || return 1
+          printf '%s\n' "$spec"
+          ;;
+        esac
+      }
+
+      # Where the pool comes from, in priority order:
+      #
+      # 1. An explicit `--lb-route <addr-or-range>` (repeatable). It IS the
+      #    pool: the config file is not read at all, and every value has to be
+      #    usable or the run fails.
+      # 2. The cluster's own metallb-config.yaml. A missing file or an empty
+      #    addresses list is a skip with a notice, not a failure: not every
+      #    cluster advertises a LoadBalancer pool.
+      LB_ROUTE_SPECS=""
+      LB_ROUTE_SOURCE=""
+      if [ -n "$LB_ROUTE_ARGS" ]; then
+        LB_ROUTE_SPECS="$LB_ROUTE_ARGS"
+        LB_ROUTE_SOURCE="--lb-route"
+      else
+        METALLB_CONFIG="''${PERSONAL_MONOREPO_LOCATION:-}/kubernetes/argocd/configuration-data/$CLUSTER_NAME/metallb-config.yaml"
+        LB_ROUTE_SOURCE="$METALLB_CONFIG"
+        if [ -n "''${PERSONAL_MONOREPO_LOCATION:-}" ] && [ -f "$METALLB_CONFIG" ]; then
+          LB_ROUTE_SPECS="$(read_metallb_addresses "$METALLB_CONFIG")"
+        fi
+      fi
+
+      # Drop everything the host cannot own: the same is_unusable_address
+      # guard the API server address goes through (loopback, link-local and
+      # unspecified all reach the caller's own stack), plus the host's own API
+      # server address, which already belongs to an interface there.
+      # Duplicates collapse, so a repeat or overlapping flag is harmless.
+      LB_POOL=""
+      for lb_spec in $LB_ROUTE_SPECS; do
+        if ! lb_expanded="$(expand_lb_address "$lb_spec")" || [ -z "$lb_expanded" ]; then
+          if [ "$LB_ROUTE_EXPLICIT" -eq 1 ]; then
+            echo "error: --lb-route $lb_spec is not a LoadBalancer address: pass a single IPv4 address, or an a-b range inside one /24 (the form metallb-config.yaml uses)." >&2
+            exit 1
+          fi
+          echo "warning: ignoring unusable LoadBalancer pool entry '$lb_spec' in $LB_ROUTE_SOURCE." >&2
+          continue
+        fi
+        for lb_address in $lb_expanded; do
+          if is_unusable_address "$lb_address"; then
+            if [ "$LB_ROUTE_EXPLICIT" -eq 1 ]; then
+              echo "error: --lb-route $lb_address is not a usable LoadBalancer address: loopback, link-local and unspecified addresses cannot be routed to the cluster." >&2
+              exit 1
+            fi
+            echo "warning: skipping LoadBalancer pool address $lb_address: loopback, link-local and unspecified addresses cannot be LAN-routed." >&2
+            continue
+          fi
+          if [ "$lb_address" = "$RESOLVED_IP" ]; then
+            echo "warning: skipping LoadBalancer pool address $lb_address: it is $REMOTE_HOSTNAME's own API server address." >&2
+            continue
+          fi
+          case " $LB_POOL " in
+          *" $lb_address "*) continue ;;
+          esac
+          LB_POOL="$LB_POOL $lb_address"
+        done
+      done
+      LB_POOL="''${LB_POOL# }"
+
+      if [ -z "$LB_POOL" ]; then
+        if [ "$LB_ROUTE_EXPLICIT" -eq 1 ]; then
+          echo "error: --lb-route left no routable address for $CLUSTER_NAME (every value was unusable or was the host's own API server address)." >&2
+          exit 1
+        fi
+        echo "==> no metallb LoadBalancer pool to route for $CLUSTER_NAME (no usable addresses in $LB_ROUTE_SOURCE); skipping LAN routing."
+      else
+        # The kind node container is the next hop for every pool address: the
+        # metallb speakers run in it and answer on its bridge address. `sudo`
+        # is required because the remote user is not necessarily in the docker
+        # group, and the inspect output is filtered below rather than trusted
+        # -- a failing ssh or a missing container both come back as unusable
+        # text.
+        LB_NODE_IP="$(ssh "$REMOTE_TARGET" "sudo docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' kind-$CLUSTER_NAME-control-plane" 2>/dev/null | head -n 1 || true)"
+        # A single IPv4 address or nothing: the template above concatenates
+        # every attached network's address, so anything that is not exactly
+        # one address is treated as "no next hop" rather than guessed at.
+        if ! printf '%s\n' "$LB_NODE_IP" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$'; then
+          LB_NODE_IP=""
+        fi
+
+        if [ -z "$LB_NODE_IP" ]; then
+          if [ "$LB_ROUTE_EXPLICIT" -eq 1 ]; then
+            echo "error: could not discover $CLUSTER_NAME's node container address on $REMOTE_TARGET, which is the next hop for every LoadBalancer route." >&2
+            echo "       'ssh $REMOTE_TARGET sudo docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' kind-$CLUSTER_NAME-control-plane' has to print that address; check that sudo and docker both work for that user (docker group), then re-run." >&2
+            exit 1
+          fi
+          echo "warning: could not discover $CLUSTER_NAME's node container address on $REMOTE_TARGET; skipping LAN routing of $LB_POOL." >&2
+          echo "         once the address is known, the manual equivalent is 'sudo ip route replace <pool-address>/32 via <node-container-address>' per address." >&2
+          LB_SUMMARY="skipped (no $CLUSTER_NAME node container address on $REMOTE_TARGET)"
+        else
+          # The LAN interface is the one holding the address the caller dials
+          # for the API server: that is the segment the pool has to be
+          # answered on. Derived from the remote host's own address list
+          # because interface naming differs per machine.
+          REMOTE_ADDRS="$(ssh "$REMOTE_TARGET" 'ip -4 -o addr show scope global' 2>/dev/null || true)"
+          LAN_IF="$(printf '%s\n' "$REMOTE_ADDRS" | awk -v api="$RESOLVED_IP" '$3 == "inet" { split($4, address, "/"); if (address[1] == api) { print $2; exit } }')"
+          if [ -z "$LAN_IF" ]; then
+            echo "warning: could not identify the $REMOTE_TARGET interface holding $RESOLVED_IP; only net.ipv4.ip_forward will be enabled." >&2
+            echo "         set proxy_arp by hand on that interface ('sudo sysctl -w net.ipv4.conf.<lan-if>.proxy_arp=1') or the pool stays unreachable from the LAN." >&2
+          fi
+
+          # Runtime only, deliberately not persisted: forwarding and proxy_arp
+          # only matter while the routes below exist, and neither those nor
+          # these survive a reboot. A failure here is a warning, not an exit:
+          # the routes are still worth installing for a sysctl set later.
+          LB_SYSCTL_ARGS="net.ipv4.ip_forward=1"
+          if [ -n "$LAN_IF" ]; then
+            LB_SYSCTL_ARGS="$LB_SYSCTL_ARGS net.ipv4.conf.$LAN_IF.proxy_arp=1"
+          fi
+          if ! ssh "$REMOTE_TARGET" sudo sysctl -w $LB_SYSCTL_ARGS; then
+            echo "warning: could not apply the sysctls on $REMOTE_TARGET ('sudo sysctl -w $LB_SYSCTL_ARGS'); the routes below will not reach the cluster until they are set by hand." >&2
+            LB_SYSCTL_ARGS=""
+          fi
+
+          # One /32 per pool address. `ip route replace` on purpose: re-running
+          # cluster-setup against an existing cluster (the node address is
+          # unchanged then) must not fail on an already-present route.
+          LB_ROUTED=""
+          for lb_address in $LB_POOL; do
+            if ssh "$REMOTE_TARGET" sudo ip route replace "$lb_address/32" via "$LB_NODE_IP" >/dev/null 2>&1; then
+              LB_ROUTED="$LB_ROUTED $lb_address"
+            else
+              echo "warning: could not install the route for $lb_address on $REMOTE_TARGET ('sudo ip route replace $lb_address/32 via $LB_NODE_IP'); that address stays unreachable from the LAN." >&2
+            fi
+          done
+          LB_ROUTED="''${LB_ROUTED# }"
+
+          # Record the exact commands that were applied, one per line, so
+          # teardown can reverse the routes without knowing anything about the
+          # cluster it has already deleted (the next hop is gone by then, and
+          # this file is the only place it was written down).
+          LB_STATE_WRITTEN=0
+          if [ -n "$LB_SYSCTL_ARGS" ] || [ -n "$LB_ROUTED" ]; then
+            if {
+              if [ -n "$LB_SYSCTL_ARGS" ]; then
+                echo "sysctl -w $LB_SYSCTL_ARGS"
+              fi
+              for lb_address in $LB_ROUTED; do
+                echo "ip route replace $lb_address/32 via $LB_NODE_IP"
+              done
+            } | ssh "$REMOTE_TARGET" "mkdir -p \$HOME/$LB_STATE_DIR && cat > \$HOME/$LB_STATE_DIR/$LB_STATE_NAME"; then
+              LB_STATE_WRITTEN=1
+            else
+              echo "warning: could not write $LB_STATE_DISPLAY on $REMOTE_TARGET; cluster-teardown cannot reverse these LoadBalancer routes, so remove them by hand with 'sudo ip route del <pool-address>/32'." >&2
+            fi
+          fi
+
+          if [ -n "$LB_ROUTED" ]; then
+            LB_STATE_NOTE="teardown state $LB_STATE_DISPLAY"
+            if [ "$LB_STATE_WRITTEN" -ne 1 ]; then
+              LB_STATE_NOTE="state file not written, remove the routes by hand after teardown"
+            fi
+            LB_SUMMARY="$LB_ROUTED (via kind node $LB_NODE_IP; $LB_STATE_NOTE)"
+            echo "==> LoadBalancer pool routed by $REMOTE_TARGET: $LB_ROUTED via $LB_NODE_IP."
+            echo "    Reverse it with 'cluster-teardown --remote $REMOTE_TARGET' ($LB_STATE_NOTE)."
+          else
+            LB_SUMMARY="skipped (no route could be installed on $REMOTE_TARGET)"
+          fi
+        fi
+      fi
+
       # Fetch the remote admin kubeconfig WITHOUT clobbering the caller's
       # existing one: it lands next to it as <name>.yaml (mode 600) and
       # is then merged in. A copy of ~/.kube/config is listed first in
@@ -516,6 +789,7 @@ let
       Admin kubeconfig:      $REMOTE_ADMIN_KUBECONFIG (merged into $KUBEDIR/config)
       Context:               $CLUSTER_NAME (stripped of kind's own kind- prefix)
       pi-sandbox kubeconfig: rewritten by gen-kubeconfig above
+      LoadBalancer routes:   $LB_SUMMARY
 
     Reminder: the agent sandbox can only reach this API server once
     $SERVER_HOST is on its network allow-list (allow_domain in
@@ -581,6 +855,33 @@ let
     if [ -n "$REMOTE_TARGET" ]; then
       if ! ssh "$REMOTE_TARGET" kind delete cluster --name "$CLUSTER_NAME"; then
         echo "warning: 'ssh $REMOTE_TARGET kind delete cluster' exited non-zero (already gone?); cleaning up local kubeconfig entries anyway." >&2
+      fi
+
+      # Reverse the LoadBalancer LAN routing cluster-setup installed (see its
+      # "LAN routing for the LoadBalancer pool" block). Every /32 there points
+      # at a kind node container that is gone now, which would black-hole the
+      # pool -- and with proxy_arp still on, the host would keep answering ARP
+      # for it. The state file records the commands that were actually
+      # applied, because the next hop it names cannot be recovered after the
+      # delete; replay them as deletions. A route that is already gone (a
+      # reboot drops them) is not an error.
+      LB_STATE_DIR=".local/state"
+      LB_STATE_NAME="kind-$CLUSTER_NAME-lb-routes.txt"
+      LB_STATE_CONTENT="$(ssh "$REMOTE_TARGET" "cat \$HOME/$LB_STATE_DIR/$LB_STATE_NAME" 2>/dev/null || true)"
+      if [ -z "$LB_STATE_CONTENT" ]; then
+        echo "no recorded LoadBalancer routes for $CLUSTER_NAME on $REMOTE_TARGET; nothing to reverse."
+      else
+        LB_REMOVED=0
+        LB_UNDO_ADDRESSES="$(printf '%s\n' "$LB_STATE_CONTENT" | awk '$1 == "ip" && $2 == "route" && $3 == "replace" && $4 ~ /\/32$/ { sub(/\/32$/, "", $4); print $4 }')"
+        for lb_address in $LB_UNDO_ADDRESSES; do
+          if ssh "$REMOTE_TARGET" sudo ip route del "$lb_address/32" 2>/dev/null; then
+            LB_REMOVED=$((LB_REMOVED + 1))
+          fi
+        done
+        if ! ssh "$REMOTE_TARGET" rm -f "\$HOME/$LB_STATE_DIR/$LB_STATE_NAME"; then
+          echo "warning: could not delete ~/$LB_STATE_DIR/$LB_STATE_NAME on $REMOTE_TARGET; remove it by hand once the routes above are gone." >&2
+        fi
+        echo "removed $LB_REMOVED LoadBalancer route(s) from $REMOTE_TARGET and deleted ~/$LB_STATE_DIR/$LB_STATE_NAME; net.ipv4.ip_forward and proxy_arp were left in place (runtime-only, and harmless without the routes)."
       fi
     elif ! kind delete cluster --name "$CLUSTER_NAME"; then
       echo "warning: 'kind delete cluster' exited non-zero (already gone?); cleaning up local kubeconfig entries anyway." >&2
