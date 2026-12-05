@@ -157,6 +157,13 @@ this creates.
   `metallb-config.yaml`; see [Remote mode](#remote-mode).
 - `-h` / `--help` — usage.
 
+There is deliberately **no flag** for the disposable-registry mirror:
+**every** cluster `cluster-setup` creates gets a plain-HTTP
+`containerdConfigPatches` mirror for a registry served from **the calling
+machine**, baked into the generated kind config, so the cluster's nodes can
+pull what `operator-reconcile --registry-mode` pushes. It works in both
+local and remote mode; see [Registry mode](#registry-mode).
+
 ### Local mode (default)
 
 A bare `cluster-setup` creates the `qa-cluster` dev cluster locally with
@@ -376,6 +383,67 @@ route commands — and `kind-lb-reconciler` withdraws that cluster's routes and
 `DOCKER-USER` rules within ~15s. The two sysctls are runtime-only host state
 and stay, which is harmless once no route points anywhere. It then does the
 same caller-side kubeconfig cleanup as local mode.
+
+### Registry mode
+
+Every `kind` cluster `cluster-setup` creates carries a containerd mirror
+pointing at a dev machine's disposable image registry, so that
+[`operator-reconcile`](../../nix/scripts/scripts/operator-reconcile)
+`--registry-mode` can deliver an operator image to a cluster whose node
+is **not** on this machine (a remote `kind` cluster cannot be fed with
+`kind load`, which only reaches a local `kind` binary). There is no flag
+for it any more — it is always on, because a cluster baked without it
+could not be rescued afterwards anyway (see the caveat below), and
+because the cost of having it is one unused mirror stanza in a cluster
+that never runs the loop. It only touches the generated kind config: it
+splices one extra top-level `containerdConfigPatches` entry into it, in
+both local and remote mode, mapping `<caller-lan-ip>:5000` to plain HTTP —
+`[plugins."io.containerd.grpc.v1.cri".registry.mirrors."<ip>:5000"]` with
+`endpoint = ["http://<ip>:5000"]`. containerd trusts unencrypted HTTP for
+loopback only, so without that patch any node refuses to pull from a
+registry out on the LAN.
+
+kind writes containerd's configuration **at cluster creation**, which is
+the whole caveat: an existing cluster keeps its old containerd config, so
+nothing written here applies to it. A cluster created before this became
+the default — or one whose baked address is now wrong — has to be
+recreated (`cluster-teardown`, then `cluster-setup`) before
+`operator-reconcile --registry-mode` can deliver anything to it. After
+this lands, `staging-cluster` (and optionally `qa-cluster`) has to be
+recreated that way if it predates the change or was created with a
+different address.
+
+- the address is **this** machine's global IPv4 — the caller's, never the
+  remote host's, because the registry is served from here — discovered
+  the same way in both scripts (macOS: the default-route interface from
+  `route -n get default` read with `ipconfig getifaddr`, then every other
+  interface from `ifconfig` as a fallback; Linux: `ip -4 -o addr show
+  scope global`). Loopback, link-local and non-IPv4 candidates are
+  dropped. A run that finds nothing usable **still creates the cluster**:
+  it prints a warning naming what was probed and what is lost, and simply
+  leaves the mirror out. Now that the mirror is on by default, hard-failing
+  would make cluster creation impossible on a machine whose LAN interface
+  is momentarily down — for a feature most clusters never use;
+- the port is a **fixed 5000**, never a flag. `cluster-setup` and
+  `operator-reconcile` live in different flakes and share no constant, so
+  the number is hand-synchronized between them (both say so in comments);
+  it is also the registry convention. Anything else already listening on
+  it — on macOS, usually the AirPlay Receiver — makes the sync fail with
+  that hint rather than pick another port, because the node only ever
+  looks at the address baked at creation;
+- **no registry runs here.** `cluster-setup` writes the mirror and
+  nothing else; `operator-reconcile --registry-mode` serves a disposable
+  in-memory one (`regctl registry serve`) from this machine for the
+  length of a single sync cycle, pushes to it with `skopeo`, and stops it
+  once the rollout is Ready. Between cycles nothing is listening;
+- if this machine's LAN address changes, the baked mirror stops matching
+  and pulls fail — recreate the cluster so it gains the new address (the
+  address is discovered at creation, never re-resolved later);
+- the dev machine's firewall has to allow inbound TCP 5000 from the
+  cluster's node.
+
+Delivery from the operators side is described in
+[`kubernetes/operators/README.md`'s "Local dev loop"](../../kubernetes/operators/README.md#local-dev-loop).
 
 ## Common tasks
 

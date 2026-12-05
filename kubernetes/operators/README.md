@@ -94,22 +94,79 @@ succeed with no further changes.
 
 ## Local dev loop
 
-[`reconcile-operator`](../../nix/scripts/scripts/reconcile-operator)
+[`operator-reconcile`](../../nix/scripts/scripts/operator-reconcile)
 (from `nix/scripts`) watches `operators/<name>`, `nix/`, `flake.nix` and
 `flake.lock`, and on any change rebuilds `<name>-image`/`<name>-chart`,
-loads the image into Docker and a local `kind` cluster, and
-`helm upgrade --install`s it into a `<name>-dev` namespace (or
-`--namespace <ns>`), restarting the manager Deployment so it picks up the
-freshly loaded image. It uninstalls the release when you stop it.
+delivers the image to a `kind` cluster, and `helm upgrade --install`s it
+into a `<name>-dev` namespace (or `--namespace <ns>`), restarting the
+manager Deployment so it picks up the freshly delivered image. It
+uninstalls the release when you stop it. Every `helm`/`kubectl` call is
+scoped with `--kube-context`/`--context <cluster-name>` (`--cluster-name`,
+default `qa-cluster`, matching the bare context name both `cluster-setup`
+modes rename kind's entries to), so the loop never relies on the ambient
+current-context and reaches a remote cluster as readily as a local one.
 
 The chart's manager Deployment references the image by tag
 (`image.repository:image.tag`), with `image.repository` defaulting to
 the chart name and `image.tag` defaulting to a Nix-generated placeholder
-(see "Image" in [IMPLEMENTERS.md](IMPLEMENTERS.md)). `reconcile-operator`
-overrides both for its own dev-loop purposes: it tags the freshly built
-image as `<name>:dev` and `--set-string`s `image.repository` to
-`docker.io/library/<name>` (the prefix `kind load docker-image` stores
-images under), `image.tag` to `dev`, and `image.pullPolicy` to `Never`,
-so the kubelet only ever uses the image it just loaded into the kind
-node. See that script's `--help` for the full flag list, and
+(see "Image" in [IMPLEMENTERS.md](IMPLEMENTERS.md)). `operator-reconcile`
+tags the freshly built image as `<name>:dev` and `--set-string`s
+`image.tag` to `dev`; the rest of the override depends on the delivery
+mode.
+
+### Default: `kind load`
+
+`skopeo` — the `skopeo-nix2container` fork, the only thing that can read
+the `nix:` transport — copies the image out of the Nix store into a
+`docker-archive:` tarball, which is fed to `kind load image-archive`. The
+archive goes through the local `kind` binary, so this path only ever
+reaches a cluster whose node is on this machine. `image.repository` is set
+with `--set-string` to `docker.io/library/<name>` (the prefix `kind load`
+stores images under, regardless of how they were tagged) and
+`image.pullPolicy` to `Never`, so the kubelet only ever uses the image it
+just loaded into the kind node. See
 [IMPLEMENTERS.md](IMPLEMENTERS.md#gotchas) for more on that workaround.
+
+### `--registry-mode`: a disposable LAN registry
+
+No archive and no `kind load` at all. The image is pushed over the LAN to
+an **in-memory registry served from this machine** for the length of the
+sync cycle, and the cluster's own kubelet pulls it during the rollout.
+That is what makes an operator loop work against a `kind` cluster on
+another host (one created with `cluster-setup --remote`), where the
+`kind load` path cannot reach the node. Every cluster `cluster-setup`
+creates now carries the plain-HTTP containerd mirror this needs, with no
+opt-in flag — only clusters created before that default (or with a
+different baked address) have to be recreated to gain it.
+
+- the registry's address is **this** machine's global IPv4, auto-discovered
+  on every run (`route -n get default` + `ipconfig getifaddr`, then
+  `ifconfig`, on macOS; `ip -4 -o addr show scope global` on Linux — the
+  same probe and the same rejection of loopback/link-local addresses that
+  `cluster-setup` applies), never a flag, and never the cluster host's
+  address: the registry runs here;
+- the port is **fixed at 5000**, and the loop fails — naming the usual
+  culprit, macOS's AirPlay Receiver — when something already holds it,
+  rather than pick another: the cluster's containerd mirror was baked with
+  that exact address at cluster creation, so a different port would only
+  fail later and more confusingly;
+- the registry is **per-cycle state**: started at the beginning of the
+  cycle, stopped once `kubectl rollout status` is satisfied (with an `EXIT`
+  trap catching every other way out), so nothing is left listening between
+  cycles and the port is free again;
+- `helm upgrade --install` sets `image.repository=<ip>:5000/<name>` — the
+  address the image really lives at, no `docker.io/library/` prefix — and
+  `image.pullPolicy=Always`, because each cycle re-pushes the same `dev`
+  tag with different content and a node must never trust a cached copy;
+- the rollout is where delivery is validated: nothing has pulled the image
+  before it, so a Deployment that reaches Ready proves the node reached the
+  registry. A timeout prints a hint that the cluster was probably created
+  **before the plain-HTTP registry mirror became the default** (or before
+  this machine's LAN address last changed), since the mirror is written into
+  containerd's config at cluster creation: recreate the cluster with
+  `cluster-setup` to gain it (see
+  [`nix/mono-flake/README.md`'s "Registry mode"](../../nix/mono-flake/README.md#registry-mode));
+- no SSH and no `--remote` flag are involved — the `--cluster-name` context
+  scoping above is all that is needed.
+
+See that script's `--help` for the full flag list.

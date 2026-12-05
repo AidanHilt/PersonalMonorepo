@@ -62,7 +62,13 @@ let
   # types is "qa-cluster", never "kind-qa-cluster". `--remote <ssh-target>`
   # creates the cluster on a remote NixOS host instead of locally, with its
   # API server exposed on that host's LAN address; `--remote-ip <addr>` pins
-  # that address instead of discovering it over SSH. Remote mode also asks the
+  # that address instead of discovering it over SSH. EVERY cluster this script
+  # creates gets a plain-HTTP containerd mirror for a disposable registry
+  # served from the CALLER machine (fixed port 5000, address discovered here)
+  # baked into the generated kind config -- there is no flag for it -- which is
+  # what makes the registry pushes `operator-reconcile --registry-mode` makes
+  # pullable; see kubernetes/operators/README.md's "Local dev loop". Remote
+  # mode also asks the
   # remote host to route the cluster's metallb LoadBalancer pool onto the LAN
   # (see the "LAN routing for the LoadBalancer pool" comment in the script),
   # taking the range from the cluster's own metallb-config.yaml unless
@@ -107,6 +113,16 @@ let
                              taking the range from the cluster's
                              metallb-config.yaml addresses list
       -h, --help             show this help
+
+    Every cluster created here gets a plain-HTTP containerd mirror baked into
+    its kind config, pointing at a disposable registry served from THIS
+    machine at <lan-ip>:5000 -- the LAN address is discovered here, the port
+    is a fixed convention. That is what lets 'operator-reconcile
+    --registry-mode' push an image here and the cluster's nodes pull it,
+    which matters most for a remote cluster, where 'kind load' cannot reach
+    the node. containerd's config is written when the cluster is CREATED, so
+    an EXISTING cluster keeps its old config: recreate it (cluster-teardown,
+    then cluster-setup) to gain the mirror or to pick up a new address.
     EOF
     }
 
@@ -177,6 +193,111 @@ let
       exit 1
     fi
 
+    # ---- disposable LAN registry mirror (always on) --------------------
+    # The registry itself is not created here: `operator-reconcile
+    # --registry-mode` serves one from THIS machine for the length of a single
+    # sync cycle. All this script contributes is the containerd mirror that
+    # lets a node pull from it over plain HTTP, because containerd only trusts
+    # unencrypted HTTP for localhost by default -- and the mirror has to be
+    # written into the kind config, i.e. at cluster CREATION. That is why the
+    # mirror is inert on an existing cluster: recreate it to gain the mirror or
+    # to change the address baked into it.
+    #
+    # It is baked unconditionally, with no opt-in flag, so that a cluster is
+    # always ready for a registry-mode dev loop -- a flag would just be one
+    # more thing to forget before discovering the cluster has to be recreated
+    # anyway. The cost of having it on is one unused mirror stanza in a
+    # cluster that never runs the loop.
+    #
+    # The port is a fixed convention (5000) rather than a flag: this file and
+    # nix/scripts' operator-reconcile live in different flakes and share no
+    # constant, so the number is hand-synchronized. It is also the port the
+    # registry convention (and `regctl registry serve`) uses.
+    REGISTRY_PORT=5000
+    REGISTRY_ADDR=""
+    REGISTRY_SUMMARY="omitted (no usable caller LAN IPv4 discovered)"
+
+    # Candidate global IPv4 addresses of THIS machine (the caller, never the
+    # remote host -- the registry runs here), one per line, best guess first.
+    # Unprivileged and read-only, and deliberately the same probe shape as
+    # operator-reconcile's copy of this logic: route(8)+ipconfig(8) (then
+    # ifconfig(8)) on macOS, whose default-route interface is the segment the
+    # kind node dials, and iproute2 on Linux -- the same `ip -4 -o addr show
+    # scope global` form the remote probe below uses.
+    list_caller_ipv4() {
+      case "$(uname -s)" in
+      Darwin)
+        local iface
+        iface="$(route -n get default 2>/dev/null | awk '$1 == "interface:" { print $2; exit }')"
+        if [ -n "$iface" ]; then
+          ipconfig getifaddr "$iface" 2>/dev/null || true
+        fi
+        # Every other configured interface, as a fallback: the default route
+        # is not necessarily the segment the cluster is on (a VPN can be up,
+        # or this machine can be on Wi-Fi while the cluster's host is wired).
+        ifconfig 2>/dev/null | awk '/^[[:space:]]*inet / { print $2 }'
+        ;;
+      *)
+        ip -4 -o addr show scope global 2>/dev/null | awk '{ print $4 }'
+        ;;
+      esac
+    }
+
+    # An address that is loopback, link-local or unspecified reaches some
+    # machine's own stack, never the LAN, so it can never be the address a kind
+    # node pulls from. IPv6 is rejected too: the mirror is written as a bare
+    # host:port.
+    is_unusable_registry_ip() {
+      case "$1" in
+      "" | 0.0.0.0 | "::" | ::1 | 127.* | 169.254.*) return 0 ;;
+      esac
+      printf '%s\n' "$1" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' || return 0
+      return 1
+    }
+
+    # Unquoted on purpose: the probe prints one address per line and this loop
+    # is what splits them.
+    for registry_candidate in $(list_caller_ipv4); do
+      registry_candidate="''${registry_candidate%%/*}" # `ip -o` prints 192.168.86.40/24
+      if is_unusable_registry_ip "$registry_candidate"; then
+        continue
+      fi
+      REGISTRY_ADDR="''${registry_candidate}:$REGISTRY_PORT"
+      break
+    done
+    # A missing address is NOT fatal. The mirror is on by default now, so
+    # aborting would make cluster creation impossible on a machine whose LAN
+    # interface is momentarily down -- for a feature most clusters never use.
+    # Warn loudly with the reasoning and everything that was probed, then carry
+    # on and create the cluster without the patch: the only thing lost is
+    # `operator-reconcile --registry-mode` against this cluster, and that can
+    # be had later by recreating the cluster once the address is discoverable.
+    if [ -z "$REGISTRY_ADDR" ]; then
+      echo "warning: could not discover a global IPv4 address on this machine, so the disposable-registry containerd mirror is being OMITTED from $CLUSTER_NAME's config." >&2
+      echo "warning: probed 'route -n get default' + 'ipconfig getifaddr <iface>' + 'ifconfig' on macOS, and 'ip -4 -o addr show scope global' on Linux; every candidate was loopback, link-local, IPv6 or absent." >&2
+      echo "warning: consequences: 'operator-reconcile --registry-mode' cannot deliver to this cluster (its nodes have nowhere to pull from). kind-load delivery is unaffected. To fix it later, bring up the interface on the same LAN as the kind node and RECREATE the cluster -- the mirror is only written at cluster creation." >&2
+    else
+      REGISTRY_SUMMARY="$REGISTRY_ADDR (plain-HTTP containerd mirror, baked at creation)"
+      echo "==> disposable registry address $REGISTRY_ADDR (port $REGISTRY_PORT is fixed; the mirror only takes effect on cluster (re)creation)."
+    fi
+
+    # The fragment spliced into a generated kind config. It is a
+    # top-level document key, so it is emitted before the `nodes:` list rather
+    # than after it (a top-level key cannot follow a sequence entry), and the
+    # body is printed unindented so the YAML lands at column 0.
+    print_registry_patch() {
+      cat <<EOF
+    # The disposable registry on the caller's LAN speaks plain HTTP, which
+    # containerd refuses for any non-loopback host unless told otherwise.
+    # Written here, at cluster creation, because that is when kind writes
+    # containerd's config -- recreate the cluster to change this.
+    containerdConfigPatches:
+    - |-
+      [plugins."io.containerd.grpc.v1.cri".registry.mirrors."$REGISTRY_ADDR"]
+        endpoint = ["http://$REGISTRY_ADDR"]
+    EOF
+    }
+
     # kind writes its own cluster/user/context entries under "kind-<name>"
     # (all three share that name). Rename them to the bare cluster name, so
     # the context people type -- and the one terragrunt/<cluster>'s
@@ -235,7 +356,11 @@ let
 
     if [ -z "$REMOTE_TARGET" ]; then
       # ---- local mode (default) --------------------------------------
-      cat <<EOF | kind create cluster --name "$CLUSTER_NAME" --config=-
+      # The registry mirror is a TOP-LEVEL Cluster key, so it is emitted
+      # between the networking block and the nodes: sequence (no top-level key
+      # may follow a sequence entry). Same shape in remote mode below.
+      {
+        cat <<EOF
     kind: Cluster
     apiVersion: kind.x-k8s.io/v1alpha4
     # Pin the API server to a fixed loopback port so the sandbox's
@@ -245,6 +370,11 @@ let
     networking:
       apiServerAddress: 127.0.0.1
       apiServerPort: 6443
+    EOF
+        if [ -n "$REGISTRY_ADDR" ]; then
+          print_registry_patch
+        fi
+        cat <<EOF
     nodes:
     - role: control-plane
       kubeadmConfigPatches:
@@ -261,6 +391,7 @@ let
         hostPort: 443
         protocol: TCP
     EOF
+      } | kind create cluster --name "$CLUSTER_NAME" --config=-
 
       # Rewrite the freshly created kubeconfig's "kind-<name>" entries to
       # the bare cluster name before generating the sandbox kubeconfig, so
@@ -286,6 +417,16 @@ let
       fi
 
       nix run "$PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#gen-kubeconfig" -- "$CLUSTER_NAME" --yes
+
+      # The mirror is baked, but no registry is listening on it: the registry
+      # exists only for the length of one `operator-reconcile --registry-mode`
+      # sync cycle. Say so here so nobody goes looking for a missing service.
+      if [ -n "$REGISTRY_ADDR" ]; then
+        echo "==> Registry mirror for $REGISTRY_ADDR baked into $CLUSTER_NAME's containerd config."
+        echo "    No registry runs on it right now: 'operator-reconcile --registry-mode' serves a disposable one for each sync cycle."
+      else
+        echo "==> No registry mirror in $CLUSTER_NAME's containerd config (no caller LAN IPv4 was discoverable; see the warning above)."
+      fi
     else
       # ---- remote mode -----------------------------------------------
       # The cluster runs on <ssh-target> and its API server listens on every
@@ -443,7 +584,10 @@ let
       # Same kubelet node-labels / extraPortMappings stanza as local mode
       # (ingress-ready=true plus host ports 80/443), differing only in where
       # the API server listens and in the extra kubeadm certSANs patch that
-      # lets --tls-server-name and the LAN address validate.
+      # lets --tls-server-name and the LAN address validate. The registry
+      # mirror is spliced in at the same point as local mode (top-level key,
+      # before the nodes: sequence), and for the same reason omitted when no
+      # caller LAN address was discoverable.
       {
         cat <<EOF
     kind: Cluster
@@ -455,6 +599,11 @@ let
     networking:
       apiServerAddress: 0.0.0.0
       apiServerPort: 6443
+    EOF
+        if [ -n "$REGISTRY_ADDR" ]; then
+          print_registry_patch
+        fi
+        cat <<EOF
     nodes:
     - role: control-plane
       kubeadmConfigPatches:
@@ -742,6 +891,7 @@ let
       Certificate SANs:      ''${CERT_SANS[*]}
       Admin kubeconfig:      $REMOTE_ADMIN_KUBECONFIG (merged into $KUBEDIR/config)
       Context:               $CLUSTER_NAME (stripped of kind's own kind- prefix)
+      Registry mirror:       $REGISTRY_SUMMARY
       pi-sandbox kubeconfig: rewritten by gen-kubeconfig above
       LoadBalancer routing:  $LB_SUMMARY
 

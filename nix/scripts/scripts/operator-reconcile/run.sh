@@ -3,21 +3,56 @@
 set -euo pipefail
 shopt -s nullglob
 
+# PKG_regclient is a flake runtime-dependency placeholder (see
+# nix/scripts/IMPLEMENTERS.md's "Runtime dependencies" section) substituted at
+# build time. The declaration below avoids a shellcheck SC2154 warning without
+# needing a disable directive. It cannot be EXE_regclient: regclient ships
+# three binaries (regctl, regsync, regbot) and sets no meta.mainProgram, so
+# lib.getExe has no single executable to pick -- name the one we want.
+: "${PKG_regclient:=}" # runtime-dependency placeholder, substituted at build time
+readonly REGCTL="${PKG_regclient}/bin/regctl"
+
+# The disposable registry's port is FIXED, not a flag. cluster-setup bakes the
+# same 5000 into the containerd mirror patch it writes at cluster creation
+# (nix/mono-flake/modules/roles/universal/kubernetes-admin.nix, where the
+# mirror is unconditional), and the two live in different flakes with no
+# shared constant, so this is a hand-synchronized pair. Port 5000 is the
+# registry convention; nothing else about the number is load-bearing.
+readonly REGISTRY_PORT=5000
+
+# PID of the per-cycle registry started by --registry-mode, empty when none is
+# running. Global (not a local of the function that starts it) so stop_registry
+# can be reached from a trap.
+REGISTRY_PID=""
+
 show_help() {
   echo "Usage: $0 <operator-name> [OPTIONS]"
   echo ""
   echo "Watches \$PERSONAL_MONOREPO_LOCATION/kubernetes/operators/operators/<operator-name>"
   echo "(plus the shared nix/, flake.nix, and flake.lock) for changes. On any"
-  echo "change, rebuilds that operator, loads its image into a local kind"
-  echo "cluster if it changed, and helm-upgrades it into a dev namespace."
+  echo "change, rebuilds that operator, delivers its image to a kind"
+  echo "cluster, and helm-upgrades it into a dev namespace."
   echo "Uninstalls it when the loop exits."
+  echo ""
+  echo "Image delivery defaults to 'kind load image-archive', which only works"
+  echo "for a kind cluster running on THIS machine. --registry-mode delivers"
+  echo "over the network instead, so it also reaches a cluster created on"
+  echo "another host by 'cluster-setup --remote', via a disposable in-memory"
+  echo "registry served from this machine."
   echo ""
   echo "ARGUMENTS:"
   echo "  <operator-name>             Name of the operator to sync (required)"
   echo ""
   echo "OPTIONS:"
   echo "  --namespace <namespace>    Install the operator into this namespace instead of <operator>-dev"
-  echo "  --cluster-name <name>      kind cluster name (default: qa-cluster)"
+  echo "  --cluster-name <name>      kind cluster name and kube context for every"
+  echo "                             helm/kubectl call (default: qa-cluster)"
+  echo "  --registry-mode            push the image to a disposable LAN registry on"
+  echo "                             this machine (fixed port 5000) instead of"
+  echo "                             'kind load'; the cluster needs the plain-HTTP"
+  echo "                             mirror 'cluster-setup' now bakes into every"
+  echo "                             cluster it creates, so a cluster created before"
+  echo "                             that default has to be recreated"
   echo "  --help, -h                 Show this help"
 }
 
@@ -28,6 +63,227 @@ resolve_namespace() {
   else
     echo "${NAME}-dev"
   fi
+}
+
+# Candidate global IPv4 addresses of THIS machine, one per line, best guess
+# first. Unprivileged and read-only: route(8)+ipconfig(8) (then ifconfig(8))
+# on macOS, whose default-route interface is the segment the kind node dials,
+# and iproute2 on Linux -- the same `ip -4 -o addr show scope global` form
+# cluster-setup's probe uses.
+list_caller_ipv4() {
+  case "$(uname -s)" in
+  Darwin)
+    local iface
+    iface="$(route -n get default 2>/dev/null | awk '$1 == "interface:" { print $2; exit }')"
+    if [[ -n "$iface" ]]; then
+      ipconfig getifaddr "$iface" 2>/dev/null || true
+    fi
+    # Every other configured interface, as a fallback: the default route is
+    # not necessarily the segment the cluster is on (a VPN can be up, or the
+    # machine can be on Wi-Fi while the cluster's host is on Ethernet).
+    ifconfig 2>/dev/null | awk '/^[[:space:]]*inet / { print $2 }'
+    ;;
+  *)
+    ip -4 -o addr show scope global 2>/dev/null | awk '{ print $4 }'
+    ;;
+  esac
+}
+
+# Same filtering rule cluster-setup applies: an IPv4 address that is loopback,
+# link-local or unspecified reaches some machine's own stack, never the LAN, so
+# it can never be the address a kind node pulls from.
+is_unusable_registry_ip() {
+  local candidate=$1
+  printf '%s\n' "$candidate" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' || return 0
+  case "$candidate" in
+  0.0.0.0 | 127.* | 169.254.*) return 0 ;;
+  esac
+  return 1
+}
+
+# This machine's LAN IPv4, i.e. the address the registry is served on and the
+# cluster pulls from. Deliberately duplicates cluster-setup's mirror-address
+# discovery (nix/mono-flake/modules/roles/universal/kubernetes-admin.nix):
+# keep the probe shape and the fixed port in sync with that copy, because the
+# containerd mirror patch is baked there at cluster creation. If the two
+# disagree, the push lands on an address the node never looks at.
+discover_registry_ip() {
+  local candidate
+  while IFS= read -r candidate; do
+    candidate="${candidate%%/*}" # `ip -o` prints 192.168.86.40/24
+    is_unusable_registry_ip "$candidate" && continue
+    printf '%s\n' "$candidate"
+    return 0
+  done < <(list_caller_ipv4)
+  return 1
+}
+
+# Stop the per-cycle registry, if one is running. Called on the success path
+# and again from the --sync EXIT trap, so a failed cycle never leaves a
+# listener behind on the fixed port.
+stop_registry() {
+  if [[ -n "$REGISTRY_PID" ]]; then
+    kill "$REGISTRY_PID" 2>/dev/null || true
+    wait "$REGISTRY_PID" 2>/dev/null || true
+    REGISTRY_PID=""
+  fi
+}
+
+# Default delivery: copy the image out of the Nix store into a docker-archive
+# and load it into the local kind node's containerd. Only works when the
+# cluster's node is on this machine -- the archive is fed to a local `kind`
+# binary -- which is exactly the gap --registry-mode fills for remote clusters.
+sync_operator_via_kind_load() {
+  local OPERATOR_NAME=$1
+  local IMAGE_PATH=$2
+  local CHART_PATH=$3
+  local NAMESPACE=$4
+
+  local ARCHIVE="${STATE_DIR}/${OPERATOR_NAME}.tar"
+  rm -f "$ARCHIVE"
+
+  print_debug "Copying ${OPERATOR_NAME} image out of the Nix store"
+  if ! nix run "${MONOREPO_ROOT}#skopeo-nix2container" -- --insecure-policy copy "nix:${IMAGE_PATH}" "docker-archive:${ARCHIVE}:${OPERATOR_NAME}:${DEV_TAG}"; then
+    rm -f "$ARCHIVE"
+    print_error "Image copy out of the Nix store failed for ${OPERATOR_NAME}"
+    return 1
+  fi
+
+  print_debug "Loading ${OPERATOR_NAME} image into kind cluster ${CLUSTER_NAME}"
+  if ! kind load image-archive "$ARCHIVE" --name "$CLUSTER_NAME"; then
+    rm -f "$ARCHIVE"
+    print_error "kind load image-archive failed for ${OPERATOR_NAME}"
+    return 1
+  fi
+  rm -f "$ARCHIVE"
+
+  print_debug "Installing ${OPERATOR_NAME} into namespace ${NAMESPACE}"
+  # kind load stores loaded images under the docker.io/library/ prefix
+  # regardless of how they were tagged locally, so the chart's default
+  # image.repository (the bare chart name) won't resolve once the image is
+  # inside the kind node. This is a dev-only workaround specific to this
+  # loop; it has no bearing on how the chart is otherwise published/used.
+  if ! helm upgrade --install "$OPERATOR_NAME" "$CHART_PATH" \
+    --kube-context "$CLUSTER_NAME" \
+    --namespace "$NAMESPACE" \
+    --create-namespace \
+    --set-string image.repository="docker.io/library/${OPERATOR_NAME}" \
+    --set-string image.tag="$DEV_TAG" \
+    --set-string image.pullPolicy=Never; then
+    print_error "helm upgrade --install failed for ${OPERATOR_NAME}"
+    return 1
+  fi
+
+  # kind load overwrites the image content in containerd under the same
+  # tag, but a running pod won't notice on its own; force it to pick up
+  # the freshly loaded bits.
+  if ! kubectl rollout restart "deployment/${OPERATOR_NAME}-controller-manager" --context "$CLUSTER_NAME" --namespace "$NAMESPACE"; then
+    print_error "kubectl rollout restart failed for ${OPERATOR_NAME}"
+    return 1
+  fi
+  if ! kubectl rollout status "deployment/${OPERATOR_NAME}-controller-manager" --context "$CLUSTER_NAME" --namespace "$NAMESPACE" --timeout=60s; then
+    print_error "kubectl rollout status failed for ${OPERATOR_NAME}"
+    return 1
+  fi
+}
+
+# --registry-mode delivery: no archive file and no `kind load` at all. An
+# in-memory registry is served from THIS machine, the image is pushed to it
+# over the LAN, and the cluster's own kubelet pulls it during the rollout --
+# the only delivery path that also works when the kind node lives on another
+# host (`cluster-setup --remote`).
+sync_operator_via_registry() {
+  local OPERATOR_NAME=$1
+  local IMAGE_PATH=$2
+  local CHART_PATH=$3
+  local NAMESPACE=$4
+
+  local REGISTRY_IP
+  if ! REGISTRY_IP="$(discover_registry_ip)"; then
+    print_error "Could not discover this machine's LAN IPv4 address, which is what --registry-mode names the registry by"
+    print_error "probed route(8)+ipconfig(8)+ifconfig(8) on macOS, 'ip -4 -o addr show scope global' on Linux; every candidate was loopback, link-local or absent"
+    return 1
+  fi
+  local REGISTRY_ADDR="${REGISTRY_IP}:${REGISTRY_PORT}"
+
+  # The port is fixed, so a squatter has to be reported rather than worked
+  # around. macOS's AirPlay Receiver is the notorious one, but any other local
+  # registry will do it too.
+  if (exec 3<>"/dev/tcp/127.0.0.1/${REGISTRY_PORT}") 2>/dev/null; then
+    print_error "TCP port ${REGISTRY_PORT} on this machine is already in use; --registry-mode needs it for the disposable registry"
+    print_error "on macOS this is usually the AirPlay Receiver (System Settings > General > AirDrop & Handoff); alternatively another local registry is running"
+    return 1
+  fi
+
+  # Bound to the discovered LAN address rather than 0.0.0.0: the registry is
+  # unauthenticated by design (it is LAN-gated instead), so there is no reason
+  # to answer on loopback or on a second NIC.
+  print_debug "Serving a disposable registry on ${REGISTRY_ADDR} for this sync cycle"
+  "${REGCTL}" registry serve --addr "${REGISTRY_ADDR}" &
+  REGISTRY_PID=$!
+
+  # regctl needs a moment to bind, and a push to a closed port fails outright.
+  # A bare /dev/tcp connect is all the readiness signal a throwaway registry
+  # needs, and it doubles as the "did it actually stay up" check: a regctl
+  # that died (bad flag, port taken between the probe above and the bind)
+  # leaves the port closed until the loop gives up.
+  local attempt=0
+  while [[ $attempt -lt 50 ]]; do
+    if (exec 3<>"/dev/tcp/${REGISTRY_IP}/${REGISTRY_PORT}") 2>/dev/null; then
+      break
+    fi
+    attempt=$((attempt + 1))
+    sleep 0.1
+  done
+  if [[ $attempt -ge 50 ]]; then
+    print_error "The disposable registry on ${REGISTRY_ADDR} was not accepting connections after 5s"
+    return 1
+  fi
+
+  print_debug "Pushing ${OPERATOR_NAME} to ${REGISTRY_ADDR}"
+  # `docker://` straight to the registry: no intermediate docker-archive, and
+  # --dest-tls-verify=false is what lets skopeo speak plain HTTP to it (the
+  # mirror patch in the cluster's containerd config does the same on the node
+  # side).
+  if ! nix run "${MONOREPO_ROOT}#skopeo-nix2container" -- --insecure-policy copy "nix:${IMAGE_PATH}" "docker://${REGISTRY_ADDR}/${OPERATOR_NAME}:${DEV_TAG}" --dest-tls-verify=false; then
+    print_error "Image push to ${REGISTRY_ADDR} failed for ${OPERATOR_NAME}"
+    return 1
+  fi
+
+  print_debug "Installing ${OPERATOR_NAME} into namespace ${NAMESPACE}"
+  # No docker.io/library/ prefix here: the image really does live at
+  # <lan-ip>:5000/<name>, and that is the reference the node pulls. pullPolicy
+  # is Always because every cycle re-pushes the same tag with different
+  # content, so a node must never trust a cached copy.
+  if ! helm upgrade --install "$OPERATOR_NAME" "$CHART_PATH" \
+    --kube-context "$CLUSTER_NAME" \
+    --namespace "$NAMESPACE" \
+    --create-namespace \
+    --set-string image.repository="${REGISTRY_ADDR}/${OPERATOR_NAME}" \
+    --set-string image.tag="$DEV_TAG" \
+    --set-string image.pullPolicy=Always; then
+    print_error "helm upgrade --install failed for ${OPERATOR_NAME}"
+    return 1
+  fi
+
+  # This rollout is where delivery is actually validated: nothing has pulled
+  # the image yet, so a Deployment that reaches Ready proves the node reached
+  # the registry with the mirror patch in effect.
+  if ! kubectl rollout restart "deployment/${OPERATOR_NAME}-controller-manager" --context "$CLUSTER_NAME" --namespace "$NAMESPACE"; then
+    print_error "kubectl rollout restart failed for ${OPERATOR_NAME}"
+    return 1
+  fi
+  if ! kubectl rollout status "deployment/${OPERATOR_NAME}-controller-manager" --context "$CLUSTER_NAME" --namespace "$NAMESPACE" --timeout=60s; then
+    print_error "kubectl rollout status failed for ${OPERATOR_NAME}"
+    print_warning "an ImagePullBackOff here usually means ${CLUSTER_NAME} was created before the plain-HTTP registry mirror became cluster-setup's default: the mirror for ${REGISTRY_ADDR} is baked into containerd's config at cluster creation, so recreate the cluster to gain it (or to pick up this machine's current LAN IP)"
+    print_warning "otherwise check that ${REGISTRY_ADDR} is reachable from the cluster's node (inbound TCP ${REGISTRY_PORT} allowed by this machine's firewall) and that this machine's LAN IP has not changed since the cluster was created"
+    return 1
+  fi
+
+  # The registry has done its job the moment the rollout is Ready. It is
+  # per-cycle state: stopping it here keeps nothing listening between syncs,
+  # and keeps the fixed port free for anything else on this machine.
+  stop_registry
 }
 
 sync_operator() {
@@ -68,53 +324,13 @@ sync_operator() {
     return 0
   fi
 
-  local ARCHIVE="${STATE_DIR}/${OPERATOR_NAME}.tar"
-  rm -f "$ARCHIVE"
-
-  print_debug "Copying ${OPERATOR_NAME} image out of the Nix store"
-  if ! nix run "${MONOREPO_ROOT}#skopeo-nix2container" -- --insecure-policy copy "nix:${IMAGE_PATH}" "docker-archive:${ARCHIVE}:${OPERATOR_NAME}:${DEV_TAG}"; then
-    rm -f "$ARCHIVE"
-    print_error "Image copy out of the Nix store failed for ${OPERATOR_NAME}"
-    return 1
-  fi
-
-  print_debug "Loading ${OPERATOR_NAME} image into kind cluster ${CLUSTER_NAME}"
-  if ! kind load image-archive "$ARCHIVE" --name "$CLUSTER_NAME"; then
-    rm -f "$ARCHIVE"
-    print_error "kind load image-archive failed for ${OPERATOR_NAME}"
-    return 1
-  fi
-  rm -f "$ARCHIVE"
-
   local NAMESPACE
   NAMESPACE=$(resolve_namespace "$OPERATOR_NAME")
 
-  print_debug "Installing ${OPERATOR_NAME} into namespace ${NAMESPACE}"
-  # kind load stores loaded images under the docker.io/library/ prefix
-  # regardless of how they were tagged locally, so the chart's default
-  # image.repository (the bare chart name) won't resolve once the image is
-  # inside the kind node. This is a dev-only workaround specific to this
-  # loop; it has no bearing on how the chart is otherwise published/used.
-  if ! helm upgrade --install "$OPERATOR_NAME" "$CHART_PATH" \
-    --namespace "$NAMESPACE" \
-    --create-namespace \
-    --set-string image.repository="docker.io/library/${OPERATOR_NAME}" \
-    --set-string image.tag="$DEV_TAG" \
-    --set-string image.pullPolicy=Never; then
-    print_error "helm upgrade --install failed for ${OPERATOR_NAME}"
-    return 1
-  fi
-
-  # kind load overwrites the image content in containerd under the same
-  # tag, but a running pod won't notice on its own; force it to pick up
-  # the freshly loaded bits.
-  if ! kubectl rollout restart "deployment/${OPERATOR_NAME}-controller-manager" --namespace "$NAMESPACE"; then
-    print_error "kubectl rollout restart failed for ${OPERATOR_NAME}"
-    return 1
-  fi
-  if ! kubectl rollout status "deployment/${OPERATOR_NAME}-controller-manager" --namespace "$NAMESPACE" --timeout=60s; then
-    print_error "kubectl rollout status failed for ${OPERATOR_NAME}"
-    return 1
+  if [[ "$REGISTRY_MODE" == true ]]; then
+    sync_operator_via_registry "$OPERATOR_NAME" "$IMAGE_PATH" "$CHART_PATH" "$NAMESPACE" || return 1
+  else
+    sync_operator_via_kind_load "$OPERATOR_NAME" "$IMAGE_PATH" "$CHART_PATH" "$NAMESPACE" || return 1
   fi
 
   printf '%s' "$IMAGE_PATH" >"$IMAGE_STATE_FILE"
@@ -126,7 +342,7 @@ sync_operator() {
 cleanup() {
   local NAMESPACE
   NAMESPACE=$(resolve_namespace "$OPERATOR_NAME")
-  helm uninstall "$OPERATOR_NAME" --namespace "$NAMESPACE" >/dev/null 2>&1 || true
+  helm uninstall "$OPERATOR_NAME" --kube-context "$CLUSTER_NAME" --namespace "$NAMESPACE" >/dev/null 2>&1 || true
   rm -rf "$STATE_DIR"
   print_status "Dev loop stopped, ${OPERATOR_NAME} release uninstalled"
 }
@@ -134,6 +350,7 @@ cleanup() {
 NAMESPACE_OVERRIDE=""
 CLUSTER_NAME="qa-cluster"
 SYNC_MODE=false
+REGISTRY_MODE=false
 STATE_DIR=""
 OPERATOR_NAME=""
 
@@ -153,6 +370,10 @@ while [[ $# -gt 0 ]]; do
     ;;
   --sync)
     SYNC_MODE=true
+    shift
+    ;;
+  --registry-mode)
+    REGISTRY_MODE=true
     shift
     ;;
   --help | -h)
@@ -183,6 +404,7 @@ fi
 readonly NAMESPACE_OVERRIDE
 readonly CLUSTER_NAME
 readonly SYNC_MODE
+readonly REGISTRY_MODE
 
 if [[ -z "${PERSONAL_MONOREPO_LOCATION:-}" ]]; then
   print_error "PERSONAL_MONOREPO_LOCATION is not set"
@@ -204,6 +426,9 @@ fi
 
 if [[ "$SYNC_MODE" == true ]]; then
   readonly STATE_DIR
+  # One-shot cycle spawned by watchexec: a --registry-mode registry must not
+  # outlive it, no matter which path this process returns through.
+  trap stop_registry EXIT INT TERM
   sync_operator "$OPERATOR_NAME" || print_warning "Skipping ${OPERATOR_NAME} this cycle"
   exit 0
 fi
@@ -218,9 +443,17 @@ trap cleanup EXIT INT TERM
 NAMESPACE=$(resolve_namespace "$OPERATOR_NAME")
 
 print_debug "Watching ${OPERATOR_DIR} for changes"
+
+# --registry-mode is a valueless flag, so it is threaded through as an array
+# member rather than appended to a string that would then be word-split.
+SYNC_ARGS=("$0" "$OPERATOR_NAME" --sync --state-dir "$STATE_DIR" --namespace "$NAMESPACE" --cluster-name "$CLUSTER_NAME")
+if [[ "$REGISTRY_MODE" == true ]]; then
+  SYNC_ARGS+=(--registry-mode)
+fi
+
 watchexec \
   --watch "$OPERATOR_DIR" \
   --watch "$NIX_DIR" \
   --watch "$FLAKE_FILE" \
   --watch "$FLAKE_LOCK" \
-  -- "$0" "$OPERATOR_NAME" --sync --state-dir "$STATE_DIR" --namespace "$NAMESPACE" --cluster-name "$CLUSTER_NAME"
+  -- "${SYNC_ARGS[@]}"
