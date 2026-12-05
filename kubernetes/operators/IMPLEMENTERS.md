@@ -185,18 +185,22 @@ relied on as a stable identity beyond that.
 What the image contains, and why:
 
 - **The binary inside is cross-compiled for Linux, by the Go toolchain.**
-  The same `buildGoModule` invocation as `binary` runs with `GOOS=linux`
-  and `GOARCH=amd64|arm64` in `env` (see "Binary" above). Because
+  The same `buildGoModule` invocation as `binary` builds with `GOOS=linux`
+  and `GOARCH=amd64|arm64` — but exported from a `preBuild` hook, *not*
+  from `env`; see the paragraph after this list for why. Because
   `CGO_ENABLED = "0"` the result is static *and* pure Go, so Go's own
   cross-compilation produces a correct Linux ELF at native speed on any
   host — x86_64 or aarch64, Linux or darwin — with no cross C toolchain,
   no binfmt emulation, no `pkgsCross` instantiation and no Linux builder
   involved. That is why a Mac can build the image its cluster needs.
-  (`buildGoModule` only flattens the `$out/bin/linux_<goarch>/` install
+  (`buildGoModule` only flattens the `$out/bin/<GOOS>_<GOARCH>/` install
   directory by itself for a real cross *stdenv*, which this is not, so
-  `nix/mk-operator.nix` does it in `postInstall`; otherwise the entrypoint
-  path below would not exist.) Those cross variants set `doCheck = false`,
-  since `go test` would have to *exec* a Linux test binary; the native
+  `nix/mk-operator.nix` flattens whatever single subdirectory `go install`
+  actually used in `postInstall` — and then fails the build outright if
+  `bin/cmd` is missing — because otherwise the entrypoint path below would
+  only be wrong inside the cluster.) Those cross variants set
+  `doCheck = false`, since `go test` would have to *exec* a Linux test
+  binary; the native
   `binary` keeps its tests. The vendoring fixed-output derivation is shared
   between all targets — `go mod vendor` is platform-independent.
 - **The image declares the target architecture** (`arch = "amd64"|"arm64"`)
@@ -230,6 +234,23 @@ What the image contains, and why:
   runs. It is set at all because nixpkgs cacert only ships `ca-bundle.crt`,
   which is not one of the paths Go probes by default on Linux;
   `SSL_CERT_FILE` is honoured first.
+
+`GOOS`/`GOARCH` **cannot** be supplied through `buildGoModule`'s `env`.
+`buildGoModule` rebuilds its `env` right-biased on top of the caller's
+(`env = args.env or { } // { inherit (go) GOOS GOARCH; ... }`,
+`pkgs/build-support/go/module.nix:218-220` in the pinned nixpkgs), and
+`go`'s own env carries the *builder's* platform
+(`inherit (stdenv.targetPlatform.go) GOOS GOARCH GOARM;`,
+`pkgs/development/compilers/go/1.26.nix:69`), so values put in `env` are
+silently replaced with the host's. `CGO_ENABLED` survives the same merge
+only because it is read back out of the caller's env with
+`args.env.CGO_ENABLED or go.CGO_ENABLED` (`module.nix:225`). Getting this
+wrong once meant a Mach-O arm64 binary inside an image whose manifest said
+amd64: the build was green and the pod died with `exec format error`.
+`GOOS`/`GOARCH` are therefore exported in a `preBuild` hook — the last point
+that runs in the same shell *before* the `go install` that builds the
+subPackages (`module.nix:282` and `:350`) — and any future change to the
+target architecture has to go there too, never into `env`.
 
 The entrypoint binary is statically linked (`CGO_ENABLED = "0"`, see
 "Binary" above) because the rootfs carries only the CA bundle — no libc and

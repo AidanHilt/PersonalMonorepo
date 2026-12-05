@@ -78,12 +78,25 @@ let
       # images are built (static binary on a distroless-like rootfs). It is
       # also what makes the GOOS/GOARCH cross-build below possible at all:
       # cgo would need a real cross toolchain.
+      #
+      # WHY GOOS/GOARCH are NOT set here (they are exported in preBuild
+      # instead, see below): buildGoModule rebuilds `env` right-biased on top
+      # of whatever `env` this expression provides, i.e.
+      #   env = args.env or { } // { inherit (go) GOOS GOARCH; ... }
+      # (pinned nixpkgs, pkgs/build-support/go/module.nix:218-220), and the
+      # `go` derivation's own env holds the *builder's* platform:
+      #   inherit (stdenv.targetPlatform.go) GOOS GOARCH GOARM;
+      # (same pin, pkgs/development/compilers/go/1.26.nix:69). Those entries
+      # win, so GOOS/GOARCH placed here are silently replaced with the host's
+      # — an aarch64-darwin Mac produced a Mach-O arm64 binary inside an image
+      # whose manifest said amd64, and the pod died with ENOEXEC.
+      # CGO_ENABLED survives the same merge only because it is read back out
+      # of *this* env with `args.env.CGO_ENABLED or go.CGO_ENABLED`
+      # (module.nix:225), which is why the static-link half of the pair did
+      # apply. Nothing in env is safe to cross-compile with; the export point
+      # has to be a shell hook, not a derivation attribute.
       env = {
         CGO_ENABLED = "0";
-      }
-      // lib.optionalAttrs (goarch != null) {
-        GOOS = "linux";
-        GOARCH = goarch;
       };
 
       # deepcopy (zz_generated.deepcopy.go) is generated here at build time,
@@ -94,23 +107,56 @@ let
         pkgsArg.kubernetes-controller-tools
         pkgsArg.go
       ];
-      preBuild = ''
-        controller-gen object paths=./api/...
-      '';
+      # The cross target is exported HERE, not in `env` above: by the time
+      # buildPhase runs, the Go wrapper's host GOOS/GOARCH are already in the
+      # environment (see the env note above). preBuild runs at the top of
+      # buildPhase (module.nix:282) and the `go install` that compiles the
+      # subPackages runs later in that same shell (module.nix:350), so an
+      # export here is what the toolchain actually sees. Anything later than
+      # preBuild would not be enough, and anything earlier (derivation env)
+      # gets overwritten by module.nix:218-220.
+      preBuild =
+        lib.optionalString (goarch != null) ''
+          # Linux regardless of the builder's OS: the image rootfs carries no
+          # libc/ELF interpreter and no darwin loader, so this must be an ELF
+          # for the node's architecture.
+          export GOOS=linux
+          export GOARCH=${goarch}
+        ''
+        + ''
+          controller-gen object paths=./api/...
+        '';
 
-      # buildGoModule only normalizes the $GOPATH/bin/${GOOS}_${GOARCH}/
-      # install directory into $out/bin when the whole stdenv is cross
-      # (`stdenv.hostPlatform != stdenv.buildPlatform`). Setting GOOS/GOARCH
-      # through `env` is not a cross stdenv build, so `go install` leaves the
-      # binary at $out/bin/linux_${goarch}/cmd — while the image entrypoint
-      # (section 4) points at ${imageBinary}/bin/cmd, which would then simply
-      # not exist, surfacing inside the container as the same misleading
-      # "no such file or directory" as a missing ELF interpreter. Flatten it
-      # here, once, so every consumer can keep relying on bin/cmd.
+      # `go install` still writes into $GOPATH/bin/${GOOS}_${GOARCH}/, so the
+      # binary shows up as $out/bin/<prefix>/cmd, where <prefix> comes from
+      # the very GOOS/GOARCH values described above — i.e. bin/linux_${goarch}
+      # once the preBuild export took effect, but some other pair (e.g.
+      # darwin_arm64 on a Mac builder) if the target were ever lost again, and
+      # it is not something this expression can assert at evaluation time.
+      # buildGoModule performs that flattening itself only for a real cross
+      # stdenv (`stdenv.hostPlatform != stdenv.buildPlatform`, module.nix:355-365),
+      # which a GOOS/GOARCH-only build is not; its installPhase just copies
+      # $GOPATH/bin wholesale into $out (module.nix:388-394). So flatten any
+      # single-level subdirectory that holds the binary, then hard-fail if
+      # bin/cmd is not there — the image entrypoint (section 4) is
+      # ${imageBinary}/bin/cmd, and shipping an image whose entrypoint does
+      # not exist fails only inside the cluster, as a misleading "no such file
+      # or directory" or ENOEXEC. Failing here instead keeps that diagnosis
+      # local to the build.
       postInstall = lib.optionalString (goarch != null) ''
-        if [ -d "$out/bin/linux_${goarch}" ]; then
-          mv "$out/bin/linux_${goarch}"/* "$out/bin/"
-          rmdir "$out/bin/linux_${goarch}"
+        for dir in "$out"/bin/*/; do
+          [ -d "$dir" ] || continue
+          if [ -n "$(ls -A "$dir")" ]; then
+            mv "$dir"* "$out/bin/"
+          fi
+          rmdir "$dir"
+        done
+        if ! [ -x "$out/bin/cmd" ]; then
+          echo "mk-operator.nix: ERROR: no executable \$out/bin/cmd after flattening" \
+            "the go install output directory (expected target linux/${goarch});" \
+            "\$out/bin contains:" >&2
+          ls -lR "$out/bin" >&2
+          exit 1
         fi
       '';
 
@@ -129,21 +175,19 @@ let
       # vendor` has populated vendor/, failing with "inconsistent vendoring".
       # Deepcopy generation has nothing to do with dependency vendoring, so
       # it is cleared here, scoped to just the goModules FOD.
-      overrideModAttrs =
-        _:
-        {
-          preBuild = "";
-        }
-        // lib.optionalAttrs (goarch != null) {
-          # `go mod vendor` is platform-independent — it collects the sources
-          # every build configuration could need, not just this GOOS/GOARCH's
-          # — so GOOS/GOARCH are dropped again here. All targets then share
-          # one goModules derivation (one already-populated store path)
-          # instead of running `go mod vendor` once per target architecture.
-          env = {
-            CGO_ENABLED = "0";
-          };
-        };
+      #
+      # env is deliberately left alone: `go mod vendor` is
+      # platform-independent — it collects the sources every build
+      # configuration could need — and this derivation's env is now the same
+      # `{ CGO_ENABLED = "0"; }` for every target (the cross target lives in
+      # preBuild, which is cleared above, not in env). All targets therefore
+      # share one goModules fixed-output derivation (module.nix:112,116: it
+      # inherits env and preBuild from the final attrs), i.e. one
+      # already-populated store path, instead of re-running `go mod vendor`
+      # per target architecture.
+      overrideModAttrs = _: {
+        preBuild = "";
+      };
     };
 
   binary = makeOperatorBinary pkgs null;
