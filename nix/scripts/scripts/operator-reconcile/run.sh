@@ -12,8 +12,9 @@ shopt -s nullglob
 # one we want.
 #
 # crane rather than regctl: `crane registry serve` is a real in-memory registry
-# server (contents are lost when the process exits, which is exactly this
-# per-cycle disposable lifecycle), while regclient -- the tool this used to
+# server (contents are lost when the process exits, which is exactly the
+# disposable lifecycle this wants -- nothing it serves is meant to outlive the
+# loop session that started it), while regclient -- the tool this used to
 # call -- ships no registry server at all (its three binaries are regctl,
 # regsync and regbot; there is no `regctl registry serve`), so every cycle
 # died on an unknown flag before the registry was ever listening.
@@ -28,9 +29,11 @@ readonly CRANE="${PKG_crane}/bin/crane"
 # registry convention; nothing else about the number is load-bearing.
 readonly REGISTRY_PORT=5000
 
-# PID of the per-cycle registry started by --registry-mode, empty when none is
-# running. Global (not a local of the function that starts it) so stop_registry
-# can be reached from a trap.
+# PID of the registry started BY THIS PROCESS, empty when none is running.
+# Global (not a local of the function that starts it) so stop_registry can be
+# reached from a trap, and so that "non-empty" means "this process owns it": a
+# sync cycle reusing the loop session's registry leaves it empty and therefore
+# never kills a registry it did not start.
 REGISTRY_PID=""
 
 show_help() {
@@ -75,11 +78,16 @@ show_help() {
   echo "                             (default: qa-cluster)"
   echo "  --registry-mode            push the image to a disposable LAN registry on"
   echo "                             this machine (fixed port 5000) instead of"
-  echo "                             'kind load'; the cluster's node needs the"
-  echo "                             plain-HTTP mirror 'cluster-setup' now writes"
-  echo "                             into every cluster it creates, so a cluster"
-  echo "                             created before that default has to be"
-  echo "                             recreated to gain it"
+  echo "                             'kind load'; the registry runs for the whole"
+  echo "                             loop session and is reused by every sync, so"
+  echo "                             a pod restarting between syncs still finds"
+  echo "                             it, and it stops (with its contents) when the"
+  echo "                             loop exits. A standalone --sync run starts and"
+  echo "                             stops its own registry per cycle. The"
+  echo "                             cluster's node needs the plain-HTTP mirror"
+  echo "                             'cluster-setup' now writes into every cluster"
+  echo "                             it creates, so a cluster created before that"
+  echo "                             default has to be recreated to gain it"
   echo "  --help, -h                 Show this help"
 }
 
@@ -146,14 +154,83 @@ discover_registry_ip() {
   return 1
 }
 
-# Stop the per-cycle registry, if one is running. Called on the success path
-# and again from the --sync EXIT trap, so a failed cycle never leaves a
-# listener behind on the fixed port.
+# discover_registry_ip() with the failure already reported, because no caller
+# can do anything else useful without the address (the same two-line message
+# used to be copy-pasted into each of them).
+discover_registry_ip_or_fail() {
+  local ip
+  if ! ip="$(discover_registry_ip)"; then
+    print_error "Could not discover this machine's LAN IPv4 address, which is what --registry-mode names the registry by"
+    print_error "probed route(8)+ipconfig(8)+ifconfig(8) on macOS, 'ip -4 -o addr show scope global' on Linux; every candidate was loopback, link-local or absent"
+    return 1
+  fi
+  printf '%s\n' "$ip"
+}
+
+# Stop the registry this process started, if one is running. Called on the
+# success path, from the --sync EXIT trap, and from the loop's cleanup trap; an
+# empty REGISTRY_PID makes it a no-op. That no-op is what keeps a sync cycle
+# from ever killing the loop session's registry: that one was started by a
+# different process (the watchexec parent), whose own trap is the only thing
+# entitled to stop it. So the decision is always "did THIS process start it",
+# never "is --registry-mode on".
 stop_registry() {
   if [[ -n "$REGISTRY_PID" ]]; then
     kill "$REGISTRY_PID" 2>/dev/null || true
     wait "$REGISTRY_PID" 2>/dev/null || true
     REGISTRY_PID=""
+  fi
+}
+
+# True when something accepts TCP connections on <host>:<REGISTRY_PORT>. Used
+# for the squatter precheck, for readiness, and to find a registry that is
+# already serving this cycle's address.
+registry_port_open() {
+  local host=$1
+  (exec 3<>"/dev/tcp/${host}/${REGISTRY_PORT}") 2>/dev/null
+}
+
+# Start the disposable in-memory registry on <lan-ipv4>:<fixed port> and leave
+# its PID in REGISTRY_PID. The CALLER owns the lifetime and therefore calls
+# stop_registry when the registry's job is done: the watchexec parent starts one
+# for the whole loop session (so a pod restart between syncs still finds it),
+# while a standalone --sync starts (and stops) one per cycle.
+start_registry() {
+  local REGISTRY_IP=$1
+  local REGISTRY_ADDR="${REGISTRY_IP}:${REGISTRY_PORT}"
+
+  # The port is fixed, so a squatter has to be reported rather than worked
+  # around. macOS's AirPlay Receiver is the notorious one, but any other local
+  # registry will do it too.
+  if registry_port_open 127.0.0.1; then
+    print_error "TCP port ${REGISTRY_PORT} on this machine is already in use; --registry-mode needs it for the disposable registry"
+    print_error "on macOS this is usually the AirPlay Receiver (System Settings > General > AirDrop & Handoff); alternatively another local registry is running"
+    return 1
+  fi
+
+  # Bound to the discovered LAN address rather than 0.0.0.0: the registry is
+  # unauthenticated by design (it is LAN-gated instead), so there is no reason
+  # to answer on loopback or on a second NIC.
+  print_debug "Serving a disposable registry on ${REGISTRY_ADDR}"
+  "${CRANE}" registry serve --address "${REGISTRY_ADDR}" &
+  REGISTRY_PID=$!
+
+  # crane needs a moment to bind, and a push to a closed port fails outright.
+  # A bare /dev/tcp connect is all the readiness signal a throwaway registry
+  # needs, and it doubles as the "did it actually stay up" check: a crane
+  # that died (bad flag, port taken between the probe above and the bind)
+  # leaves the port closed until the loop gives up.
+  local attempt=0
+  while [[ $attempt -lt 50 ]]; do
+    if registry_port_open "$REGISTRY_IP"; then
+      break
+    fi
+    attempt=$((attempt + 1))
+    sleep 0.1
+  done
+  if [[ $attempt -ge 50 ]]; then
+    print_error "The disposable registry on ${REGISTRY_ADDR} was not accepting connections after 5s"
+    return 1
   fi
 }
 
@@ -227,9 +304,10 @@ sync_operator_via_kind_load() {
 }
 
 # --registry-mode delivery: no archive file and no `kind load` at all. An
-# in-memory registry is served from THIS machine, the image is pushed to it
-# over the LAN, and the cluster's own kubelet pulls it during the rollout --
-# the only delivery path that also works when the kind node lives on another
+# in-memory registry is served from THIS machine (for the whole loop session in
+# --registry-mode, once per cycle for a standalone --sync), the image is pushed
+# to it over the LAN, and the cluster's own kubelet pulls it during the rollout
+# -- the only delivery path that also works when the kind node lives on another
 # host (`cluster-setup --remote`).
 sync_operator_via_registry() {
   local OPERATOR_NAME=$1
@@ -238,45 +316,31 @@ sync_operator_via_registry() {
   local NAMESPACE=$4
 
   local REGISTRY_IP
-  if ! REGISTRY_IP="$(discover_registry_ip)"; then
-    print_error "Could not discover this machine's LAN IPv4 address, which is what --registry-mode names the registry by"
-    print_error "probed route(8)+ipconfig(8)+ifconfig(8) on macOS, 'ip -4 -o addr show scope global' on Linux; every candidate was loopback, link-local or absent"
+  if ! REGISTRY_IP="$(discover_registry_ip_or_fail)"; then
     return 1
   fi
   local REGISTRY_ADDR="${REGISTRY_IP}:${REGISTRY_PORT}"
 
-  # The port is fixed, so a squatter has to be reported rather than worked
-  # around. macOS's AirPlay Receiver is the notorious one, but any other local
-  # registry will do it too.
-  if (exec 3<>"/dev/tcp/127.0.0.1/${REGISTRY_PORT}") 2>/dev/null; then
-    print_error "TCP port ${REGISTRY_PORT} on this machine is already in use; --registry-mode needs it for the disposable registry"
-    print_error "on macOS this is usually the AirPlay Receiver (System Settings > General > AirDrop & Handoff); alternatively another local registry is running"
-    return 1
-  fi
-
-  # Bound to the discovered LAN address rather than 0.0.0.0: the registry is
-  # unauthenticated by design (it is LAN-gated instead), so there is no reason
-  # to answer on loopback or on a second NIC.
-  print_debug "Serving a disposable registry on ${REGISTRY_ADDR} for this sync cycle"
-  "${CRANE}" registry serve --address "${REGISTRY_ADDR}" &
-  REGISTRY_PID=$!
-
-  # crane needs a moment to bind, and a push to a closed port fails outright.
-  # A bare /dev/tcp connect is all the readiness signal a throwaway registry
-  # needs, and it doubles as the "did it actually stay up" check: a crane
-  # that died (bad flag, port taken between the probe above and the bind)
-  # leaves the port closed until the loop gives up.
-  local attempt=0
-  while [[ $attempt -lt 50 ]]; do
-    if (exec 3<>"/dev/tcp/${REGISTRY_IP}/${REGISTRY_PORT}") 2>/dev/null; then
-      break
+  # Who owns the registry this cycle? A --registry-mode loop starts ONE
+  # registry for the whole session before watchexec (see the bottom of this
+  # file), so a cycle normally finds it already listening here and must simply
+  # reuse it -- starting a second crane would collide on the fixed port, and
+  # stopping it at the end of the cycle would recreate exactly the dead window
+  # (a pod restarting between syncs gets ErrImagePull) that the session
+  # lifetime removes. A standalone --sync has no parent, finds the port closed
+  # and starts its own, which it then stops below. The loopback probe separates
+  # the session registry (bound to the LAN address only) from a squatter on the
+  # fixed port such as AirPlay (bound to every interface): it fails for the
+  # former, so the latter still reaches start_registry's precheck and its
+  # diagnostic.
+  local started_registry=false
+  if registry_port_open "$REGISTRY_IP" && ! registry_port_open 127.0.0.1; then
+    print_debug "Reusing the loop session's registry on ${REGISTRY_ADDR}"
+  else
+    if ! start_registry "$REGISTRY_IP"; then
+      return 1
     fi
-    attempt=$((attempt + 1))
-    sleep 0.1
-  done
-  if [[ $attempt -ge 50 ]]; then
-    print_error "The disposable registry on ${REGISTRY_ADDR} was not accepting connections after 5s"
-    return 1
+    started_registry=true
   fi
 
   print_debug "Pushing ${OPERATOR_NAME} to ${REGISTRY_ADDR}"
@@ -321,10 +385,14 @@ sync_operator_via_registry() {
     return 1
   fi
 
-  # The registry has done its job the moment the rollout is Ready. It is
-  # per-cycle state: stopping it here keeps nothing listening between syncs,
-  # and keeps the fixed port free for anything else on this machine.
-  stop_registry
+  # The registry has done its job for THIS cycle the moment the rollout is
+  # Ready -- but only a registry this cycle started is this cycle's to stop. A
+  # session registry belongs to the loop parent, which kills it when the loop
+  # exits (see cleanup); a cycle that stopped it would leave the port dead
+  # between syncs, which is the failure this lifetime change exists to remove.
+  if [[ "$started_registry" == true ]]; then
+    stop_registry
+  fi
 }
 
 sync_operator() {
@@ -431,6 +499,11 @@ sync_operator() {
 cleanup() {
   local NAMESPACE
   NAMESPACE=$(resolve_namespace "$OPERATOR_NAME")
+  # A --registry-mode session registry is loop state, not cycle state: it has to
+  # die with the loop so nothing is left listening on the fixed port once this
+  # process is gone (its in-memory contents vanish with it, which is the
+  # zero-footprint guarantee). No-op when --registry-mode was not used.
+  stop_registry
   # Ambient context, like every other helm call: whatever you are pointed at
   # is what the loop installed into, so it is what it uninstalls from.
   helm uninstall "$OPERATOR_NAME" --namespace "$NAMESPACE" >/dev/null 2>&1 || true
@@ -528,8 +601,11 @@ fi
 
 if [[ "$SYNC_MODE" == true ]]; then
   readonly STATE_DIR
-  # One-shot cycle spawned by watchexec: a --registry-mode registry must not
-  # outlive it, no matter which path this process returns through.
+  # One-shot cycle spawned by watchexec: a registry this process started must not
+  # outlive it, no matter which path this process returns through. This is safe
+  # by construction -- REGISTRY_PID is only ever set by start_registry in THIS
+  # process, so a registry the loop parent started (the session registry the
+  # cycle reuses) is never this trap's to kill.
   trap stop_registry EXIT INT TERM
   sync_operator "$OPERATOR_NAME" || print_warning "Skipping ${OPERATOR_NAME} this cycle"
   exit 0
@@ -545,6 +621,22 @@ trap cleanup EXIT INT TERM
 NAMESPACE=$(resolve_namespace "$OPERATOR_NAME")
 
 print_debug "Watching ${OPERATOR_DIR} for changes"
+
+# --registry-mode keeps ONE registry for the whole loop session, started here in
+# the watching process and stopped by cleanup (see its trap) when the loop
+# exits. Per-cycle registries used to be the rule, which left the fixed port
+# dead between syncs and made a pod restarting in that window fail with
+# ErrImagePull until the next edit triggered a sync. Session lifetime keeps the
+# zero-footprint guarantee (nothing listening once the loop is gone; the
+# in-memory contents vanish with the process) while removing that window. The
+# registry is started before watchexec so no cycle can ever race it, and the
+# sync cycles then find it already listening and reuse it (see
+# sync_operator_via_registry).
+if [[ "$REGISTRY_MODE" == true ]]; then
+  SESSION_REGISTRY_IP="$(discover_registry_ip_or_fail)" || exit 1
+  start_registry "$SESSION_REGISTRY_IP" || exit 1
+  print_status "Serving the disposable registry on ${SESSION_REGISTRY_IP}:${REGISTRY_PORT} for this loop session; it is reused by every sync and stops when the loop exits"
+fi
 
 # --registry-mode is a valueless flag, so it is threaded through as an array
 # member rather than appended to a string that would then be word-split.
