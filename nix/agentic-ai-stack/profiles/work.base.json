@@ -46,6 +46,7 @@
       6443
     ],
     "allow_domain": [
+      "nix-community.cachix.org",
       "pi.dev",
       "ollama.com",
       "proxy.golang.org",
