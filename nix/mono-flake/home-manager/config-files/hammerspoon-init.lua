@@ -1,3 +1,4 @@
+-- TODO We NEED to be able to properly test lua, as much as that's possible
 -- Hammerspoon config for this machine.
 --
 -- Currently it does one job: ACCELERATED ARROW-KEY REPEAT. Holding Left/Right
