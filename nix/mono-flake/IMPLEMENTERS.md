@@ -120,7 +120,13 @@ discovers and builds every host.
   `machine-config.networking.loadBalancerIp` is set.
 - Darwin hosts import `roles/darwin/darwin-universal.nix` plus a
   "flavor" module (`personal.nix` or `work.nix`) that adds
-  machine-specific packages/Homebrew casks/etc.
+  machine-specific packages/Homebrew casks/etc. The casks every Mac gets
+  live in `darwin-universal.nix`; the one hand-maintained piece there is
+  Hammerspoon's accelerated arrow-key repeat, whose Lua config lives in
+  `home-manager/config-files/hammerspoon-init.lua` (installed by
+  `home-manager/modules/hammerspoon.nix`) and is tuned via the `TUNING`
+  table at the top of that file — see the README's "Accelerated
+  arrow-key repeat" note for the one-time Accessibility grant.
 
 ### comin (GitOps auto-update)
 

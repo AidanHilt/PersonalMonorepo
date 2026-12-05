@@ -110,6 +110,32 @@ ships", not as a recommendation — read `darwin-install.sh` before running
 it on a new machine, and expect to need to edit the hostname/branch by
 hand.
 
+### Accelerated arrow-key repeat (Hammerspoon)
+
+Every managed Mac gets [Hammerspoon](https://www.hammerspoon.org/) as a
+Homebrew cask (from `modules/roles/darwin/darwin-universal.nix`) plus an
+`~/.hammerspoon/init.lua` (from `home-manager/modules/hammerspoon.nix`,
+config in `home-manager/config-files/hammerspoon-init.lua`). Holding
+**Left**/**Right** now *accelerates*: the caret sweeps faster the longer
+the key is held, instead of macOS's fixed repeat rate (which has no
+ramp-up setting). Plain, `Shift` (text selection) and `Option` (word
+jump) variants are accelerated, each individually switchable, and
+Up/Down plus everything else stay native. Timings and per-variant
+toggles live in the `TUNING` table at the top of that Lua file — edit it
+and reload Hammerspoon's config from its menu bar icon.
+
+**One-time manual step per machine:** Hammerspoon needs **Accessibility**
+permission (`System Settings` > `Privacy & Security` > `Accessibility`,
+enable Hammerspoon) before it can watch key events. Until it's granted,
+Hammerspoon shows an on-screen alert naming that pane and the accelerator
+does nothing; grant it, then choose "Reload Config" from the Hammerspoon
+menu bar icon.
+
+**Migration note:** Hammerspoon 1.x is deprecated upstream and
+Hammerspoon 2 is planned but not stable yet, so this deliberately stays
+on the current `hammerspoon` cask. When v2 is stable, revisit both the
+cask in `darwin-universal.nix` and the Lua config before migrating.
+
 ## Day-to-day updates
 
 Every host gets an `update` command (from
