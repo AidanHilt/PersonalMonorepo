@@ -48,6 +48,22 @@ let
     inherit vendorHash;
     subPackages = [ "cmd" ];
 
+    # The image rootfs (see section 4) deliberately carries no libc and no
+    # ELF interpreter, only a CA bundle — so the manager binary has to be
+    # statically linked. CGO is on by default whenever a C toolchain is
+    # present, and a cgo-enabled Go binary is dynamically linked: it needs
+    # its PT_INTERP loader (e.g. /lib64/ld-linux-x86-64.so.2) plus libc at
+    # runtime, which that rootfs does not have — execve then fails with the
+    # misleading "no such file or directory", pointing at a binary that is
+    # plainly there. CGO_ENABLED=0 emits a static binary instead. Nothing
+    # here needs cgo: controller-runtime and the go-git/client-go stack the
+    # operators pull in are pure Go, and Go's own DNS resolver is what a
+    # container wants anyway. This is also how kubebuilder-style controller
+    # images are built (static binary on a distroless-like rootfs).
+    env = {
+      CGO_ENABLED = "0";
+    };
+
     # deepcopy (zz_generated.deepcopy.go) is generated here at build time,
     # not committed to the source tree — controller-gen needs it to exist
     # before the module compiles (api/v1alpha1 types implement

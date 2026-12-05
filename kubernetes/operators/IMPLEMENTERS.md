@@ -171,7 +171,10 @@ placeholder equal to `chartVersion` (see "Chart assembly" below) — every
 build's image gets a tag equal to its own chart version for now. This is
 meant to be replaced by an auto-incrementing semver scheme once charts are
 actually published; it is not meant to be relied on as a stable identity
-beyond that.
+beyond that. The entrypoint binary is built with `CGO_ENABLED = "0"` (see
+"Binary" above) — statically linked, because the rootfs carries only the CA
+bundle and no libc or ELF interpreter, so a dynamically linked binary would
+fail to `exec` there with "no such file or directory".
 
 ### Chart assembly
 
