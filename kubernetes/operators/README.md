@@ -100,11 +100,17 @@ succeed with no further changes.
 delivers the image to a `kind` cluster, and `helm upgrade --install`s it
 into a `<name>-dev` namespace (or `--namespace <ns>`), restarting the
 manager Deployment so it picks up the freshly delivered image. It
-uninstalls the release when you stop it. Every `helm`/`kubectl` call is
-scoped with `--kube-context`/`--context <cluster-name>` (`--cluster-name`,
-default `qa-cluster`, matching the bare context name both `cluster-setup`
-modes rename kind's entries to), so the loop never relies on the ambient
-current-context and reaches a remote cluster as readily as a local one.
+uninstalls the release when you stop it. Every `helm`/`kubectl` call
+follows your ambient kubeconfig **current-context**: set it with
+`kubectl config use-context` (or `KUBECONFIG`) before starting the loop,
+and the loop deploys into, rolls out, and later uninstalls from whatever
+cluster you are already pointed at — which is also what makes it reach a
+remote cluster as readily as a local one. There is deliberately no
+context flag; the loop does not re-derive which cluster you meant.
+`--cluster-name` (default `qa-cluster`) is a separate, narrower thing: it
+is only the **kind cluster name** that `kind load image-archive --name`
+addresses on the default delivery path, and `--registry-mode` ignores it
+entirely.
 
 The chart's manager Deployment references the image by tag
 (`image.repository:image.tag`), with `image.repository` defaulting to
@@ -118,13 +124,14 @@ mode.
 
 `skopeo` — the `skopeo-nix2container` fork, the only thing that can read
 the `nix:` transport — copies the image out of the Nix store into a
-`docker-archive:` tarball, which is fed to `kind load image-archive`. The
-archive goes through the local `kind` binary, so this path only ever
-reaches a cluster whose node is on this machine. `image.repository` is set
-with `--set-string` to `docker.io/library/<name>` (the prefix `kind load`
-stores images under, regardless of how they were tagged) and
-`image.pullPolicy` to `Never`, so the kubelet only ever uses the image it
-just loaded into the kind node. See
+`docker-archive:` tarball, which is fed to `kind load image-archive`
+(`--name <cluster-name>`, default `qa-cluster` — the kind cluster's name,
+not a kube context). The archive goes through the local `kind` binary, so
+this path only ever reaches a cluster whose node is on this machine.
+`image.repository` is set with `--set-string` to `docker.io/library/<name>`
+(the prefix `kind load` stores images under, regardless of how they were
+tagged) and `image.pullPolicy` to `Never`, so the kubelet only ever uses
+the image it just loaded into the kind node. See
 [IMPLEMENTERS.md](IMPLEMENTERS.md#gotchas) for more on that workaround.
 
 ### `--registry-mode`: a disposable LAN registry
@@ -174,7 +181,8 @@ gain it.
   creation, and the node keeps whatever address it was given: recreate the
   cluster (`cluster-teardown`, then `cluster-setup`) to gain it (see
   [`nix/mono-flake/README.md`'s "Registry mode"](../../nix/mono-flake/README.md#registry-mode));
-- no SSH and no `--remote` flag are involved — the `--cluster-name` context
-  scoping above is all that is needed.
+- no SSH and no `--remote` flag are involved — the ambient
+  current-context described above is all that is needed; `--cluster-name`
+  plays no part in this mode.
 
 See that script's `--help` for the full flag list.

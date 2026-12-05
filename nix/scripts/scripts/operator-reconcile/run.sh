@@ -48,13 +48,23 @@ show_help() {
   echo "another host by 'cluster-setup --remote', via a disposable in-memory"
   echo "registry served from this machine."
   echo ""
+  echo "Every helm/kubectl call follows the ambient kubeconfig current-context"
+  echo "(whatever 'kubectl config current-context' reports, so set it with"
+  echo "'kubectl config use-context' -- or KUBECONFIG -- before starting this"
+  echo "loop). There is deliberately no context flag: the loop talks to the"
+  echo "cluster you are already pointed at."
+  echo ""
   echo "ARGUMENTS:"
   echo "  <operator-name>             Name of the operator to sync (required)"
   echo ""
   echo "OPTIONS:"
   echo "  --namespace <namespace>    Install the operator into this namespace instead of <operator>-dev"
-  echo "  --cluster-name <name>      kind cluster name and kube context for every"
-  echo "                             helm/kubectl call (default: qa-cluster)"
+  echo "  --cluster-name <name>      kind cluster name that 'kind load image-archive'"
+  echo "                             addresses, used by the default (non-registry)"
+  echo "                             delivery path only; it is NOT a kube context"
+  echo "                             selector and is ignored by --registry-mode,"
+  echo "                             whose target is the current-context"
+  echo "                             (default: qa-cluster)"
   echo "  --registry-mode            push the image to a disposable LAN registry on"
   echo "                             this machine (fixed port 5000) instead of"
   echo "                             'kind load'; the cluster's node needs the"
@@ -168,13 +178,24 @@ sync_operator_via_kind_load() {
   rm -f "$ARCHIVE"
 
   print_debug "Installing ${OPERATOR_NAME} into namespace ${NAMESPACE}"
+  # No --kube-context here, and none on the kubectl calls below: helm and
+  # kubectl follow the ambient kubeconfig current-context, exactly as an
+  # interactive user's commands would. Pinning them to ${CLUSTER_NAME} looked
+  # safe but silently coupled two unrelated things -- the kube context
+  # commands run against, and the kind cluster name 'kind load' above
+  # addresses -- and it neither prevented a wrong-cluster deploy (helm obeyed
+  # the pinned context, so a --cluster-name that did not match what the user
+  # had selected deployed to the wrong place without complaint) nor followed
+  # the cluster the user had actually chosen. So: do not re-derive which
+  # cluster to talk to; read it the way every other kubectl/helm invocation
+  # does.
+  #
   # kind load stores loaded images under the docker.io/library/ prefix
   # regardless of how they were tagged locally, so the chart's default
   # image.repository (the bare chart name) won't resolve once the image is
   # inside the kind node. This is a dev-only workaround specific to this
   # loop; it has no bearing on how the chart is otherwise published/used.
   if ! helm upgrade --install "$OPERATOR_NAME" "$CHART_PATH" \
-    --kube-context "$CLUSTER_NAME" \
     --namespace "$NAMESPACE" \
     --create-namespace \
     --set-string image.repository="docker.io/library/${OPERATOR_NAME}" \
@@ -187,11 +208,11 @@ sync_operator_via_kind_load() {
   # kind load overwrites the image content in containerd under the same
   # tag, but a running pod won't notice on its own; force it to pick up
   # the freshly loaded bits.
-  if ! kubectl rollout restart "deployment/${OPERATOR_NAME}-controller-manager" --context "$CLUSTER_NAME" --namespace "$NAMESPACE"; then
+  if ! kubectl rollout restart "deployment/${OPERATOR_NAME}-controller-manager" --namespace "$NAMESPACE"; then
     print_error "kubectl rollout restart failed for ${OPERATOR_NAME}"
     return 1
   fi
-  if ! kubectl rollout status "deployment/${OPERATOR_NAME}-controller-manager" --context "$CLUSTER_NAME" --namespace "$NAMESPACE" --timeout=60s; then
+  if ! kubectl rollout status "deployment/${OPERATOR_NAME}-controller-manager" --namespace "$NAMESPACE" --timeout=60s; then
     print_error "kubectl rollout status failed for ${OPERATOR_NAME}"
     return 1
   fi
@@ -260,12 +281,15 @@ sync_operator_via_registry() {
   fi
 
   print_debug "Installing ${OPERATOR_NAME} into namespace ${NAMESPACE}"
+  # No --kube-context: same reasoning as the kind-load path (see the comment
+  # there) -- the ambient current-context is the target. In this mode
+  # ${CLUSTER_NAME} is not involved at all: there is no kind load to address,
+  # so the cluster identity is purely "whatever context you are on".
   # No docker.io/library/ prefix here: the image really does live at
   # <lan-ip>:5000/<name>, and that is the reference the node pulls. pullPolicy
   # is Always because every cycle re-pushes the same tag with different
   # content, so a node must never trust a cached copy.
   if ! helm upgrade --install "$OPERATOR_NAME" "$CHART_PATH" \
-    --kube-context "$CLUSTER_NAME" \
     --namespace "$NAMESPACE" \
     --create-namespace \
     --set-string image.repository="${REGISTRY_ADDR}/${OPERATOR_NAME}" \
@@ -278,13 +302,13 @@ sync_operator_via_registry() {
   # This rollout is where delivery is actually validated: nothing has pulled
   # the image yet, so a Deployment that reaches Ready proves the node reached
   # the registry with the hosts.toml mirror file in effect.
-  if ! kubectl rollout restart "deployment/${OPERATOR_NAME}-controller-manager" --context "$CLUSTER_NAME" --namespace "$NAMESPACE"; then
+  if ! kubectl rollout restart "deployment/${OPERATOR_NAME}-controller-manager" --namespace "$NAMESPACE"; then
     print_error "kubectl rollout restart failed for ${OPERATOR_NAME}"
     return 1
   fi
-  if ! kubectl rollout status "deployment/${OPERATOR_NAME}-controller-manager" --context "$CLUSTER_NAME" --namespace "$NAMESPACE" --timeout=60s; then
+  if ! kubectl rollout status "deployment/${OPERATOR_NAME}-controller-manager" --namespace "$NAMESPACE" --timeout=60s; then
     print_error "kubectl rollout status failed for ${OPERATOR_NAME}"
-    print_warning "an ImagePullBackOff here usually means ${CLUSTER_NAME}'s node has no plain-HTTP mirror for ${REGISTRY_ADDR}: cluster-setup writes it as a containerd hosts.toml file (/etc/containerd/certs.d/${REGISTRY_ADDR}/hosts.toml) right after creating the cluster, so a cluster created before that became cluster-setup's default, or one whose mirror names a different LAN IP, has none -- recreate the cluster with cluster-setup (cluster-teardown first) to gain it"
+    print_warning "an ImagePullBackOff here usually means the node of context ${CUR_CTX} has no plain-HTTP mirror for ${REGISTRY_ADDR}: cluster-setup writes it as a containerd hosts.toml file (/etc/containerd/certs.d/${REGISTRY_ADDR}/hosts.toml) right after creating the cluster, so a cluster created before that became cluster-setup's default, or one whose mirror names a different LAN IP, has none -- recreate the cluster with cluster-setup (cluster-teardown first) to gain it"
     print_warning "otherwise check that ${REGISTRY_ADDR} is reachable from the cluster's node (inbound TCP ${REGISTRY_PORT} allowed by this machine's firewall) and that this machine's LAN IP has not changed since cluster-setup wrote the mirror"
     return 1
   fi
@@ -351,7 +375,9 @@ sync_operator() {
 cleanup() {
   local NAMESPACE
   NAMESPACE=$(resolve_namespace "$OPERATOR_NAME")
-  helm uninstall "$OPERATOR_NAME" --kube-context "$CLUSTER_NAME" --namespace "$NAMESPACE" >/dev/null 2>&1 || true
+  # Ambient context, like every other helm call: whatever you are pointed at
+  # is what the loop installed into, so it is what it uninstalls from.
+  helm uninstall "$OPERATOR_NAME" --namespace "$NAMESPACE" >/dev/null 2>&1 || true
   rm -rf "$STATE_DIR"
   print_status "Dev loop stopped, ${OPERATOR_NAME} release uninstalled"
 }
@@ -410,8 +436,19 @@ if [[ -z "$OPERATOR_NAME" ]]; then
   exit 1
 fi
 
+# Display-only: the context helm/kubectl will actually talk to, resolved the
+# same way they resolve it (KUBECONFIG, then the config merge). Read once here
+# purely so messages can name the real cluster; it is never passed to a
+# command. A machine with no usable kubeconfig still runs the loop -- the
+# commands themselves report the problem -- so the fallback is a plain string.
+CUR_CTX="$(kubectl config current-context 2>/dev/null || true)"
+if [[ -z "$CUR_CTX" ]]; then
+  CUR_CTX="(no current-context)"
+fi
+
 readonly NAMESPACE_OVERRIDE
 readonly CLUSTER_NAME
+readonly CUR_CTX
 readonly SYNC_MODE
 readonly REGISTRY_MODE
 
