@@ -91,16 +91,16 @@ in
         "x86_64-linux"
         "aarch64-linux"
       ];
-      config.boot.binfmt.emulatedSystems = [ "x86_64-linux" ];
-      config = {
-        virtualisation = {
-          darwin-builder = {
-            diskSize = 120 * 1024;
-            memorySize = 12 * 1024;
-          };
-          cores = 8;
-        };
-      };
+      # config.boot.binfmt.emulatedSystems = [ "x86_64-linux" ];
+      # config = {
+      #   virtualisation = {
+      #     darwin-builder = {
+      #       diskSize = 120 * 1024;
+      #       memorySize = 12 * 1024;
+      #     };
+      #     cores = 8;
+      #   };
+      # };
     };
 
     settings = {

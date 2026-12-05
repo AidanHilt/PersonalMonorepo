@@ -13,7 +13,7 @@ fi
 repo_owner="AidanHilt"
 repo_name="PersonalMonorepo"
 path="nix/mono-flake/machines/aarch64-darwin" # Optional path within the repository
-branch="${1:-master}"                         # Default branch is main
+branch="${1:-main}"                           # Default branch is main
 
 hostnames_raw=$(/usr/bin/curl -s "https://api.github.com/repos/$repo_owner/$repo_name/contents/$path?ref=$branch" |
   /usr/bin/jq -r '.[] | select(.type=="dir") | .name')
@@ -56,10 +56,11 @@ if [ ! -d ~/Library/Application\ Support/Firefox ]; then
   /bin/mkdir ~/Library/Application\ Support/Firefox
 fi
 
-if [ ! -d ~/Library/Application\ Support/Firefox/profiles.ini ]; then
+if [ ! -f ~/Library/Application\ Support/Firefox/profiles.ini ]; then
   /usr/bin/touch ~/Library/Application\ Support/Firefox/profiles.ini
 fi
 
-/nix/var/nix/profiles/default/bin/nix run nix-darwin#darwin-rebuild -- switch --flake "github:AidanHilt/PersonalMonorepo/project-appocalypse/knative-function-operator?dir=nix/mono-flake#$selected_hostname"
+#/usr/bin/sudo /nix/var/nix/profiles/default/bin/nix run nix-darwin#darwin-rebuild -- switch --flake "github:AidanHilt/PersonalMonorepo/project-appocalypse/knative-function-operator?dir=nix/mono-flake#$selected_hostname"
+/usr/bin/sudo /nix/var/nix/profiles/default/bin/nix run nix-darwin#darwin-rebuild -- switch --flake "./mono-flake#hyperion"
 
 echo "Open a new terminal and run 'finish-setup' to finalize the setup"
