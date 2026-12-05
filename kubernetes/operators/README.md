@@ -135,9 +135,16 @@ sync cycle, and the cluster's own kubelet pulls it during the rollout.
 That is what makes an operator loop work against a `kind` cluster on
 another host (one created with `cluster-setup --remote`), where the
 `kind load` path cannot reach the node. Every cluster `cluster-setup`
-creates now carries the plain-HTTP containerd mirror this needs, with no
-opt-in flag — only clusters created before that default (or with a
-different baked address) have to be recreated to gain it.
+creates gets the plain-HTTP containerd mirror this needs, with no opt-in
+flag: `cluster-setup` writes the registry's `hosts.toml` into the node
+(`/etc/containerd/certs.d/<ip>:5000/hosts.toml`) right after creation, and
+containerd picks that file up live. There is no `containerdConfigPatches`
+entry in the generated kind config — kind's node images already point
+containerd's registry `config_path` at that directory, and the containerd
+2.x they run dropped the legacy 1.x mirrors scheme such a patch was
+written in. Only clusters created before that default (or whose mirror
+names an address this machine no longer holds) have to be recreated to
+gain it.
 
 - the registry's address is **this** machine's global IPv4, auto-discovered
   on every run (`route -n get default` + `ipconfig getifaddr`, then
@@ -147,9 +154,9 @@ different baked address) have to be recreated to gain it.
   address: the registry runs here;
 - the port is **fixed at 5000**, and the loop fails — naming the usual
   culprit, macOS's AirPlay Receiver — when something already holds it,
-  rather than pick another: the cluster's containerd mirror was baked with
-  that exact address at cluster creation, so a different port would only
-  fail later and more confusingly;
+  rather than pick another: the node's containerd `hosts.toml` names that
+  exact address and is written once, right after the cluster is created,
+  so a different port would only fail later and more confusingly;
 - the registry is **per-cycle state**: started at the beginning of the
   cycle, stopped once `kubectl rollout status` is satisfied (with an `EXIT`
   trap catching every other way out), so nothing is left listening between
@@ -162,9 +169,10 @@ different baked address) have to be recreated to gain it.
   before it, so a Deployment that reaches Ready proves the node reached the
   registry. A timeout prints a hint that the cluster was probably created
   **before the plain-HTTP registry mirror became the default** (or before
-  this machine's LAN address last changed), since the mirror is written into
-  containerd's config at cluster creation: recreate the cluster with
-  `cluster-setup` to gain it (see
+  this machine's LAN address last changed), since the mirror is a
+  `hosts.toml` file `cluster-setup` writes into the node right after
+  creation, and the node keeps whatever address it was given: recreate the
+  cluster (`cluster-teardown`, then `cluster-setup`) to gain it (see
   [`nix/mono-flake/README.md`'s "Registry mode"](../../nix/mono-flake/README.md#registry-mode));
 - no SSH and no `--remote` flag are involved — the `--cluster-name` context
   scoping above is all that is needed.

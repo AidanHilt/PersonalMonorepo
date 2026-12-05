@@ -65,9 +65,13 @@ let
   # that address instead of discovering it over SSH. EVERY cluster this script
   # creates gets a plain-HTTP containerd mirror for a disposable registry
   # served from the CALLER machine (fixed port 5000, address discovered here)
-  # baked into the generated kind config -- there is no flag for it -- which is
-  # what makes the registry pushes `operator-reconcile --registry-mode` makes
-  # pullable; see kubernetes/operators/README.md's "Local dev loop". Remote
+  # written into its node as a containerd hosts.toml AFTER the cluster comes
+  # up -- there is no flag for it -- which is what makes the registry pushes
+  # `operator-reconcile --registry-mode` makes pullable; see
+  # kubernetes/operators/README.md's "Local dev loop". A hosts-dir file rather
+  # than a kind containerdConfigPatches entry on purpose: these node images run
+  # containerd 2.x, which dropped the containerd 1.x registry config scheme a
+  # patch used to target (see install_registry_hostsmirror below). Remote
   # mode also asks the
   # remote host to route the cluster's metallb LoadBalancer pool onto the LAN
   # (see the "LAN routing for the LoadBalancer pool" comment in the script),
@@ -114,15 +118,20 @@ let
                              metallb-config.yaml addresses list
       -h, --help             show this help
 
-    Every cluster created here gets a plain-HTTP containerd mirror baked into
-    its kind config, pointing at a disposable registry served from THIS
-    machine at <lan-ip>:5000 -- the LAN address is discovered here, the port
-    is a fixed convention. That is what lets 'operator-reconcile
-    --registry-mode' push an image here and the cluster's nodes pull it,
-    which matters most for a remote cluster, where 'kind load' cannot reach
-    the node. containerd's config is written when the cluster is CREATED, so
-    an EXISTING cluster keeps its old config: recreate it (cluster-teardown,
-    then cluster-setup) to gain the mirror or to pick up a new address.
+    Every cluster created here gets a plain-HTTP containerd mirror pointing at
+    a disposable registry served from THIS machine at <lan-ip>:5000 -- the LAN
+    address is discovered here, the port is a fixed convention. That is what
+    lets 'operator-reconcile --registry-mode' push an image here and the
+    cluster's nodes pull it, which matters most for a remote cluster, where
+    'kind load' cannot reach the node. The mirror is a hosts.toml file written
+    into the node's /etc/containerd/certs.d/<lan-ip>:5000/ AFTER the cluster
+    comes up -- deliberately not a kind config patch, because these nodes run
+    containerd 2.x, which dropped the containerd 1.x registry config scheme
+    such a patch targets. containerd watches that hosts directory, so it picks
+    the file up live and no restart is involved. A cluster created by an older
+    cluster-setup carries no such file, and kind will not create over an
+    existing cluster, so gaining it (or a different address) means recreating:
+    cluster-teardown, then cluster-setup.
     EOF
     }
 
@@ -198,16 +207,28 @@ let
     # --registry-mode` serves one from THIS machine for the length of a single
     # sync cycle. All this script contributes is the containerd mirror that
     # lets a node pull from it over plain HTTP, because containerd only trusts
-    # unencrypted HTTP for localhost by default -- and the mirror has to be
-    # written into the kind config, i.e. at cluster CREATION. That is why the
-    # mirror is inert on an existing cluster: recreate it to gain the mirror or
-    # to change the address baked into it.
+    # unencrypted HTTP for localhost by default.
     #
-    # It is baked unconditionally, with no opt-in flag, so that a cluster is
-    # always ready for a registry-mode dev loop -- a flag would just be one
-    # more thing to forget before discovering the cluster has to be recreated
-    # anyway. The cost of having it on is one unused mirror stanza in a
-    # cluster that never runs the loop.
+    # The mirror is a hosts.toml file dropped into the node's containerd
+    # hosts directory AFTER the cluster is up (see
+    # install_registry_hostsmirror below), never a containerdConfigPatches
+    # entry in the kind config: kind v0.27+ node images already set
+    # /etc/containerd/certs.d as containerd's registry config_path, and the
+    # node images this creates (kindest/node v1.35.0) run containerd 2.x,
+    # which REMOVED the containerd 1.x registry config scheme
+    # ([plugins."io.containerd.grpc.v1.cri".registry.*]) that a patch would
+    # have to target. A patch in that scheme is not merely ignored -- it keeps
+    # containerd from starting at all, and `kubeadm init` then times out
+    # waiting for the kubelet. The hosts-dir file avoids the whole problem and
+    # is the mechanism containerd 2.x documents and kind's own local-registry
+    # guide uses; containerd picks files in that directory up live, so nothing
+    # has to be restarted.
+    #
+    # It is installed unconditionally, with no opt-in flag, so that a cluster
+    # is always ready for a registry-mode dev loop -- a flag would just be one
+    # more thing to forget before discovering the cluster has no mirror. The
+    # cost of having it on is one unused file in a cluster that never runs the
+    # loop.
     #
     # The port is a fixed convention (5000) rather than a flag: this file and
     # nix/scripts' operator-reconcile live in different flakes and share no
@@ -269,33 +290,78 @@ let
     # aborting would make cluster creation impossible on a machine whose LAN
     # interface is momentarily down -- for a feature most clusters never use.
     # Warn loudly with the reasoning and everything that was probed, then carry
-    # on and create the cluster without the patch: the only thing lost is
+    # on and create the cluster without a mirror file: the only thing lost is
     # `operator-reconcile --registry-mode` against this cluster, and that can
-    # be had later by recreating the cluster once the address is discoverable.
+    # be had later by recreating the cluster once the address is discoverable
+    # (the file is written straight after creation).
     if [ -z "$REGISTRY_ADDR" ]; then
-      echo "warning: could not discover a global IPv4 address on this machine, so the disposable-registry containerd mirror is being OMITTED from $CLUSTER_NAME's config." >&2
+      echo "warning: could not discover a global IPv4 address on this machine, so the disposable-registry containerd mirror is being OMITTED: no hosts.toml will be written into $CLUSTER_NAME's node." >&2
       echo "warning: probed 'route -n get default' + 'ipconfig getifaddr <iface>' + 'ifconfig' on macOS, and 'ip -4 -o addr show scope global' on Linux; every candidate was loopback, link-local, IPv6 or absent." >&2
-      echo "warning: consequences: 'operator-reconcile --registry-mode' cannot deliver to this cluster (its nodes have nowhere to pull from). kind-load delivery is unaffected. To fix it later, bring up the interface on the same LAN as the kind node and RECREATE the cluster -- the mirror is only written at cluster creation." >&2
+      echo "warning: consequences: 'operator-reconcile --registry-mode' cannot deliver to this cluster (its nodes have nowhere to pull from). kind-load delivery is unaffected. To fix it later, bring up the interface on the same LAN as the kind node and recreate the cluster (cluster-teardown, then cluster-setup) -- the file is written into the node right after creation." >&2
     else
-      REGISTRY_SUMMARY="$REGISTRY_ADDR (plain-HTTP containerd mirror, baked at creation)"
-      echo "==> disposable registry address $REGISTRY_ADDR (port $REGISTRY_PORT is fixed; the mirror only takes effect on cluster (re)creation)."
+      REGISTRY_SUMMARY="$REGISTRY_ADDR (plain-HTTP containerd mirror via a hosts.toml written into the node after creation)"
+      echo "==> disposable registry address $REGISTRY_ADDR (port $REGISTRY_PORT is fixed; the mirror is written into the node after creation)."
     fi
 
-    # The fragment spliced into a generated kind config. It is a
-    # top-level document key, so it is emitted before the `nodes:` list rather
-    # than after it (a top-level key cannot follow a sequence entry), and the
-    # body is printed unindented so the YAML lands at column 0.
-    print_registry_patch() {
-      cat <<EOF
-    # The disposable registry on the caller's LAN speaks plain HTTP, which
-    # containerd refuses for any non-loopback host unless told otherwise.
-    # Written here, at cluster creation, because that is when kind writes
-    # containerd's config -- recreate the cluster to change this.
-    containerdConfigPatches:
-    - |-
-      [plugins."io.containerd.grpc.v1.cri".registry.mirrors."$REGISTRY_ADDR"]
-        endpoint = ["http://$REGISTRY_ADDR"]
-    EOF
+    # The hosts.toml body, in exactly the shape kind's local-registry guide and
+    # the containerd 2.x docs use for a plain-HTTP registry: one host entry and
+    # no TLS material. Printed rather than written inline so it can be piped
+    # into `docker exec -i ... cp /dev/stdin` unchanged, on either machine, and
+    # so the indentation of the second line is exactly what lands in the file.
+    print_registry_hosts_toml() {
+      printf '[host."http://%s"]\n' "$REGISTRY_ADDR"
+      printf '  capabilities = ["pull", "resolve"]\n'
+    }
+
+    # Write that file into the cluster's control-plane node container, which is
+    # the whole mirror installation -- see the "disposable LAN registry mirror"
+    # comment above for why it is a hosts-dir file and not a kind config patch.
+    #
+    # kind names node containers <cluster>-control-plane and this flow always
+    # creates exactly one control-plane node, so the file only has to land in
+    # that one. Remote mode reaches the same docker daemon over ssh, with the
+    # payload piped through the ssh stdin -- the same transport shape the
+    # LoadBalancer intent write below uses.
+    #
+    # A failure here is NEVER fatal: a cluster without the mirror file is still
+    # a created cluster, and every other delivery path (kind load) is
+    # unaffected. It warns with the consequences and leaves the retry to a
+    # recreate (kind refuses to create over an existing cluster, so there is no
+    # cheaper way to re-run this write until cluster-teardown has run).
+    install_registry_hostsmirror() {
+      local node_container hosts_dir installed
+
+      # Discovery already warned when this is empty; nothing to install.
+      [ -n "$REGISTRY_ADDR" ] || return 0
+
+      node_container="$CLUSTER_NAME-control-plane"
+      hosts_dir="/etc/containerd/certs.d/$REGISTRY_ADDR"
+      installed=0
+
+      if [ -n "$REMOTE_TARGET" ]; then
+        if ssh "$REMOTE_TARGET" "docker exec $node_container mkdir -p $hosts_dir" &&
+          print_registry_hosts_toml |
+            ssh "$REMOTE_TARGET" "docker exec -i $node_container cp /dev/stdin $hosts_dir/hosts.toml"; then
+          installed=1
+        fi
+      else
+        if docker exec "$node_container" mkdir -p "$hosts_dir" &&
+          print_registry_hosts_toml |
+            docker exec -i "$node_container" cp /dev/stdin "$hosts_dir/hosts.toml"; then
+          installed=1
+        fi
+      fi
+
+      if [ "$installed" -eq 1 ]; then
+        REGISTRY_SUMMARY="$REGISTRY_ADDR (hosts.toml written into the node at $hosts_dir/hosts.toml after creation)"
+        echo "==> Registry mirror for $REGISTRY_ADDR installed in $node_container at $hosts_dir/hosts.toml."
+        echo "    containerd watches that hosts directory, so it picks the file up live (no restart). No registry runs on it right now: 'operator-reconcile --registry-mode' serves a disposable one for each sync cycle."
+      else
+        REGISTRY_SUMMARY="$REGISTRY_ADDR (hosts.toml NOT written into the node; 'operator-reconcile --registry-mode' pulls will not resolve)"
+        echo "warning: could not write $hosts_dir/hosts.toml into $node_container, so $CLUSTER_NAME has no plain-HTTP registry mirror." >&2
+        echo "         'operator-reconcile --registry-mode' pulls will not resolve against it (containerd refuses plain HTTP for a non-loopback registry); kind-load delivery is unaffected, and the cluster itself is fine." >&2
+        echo "         recreate the cluster (cluster-teardown, then cluster-setup) to write the file once 'docker exec' works on the node." >&2
+      fi
     }
 
     # kind writes its own cluster/user/context entries under "kind-<name>"
@@ -356,11 +422,7 @@ let
 
     if [ -z "$REMOTE_TARGET" ]; then
       # ---- local mode (default) --------------------------------------
-      # The registry mirror is a TOP-LEVEL Cluster key, so it is emitted
-      # between the networking block and the nodes: sequence (no top-level key
-      # may follow a sequence entry). Same shape in remote mode below.
-      {
-        cat <<EOF
+      cat <<EOF | kind create cluster --name "$CLUSTER_NAME" --config=-
     kind: Cluster
     apiVersion: kind.x-k8s.io/v1alpha4
     # Pin the API server to a fixed loopback port so the sandbox's
@@ -370,11 +432,6 @@ let
     networking:
       apiServerAddress: 127.0.0.1
       apiServerPort: 6443
-    EOF
-        if [ -n "$REGISTRY_ADDR" ]; then
-          print_registry_patch
-        fi
-        cat <<EOF
     nodes:
     - role: control-plane
       kubeadmConfigPatches:
@@ -391,7 +448,12 @@ let
         hostPort: 443
         protocol: TCP
     EOF
-      } | kind create cluster --name "$CLUSTER_NAME" --config=-
+
+      # The cluster exists now, so the plain-HTTP registry mirror can be
+      # written into its node -- a hosts.toml file dropped into the node's
+      # containerd hosts directory, never a kind config patch (see
+      # install_registry_hostsmirror above). Never fatal.
+      install_registry_hostsmirror
 
       # Rewrite the freshly created kubeconfig's "kind-<name>" entries to
       # the bare cluster name before generating the sandbox kubeconfig, so
@@ -417,16 +479,6 @@ let
       fi
 
       nix run "$PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#gen-kubeconfig" -- "$CLUSTER_NAME" --yes
-
-      # The mirror is baked, but no registry is listening on it: the registry
-      # exists only for the length of one `operator-reconcile --registry-mode`
-      # sync cycle. Say so here so nobody goes looking for a missing service.
-      if [ -n "$REGISTRY_ADDR" ]; then
-        echo "==> Registry mirror for $REGISTRY_ADDR baked into $CLUSTER_NAME's containerd config."
-        echo "    No registry runs on it right now: 'operator-reconcile --registry-mode' serves a disposable one for each sync cycle."
-      else
-        echo "==> No registry mirror in $CLUSTER_NAME's containerd config (no caller LAN IPv4 was discoverable; see the warning above)."
-      fi
     else
       # ---- remote mode -----------------------------------------------
       # The cluster runs on <ssh-target> and its API server listens on every
@@ -585,9 +637,9 @@ let
       # (ingress-ready=true plus host ports 80/443), differing only in where
       # the API server listens and in the extra kubeadm certSANs patch that
       # lets --tls-server-name and the LAN address validate. The registry
-      # mirror is spliced in at the same point as local mode (top-level key,
-      # before the nodes: sequence), and for the same reason omitted when no
-      # caller LAN address was discoverable.
+      # mirror is NOT part of this manifest: it is a hosts.toml file written
+      # into the node after creation, in both modes (see
+      # install_registry_hostsmirror above).
       {
         cat <<EOF
     kind: Cluster
@@ -600,9 +652,6 @@ let
       apiServerAddress: 0.0.0.0
       apiServerPort: 6443
     EOF
-        if [ -n "$REGISTRY_ADDR" ]; then
-          print_registry_patch
-        fi
         cat <<EOF
     nodes:
     - role: control-plane
@@ -634,6 +683,12 @@ let
       # Client-side expansion of $CLUSTER_NAME is intended: only the
       # manifest travels over stdin.
       ssh "$REMOTE_TARGET" kind create cluster --name "$CLUSTER_NAME" --config=- <"$KIND_CONFIG"
+
+      # The cluster exists on the remote host now, so the plain-HTTP registry
+      # mirror can be written into its node -- the same hosts.toml file local
+      # mode writes, over the same ssh transport (see
+      # install_registry_hostsmirror above). Never fatal.
+      install_registry_hostsmirror
 
       # ---- LAN routing for the LoadBalancer pool -----------------------
       # metallb's L2 mode announces a pool on the segment its speakers sit

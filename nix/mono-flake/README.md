@@ -158,11 +158,12 @@ this creates.
 - `-h` / `--help` — usage.
 
 There is deliberately **no flag** for the disposable-registry mirror:
-**every** cluster `cluster-setup` creates gets a plain-HTTP
-`containerdConfigPatches` mirror for a registry served from **the calling
-machine**, baked into the generated kind config, so the cluster's nodes can
-pull what `operator-reconcile --registry-mode` pushes. It works in both
-local and remote mode; see [Registry mode](#registry-mode).
+**every** cluster `cluster-setup` creates gets a plain-HTTP containerd
+mirror for a registry served from **the calling machine**, written into
+the node's containerd hosts directory as a `hosts.toml` file right after
+the cluster comes up, so the cluster's nodes can pull what
+`operator-reconcile --registry-mode` pushes. It works in both local and
+remote mode; see [Registry mode](#registry-mode).
 
 ### Local mode (default)
 
@@ -392,26 +393,37 @@ pointing at a dev machine's disposable image registry, so that
 `--registry-mode` can deliver an operator image to a cluster whose node
 is **not** on this machine (a remote `kind` cluster cannot be fed with
 `kind load`, which only reaches a local `kind` binary). There is no flag
-for it any more — it is always on, because a cluster baked without it
-could not be rescued afterwards anyway (see the caveat below), and
-because the cost of having it is one unused mirror stanza in a cluster
-that never runs the loop. It only touches the generated kind config: it
-splices one extra top-level `containerdConfigPatches` entry into it, in
-both local and remote mode, mapping `<caller-lan-ip>:5000` to plain HTTP —
-`[plugins."io.containerd.grpc.v1.cri".registry.mirrors."<ip>:5000"]` with
-`endpoint = ["http://<ip>:5000"]`. containerd trusts unencrypted HTTP for
-loopback only, so without that patch any node refuses to pull from a
-registry out on the LAN.
+for it any more — it is always on, because the cost of having it is one
+unused file in a cluster that never runs the loop, and a flag would just
+be one more thing to forget before discovering the cluster cannot take a
+push at all.
 
-kind writes containerd's configuration **at cluster creation**, which is
-the whole caveat: an existing cluster keeps its old containerd config, so
-nothing written here applies to it. A cluster created before this became
-the default — or one whose baked address is now wrong — has to be
-recreated (`cluster-teardown`, then `cluster-setup`) before
-`operator-reconcile --registry-mode` can deliver anything to it. After
-this lands, `staging-cluster` (and optionally `qa-cluster`) has to be
-recreated that way if it predates the change or was created with a
-different address.
+Mechanically it is a **`hosts.toml` file written into the node after the
+cluster is up**, in both local and remote mode — not a
+`containerdConfigPatches` entry in the generated kind config. kind's node
+images (v0.27.0 and later) already set `/etc/containerd/certs.d` as
+containerd's registry `config_path`, so all `cluster-setup` has to do is
+`docker exec` a `mkdir -p` plus that file into
+`<cluster>-control-plane`, at
+`/etc/containerd/certs.d/<caller-lan-ip>:5000/hosts.toml`, whose host
+entry is `[host."http://<ip>:5000"]`. containerd trusts unencrypted HTTP
+for loopback only, which is what that file overrides. A config patch is
+deliberately not used: the node images this creates (`kindest/node`
+v1.35.0) run containerd 2.x, which **dropped** the containerd 1.x registry
+config scheme (`[plugins."io.containerd.grpc.v1.cri".registry.*]`) such a
+patch targets — a patch in that scheme keeps containerd from starting at
+all, and `kubeadm init` then times out waiting for the kubelet. containerd
+watches the hosts directory, so the file takes effect immediately: no
+containerd restart, and the generated kind config is exactly what it was
+before this feature existed.
+
+Because the file lives in the node, an existing cluster lacks it (or
+carries a stale address) until it is recreated: `kind` will not create
+over an existing cluster, so `cluster-teardown`, then `cluster-setup`, is
+what installs or refreshes it. A cluster created before this became the
+default, or one whose mirror names an address this machine no longer
+holds, has to be recreated that way before
+`operator-reconcile --registry-mode` can deliver anything to it.
 
 - the address is **this** machine's global IPv4 — the caller's, never the
   remote host's, because the registry is served from here — discovered

@@ -12,11 +12,11 @@ shopt -s nullglob
 : "${PKG_regclient:=}" # runtime-dependency placeholder, substituted at build time
 readonly REGCTL="${PKG_regclient}/bin/regctl"
 
-# The disposable registry's port is FIXED, not a flag. cluster-setup bakes the
-# same 5000 into the containerd mirror patch it writes at cluster creation
-# (nix/mono-flake/modules/roles/universal/kubernetes-admin.nix, where the
-# mirror is unconditional), and the two live in different flakes with no
-# shared constant, so this is a hand-synchronized pair. Port 5000 is the
+# The disposable registry's port is FIXED, not a flag. cluster-setup names the
+# same 5000 in the containerd hosts.toml file it writes into the cluster's node
+# after creation (nix/mono-flake/modules/roles/universal/kubernetes-admin.nix,
+# where the mirror is unconditional), and the two live in different flakes with
+# no shared constant, so this is a hand-synchronized pair. Port 5000 is the
 # registry convention; nothing else about the number is load-bearing.
 readonly REGISTRY_PORT=5000
 
@@ -49,10 +49,11 @@ show_help() {
   echo "                             helm/kubectl call (default: qa-cluster)"
   echo "  --registry-mode            push the image to a disposable LAN registry on"
   echo "                             this machine (fixed port 5000) instead of"
-  echo "                             'kind load'; the cluster needs the plain-HTTP"
-  echo "                             mirror 'cluster-setup' now bakes into every"
-  echo "                             cluster it creates, so a cluster created before"
-  echo "                             that default has to be recreated"
+  echo "                             'kind load'; the cluster's node needs the"
+  echo "                             plain-HTTP mirror 'cluster-setup' now writes"
+  echo "                             into every cluster it creates, so a cluster"
+  echo "                             created before that default has to be"
+  echo "                             recreated to gain it"
   echo "  --help, -h                 Show this help"
 }
 
@@ -105,8 +106,9 @@ is_unusable_registry_ip() {
 # cluster pulls from. Deliberately duplicates cluster-setup's mirror-address
 # discovery (nix/mono-flake/modules/roles/universal/kubernetes-admin.nix):
 # keep the probe shape and the fixed port in sync with that copy, because the
-# containerd mirror patch is baked there at cluster creation. If the two
-# disagree, the push lands on an address the node never looks at.
+# containerd hosts.toml is written there from the same discovered address
+# (after the cluster is created). If the two disagree, the push lands on an
+# address the node never looks at.
 discover_registry_ip() {
   local candidate
   while IFS= read -r candidate; do
@@ -243,8 +245,7 @@ sync_operator_via_registry() {
   print_debug "Pushing ${OPERATOR_NAME} to ${REGISTRY_ADDR}"
   # `docker://` straight to the registry: no intermediate docker-archive, and
   # --dest-tls-verify=false is what lets skopeo speak plain HTTP to it (the
-  # mirror patch in the cluster's containerd config does the same on the node
-  # side).
+  # node-side hosts.toml cluster-setup writes does the same on the pull side).
   if ! nix run "${MONOREPO_ROOT}#skopeo-nix2container" -- --insecure-policy copy "nix:${IMAGE_PATH}" "docker://${REGISTRY_ADDR}/${OPERATOR_NAME}:${DEV_TAG}" --dest-tls-verify=false; then
     print_error "Image push to ${REGISTRY_ADDR} failed for ${OPERATOR_NAME}"
     return 1
@@ -268,15 +269,15 @@ sync_operator_via_registry() {
 
   # This rollout is where delivery is actually validated: nothing has pulled
   # the image yet, so a Deployment that reaches Ready proves the node reached
-  # the registry with the mirror patch in effect.
+  # the registry with the hosts.toml mirror file in effect.
   if ! kubectl rollout restart "deployment/${OPERATOR_NAME}-controller-manager" --context "$CLUSTER_NAME" --namespace "$NAMESPACE"; then
     print_error "kubectl rollout restart failed for ${OPERATOR_NAME}"
     return 1
   fi
   if ! kubectl rollout status "deployment/${OPERATOR_NAME}-controller-manager" --context "$CLUSTER_NAME" --namespace "$NAMESPACE" --timeout=60s; then
     print_error "kubectl rollout status failed for ${OPERATOR_NAME}"
-    print_warning "an ImagePullBackOff here usually means ${CLUSTER_NAME} was created before the plain-HTTP registry mirror became cluster-setup's default: the mirror for ${REGISTRY_ADDR} is baked into containerd's config at cluster creation, so recreate the cluster to gain it (or to pick up this machine's current LAN IP)"
-    print_warning "otherwise check that ${REGISTRY_ADDR} is reachable from the cluster's node (inbound TCP ${REGISTRY_PORT} allowed by this machine's firewall) and that this machine's LAN IP has not changed since the cluster was created"
+    print_warning "an ImagePullBackOff here usually means ${CLUSTER_NAME}'s node has no plain-HTTP mirror for ${REGISTRY_ADDR}: cluster-setup writes it as a containerd hosts.toml file (/etc/containerd/certs.d/${REGISTRY_ADDR}/hosts.toml) right after creating the cluster, so a cluster created before that became cluster-setup's default, or one whose mirror names a different LAN IP, has none -- recreate the cluster with cluster-setup (cluster-teardown first) to gain it"
+    print_warning "otherwise check that ${REGISTRY_ADDR} is reachable from the cluster's node (inbound TCP ${REGISTRY_PORT} allowed by this machine's firewall) and that this machine's LAN IP has not changed since cluster-setup wrote the mirror"
     return 1
   fi
 
