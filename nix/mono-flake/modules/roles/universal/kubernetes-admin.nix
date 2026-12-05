@@ -966,6 +966,98 @@ let
       IPS="''${IPS# }"
     }
 
+    # Print the first container ID in $1, or nothing at all: `docker ps -q`
+    # prints IDs one per line, so any other line is docker's own complaint
+    # rather than a container, and the caller keeps the whole capture as its
+    # error text.
+    container_id() {
+      local line
+      while IFS= read -r line; do
+        case "$line" in
+        "" | *[!0-9a-f]*) continue ;;
+        esac
+        printf '%s' "$line"
+        return 0
+      done <<<"$1"
+    }
+
+    # Find a cluster's node container: its ID is left in NODE_CONTAINER and
+    # whatever docker said while looking in NODE_ERROR. Returns non-zero when
+    # nothing matched.
+    #
+    # kind stamps io.x-k8s.kind.cluster/io.x-k8s.kind.role labels on every node
+    # container, and those labels are the one thing that does not change with
+    # the naming scheme -- which is exactly what has changed between releases:
+    # current kind names the control plane <cluster>-control-plane, older ones
+    # kind-<cluster>-control-plane. So the labels are asked first, and the two
+    # exact names are kept only as fallbacks, for a kind release that ships no
+    # labels or a container created by an older one.
+    #
+    # docker's stderr is captured rather than thrown away: a lookup that fails
+    # because docker itself is unhappy (no daemon, a rejected filter, an
+    # unexpected socket) looks exactly like "no such container" once the error
+    # is discarded, and a journal line naming the real error is what makes the
+    # next failure self-diagnosing.
+    resolve_node_container() {
+      local cluster="$1" ref lookup
+      NODE_CONTAINER=""
+      NODE_ERROR=""
+
+      lookup="$(docker ps -q \
+        --filter "label=io.x-k8s.kind.cluster=$cluster" \
+        --filter "label=io.x-k8s.kind.role=control-plane" 2>&1)"
+      NODE_CONTAINER="$(container_id "$lookup")"
+      NODE_ERROR="$lookup"
+      [ -n "$NODE_CONTAINER" ] && return 0
+
+      for ref in "kind-$cluster-control-plane" "$cluster-control-plane"; do
+        lookup="$(docker inspect --format '{{.Id}}' "$ref" 2>&1)"
+        NODE_CONTAINER="$(container_id "$lookup")"
+        NODE_ERROR="$lookup"
+        [ -n "$NODE_CONTAINER" ] && return 0
+      done
+      return 1
+    }
+
+    # Leave the resolved container's IPv4 bridge address in NODE_IP -- the next
+    # hop every pool address is routed via. The template prints one
+    # "network=<name> ip=<addr>" line per attached network, in docker's own
+    # (key-sorted, hence stable) order: a container on several networks
+    # concatenated into one string by a template, or cut down by `head -n 1`,
+    # is not an address at all, which is how a node container resolves to
+    # nothing while the container is right there. The first valid non-loopback
+    # IPv4 wins, and loopback/unspecified/not-yet-assigned ones are skipped
+    # with the same guard the intent addresses get, so nothing docker or the
+    # template surprises us with reaches `ip route`. Returns non-zero when no
+    # network carries a usable address.
+    resolve_node_ip() {
+      local lookup line address
+      NODE_IP=""
+      NODE_ERROR=""
+
+      lookup="$(docker inspect \
+        --format '{{range $name, $net := .NetworkSettings.Networks}}network={{$name}} ip={{$net.IPAddress}}{{"\n"}}{{end}}' \
+        "$NODE_CONTAINER" 2>&1)"
+      NODE_ERROR="$lookup"
+
+      while IFS= read -r line; do
+        case "$line" in
+        *" ip="*) ;;
+        *) continue ;;
+        esac
+        address="''${line##* ip=}"
+        case "$address" in
+        "" | 127.* | 0.0.0.0) continue ;;
+        esac
+        if ! printf '%s' "$address" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$'; then
+          continue
+        fi
+        NODE_IP="$address"
+        return 0
+      done <<<"$lookup"
+      return 1
+    }
+
     # One pass: converge forwarding, the desired route set, and /run's record of
     # what is installed. Idempotent, so it is safe to run at any time.
     reconcile() {
@@ -1039,18 +1131,22 @@ let
         # black-holing. A missing container (cluster deleted, or not created
         # yet) leaves its addresses out of desired_state below, which is what
         # marks them stale and withdraws them.
-        node_ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "kind-$cluster-control-plane" 2>/dev/null | head -n 1 || true)"
-        # A single IPv4 address or nothing: that template concatenates every
-        # attached network's address, so anything that is not exactly one
-        # address is treated as "no next hop" rather than guessed at.
-        if ! printf '%s' "$node_ip" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$'; then
-          node_ip=""
-        fi
-        if [ -z "$node_ip" ]; then
+        #
+        # Both lookups are by way of helpers that keep docker's own error text,
+        # so a container that cannot be found says whether it is gone or
+        # whether docker could not be asked at all.
+        node_ip=""
+        if ! resolve_node_container "$cluster"; then
           stale="$stale $cluster"
-          log "warning: no node container address for cluster $cluster (kind-$cluster-control-plane gone?); withdrawing its routes"
+          log "warning: no node container for cluster $cluster (kind's io.x-k8s.kind.* labels, kind-$cluster-control-plane and $cluster-control-plane all missed); withdrawing its routes; docker said: ''${NODE_ERROR:-nothing}"
           continue
         fi
+        if ! resolve_node_ip; then
+          stale="$stale $cluster"
+          log "warning: no usable IPv4 address on node container ''${NODE_CONTAINER:0:12} for cluster $cluster; withdrawing its routes; docker said: ''${NODE_ERROR:-nothing}"
+          continue
+        fi
+        node_ip="$NODE_IP"
 
         routed=$((routed + 1))
         for address in $ips; do

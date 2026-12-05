@@ -264,10 +264,14 @@ that host instead of locally. The differences from local mode:
     answered on. Both are runtime-only (no `sysctl.d` entry), so a reboot
     clears them and the next pass sets them again;
   - one `ip route replace <pool-address>/32 via <kind-node-container-ip>` per
-    address, with the node container's bridge address re-read from
-    `docker inspect kind-<name>-control-plane` on **every** pass, so a
-    cluster recreated with a new bridge address converges instead of
-    black-holing. The routes are per `/32`, never a covering prefix:
+    address, with the node container's bridge address re-read on **every**
+    pass, so a cluster recreated with a new bridge address converges instead
+    of black-holing. The container is resolved by the `io.x-k8s.kind.*`
+    labels kind stamps on its node containers (`docker ps` label filters), so
+    both the current `<name>-control-plane` naming and the older
+    `kind-<name>-control-plane` one work (the exact names are also probed as a
+    fallback), and its IPv4 address is read per network instead of from one
+    concatenating template. The routes are per `/32`, never a covering prefix:
     `proxy_arp` makes the host answer ARP for every address it routes, so a
     prefix would take over LAN traffic for addresses the pool does not own;
   - the installed set is recorded in
