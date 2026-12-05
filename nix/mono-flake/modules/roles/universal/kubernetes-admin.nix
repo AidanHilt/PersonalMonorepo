@@ -886,9 +886,11 @@ let
     set -u
 
     # One intent file per remote-managed kind cluster, written and deleted over
-    # plain ssh by cluster-setup/cluster-teardown respectively.
+    # plain ssh by cluster-setup/cluster-teardown respectively. The pattern is
+    # written out where it is globbed (reconcile, below) and never kept in a
+    # variable: a pattern stored in one and then used quoted is a filename to
+    # bash, not a wildcard.
     INTENT_DIR="${machine-config.userBase}/${machine-config.username}/.local/state"
-    INTENT_GLOB="$INTENT_DIR/kind-*-lb.yaml"
 
     # What this loop believes it has installed: one "<ip> <nodeip>" line per
     # route. Under /run because that is exactly as persistent as the routes it
@@ -969,16 +971,27 @@ let
     reconcile() {
       local intent cluster ips address node_ip old_node
       local old_state desired_state desired_ips installed removed routed stale
-      local intent_files=()
-
-      shopt -s nullglob
-      intent_files=("$INTENT_GLOB")
-      shopt -u nullglob
+      local has_intent
 
       old_state=""
       if [ -f "$STATE_FILE" ]; then
         old_state="$(cat "$STATE_FILE" 2>/dev/null || true)"
       fi
+
+      # Whether any intent file exists at all, asked of the filesystem with the
+      # asterisk left *outside* the quotes: only then does bash expand the
+      # pattern. Quoting the whole thing -- or keeping the pattern in a variable
+      # and quoting the variable -- hands the pattern itself to the loop as a
+      # single filename, which is how a host that does have an intent file ends
+      # up logging "No such file or directory" for
+      # /home/<user>/.local/state/kind-*-lb.yaml and routing nothing at all.
+      has_intent=0
+      for intent in "$INTENT_DIR"/kind-*-lb.yaml; do
+        if [ -e "$intent" ]; then
+          has_intent=1
+          break
+        fi
+      done
 
       # Nothing asks for routing and nothing is installed: skip the whole pass,
       # sysctls and docker inspect included.
@@ -986,10 +999,10 @@ let
       # The "and nothing is installed" half is not redundant: with the last
       # intent file gone (cluster-teardown deletes it) the pass still has to
       # run to withdraw the routes, which is what makes teardown automatic. The
-      # check is on the recorded state rather than on the glob alone, so a host
-      # that has never been asked to route anything idles silently instead of
-      # logging a pass every 15s.
-      if [ "''${#intent_files[@]}" -eq 0 ] && [ -z "$old_state" ]; then
+      # check combines the intent files with the recorded state, so a host that
+      # has never been asked to route anything idles silently instead of doing a
+      # pass every 15s.
+      if [ "$has_intent" -eq 0 ] && [ -z "$old_state" ]; then
         return 0
       fi
 
@@ -999,7 +1012,12 @@ let
       desired_ips=" "
       routed=0
       stale=""
-      for intent in "''${intent_files[@]}"; do
+      for intent in "$INTENT_DIR"/kind-*-lb.yaml; do
+        # No match leaves the pattern itself as the word; skip it. This is the
+        # same test as has_intent above, so a host with no intent files never
+        # runs the loop body.
+        [ -e "$intent" ] || continue
+
         read_intent "$intent"
         cluster="$CLUSTER"
         ips="$IPS"
@@ -1090,7 +1108,16 @@ let
       printf '%s' "$desired_state" | LC_ALL=C sort -u >"$STATE_FILE.tmp"
       mv -f "$STATE_FILE.tmp" "$STATE_FILE"
 
-      log "pass: $routed cluster(s) routed, $installed route(s) installed, $removed withdrawn''${stale:+, stale:$stale}"
+      # The steady state has to be silent: this loop runs every 15s, so an
+      # unconditional line per pass is what buries the journal. Report only a
+      # pass that actually moved something -- routes installed or withdrawn,
+      # which is also what a newly discovered cluster, an edited intent file, a
+      # recreated node container or a hand-flushed route look like -- plus a run
+      # that found a stale cluster. Warnings above stay unconditional: those
+      # mean something needs a human.
+      if [ "$installed" -gt 0 ] || [ "$removed" -gt 0 ] || [ -n "$stale" ]; then
+        log "pass: $routed cluster(s) routed, $installed route(s) installed, $removed withdrawn''${stale:+, stale:$stale}"
+      fi
     }
 
     while true; do

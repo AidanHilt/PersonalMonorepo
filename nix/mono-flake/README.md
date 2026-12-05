@@ -276,9 +276,12 @@ that host instead of locally. The differences from local mode:
     deleting the intent file (all `cluster-teardown` does), a cluster whose
     container is gone, and a reboot all end with the routes either removed or
     re-created to match the intent files that still exist;
-  - it logs one line per pass to the journal, so
-    `journalctl -u kind-lb-reconciler -f` shows both convergence and
-    warnings.
+  - it logs **only when a pass changes something** — routes installed or
+    withdrawn (which is also what a newly discovered cluster, an edited
+    intent file, or a recreated node container looks like) and any warning —
+    so `journalctl -u kind-lb-reconciler -f` shows convergence as it happens
+    and a converged host is silent. A host with no intent files and nothing
+    installed idles without logging at all.
 
   The service is opt-in — `kubernetesAdmin.lbReconciler.enable`, default
   `false` — because only a host that serves clusters to another machine wants
