@@ -445,7 +445,7 @@ holds, has to be recreated that way before
   looks at the address baked at creation;
 - **no registry runs here.** `cluster-setup` writes the mirror and
   nothing else; `operator-reconcile --registry-mode` serves a disposable
-  in-memory one (`regctl registry serve`) from this machine for the
+  in-memory one (`crane registry serve`) from this machine for the
   length of a single sync cycle, pushes to it with `skopeo`, and stops it
   once the rollout is Ready. Between cycles nothing is listening;
 - if this machine's LAN address changes, the baked mirror stops matching

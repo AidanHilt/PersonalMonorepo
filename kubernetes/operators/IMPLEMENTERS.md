@@ -38,7 +38,7 @@ store without executing any Linux-built binary itself. `operator-reconcile`
 uses it to copy `nix:$IMAGE_PATH` either to a `docker-archive:` tarball that
 it then feeds to `kind load image-archive` (the default delivery path, which
 only reaches a node on the same machine) or straight to a disposable LAN
-registry it serves from the dev machine with `regctl` (`--registry-mode`,
+registry it serves from the dev machine with `crane` (`--registry-mode`,
 which is what reaches a cluster whose node lives on another host). See
 [README.md](README.md)'s "Local dev loop". Per-operator outputs themselves
 remain Linux-only — `skopeo-nix2container` is the only cross-system

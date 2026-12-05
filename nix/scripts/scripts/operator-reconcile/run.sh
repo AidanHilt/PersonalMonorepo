@@ -3,14 +3,22 @@
 set -euo pipefail
 shopt -s nullglob
 
-# PKG_regclient is a flake runtime-dependency placeholder (see
+# PKG_crane is a flake runtime-dependency placeholder (see
 # nix/scripts/IMPLEMENTERS.md's "Runtime dependencies" section) substituted at
 # build time. The declaration below avoids a shellcheck SC2154 warning without
-# needing a disable directive. It cannot be EXE_regclient: regclient ships
-# three binaries (regctl, regsync, regbot) and sets no meta.mainProgram, so
-# lib.getExe has no single executable to pick -- name the one we want.
-: "${PKG_regclient:=}" # runtime-dependency placeholder, substituted at build time
-readonly REGCTL="${PKG_regclient}/bin/regctl"
+# needing a disable directive. It cannot be EXE_crane: the nixpkgs
+# go-containerregistry package ships two binaries (crane, gcrane) and sets no
+# meta.mainProgram, so lib.getExe has no single executable to pick -- name the
+# one we want.
+#
+# crane rather than regctl: `crane registry serve` is a real in-memory registry
+# server (contents are lost when the process exits, which is exactly this
+# per-cycle disposable lifecycle), while regclient -- the tool this used to
+# call -- ships no registry server at all (its three binaries are regctl,
+# regsync and regbot; there is no `regctl registry serve`), so every cycle
+# died on an unknown flag before the registry was ever listening.
+: "${PKG_crane:=}" # runtime-dependency placeholder, substituted at build time
+readonly CRANE="${PKG_crane}/bin/crane"
 
 # The disposable registry's port is FIXED, not a flag. cluster-setup names the
 # same 5000 in the containerd hosts.toml file it writes into the cluster's node
@@ -221,12 +229,12 @@ sync_operator_via_registry() {
   # unauthenticated by design (it is LAN-gated instead), so there is no reason
   # to answer on loopback or on a second NIC.
   print_debug "Serving a disposable registry on ${REGISTRY_ADDR} for this sync cycle"
-  "${REGCTL}" registry serve --addr "${REGISTRY_ADDR}" &
+  "${CRANE}" registry serve --address "${REGISTRY_ADDR}" &
   REGISTRY_PID=$!
 
-  # regctl needs a moment to bind, and a push to a closed port fails outright.
+  # crane needs a moment to bind, and a push to a closed port fails outright.
   # A bare /dev/tcp connect is all the readiness signal a throwaway registry
-  # needs, and it doubles as the "did it actually stay up" check: a regctl
+  # needs, and it doubles as the "did it actually stay up" check: a crane
   # that died (bad flag, port taken between the probe above and the bind)
   # leaves the port closed until the loop gives up.
   local attempt=0

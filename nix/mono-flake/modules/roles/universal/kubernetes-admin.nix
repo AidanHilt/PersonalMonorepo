@@ -233,7 +233,7 @@ let
     # The port is a fixed convention (5000) rather than a flag: this file and
     # nix/scripts' operator-reconcile live in different flakes and share no
     # constant, so the number is hand-synchronized. It is also the port the
-    # registry convention (and `regctl registry serve`) uses.
+    # registry convention (and `crane registry serve`) uses.
     REGISTRY_PORT=5000
     REGISTRY_ADDR=""
     REGISTRY_SUMMARY="omitted (no usable caller LAN IPv4 discovered)"
