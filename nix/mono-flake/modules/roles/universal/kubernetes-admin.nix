@@ -870,7 +870,10 @@ let
   #   * net.ipv4.ip_forward and proxy_arp on the default-route interface,
   #     which is the segment the pool has to be answered on;
   #   * one /32 route per pool address, via the kind node container that runs
-  #     the cluster's metallb speakers.
+  #     the cluster's metallb speakers;
+  #   * one ACCEPT rule per pool address in docker's DOCKER-USER chain, without
+  #     which docker's own FORWARD filtering drops that traffic (see the rule
+  #     block in reconcile below).
   #
   # Per-/32 and never a covering prefix: with proxy_arp on, the host answers
   # ARP for every address it routes, so a prefix would take over the LAN's
@@ -899,6 +902,13 @@ let
     STATE_DIR=/run/kind-lb-reconciler
     STATE_FILE="$STATE_DIR/installed.txt"
 
+    # The DOCKER-USER rules are a second set of host state with exactly the same
+    # lifetime as the routes, so they get their own record next to it: one
+    # "<ip> <lan-if>" line per rule. The interface is part of an iptables rule,
+    # so a withdrawal has to name the one the rule was inserted with, not
+    # whatever the default route happens to point at by then.
+    RULE_STATE_FILE="$STATE_DIR/installed-iptables.txt"
+
     log() {
       echo "kind-lb-reconciler: $*"
     }
@@ -914,10 +924,11 @@ let
 
     # Both sysctls are runtime-only and idempotent; a failure is a warning, not
     # a reason to stop, because the routes below are still worth converging for
-    # a sysctl somebody sets by hand later.
+    # a sysctl somebody sets by hand later. The interface is passed in by the
+    # caller rather than resolved again here, so the sysctl and the DOCKER-USER
+    # rules always name the same segment.
     enable_forwarding() {
-      local lan_if
-      lan_if="$(default_if)"
+      local lan_if="$1"
 
       if ! sysctl -q -w net.ipv4.ip_forward=1; then
         log "warning: could not set net.ipv4.ip_forward=1; routed pool addresses will not reach the cluster"
@@ -1058,16 +1069,23 @@ let
       return 1
     }
 
-    # One pass: converge forwarding, the desired route set, and /run's record of
-    # what is installed. Idempotent, so it is safe to run at any time.
+    # One pass: converge forwarding, the desired route set, the DOCKER-USER
+    # rules that let LAN traffic reach it, and /run's record of what is
+    # installed. Idempotent, so it is safe to run at any time.
     reconcile() {
       local intent cluster ips address node_ip old_node
       local old_state desired_state desired_ips installed removed routed stale
+      local old_rules desired_rules rule_if recorded_if lan_if
+      local rules_added rules_removed rules_failed
       local has_intent
 
       old_state=""
       if [ -f "$STATE_FILE" ]; then
         old_state="$(cat "$STATE_FILE" 2>/dev/null || true)"
+      fi
+      old_rules=""
+      if [ -f "$RULE_STATE_FILE" ]; then
+        old_rules="$(cat "$RULE_STATE_FILE" 2>/dev/null || true)"
       fi
 
       # Whether any intent file exists at all, asked of the filesystem with the
@@ -1093,12 +1111,16 @@ let
       # run to withdraw the routes, which is what makes teardown automatic. The
       # check combines the intent files with the recorded state, so a host that
       # has never been asked to route anything idles silently instead of doing a
-      # pass every 15s.
-      if [ "$has_intent" -eq 0 ] && [ -z "$old_state" ]; then
+      # pass every 15s. The rule record counts as installed state for the same
+      # reason: rules it still lists have to be withdrawable after teardown.
+      if [ "$has_intent" -eq 0 ] && [ -z "$old_state" ] && [ -z "$old_rules" ]; then
         return 0
       fi
 
-      enable_forwarding
+      # Resolved once, so the proxy_arp sysctl and the DOCKER-USER rules below
+      # always name the same segment.
+      lan_if="$(default_if)"
+      enable_forwarding "$lan_if"
 
       desired_state=""
       desired_ips=" "
@@ -1180,6 +1202,28 @@ let
         fi
       done <<<"$old_state"
 
+      # Withdraw the DOCKER-USER rule of the same addresses, symmetrically.
+      # The interface is taken from the record, because -D only removes a rule
+      # that matches exactly and the default route may point somewhere else by
+      # the time an address is withdrawn. The -C probe first is what keeps a
+      # rule a reboot already cleared, or one somebody else has already taken
+      # out, from turning into an error.
+      rules_removed=0
+      while read -r address rule_if; do
+        [ -n "$address" ] || continue
+        case "$desired_ips" in
+        *" $address "*) continue ;;
+        esac
+        [ -n "$rule_if" ] || continue
+        if iptables -C DOCKER-USER -i "$rule_if" -d "$address/32" -j ACCEPT 2>/dev/null; then
+          if iptables -D DOCKER-USER -i "$rule_if" -d "$address/32" -j ACCEPT 2>/dev/null; then
+            rules_removed=$((rules_removed + 1))
+          else
+            log "warning: could not remove the DOCKER-USER rule for $address (iptables -D DOCKER-USER -i $rule_if -d $address/32 -j ACCEPT)"
+          fi
+        fi
+      done <<<"$old_rules"
+
       # Install or repair the desired routes. `ip route replace` is idempotent,
       # but a route already correct in the state file is only skipped when
       # `ip route show` agrees: a route can vanish from under the state file
@@ -1198,21 +1242,90 @@ let
         fi
       done <<<"$desired_state"
 
-      # Rewrite the record atomically (temp file plus rename) so neither the
-      # next pass nor a human reading it ever sees half a file.
+      # Ensure the DOCKER-USER rule for every address that got a node IP this
+      # pass. Modern docker ends its own DOCKER-FORWARD chain with a
+      # conntrack-gapped DROP, so a packet that enters a docker bridge without
+      # matching a published-port DNAT is discarded even though the FORWARD
+      # policy reads ACCEPT -- the host's own traffic reaches the cluster
+      # through OUTPUT and never sees that chain, which is why the same request
+      # works from this host and times out from another machine on the LAN.
+      # DOCKER-USER is docker's sanctioned user hook: it is evaluated ahead of
+      # docker's rules and survives a daemon restart, so the single rule
+      #
+      #   iptables -I DOCKER-USER -i <lan-if> -d <pool-address>/32 -j ACCEPT
+      #
+      # lives there. Nothing else about docker's chains or the FORWARD policy is
+      # touched.
+      #
+      # Idempotent the same way the routes are: -C asks the chain whether an
+      # identical rule is already there, and only a missing one is inserted, so
+      # a steady-state pass changes nothing. A rule recorded against an earlier
+      # interface is still probed (and kept in the record) when no default route
+      # can be derived this pass, but a missing rule is only ever inserted on
+      # the current LAN interface: one inserted on a segment the host has left
+      # would allow nothing.
+      #
+      # A failure here is a warning naming the manual command, never a reason to
+      # stop: the routes are converged independently, and a rule that cannot be
+      # installed (a docker running nftables where the shim is unavailable, or a
+      # DOCKER-USER chain docker has not created yet) is retried on the next
+      # pass.
+      rules_added=0
+      desired_rules=""
+      rules_failed=0
+      if [ -z "$lan_if" ] && [ -n "$desired_state" ]; then
+        log "warning: no default-route interface found; leaving the DOCKER-USER rules alone (iptables -I DOCKER-USER -i <lan-if> -d <pool-address>/32 -j ACCEPT); installed routes are unreachable until the DOCKER-USER rule exists"
+      fi
+      while read -r address node_ip; do
+        [ -n "$address" ] || continue
+        recorded_if="$(printf '%s\n' "$old_rules" | awk -v want="$address" '$1 == want { print $2; exit }')"
+        # A rule recorded against an interface the host no longer routes on (the
+        # LAN interface was renamed, or the default route moved) is removed
+        # before the current one is ensured: the record says this pass put it
+        # there, and -C keeps a rule that is already gone from being an error.
+        if [ -n "$lan_if" ] && [ -n "$recorded_if" ] && [ "$recorded_if" != "$lan_if" ]; then
+          if iptables -C DOCKER-USER -i "$recorded_if" -d "$address/32" -j ACCEPT 2>/dev/null &&
+            iptables -D DOCKER-USER -i "$recorded_if" -d "$address/32" -j ACCEPT 2>/dev/null; then
+            rules_removed=$((rules_removed + 1))
+          fi
+        fi
+        rule_if="$lan_if"
+        [ -n "$rule_if" ] || rule_if="$recorded_if"
+        if [ -n "$rule_if" ] &&
+          iptables -C DOCKER-USER -i "$rule_if" -d "$address/32" -j ACCEPT 2>/dev/null; then
+          desired_rules="$desired_rules$address $rule_if"$'\n'
+          continue
+        fi
+        [ -n "$lan_if" ] || continue
+        if iptables -I DOCKER-USER -i "$lan_if" -d "$address/32" -j ACCEPT 2>/dev/null; then
+          rules_added=$((rules_added + 1))
+          desired_rules="$desired_rules$address $lan_if"$'\n'
+        else
+          rules_failed=1
+        fi
+      done <<<"$desired_state"
+      if [ "$rules_failed" -eq 1 ]; then
+        log "warning: could not add the DOCKER-USER rule for a routed pool address (iptables -I DOCKER-USER -i $lan_if -d <pool-address>/32 -j ACCEPT); installed routes are unreachable until the DOCKER-USER rule exists"
+      fi
+
+      # Rewrite the records atomically (temp file plus rename) so neither the
+      # next pass nor a human reading them ever sees half a file.
       mkdir -p "$STATE_DIR"
       printf '%s' "$desired_state" | LC_ALL=C sort -u >"$STATE_FILE.tmp"
       mv -f "$STATE_FILE.tmp" "$STATE_FILE"
+      printf '%s' "$desired_rules" | LC_ALL=C sort -u >"$RULE_STATE_FILE.tmp"
+      mv -f "$RULE_STATE_FILE.tmp" "$RULE_STATE_FILE"
 
       # The steady state has to be silent: this loop runs every 15s, so an
       # unconditional line per pass is what buries the journal. Report only a
-      # pass that actually moved something -- routes installed or withdrawn,
-      # which is also what a newly discovered cluster, an edited intent file, a
-      # recreated node container or a hand-flushed route look like -- plus a run
-      # that found a stale cluster. Warnings above stay unconditional: those
-      # mean something needs a human.
-      if [ "$installed" -gt 0 ] || [ "$removed" -gt 0 ] || [ -n "$stale" ]; then
-        log "pass: $routed cluster(s) routed, $installed route(s) installed, $removed withdrawn''${stale:+, stale:$stale}"
+      # pass that actually moved something -- routes or DOCKER-USER rules
+      # installed or withdrawn, which is also what a newly discovered cluster, an
+      # edited intent file, a recreated node container or a hand-flushed route
+      # look like -- plus a run that found a stale cluster. Warnings above stay
+      # unconditional: those mean something needs a human.
+      if [ "$installed" -gt 0 ] || [ "$removed" -gt 0 ] ||
+        [ "$rules_added" -gt 0 ] || [ "$rules_removed" -gt 0 ] || [ -n "$stale" ]; then
+        log "pass: $routed cluster(s) routed, $installed route(s) installed, $removed withdrawn, $rules_added DOCKER-USER rule(s) added, $rules_removed withdrawn''${stale:+, stale:$stale}"
       fi
     }
 
@@ -1357,6 +1470,7 @@ in
           gawk
           gnugrep
           iproute2
+          iptables
           procps
         ];
         # Deliberately no hardening knobs: this unit's whole job is host-global

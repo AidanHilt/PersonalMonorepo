@@ -274,6 +274,29 @@ that host instead of locally. The differences from local mode:
     concatenating template. The routes are per `/32`, never a covering prefix:
     `proxy_arp` makes the host answer ARP for every address it routes, so a
     prefix would take over LAN traffic for addresses the pool does not own;
+  - one `iptables -I DOCKER-USER -i <lan-if> -d <pool-address>/32 -j ACCEPT`
+    per routed address, in the same interface the `proxy_arp` sysctl uses, so
+    LAN traffic into the pool is allowed through docker's own firewall.
+    Without it the routes are installed but unreachable: modern docker ends
+    its `DOCKER-FORWARD` chain with a conntrack-gapped `DROP`, so a packet
+    that enters a docker bridge without matching a published-port `DNAT` is
+    discarded even though the `FORWARD` policy reads `ACCEPT`, and traffic
+    the host originates itself bypasses that chain entirely via `OUTPUT` —
+    which is why the same request succeeds on the host and times out from
+    another machine. `DOCKER-USER` is docker's sanctioned user hook (evaluated
+    ahead of docker's own rules, and left alone by daemon restarts), so the
+    docker-managed chains and the `FORWARD` policy stay exactly as docker set
+    them. The rule is idempotent (`iptables -C` first, insert only when
+    missing), recorded per address and interface in
+    `/run/kind-lb-reconciler/installed-iptables.txt`, and withdrawn together
+    with its route once nothing asks for the address any more. This was
+    diagnosed by hand with a single rule —
+    `sudo iptables -I DOCKER-USER -i br0 -d 192.168.86.201 -j ACCEPT`, which
+    turned a request that timed out from another machine into the expected
+    response — so the reconciler owns that rule instead of a hand-maintained
+    one; if `iptables` cannot be run at all the pass warns (naming the manual
+    command) and keeps converging the routes, because a route without its
+    rule is simply unreachable;
   - the installed set is recorded in
     `/run/kind-lb-reconciler/installed.txt` and anything no longer asked for
     is withdrawn with `ip route del`. That is what makes cleanup automatic:
@@ -281,8 +304,9 @@ that host instead of locally. The differences from local mode:
     container is gone, and a reboot all end with the routes either removed or
     re-created to match the intent files that still exist;
   - it logs **only when a pass changes something** — routes installed or
-    withdrawn (which is also what a newly discovered cluster, an edited
-    intent file, or a recreated node container looks like) and any warning —
+    withdrawn, or a `DOCKER-USER` rule added or removed (which is also what a
+    newly discovered cluster, an edited intent file, or a recreated node
+    container looks like) and any warning —
     so `journalctl -u kind-lb-reconciler -f` shows convergence as it happens
     and a converged host is silent. A host with no intent files and nothing
     installed idles without logging at all.
@@ -337,10 +361,10 @@ Remote-mode prerequisites:
   (or wanted) — the LoadBalancer routing above is delegated to that host's
   `kind-lb-reconciler` service. That service does have to be enabled in the
   **remote host's** configuration (`kubernetesAdmin.lbReconciler.enable =
-  true`; it runs `iproute2`/`procps` itself and reaches the docker socket as
-  root, so `virtualisation.docker.enable` plus `kind` is all the host has to
-  provide). Without it the intent file is ignored and the pool is simply not
-  routed;
+  true`; it runs `iproute2`/`iptables`/`procps` itself and reaches the docker
+  socket as root, so `virtualisation.docker.enable` plus `kind` is all the host
+  has to provide). Without it the intent file is ignored and the pool is simply
+  not routed;
 - the target's LAN address (and/or hostname) on the agent sandbox's
   `allow_domain` list in
   `nix/agentic-ai-stack/profiles/work.base.json` — the sandbox cannot
@@ -348,10 +372,10 @@ Remote-mode prerequisites:
 
 `cluster-teardown --remote` deletes the cluster over SSH, then removes the
 intent file `~/.local/state/kind-<name>-lb.yaml` on the host — no `sudo`, no
-route commands — and `kind-lb-reconciler` withdraws that cluster's routes
-within ~15s. The two sysctls are runtime-only host state and stay, which is
-harmless once no route points anywhere. It then does the same caller-side
-kubeconfig cleanup as local mode.
+route commands — and `kind-lb-reconciler` withdraws that cluster's routes and
+`DOCKER-USER` rules within ~15s. The two sysctls are runtime-only host state
+and stay, which is harmless once no route points anywhere. It then does the
+same caller-side kubeconfig cleanup as local mode.
 
 ## Common tasks
 
