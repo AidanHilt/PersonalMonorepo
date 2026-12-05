@@ -136,6 +136,30 @@ Hammerspoon 2 is planned but not stable yet, so this deliberately stays
 on the current `hammerspoon` cask. When v2 is stable, revisit both the
 cask in `darwin-universal.nix` and the Lua config before migrating.
 
+### linux-builder VM cleanup
+
+linux-builder runs with `ephemeral = false`
+(`modules/roles/darwin/personal.nix`), so its VM disk image
+(`/var/lib/linux-builder/nixos.qcow2`, 120 GB max) persists across
+restarts and the Nix store inside it grows until it fills the host disk.
+`linux-builder-clean` from `nix/scripts` reclaims that space:
+
+- `sudo linux-builder-clean` (default) garbage-collects inside the running
+  VM, i.e. `ssh linux-builder -- nix-collect-garbage -d`.
+- `--keep <days>` keeps the last `<days>` of store generations instead.
+- `--reset` stops the builder, deletes the disk image, and restarts the
+  daemon, which recreates the VM from scratch — everything inside the old
+  VM is gone, and the next build starts from an empty store.
+- `--dry-run` prints each step without running it.
+
+It is scheduled weekly as a **system** launchd daemon
+(`org.nixos.linux-builder-gc`, Sunday 03:00, in the same `personal.nix`),
+logging to `/var/log/linux-builder-gc.log` and `.log.error`. Root is
+required — and therefore a system daemon — because the builder's ssh key
+`/etc/nix/builder_ed25519` is root-only. The timer only ever runs the GC
+mode; resetting stays manual, since it destroys the VM. On machines
+without linux-builder the script exits quietly, so the timer is harmless.
+
 ## Day-to-day updates
 
 Every host gets an `update` command (from
