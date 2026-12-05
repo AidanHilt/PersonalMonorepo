@@ -14,35 +14,38 @@ Two files carry all the logic:
 - `flake.nix` — the discovery layer. Finds every directory under
   `operators/` containing a `go.mod`, maps `nix/mk-operator.nix` over
   each, and exposes `<name>-binary`, `<name>-crds`, `<name>-rbac`,
-  `<name>-image`, `<name>-chart` packages per operator plus a `default`
-  `linkFarm` aggregate of every operator's image + chart.
+  `<name>-image`, `<name>-image-amd64`, `<name>-image-arm64`,
+  `<name>-chart` packages per operator plus a `default` `linkFarm`
+  aggregate of every operator's image + chart.
 - `nix/mk-operator.nix` — the shared builder invoked once per operator.
   Everything under `operators/` is data; adding an operator means adding
   a directory, not writing Nix.
 
-Supported systems for the per-operator packages (`<name>-binary`,
-`<name>-crds`, `<name>-rbac`, `<name>-image`, `<name>-chart`, `default`)
-are `x86_64-linux` and `aarch64-linux` only, via
-`flake-utils.lib.eachSystem`. Inputs: `nixpkgs` (`nixos-unstable`),
-`flake-utils`, `nix2container` (`inputs.nixpkgs.follows = "nixpkgs"`).
+Every one of those packages is exposed for four systems —
+`x86_64-linux`, `aarch64-linux`, `x86_64-darwin`, `aarch64-darwin` — via a
+single `flake-utils.lib.eachSystem`. Inputs: `nixpkgs`
+(`nixos-unstable`), `flake-utils`, `nix2container`
+(`inputs.nixpkgs.follows = "nixpkgs"`).
+
+A darwin host carrying the full package set is possible because operator
+images are cross-compiled by the Go toolchain instead of
+`pkgsCross`/binfmt — see "Image" below. The image packages are therefore
+host-independent in *value*: `<name>-image-amd64` is the same Linux image
+whether it was built on a Mac or on a Linux box.
 
 `flake.nix` also exposes a `skopeo-nix2container` package — a
 host-native build of nix2container's skopeo fork, which understands a
 `nix:` transport that reads the image JSON an `n2c.buildImage` output
-produces — for the wider system set `x86_64-linux`, `aarch64-linux`,
-`x86_64-darwin`, `aarch64-darwin` (`nix2container.packages.${system}.skopeo-nix2container`,
-merged into the Linux-only output set above via
-`nixpkgs.lib.recursiveUpdate`). It exists so a non-Linux host (e.g. a
-macOS dev machine) can copy a Linux-built operator image out of the Nix
-store without executing any Linux-built binary itself. `operator-reconcile`
+produces (`nix2container.packages.${system}.skopeo-nix2container`, again
+on all four systems). It exists so a non-Linux host (e.g. a macOS dev
+machine) can copy a Linux-built operator image out of the Nix store
+without executing any Linux-built binary itself. `operator-reconcile`
 uses it to copy `nix:$IMAGE_PATH` either to a `docker-archive:` tarball that
 it then feeds to `kind load image-archive` (the default delivery path, which
 only reaches a node on the same machine) or straight to a disposable LAN
 registry it serves from the dev machine with `crane` (`--registry-mode`,
 which is what reaches a cluster whose node lives on another host). See
-[README.md](README.md)'s "Local dev loop". Per-operator outputs themselves
-remain Linux-only — `skopeo-nix2container` is the only cross-system
-output this flake has.
+[README.md](README.md)'s "Local dev loop".
 
 `operators/miura/` is the one operator present today. Its Go module path
 is `miura`, its CRD kind is `Function` (group `miura.io`, short name
@@ -165,16 +168,75 @@ reconciler methods, not the API types' method sets.
 
 ### Image
 
-`n2c.buildImage { name = name; tag = imageTag; config.entrypoint = [ "${binary}/bin/cmd" ]; }`
-— no other config (no labels, no user, no env). `imageTag` is an interim
-placeholder equal to `chartVersion` (see "Chart assembly" below) — every
-build's image gets a tag equal to its own chart version for now. This is
-meant to be replaced by an auto-incrementing semver scheme once charts are
-actually published; it is not meant to be relied on as a stable identity
-beyond that. The entrypoint binary is built with `CGO_ENABLED = "0"` (see
-"Binary" above) — statically linked, because the rootfs carries only the CA
-bundle and no libc or ELF interpreter, so a dynamically linked binary would
-fail to `exec` there with "no such file or directory".
+There are three image packages per operator: `<name>-image` (the host's own
+architecture — on darwin that is still a *Linux* image for the Mac's
+architecture, never a darwin binary), `<name>-image-amd64` and
+`<name>-image-arm64`. All three are Linux images; they differ only in the
+architecture of the binary inside them. `operator-reconcile` builds one of
+the explicit two, chosen by the architecture of the node it deploys to (see
+[README.md](README.md)'s "Local dev loop").
+
+`imageTag` is an interim placeholder equal to `chartVersion` (see "Chart
+assembly" below) — every build's image gets a tag equal to its own chart
+version for now. This is meant to be replaced by an auto-incrementing
+semver scheme once charts are actually published; it is not meant to be
+relied on as a stable identity beyond that.
+
+What the image contains, and why:
+
+- **The binary inside is cross-compiled for Linux, by the Go toolchain.**
+  The same `buildGoModule` invocation as `binary` runs with `GOOS=linux`
+  and `GOARCH=amd64|arm64` in `env` (see "Binary" above). Because
+  `CGO_ENABLED = "0"` the result is static *and* pure Go, so Go's own
+  cross-compilation produces a correct Linux ELF at native speed on any
+  host — x86_64 or aarch64, Linux or darwin — with no cross C toolchain,
+  no binfmt emulation, no `pkgsCross` instantiation and no Linux builder
+  involved. That is why a Mac can build the image its cluster needs.
+  (`buildGoModule` only flattens the `$out/bin/linux_<goarch>/` install
+  directory by itself for a real cross *stdenv*, which this is not, so
+  `nix/mk-operator.nix` does it in `postInstall`; otherwise the entrypoint
+  path below would not exist.) Those cross variants set `doCheck = false`,
+  since `go test` would have to *exec* a Linux test binary; the native
+  `binary` keeps its tests. The vendoring fixed-output derivation is shared
+  between all targets — `go mod vendor` is platform-independent.
+- **The image declares the target architecture** (`arch = "amd64"|"arm64"`)
+  instead of n2c's default of the building host's `GOARCH`. Inferring it
+  from the caller was a real bug: an aarch64 host emitted an arm64 image
+  for an x86_64 node, and the only symptom inside the cluster was
+  `exec .../bin/cmd: no such file or directory`.
+- **The entrypoint binary ships in an explicit layer.** The pinned
+  nix2container's `buildImage` only auto-includes `copyToRoot` paths in a
+  layer; store paths that `config` merely *references* (here the
+  entrypoint) are never added — its customization layer is literally
+  `deps = [ configFile ]`, `ignore = configFile`. So the binary goes in as
+  `n2c.buildLayer { deps = [ imageBinary ]; }`: `deps` keeps the full
+  `/nix/store/<hash>-...` paths (only `copyToRoot` paths have that prefix
+  stripped), which is exactly what
+  `config.entrypoint = [ "${imageBinary}/bin/cmd" ]` refers to, and it
+  pulls in that binary's whole closure. Without this layer the image builds
+  and pushes fine and then fails to exec.
+- **`copyToRoot = [ pkgs.cacert ]`**, because controllers do in-process
+  HTTPS (e.g. go-git `ls-remote` against github.com), which Go validates
+  against the system root pool; a bare n2c image has no CAs at all, so
+  every such call fails with `x509: certificate signed by unknown
+  authority` while the Kubernetes API client still works (it uses the
+  projected service-account `ca.crt` explicitly).
+- **`SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt`**, a literal image path
+  rather than a `${pkgs.cacert}/...` store path: `copyToRoot` *strips* the
+  `/nix/store/<hash>-` prefix, so cacert's content lands at
+  `/etc/ssl/certs/ca-bundle.crt` inside the image and the store path itself
+  does not exist there. Pointing `SSL_CERT_FILE` at the store path (as this
+  did before) breaks trusted-root validation the moment the binary actually
+  runs. It is set at all because nixpkgs cacert only ships `ca-bundle.crt`,
+  which is not one of the paths Go probes by default on Linux;
+  `SSL_CERT_FILE` is honoured first.
+
+The entrypoint binary is statically linked (`CGO_ENABLED = "0"`, see
+"Binary" above) because the rootfs carries only the CA bundle — no libc and
+no ELF interpreter — so a dynamically linked binary would fail to `exec`
+there with "no such file or directory". Apart from the entrypoint and that
+one environment variable, `config` sets nothing: no `user`, no `labels`, no
+`workingDir`, no extra `env`.
 
 ### Chart assembly
 
@@ -252,10 +314,10 @@ Nix at build time):
 
 ## Checks
 
-`flake.nix` exposes `checks.<system>`, split into two tiers.
-
-**Linux (`x86_64-linux`, `aarch64-linux`) — the full tier.** `checks` is
-`perOperatorChecks // { statix; agent-validate; }`:
+`flake.nix` exposes `checks.<system>` for all four systems — `x86_64-linux`,
+`aarch64-linux`, `x86_64-darwin`, `aarch64-darwin` — and it is ONE tier:
+every system gets the same attribute set, `perOperatorChecks // { statix;
+agent-validate; }`:
 
 - `<name>-vet` — one `go vet ./...` check per discovered operator
   (`operators.<name>.vet`, defined in `nix/mk-operator.nix` section
@@ -275,11 +337,21 @@ Nix at build time):
   `nix/mono-flake`), so this fixture deliberately has no `--ignore`.
 - `agent-validate` — the aggregate. An empty-output marker `runCommand`
   named `aggregate-check` whose `buildInputs` are every per-operator package
-  (`binary`, `crds`, `rbac`, `image`, `chart`), every per-operator `<name>-vet`
-  check, and the `statix` fixture — so `nix build
-  .#checks.<system>.agent-validate` really builds the operators, not just
-  evaluates them. `default` (the image+chart `linkFarm`) is deliberately not
-  a build input: it only links outputs already covered.
+  (`binary`, `crds`, `rbac`, `chart`), every per-operator `<name>-vet` check,
+  the `operator-images` `linkFarm` (all three images per operator) and the
+  `statix` fixture — so `nix build .#checks.<system>.agent-validate` really
+  builds the operators, not just evaluates them. `default` (the image+chart
+  `linkFarm`) is deliberately not a build input: it only links outputs
+  already covered.
+
+  The images go in behind a `linkFarm` rather than directly because
+  `nix2container.buildImage`'s output is a bare `image-<name>.json` **file**,
+  and stdenv treats any build input that is a regular file as a setup hook
+  (`generic/setup.sh`: `if [ -f "$pkg" ]; then source "$pkg"`). Feeding that
+  JSON in directly makes bash try to execute it and the aggregate fails
+  before it proves anything; the `linkFarm` gives stdenv the
+  directory-shaped output it expects without dropping the image builds out
+  of the check.
 
 The ATTRIBUTE name is fixed by `agent-validate`'s flake contract and must
 stay `agent-validate`; the derivation it points at is deliberately named
@@ -295,33 +367,30 @@ Because the aggregate really builds every operator package, it needs
 (see "`vendor-hash.nix` handling" above) — a stale vendor hash fails the
 whole check.
 
-**darwin (`x86_64-darwin`, `aarch64-darwin`) — a runnable subset.** The
-second `eachSystem` block (the one that also carries
-`packages.skopeo-nix2container`) adds `checks.<system>` for the two darwin
-systems only: the same `statix` fixture, built from that system's own `pkgs`,
-plus an `agent-validate` attribute pointing at an `aggregate-check` whose
-only build input is that fixture.
+`checks.<system>.agent-validate` is the attribute `agent-validate` preflights
+for every flake it touches, and its absence there is exit 24 — which is why
+the same attribute is emitted on all four systems rather than only where the
+operator packages used to be buildable.
 
-Three reasons for the split:
+That one tier can cover a Mac at all is the cross-compilation result
+described in "Image" above: `image-amd64`/`image-arm64` are produced by the
+Go toolchain itself (`GOOS=linux` plus a forced `GOARCH`, on top of an
+already CGO-free build), so they have the same value on a darwin host as on
+a Linux one and nothing in the aggregate is Linux-*host*-only any more. There
+is consequently no darwin-specific stand-in, no second `eachSystem` block,
+and no `recursiveUpdate` precedence question: a Mac really does build the
+images it validates, instead of only running statix.
 
-- Everything else in this flake is Linux-only (`binary`/`crds`/`rbac`/
-  `image`/`chart` are built for `x86_64-linux`/`aarch64-linux`), so a darwin
-  aggregate must not reference them — doing so would make the darwin
-  `checks` unbuildable.
-- `agent-validate` preflights `checks.$(nix eval --raw --impure --expr
-  builtins.currentSystem).agent-validate` for every flake it touches and
-  exits 24 when it is absent. The statix fixture is exactly enough to make
-  that preflight satisfiable from a Mac, where the Linux tier cannot run.
-- The gate matters: that `eachSystem` list also covers the two Linux
-  systems, and `recursiveUpdate` gives the second argument precedence, so
-  emitting the darwin tier unconditionally would silently replace the Linux
-  `agent-validate` aggregate with the statix-only one.
+`<name>-vet` is the one check whose content is platform-dependent — it is a
+host-native `go vet ./...`, so on a Mac it vets darwin builds of the module.
+That is the point: vet checks the operator's Go source, not the image, and
+the per-architecture image packages in the aggregate are what cover the Linux
+cross-build.
 
-Linux-side checks are therefore validated on a Linux host today. A
-`linux-builder` is provisioned for this Mac in `/etc/nix/machines`, but it is
-not wired up in `/etc/nix/nix.conf` (no `builders` line), so `nix build
-.#checks.aarch64-linux.agent-validate` / the `-vet` checks cannot be realised
-here yet. The darwin tier is a liveness check, not equivalent coverage.
+Building *another* system's checks from a Mac (e.g. `nix build
+.#checks.aarch64-linux.agent-validate`) still needs a builder for that
+system. The four systems are equivalent in what they expose, not in where
+they can be realised.
 
 ## Making changes
 

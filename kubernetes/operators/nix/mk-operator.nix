@@ -40,54 +40,113 @@ let
   # Each operator is its own Go module (own go.mod/go.sum), not a subpackage
   # of a shared module, so one operator's dependency bump never forces
   # re-pinning every other operator's vendorHash.
+  #
+  # makeOperatorBinary takes the target as an argument, because the same
+  # source has to be built twice: once for whatever host is doing the build
+  # (vet, CRDs/RBAC generation and a plain `nix build .#<name>-binary` all
+  # stay native) and once for the container image, which is always Linux.
+  # `goarch = null` means "this host's own platform and GOOS", leaving
+  # buildGoModule's defaults completely untouched.
+  #
+  # WHY the Go toolchain's own cross-compilation instead of pkgsCross/binfmt:
+  # the binary is pure Go and CGO_ENABLED=0 (see below), so the toolchain
+  # emits a correct Linux ELF for amd64/arm64 while running at native speed
+  # on ANY host — x86_64 or aarch64, Linux or darwin. No cross C toolchain,
+  # no binfmt emulation, no second nixpkgs instantiation, and bit-identical
+  # output regardless of which host ran the build.
   ##############################################################################
-  binary = pkgs.buildGoModule {
-    pname = name;
-    version = "dev";
-    inherit src;
-    inherit vendorHash;
-    subPackages = [ "cmd" ];
+  makeOperatorBinary =
+    pkgsArg: goarch:
+    pkgsArg.buildGoModule {
+      pname = name;
+      version = "dev";
+      inherit src;
+      inherit vendorHash;
+      subPackages = [ "cmd" ];
 
-    # The image rootfs (see section 4) deliberately carries no libc and no
-    # ELF interpreter, only a CA bundle — so the manager binary has to be
-    # statically linked. CGO is on by default whenever a C toolchain is
-    # present, and a cgo-enabled Go binary is dynamically linked: it needs
-    # its PT_INTERP loader (e.g. /lib64/ld-linux-x86-64.so.2) plus libc at
-    # runtime, which that rootfs does not have — execve then fails with the
-    # misleading "no such file or directory", pointing at a binary that is
-    # plainly there. CGO_ENABLED=0 emits a static binary instead. Nothing
-    # here needs cgo: controller-runtime and the go-git/client-go stack the
-    # operators pull in are pure Go, and Go's own DNS resolver is what a
-    # container wants anyway. This is also how kubebuilder-style controller
-    # images are built (static binary on a distroless-like rootfs).
-    env = {
-      CGO_ENABLED = "0";
+      # The image rootfs (see section 4) deliberately carries no libc and no
+      # ELF interpreter, only a CA bundle — so the manager binary has to be
+      # statically linked. CGO is on by default whenever a C toolchain is
+      # present, and a cgo-enabled Go binary is dynamically linked: it needs
+      # its PT_INTERP loader (e.g. /lib64/ld-linux-x86-64.so.2) plus libc at
+      # runtime, which that rootfs does not have — execve then fails with the
+      # misleading "no such file or directory", pointing at a binary that is
+      # plainly there. CGO_ENABLED=0 emits a static binary instead. Nothing
+      # here needs cgo: controller-runtime and the go-git/client-go stack the
+      # operators pull in are pure Go, and Go's own DNS resolver is what a
+      # container wants anyway. This is also how kubebuilder-style controller
+      # images are built (static binary on a distroless-like rootfs). It is
+      # also what makes the GOOS/GOARCH cross-build below possible at all:
+      # cgo would need a real cross toolchain.
+      env = {
+        CGO_ENABLED = "0";
+      }
+      // lib.optionalAttrs (goarch != null) {
+        GOOS = "linux";
+        GOARCH = goarch;
+      };
+
+      # deepcopy (zz_generated.deepcopy.go) is generated here at build time,
+      # not committed to the source tree — controller-gen needs it to exist
+      # before the module compiles (api/v1alpha1 types implement
+      # runtime.Object via generated DeepCopyObject methods).
+      nativeBuildInputs = [
+        pkgsArg.kubernetes-controller-tools
+        pkgsArg.go
+      ];
+      preBuild = ''
+        controller-gen object paths=./api/...
+      '';
+
+      # buildGoModule only normalizes the $GOPATH/bin/${GOOS}_${GOARCH}/
+      # install directory into $out/bin when the whole stdenv is cross
+      # (`stdenv.hostPlatform != stdenv.buildPlatform`). Setting GOOS/GOARCH
+      # through `env` is not a cross stdenv build, so `go install` leaves the
+      # binary at $out/bin/linux_${goarch}/cmd — while the image entrypoint
+      # (section 4) points at ${imageBinary}/bin/cmd, which would then simply
+      # not exist, surfacing inside the container as the same misleading
+      # "no such file or directory" as a missing ELF interpreter. Flatten it
+      # here, once, so every consumer can keep relying on bin/cmd.
+      postInstall = lib.optionalString (goarch != null) ''
+        if [ -d "$out/bin/linux_${goarch}" ]; then
+          mv "$out/bin/linux_${goarch}"/* "$out/bin/"
+          rmdir "$out/bin/linux_${goarch}"
+        fi
+      '';
+
+      # buildGoModule's checkPhase runs `go test` — which would compile a
+      # test binary for this target and then EXEC it. A GOARCH-forced build
+      # is a Linux binary, and a darwin host cannot run it (nor can an
+      # aarch64 host run amd64), so `doCheck` is off for those. The native
+      # variant keeps buildGoModule's default.
+      doCheck = goarch == null;
+
+      # buildGoModule's internal goModules fixed-output derivation (which
+      # runs `go mod vendor` to produce the vendor directory) inherits this
+      # derivation's preBuild and env. On current nixpkgs, GOFLAGS (including
+      # -mod=vendor) lives in env, so goModules runs with -mod=vendor set --
+      # meaning the preBuild above would run controller-gen before `go mod
+      # vendor` has populated vendor/, failing with "inconsistent vendoring".
+      # Deepcopy generation has nothing to do with dependency vendoring, so
+      # it is cleared here, scoped to just the goModules FOD.
+      overrideModAttrs =
+        _:
+        {
+          preBuild = "";
+        }
+        // lib.optionalAttrs (goarch != null) {
+          # `go mod vendor` is platform-independent — it collects the sources
+          # every build configuration could need, not just this GOOS/GOARCH's
+          # — so GOOS/GOARCH are dropped again here. All targets then share
+          # one goModules derivation (one already-populated store path)
+          # instead of running `go mod vendor` once per target architecture.
+          env = {
+            CGO_ENABLED = "0";
+          };
+        };
     };
 
-    # deepcopy (zz_generated.deepcopy.go) is generated here at build time,
-    # not committed to the source tree — controller-gen needs it to exist
-    # before the module compiles (api/v1alpha1 types implement
-    # runtime.Object via generated DeepCopyObject methods).
-    nativeBuildInputs = [
-      pkgs.kubernetes-controller-tools
-      pkgs.go
-    ];
-    preBuild = ''
-      controller-gen object paths=./api/...
-    '';
-
-    # buildGoModule's internal goModules fixed-output derivation (which
-    # runs `go mod vendor` to produce the vendor directory) inherits this
-    # derivation's preBuild and env. On current nixpkgs, GOFLAGS (including
-    # -mod=vendor) lives in env, so goModules runs with -mod=vendor set --
-    # meaning the preBuild above would run controller-gen before `go mod
-    # vendor` has populated vendor/, failing with "inconsistent vendoring".
-    # Deepcopy generation has nothing to do with dependency vendoring, so
-    # it is cleared here, scoped to just the goModules FOD.
-    overrideModAttrs = _: {
-      preBuild = "";
-    };
-  };
+  binary = makeOperatorBinary pkgs null;
 
   ##############################################################################
   # 3. CRD + RBAC generation
@@ -251,6 +310,23 @@ let
 
   imageTag = chartVersion;
 
+  # One image per target architecture. Everything here is per-image because
+  # the binary inside it is architecture-specific: GOOS is forced to linux
+  # (see section 2) even when the host building it is a Mac, and the declared
+  # `arch` is what goes into the image manifest — never the builder's own
+  # architecture, which n2c would otherwise default to. A darwin host
+  # therefore still produces a Linux image, just for its own GOARCH.
+  #
+  # The `layers` entry is the entrypoint-binary fix, not an optimization: the
+  # pinned nix2container's buildImage only ever auto-includes copyToRoot paths
+  # in a layer, and ignores store paths merely mentioned by `config` (that is
+  # literally how its customization layer is built — `deps = [ configFile ]`,
+  # `ignore = configFile`). So an entrypoint naming ${imageBinary}/bin/cmd
+  # without a layer shipping that store path yields an image whose entrypoint
+  # does not exist in its rootfs. buildLayer deps keep the full /nix/store
+  # paths (only copyToRoot paths get their prefix stripped), which is exactly
+  # what the entrypoint refers to, and pull in that binary's whole closure.
+  #
   # The image rootfs carries a CA bundle because controllers do in-process
   # HTTPS (e.g. go-git ls-remote against github.com), which Go validates
   # against the system root pool; a bare n2c image has no CAs at all, so
@@ -259,15 +335,38 @@ let
   # projected service-account ca.crt explicitly). SSL_CERT_FILE is set
   # because nixpkgs cacert only ships ca-bundle.crt, which is not one of the
   # paths Go probes by default on Linux; SSL_CERT_FILE is honoured first.
-  image = n2c.buildImage {
-    inherit name;
-    tag = imageTag;
-    copyToRoot = [ pkgs.cacert ];
-    config = {
-      entrypoint = [ "${binary}/bin/cmd" ];
-      env = [ "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt" ];
+  # It points at the path cacert has AFTER copyToRoot strips its
+  # /nix/store/<hash>- prefix (nix2container rewrites `^<store path>` to
+  # nothing), i.e. /etc/ssl/certs/ca-bundle.crt inside the image — the
+  # ${pkgs.cacert}/... store path itself does not exist there.
+  makeOperatorImage =
+    goarch:
+    let
+      imageBinary = makeOperatorBinary pkgs goarch;
+    in
+    n2c.buildImage {
+      inherit name;
+      tag = imageTag;
+      layers = [
+        (n2c.buildLayer { deps = [ imageBinary ]; })
+      ];
+      copyToRoot = [ pkgs.cacert ];
+      # GOARCH names (amd64/arm64) are the OCI architecture names too.
+      arch = goarch;
+      config = {
+        entrypoint = [ "${imageBinary}/bin/cmd" ];
+        env = [ "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt" ];
+      };
     };
-  };
+
+  # `image` is this host's own architecture — on a Linux host that is the
+  # single obvious image, and on a darwin host it is still a LINUX image (for
+  # the Mac's architecture), never a darwin binary in a Linux image. The
+  # explicit per-architecture packages are what the dev loop picks from,
+  # based on the architecture of the node it is deploying to.
+  image = makeOperatorImage pkgs.go.GOARCH;
+  imageAmd64 = makeOperatorImage "amd64";
+  imageArm64 = makeOperatorImage "arm64";
 
   ##############################################################################
   # 5. Chart assembly
@@ -358,6 +457,8 @@ in
     rbac
     vet
     image
+    imageAmd64
+    imageArm64
     chart
     ;
 }

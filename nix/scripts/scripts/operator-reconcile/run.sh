@@ -54,6 +54,14 @@ show_help() {
   echo "loop). There is deliberately no context flag: the loop talks to the"
   echo "cluster you are already pointed at."
   echo ""
+  echo "The image is built for the architecture of the CLUSTER's node, not for"
+  echo "this machine's: each cycle reads it from that same cluster"
+  echo "('kubectl get nodes -o jsonpath={.items[0].status.nodeInfo.architecture}',"
+  echo "amd64 or arm64) and builds <operator>-image-amd64 or -image-arm64"
+  echo "accordingly, so an arm64 laptop can drive an x86_64 cluster. Both"
+  echo "delivery modes do this; if the node architecture cannot be read, the"
+  echo "cycle fails rather than build an image the node could not execute."
+  echo ""
   echo "ARGUMENTS:"
   echo "  <operator-name>             Name of the operator to sync (required)"
   echo ""
@@ -322,17 +330,61 @@ sync_operator_via_registry() {
 sync_operator() {
   local OPERATOR_NAME=$1
 
+  # The nix SYSTEM to evaluate packages in: this machine's own platform. The
+  # flake exposes its package set for every system it supports, so this only
+  # has to name the host, not the target -- the target node's architecture is
+  # a separate question, answered from the cluster itself below. All four
+  # mappings match systems the operators flake actually exposes; a darwin host
+  # resolves natively because the image is cross-compiled by the Go toolchain,
+  # not by a Linux builder.
+  local ARCH
   ARCH="$(uname -m)"
+  local OS
   OS="$(uname -s)"
 
-  if [ "$OS" = "Linux" ] && [ "$ARCH" = "x86_64" ]; then
-    SYSTEM="x86_64-linux"
-  else
-    SYSTEM="aarch64-linux"
+  local SYSTEM
+  case "${OS}/${ARCH}" in
+  Linux/x86_64) SYSTEM="x86_64-linux" ;;
+  Linux/*) SYSTEM="aarch64-linux" ;;
+  Darwin/arm64) SYSTEM="aarch64-darwin" ;;
+  Darwin/*) SYSTEM="x86_64-darwin" ;;
+  *)
+    print_error "Unsupported host platform '${OS} ${ARCH}': the operators flake exposes x86_64-linux, aarch64-linux, x86_64-darwin and aarch64-darwin only"
+    return 1
+    ;;
+  esac
+
+  # The image has to match the architecture of the NODE that will run it, not
+  # the architecture of this machine: an aarch64 laptop talking to an x86_64
+  # node (which is exactly how the 'exec /nix/store/.../bin/cmd: no such file
+  # or directory' failure looked) would otherwise push an image the node can
+  # pull but never execute. So ask the cluster -- the ambient current-context
+  # target, like every other kubectl call here -- and pick the matching image
+  # package. Guessing from `uname -m` is what got this wrong.
+  local NODE_ARCH
+  if ! NODE_ARCH="$(kubectl get nodes -o jsonpath='{.items[0].status.nodeInfo.architecture}')"; then
+    print_error "Could not read the architecture of the cluster's nodes (kubectl get nodes -o jsonpath={.items[0].status.nodeInfo.architecture} failed); the image has to match the node, so there is nothing safe to build"
+    return 1
   fi
 
+  local IMAGE_SUFFIX
+  case "$NODE_ARCH" in
+  amd64) IMAGE_SUFFIX="-amd64" ;;
+  arm64) IMAGE_SUFFIX="-arm64" ;;
+  "")
+    print_error "Could not determine the architecture of the cluster's nodes ('kubectl get nodes -o jsonpath={.items[0].status.nodeInfo.architecture}' returned nothing); the image has to match the node, so there is nothing safe to build"
+    return 1
+    ;;
+  *)
+    print_error "Cluster node architecture '${NODE_ARCH}' has no matching operator image (expected amd64 or arm64)"
+    return 1
+    ;;
+  esac
+
+  print_debug "Host platform ${SYSTEM}; target node architecture ${NODE_ARCH} (${OPERATOR_NAME}-image${IMAGE_SUFFIX})"
+
   local IMAGE_PATH
-  if ! IMAGE_PATH=$(nix build "${PERSONAL_MONOREPO_LOCATION}/kubernetes/operators#packages.${SYSTEM}.${OPERATOR_NAME}-image" --no-link --print-out-paths); then
+  if ! IMAGE_PATH=$(nix build "${PERSONAL_MONOREPO_LOCATION}/kubernetes/operators#packages.${SYSTEM}.${OPERATOR_NAME}-image${IMAGE_SUFFIX}" --no-link --print-out-paths); then
     print_error "Image build failed for ${OPERATOR_NAME}"
     return 1
   fi
@@ -352,6 +404,10 @@ sync_operator() {
 
   # nix build returns the same store path when nothing relevant changed, so
   # this only redeploys the operator when it's actually affected by the edit.
+  # The image attribute is architecture-specific, so switching the target
+  # node's architecture changes IMAGE_PATH (the chart itself is
+  # architecture-independent and stays put); the AND below still notices a
+  # new image on its own, and the state-file keys stay per operator.
   if [[ "$IMAGE_PATH" == "$PREVIOUS_IMAGE_PATH" && "$CHART_PATH" == "$PREVIOUS_CHART_PATH" ]]; then
     print_debug "${OPERATOR_NAME} unchanged"
     return 0
