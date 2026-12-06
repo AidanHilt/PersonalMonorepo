@@ -29,7 +29,7 @@ not this chart.)
 | File | Renders | Gated on |
 | --- | --- | --- |
 | `templates/main.yaml` | per-hostname `Issuer`/`Certificate` (Vault PKI), shared or per-ingress `Gateway`s, one `VirtualService` per hostname, plus the `cert-issuer` ServiceAccount/Role/RoleBinding per namespace | `enabled && destinationSvc && !multiHost` |
-| `templates/multihost.yaml` | the one `internal-gateway` `Gateway` (port-80 union server plus one 443 server per root hostname), one aggregated `Issuer`/`Certificate` per root hostname, plus one `VirtualService` per hostname per ingress | `enabled && destinationSvc && multiHost` |
+| `templates/multihost.yaml` | the one `internal-gateway` `Gateway` (port-80 union server plus one 443 server per root hostname), one aggregated `Issuer`/`Certificate` per root hostname, plus one `VirtualService` per hostname per ingress — and, when `main.yaml` will not, the `cert-issuer` ServiceAccount/Role/RoleBinding in `istio-system` | `enabled && destinationSvc && multiHost` (identity trio: see Gotchas) |
 | `templates/auth.yaml` | per-ingress `AuthorizationPolicy`s (authentik `CUSTOM` policy and an `ALLOW` policy) | `enabled && destinationSvc && !multiHost`, authentik policies need `authentik.enabled` too |
 | `templates/auth-static.yaml` | the namespace-wide deny-all/intra-cluster `ALLOW` policies and the authentik outpost policies | `authentik.enabled` only |
 
@@ -198,27 +198,37 @@ That has two consequences for how the VirtualService is built:
   `auth.proxy.enabled` like everywhere else, so a `multiHost` app that wants
   SSO has to opt in.
 - **`multiHost` entries bypass `k8s-resources-common`.** `multihost.yaml` reads
-  an ingress's own values directly (`$ingress.enabled`, `$ingress.prefixes`, …)
-  and never calls `common.isItemEnabled`/`common.mergeGroupOverrides`, unlike
+  a `multiHost` ingress's own values directly (`$ingress.enabled`,
+  `$ingress.prefixes`, …) and never calls
+  `common.isItemEnabled`/`common.mergeGroupOverrides` for *it*, unlike
   `main.yaml`/`auth.yaml`. So a `multiHost` ingress cannot be enabled through a
   `groupName` and group-level overrides do not apply to it. Nothing needs
   either today (`homepage` is the only such entry), but adopting `multiHost`
-  for a grouped app would silently drop them.
+  for a grouped app would silently drop them. (The one place this file does call
+  those helpers is the cert-issuer predicate, which evaluates the other,
+  non-`multiHost` ingresses — see the identity gotcha below.)
 - **Server settings are shared per port.** All `multiHost` ingresses land on
   one port-80 server with a single combined `hosts` list; TLS is the one
   setting that is split out, into one 443 server per *root* hostname. Per-host
   redirects or per-host TLS modes still cannot be expressed without splitting
   further.
-- **`multihost.yaml`'s Issuer borrows `main.yaml`'s `cert-issuer` identity.**
-  The `cert-issuer` ServiceAccount plus the `cert-manager-token-request`
-  Role/RoleBinding that let cert-manager mint tokens for it are rendered by
-  `main.yaml`, for the namespaces of its own (non-`multiHost`) ingresses only.
-  `multihost.yaml`'s Issuer is in `istio-system` and authenticates as
-  `cert-issuer` there, so it depends on some enabled non-`multiHost`
-  `istio-system` ingress creating that identity — incidental rather than
-  guaranteed, the same sharp edge as the `shared-*` objects below. A cluster
-  whose only istio ingresses were `multiHost` ones would fail to authenticate
-  to Vault.
+- **Who renders `istio-system`'s `cert-issuer` identity is a computed, cross-template
+  predicate.** `multihost.yaml`'s Issuers authenticate as the `cert-issuer`
+  ServiceAccount, which needs the `cert-manager-token-request` Role/RoleBinding
+  that lets cert-manager mint tokens for it. `main.yaml` renders that trio only
+  for the namespaces of its own (non-`multiHost`) ingresses — a cluster whose
+  only istio ingresses were `multiHost` ones would have no identity to
+  authenticate as and never get a certificate. So `multihost.yaml` renders the
+  trio for `istio-system` itself, but **only when `main.yaml` would not**: it
+  first computes `$standardCertIssuerNamespaces`, the set of namespaces that have
+  at least one enabled, `destinationSvc`-bearing, non-`multiHost` ingress (the
+  same `$enabled` / `$create` / `destinationSvc` guard and
+  `namespace | default "istio-system"` resolution `main.yaml` uses), and emits
+  the trio only if `istio-system` is not in it (and at least one non-IP root
+  hostname exists). The two templates cannot coordinate, so the predicate *is*
+  the coordination: exactly one of them renders the trio in any values state, so
+  the release never carries duplicate objects. If `main.yaml`'s guard or
+  namespace resolution changes, that predicate has to change with it.
 - **`hostname` values are shared with the VirtualService.** Both sides come from
   `$ingressHosts`, so changing the hostname computation changes the Gateway and
   the VirtualService together — but also changes the VS *name* (`safeHostname`)

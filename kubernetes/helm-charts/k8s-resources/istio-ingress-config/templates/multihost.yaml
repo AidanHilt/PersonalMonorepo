@@ -17,6 +17,31 @@
 {{- $gatewayHosts := dict }}
 {{- $ingressHosts := dict }}
 {{- $rootHosts := dict }}
+{{- /* The `cert-issuer` ServiceAccount plus the `cert-manager-token-request`
+       Role/RoleBinding that let cert-manager mint tokens for it are only
+       rendered by main.yaml, and only for the namespaces of its own ingresses
+       — it skips multiHost ingresses wholesale ($create). The Issuers below are
+       in istio-system and authenticate as that identity, so a cluster with
+       only multiHost ingresses would have no identity to authenticate as and
+       never obtain a certificate. This template therefore renders the trio for
+       istio-system itself, but only when main.yaml would NOT — so exactly one
+       of the two templates ever emits it, in any values state, and the same
+       helm release never carries duplicate objects. This predicate mirrors
+       main.yaml's own guard ($enabled / $create / destinationSvc) and namespace
+       resolution ($ingressDetails.namespace | default "istio-system") rather
+       than re-deriving the rule, since predicting its rendering is the point;
+       keep the two in sync if that guard changes. */ -}}
+{{- $standardCertIssuerNamespaces := dict }}
+{{- range $ingressName, $ingress := .Values }}
+  {{- if ne $ingressName "hostnames" }}
+    {{- $create := not (hasKey $ingress "multiHost" | ternary $ingress.multiHost false) }}
+    {{- $enabled := or $ingress.enabled (include "common.isItemEnabled" (dict "item" $ingress "Values" $.Values)) }}
+    {{- if and $enabled $create $ingress.destinationSvc }}
+      {{- $ingressDetails := include "common.mergeGroupOverrides" (dict "item" $ingress "itemName" $ingressName) | fromYaml }}
+      {{- $_ := set $standardCertIssuerNamespaces ($ingressDetails.namespace | default "istio-system") true }}
+    {{- end }}
+  {{- end }}
+{{- end }}
 {{- range $ingressName, $ingress := .Values }}
   {{- if ne $ingressName "hostnames" }}
     {{- if and $ingress.enabled $ingress.destinationSvc ($ingress.multiHost | default false) }}
@@ -56,9 +81,9 @@
        (subdomain-less) or `<ingress>-<safeRoot>` (subdomain-qualified) so the
        two templates can never mint the same object. These objects live in
        istio-system beside the Gateway, because Istio resolves a
-       `credentialName` in the gateway workload's own namespace and the
-       `cert-issuer` ServiceAccount/Vault role main.yaml installs there is the
-       identity this Issuer authenticates as. */ -}}
+       `credentialName` in the gateway workload's own namespace, and the
+       `cert-issuer` identity this Issuer authenticates as is rendered below.
+       */ -}}
 {{- if gt (len $gatewayHosts) 0 }}
   {{- range $safeRoot, $rootHostSet := $rootHosts }}
 apiVersion: cert-manager.io/v1
@@ -137,6 +162,44 @@ spec:
         - {{ $host }}
     {{- end }}
   {{- end }}
+---
+{{- end }}
+{{- /* The cert-issuer identity, rendered here only when main.yaml will not (see
+       $standardCertIssuerNamespaces above). Gated on a non-empty $rootHosts: a
+       cluster whose multiHost hosts are all bare IPs mints no Issuer at all, so
+       it needs no identity either. Object shapes are byte-identical to
+       main.yaml's trio. */ -}}
+{{- if and (gt (len $rootHosts) 0) (not (hasKey $standardCertIssuerNamespaces "istio-system")) }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: cert-issuer
+  namespace: istio-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: cert-manager-token-request
+  namespace: istio-system
+rules:
+  - apiGroups: [""]
+    resources: ["serviceaccounts/token"]
+    resourceNames: ["cert-issuer"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cert-manager-token-request
+  namespace: istio-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: cert-manager-token-request
+subjects:
+  - kind: ServiceAccount
+    name: cert-manager
+    namespace: cert-manager
 ---
 {{- end }}
 {{- range $ingressName, $ingress := .Values }}
