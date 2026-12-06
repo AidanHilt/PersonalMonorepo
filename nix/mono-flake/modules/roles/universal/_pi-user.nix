@@ -75,6 +75,7 @@ in
     # top-level `luacheck` attribute.
     pkgs.stylua
     pkgs.lua52Packages.luacheck
+    pkgs.istioctl
   ]
   ++ platformPackages;
 }
