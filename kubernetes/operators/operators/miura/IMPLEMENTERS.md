@@ -123,9 +123,10 @@ fold described at the top of this file:
 - `build.go` — the build `Job`. See "Build Job design" below.
 - `serving.go` — the Knative `Service`. See "Why unstructured, not a
   typed client" and "Knative Service template drift guard" below.
-- `routing.go` — the Istio `VirtualService`, and the two small helpers
+- `routing.go` — the Istio `VirtualService`, the two small helpers
   (`httpHost`, `gatewayRef`) that decide a Function's hostname and which
-  Gateway it routes through. See "VirtualService routing choice" below.
+  Gateway it routes through, and `populateVirtualService`/`functionServiceHost`
+  (the route's destination). See "VirtualService routing choice" below.
 - `gateway.go` — the operator's *external* serving network objects: the
   shared Istio `Gateway` and one `ALLOW` `AuthorizationPolicy` per HTTP
   Function, plus the label-based sweep that cleans them up. See "External
@@ -343,25 +344,45 @@ Reading the log:
 
 ### VirtualService routing choice
 
-The generated `VirtualService` does not address the Knative-generated
-child `Service`/route directly. Instead, its `route[].destination.host`
-is always the cluster-local `knative-local-gateway.istio-system.svc.
-cluster.local` Service (the same internal gateway Knative's own
-net-istio ingress controller routes through), with an HTTP header
-operation (`headers.request.set`) rewriting `Host` to the Knative
-Service's own cluster-local hostname,
-`<name>.<namespace>.svc.cluster.local`. This is the documented pattern
-for fronting a Knative Service with a hand-authored `VirtualService` on
-a custom (non-Knative-owned) `Gateway`: Knative's internal routing is
-entirely Host-header-based once traffic reaches the mesh, so forwarding
-to the shared local gateway Service with the right `Host` header is
-sufficient without needing to look up (or re-create logic for) whatever
-Knative-managed child objects/routes exist for that revision. The
-alternative — reading the Knative Service's own `status.address`/
-generated child `Service`/`VirtualService` and pointing at those
-directly — was not used, since it would require watching more
-Knative-owned objects (racy against their own reconciliation) for no
-benefit over the static gateway hostname.
+The generated `VirtualService` routes matched external requests **directly
+into the mesh**, to the Function's own Knative Service:
+`route[].destination.host` is `<name>.<namespace>.svc.cluster.local` on
+port 80, and an HTTP header operation (`headers.request.set`) rewrites
+`Host` to that same cluster-local hostname. That host is exactly what the
+mesh-mode `VirtualService` Knative's net-istio controller generates for the
+Service (`gateways: [mesh]`, `hosts: <name>.<namespace>...`) matches, and
+that object is what applies the revision routing and sets the
+`Knative-Serving-Namespace`/`Knative-Serving-Revision` headers — so matching
+its host is all miura has to do. The destination host and the rewritten
+`Host` header come from one helper (`functionServiceHost`), so they cannot
+drift apart.
+
+**Why not the documented `knative-local-gateway` hop.** The
+frequently-published pattern for fronting a Knative Service with a
+hand-authored `VirtualService` on a custom (non-Knative-owned) `Gateway` is
+to forward to the cluster-local
+`knative-local-gateway.istio-system.svc.cluster.local` Service and rewrite
+`Host` — Knative's internal routing is Host-header-based once traffic is in
+the mesh. That pattern was implemented here first and **abandoned**: it only
+works if something actually serves that Service. `knative-local-gateway`
+selects workloads labelled `istio=ingressgateway`, and an install where the
+operator owns only the shared edge gateway (see "External serving network":
+the upstream `istio: gateway` workload, `--default-gateway-selector`
+`istio=gateway`) runs **no** workload carrying `istio=ingressgateway`. The
+Service therefore had empty Endpoints and every external request to a
+Function died at that hop with `503 no healthy upstream` — observed live on
+a `minimal` Function's fully-ready (3/3 pods) Knative Service, while its
+generated mesh `VirtualService` was already proving the direct route works.
+Deploying an `istio=ingressgateway` workload to make the hop functional is
+serving infrastructure, not operator work, and it would put a second proxy
+in a serving path the operator otherwise owns end to end; the direct-mesh
+destination keeps that path single-owner.
+
+The alternative *not* worth revisiting — reading the Knative Service's own
+`status.address`/generated child `Service`/`VirtualService` and pointing at
+those — is still not used: it would mean watching more Knative-owned objects
+(racy against their own reconciliation) to learn a hostname that is
+derivable from the `Function` itself.
 
 ### External serving network (Gateway + AuthorizationPolicy)
 
@@ -480,6 +501,10 @@ described under "Knative Service template drift guard" above: they pin the
 added/removed/changed paths the helper reports, and — the reason the guard
 is safe to rely on — that a template read back through JSON (integers as
 float64 rather than int64) does not read as drift.
+`routing_test.go` covers `populateVirtualService`/`functionServiceHost` the
+same builder-level way, and pins the load-bearing bit of "VirtualService
+routing choice": the route destination is the Function's own Knative
+Service host, never the `knative-local-gateway` hop.
 
 ### Operator-wide flags (`internal/config`)
 

@@ -28,23 +28,42 @@ const (
 	reasonRoutedConfigured = "Configured"
 	reasonRoutedFailed     = "Failed"
 
-	// knativeLocalGatewayHost is the cluster-local Service every
-	// Knative Route is reachable through inside the mesh. Routing
-	// external traffic to it — rather than addressing a Knative-managed
-	// Service/VirtualService directly — is the documented pattern for
-	// fronting a Knative Service with a hand-authored Istio
-	// VirtualService on a custom (non-Knative-owned) Gateway: the
-	// generated VirtualService below forwards matched requests to this
-	// gateway Service with the Host header rewritten to the Knative
-	// Service's own cluster-local hostname
-	// ("<name>.<namespace>.svc.cluster.local"), and Knative's internal
-	// routing (sidecar-injected, Host-header-based) takes it from
-	// there. See IMPLEMENTERS.md for more on this choice and the
-	// alternative considered (addressing the Knative-generated child
-	// objects directly).
-	knativeLocalGatewayHost = "knative-local-gateway.istio-system.svc.cluster.local"
-	knativeLocalGatewayPort = 80
+	// functionServicePort is the port a Function's own Knative Service
+	// listens on for mesh traffic. The generated VirtualService below
+	// forwards matched external requests straight to that Service (see
+	// functionServiceHost), rather than through the shared
+	// knative-local-gateway hop the documented Knative-behind-a-custom-
+	// Gateway pattern normally uses. WHY that hop is not used here: it
+	// is only functional if something in the cluster actually serves
+	// it. knative-local-gateway.istio-system.svc.cluster.local selects
+	// workloads labelled istio=ingressgateway, and an install where the
+	// operator owns only the shared edge gateway (--default-gateway-
+	// selector, istio=gateway by default) has no such workload, so that
+	// Service has empty Endpoints and every external request dies there
+	// with 503 no-healthy-upstream (observed live). Addressing the
+	// Function's Service host directly keeps the serving path
+	// single-owner: Knative's own mesh-mode routing is what terminates
+	// the forwarding of a request to the right revision.
+	//
+	// The direct destination needs no Knative child object to be looked
+	// up: Knative's net-istio controller generates a mesh-mode
+	// VirtualService for every Knative Service (gateways: [mesh], hosts:
+	// <name>.<namespace>...), which sets the Knative-Serving-Namespace/
+	// Knative-Serving-Revision headers itself. Matching that host is
+	// therefore all this VirtualService has to do — see below for the
+	// Host header this route sets, and IMPLEMENTERS.md for the full
+	// rationale and the alternative considered (addressing the
+	// Knative-generated child objects directly).
+	functionServicePort = 80
 )
+
+// functionServiceHost is the cluster-local hostname of fn's own Knative
+// Service, i.e. the mesh route Knative generates for it. It is both this
+// VirtualService's route destination and the Host header the route sets, so
+// the two can never disagree about which service is being addressed.
+func functionServiceHost(fn *miurav1alpha1.Function) string {
+	return fmt.Sprintf("%s.%s.svc.cluster.local", fn.Name, fn.Namespace)
+}
 
 // reconcileRouting creates or updates fn's VirtualService when
 // triggers.http is set, deletes it when triggers.http has been removed,
@@ -75,34 +94,7 @@ func (r *FunctionReconciler) reconcileRouting(ctx context.Context, fn *miurav1al
 		if err := controllerutil.SetControllerReference(fn, vs, r.Scheme); err != nil {
 			return err
 		}
-		return unstructured.SetNestedMap(vs.Object, map[string]interface{}{
-			"hosts":    []interface{}{host},
-			"gateways": []interface{}{fmt.Sprintf("%s/%s", gwNamespace, gwName)},
-			"http": []interface{}{
-				map[string]interface{}{
-					"match": []interface{}{
-						map[string]interface{}{
-							"uri": map[string]interface{}{"prefix": pathPrefix},
-						},
-					},
-					"route": []interface{}{
-						map[string]interface{}{
-							"destination": map[string]interface{}{
-								"host": knativeLocalGatewayHost,
-								"port": map[string]interface{}{"number": int64(knativeLocalGatewayPort)},
-							},
-							"headers": map[string]interface{}{
-								"request": map[string]interface{}{
-									"set": map[string]interface{}{
-										"Host": fmt.Sprintf("%s.%s.svc.cluster.local", fn.Name, fn.Namespace),
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-		}, "spec")
+		return populateVirtualService(vs, fn, host, pathPrefix, fmt.Sprintf("%s/%s", gwNamespace, gwName))
 	})
 
 	status := metav1.ConditionTrue
@@ -129,6 +121,55 @@ func (r *FunctionReconciler) reconcileRouting(ctx context.Context, fn *miurav1al
 	// IMPLEMENTERS.md.
 	fn.Status.URL = fmt.Sprintf("http://%s%s", host, pathPrefix)
 	return nil
+}
+
+// populateVirtualService fills vs's spec with the external route for fn's
+// HTTP trigger: requests for host (any path under pathPrefix) arriving at
+// the given Gateway are forwarded directly to the Function's own Knative
+// Service in the mesh. A destination host of "<name>.<namespace>.svc.
+// cluster.local" matches the mesh-mode VirtualService Knative generates for
+// that Service, which is what applies the routing (and sets the
+// Knative-Serving-Namespace/Revision headers); forwarding to it, rather than
+// to the knative-local-gateway Service the standard pattern names, is what
+// keeps a Function's serving path working in an install where no workload
+// serves that internal gateway — see functionServicePort's comment for the
+// observed failure (empty Endpoints, 503) and IMPLEMENTERS.md for the full
+// rationale.
+//
+// The Host request header is rewritten to the same cluster-local hostname as
+// the destination, so the request the mesh routes on is exactly the host the
+// generated mesh VirtualService matches, independent of the external hostname
+// the client asked for.
+func populateVirtualService(vs *unstructured.Unstructured, fn *miurav1alpha1.Function, host, pathPrefix, gateway string) error {
+	serviceHost := functionServiceHost(fn)
+	return unstructured.SetNestedMap(vs.Object, map[string]interface{}{
+		"hosts":    []interface{}{host},
+		"gateways": []interface{}{gateway},
+		"http": []interface{}{
+			map[string]interface{}{
+				"match": []interface{}{
+					map[string]interface{}{
+						"uri": map[string]interface{}{"prefix": pathPrefix},
+					},
+				},
+				"route": []interface{}{
+					map[string]interface{}{
+						"destination": map[string]interface{}{
+							"host": serviceHost,
+							"port": map[string]interface{}{"number": int64(functionServicePort)},
+						},
+						"headers": map[string]interface{}{
+							"request": map[string]interface{}{
+								"set": map[string]interface{}{
+									"Host": serviceHost,
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}, "spec")
 }
 
 // httpHost returns the external hostname fn's HTTP trigger is served at

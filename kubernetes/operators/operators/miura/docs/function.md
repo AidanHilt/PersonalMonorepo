@@ -267,6 +267,22 @@ configures no HTTPS listener. An HTTPS listener added to the same workload
 by whoever owns the certificates is untouched, and `status.url`/`Routed`
 keep reporting plain `http://`.
 
+The two layers meet at the Function's own `VirtualService`, which is what
+this feature leaves alone: requests for a Function's host (any path under
+`triggers.http.pathPrefix`) reaching the Gateway are routed *directly into
+the mesh* to the Function's Knative Service, at
+`<name>.<namespace>.svc.cluster.local` on port 80, with the request's `Host`
+header set to that same cluster-local hostname. That host is what Knative's
+own mesh-mode `VirtualService` for the Service matches, so Knative applies
+the revision routing and the `Knative-Serving-Namespace`/`-Revision` headers
+itself. Miura deliberately does **not** hop through
+`knative-local-gateway.istio-system.svc.cluster.local`: that Service is
+selected by `istio=ingressgateway`, and an installation where the operator
+owns only the shared edge gateway (the `istio: gateway` workload above) has
+no workload matching it — the Service then has no Endpoints and every
+external request fails there with `503 no healthy upstream`. See
+[../IMPLEMENTERS.md](../IMPLEMENTERS.md), "VirtualService routing choice".
+
 ### Ownership matrix
 
 | Object | Owner | Notes |
@@ -274,7 +290,7 @@ keep reporting plain `http://`.
 | gateway `Deployment`/`Service` (the workload) | not miura | Already exists in a real environment (the upstream istio `gateway` chart, labelled `istio: gateway`). Miura *selects* it, never deploys or configures it — no second gateway workload to keep fed, patched and certified. |
 | Istio `Gateway` object | miura, one per install | Named/placed/selected as above; labelled `miura.io/managed=true`, no owner reference (shared by every Function). |
 | per-Function `AuthorizationPolicy` | miura, one per HTTP Function | Labelled `miura.io/managed=true`, `miura.io/function`, `miura.io/function-namespace`, `miura.io/host`; no owner reference (a different namespace from the `Function`). |
-| per-Function `VirtualService` | miura, owned by the `Function` | Binds to the Gateway above by `gateways: [<namespace>/<name>]`; unchanged by this feature. |
+| per-Function `VirtualService` | miura, owned by the `Function` | Binds to the Gateway above by `gateways: [<namespace>/<name>]`, then routes directly to the Function's own Knative Service in the mesh (`<name>.<namespace>.svc.cluster.local:80`, `Host` rewritten to the same); unchanged by this feature. |
 
 ### Opting out
 

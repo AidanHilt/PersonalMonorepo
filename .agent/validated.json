@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "validator": "/nix/store/w2zg01mn14y5gsy7krdbla9lvb8vbbyh-agent-validate/bin/agent-validate",
+  "tree_sha": "a605a5996b11d0cde7087f67f37f0215dbb60d30",
+  "timestamp": "2026-12-06T16:30:19Z",
+  "selection": "git-discovery",
+  "warn_missing_flake_checks": false,
+  "missing_flake_checks": [],
+  "paths": ["kubernetes/operators/operators/miura/IMPLEMENTERS.md","kubernetes/operators/operators/miura/docs/function.md","kubernetes/operators/operators/miura/internal/controller/routing.go","kubernetes/operators/operators/miura/internal/controller/routing_test.go"],
+  "results": [{"phase":"FORMAT","check":"go fmt(kubernetes/operators/operators/miura)","status":"pass"},{"phase":"BUILD_TEST","check":"nix build(kubernetes/operators)","status":"pass"}],
+  "tool_versions": {
+  "go": "go version go1.26.4 darwin/arm64",
+  "nix": "nix (Nix) 2.34.8",
+  "git": "git version 2.54.0",
+  "jq": "jq-1.8.2",
+  "sha256sum": "sha256sum (GNU coreutils) 9.11",
+  "cut": "cut (GNU coreutils) 9.11",
+  "head": "head (GNU coreutils) 9.11",
+  "tail": "tail (GNU coreutils) 9.11",
+  "grep": "grep (BSD grep, GNU compatible) 2.6.0-FreeBSD",
+  "mktemp": "mktemp (GNU coreutils) 9.11",
+  "date": "date (GNU coreutils) 9.11",
+  "cat": "cat (GNU coreutils) 9.11"
+}
+}
