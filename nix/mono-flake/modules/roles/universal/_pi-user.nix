@@ -69,5 +69,7 @@ in
     pkgs.shellcheck
     pkgs.nixfmt
     pkgs.statix
+    pkgs.stylua
+    pkgs.luacheck
   ] ++ platformPackages;
 }
