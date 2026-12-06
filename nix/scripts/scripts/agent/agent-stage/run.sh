@@ -44,10 +44,22 @@ git and jq must be on PATH for this script to run.
 
 On success: runs `git merge --squash <branch>`, then removes the
 repository-root `.agent/` directory from the index and working tree if the
-squash brought it in (so it never lands in what the user commits). If the
-squash fails or reports conflicts, the working tree and index are restored
-to their prior state and agent-stage exits non-zero -- it does not leave a
-half-merged tree behind.
+squash brought it in (so it never lands in what the user commits).
+
+If the squash produces CONFLICTS, agent-stage deliberately does NOT abort or
+reset anything: the conflicted working tree and index are left exactly as
+the squash left them, it lists the conflicted files plus the exact guidance
+for finishing the stage, and it exits 0 -- the squash itself worked, only
+the resolution is manual. Resolve the markers, `git add` each resolved file,
+then commit with kommit; kommit cannot commit while the index still holds
+unresolved entries, so an unattended commit stays blocked until then.
+
+If the squash fails for any other reason (a hard failure that left no
+unmerged paths), agent-stage prints the captured git output plus `git status
+--short` and exits non-zero. It clears any half-started merge state with
+`git merge --abort` / `git merge --quit` (both no-ops when there is no merge
+state) but NEVER resets the working tree: the destination tree was verified
+clean before staging, so anything left behind came from the merge itself.
 
 agent-stage may be invoked from any directory inside the destination
 worktree: it resolves the repository root itself (`git rev-parse
@@ -258,13 +270,40 @@ main() {
 
   print_status "Staging '$branch' onto the current branch via git merge --squash..."
 
+  # Distinguishes the two ways `git merge --squash` can fail: unresolvable
+  # conflicts (unmerged paths in the index, which the user can finish by
+  # hand) versus a hard failure (nothing staged, nothing to resolve). Only
+  # the first is still a usable stage, so they exit differently.
+  local conflicts=0 conflicted_paths=""
+
   if ! git merge --squash "$branch" >/tmp/agent-stage-merge.out 2>&1; then
     cat /tmp/agent-stage-merge.out >&2
-    print_error "git merge --squash failed or produced conflicts. Restoring working tree and index."
-    git merge --abort 2>/dev/null || true
-    git reset --hard HEAD >/dev/null 2>&1 || true
-    rm -f /tmp/agent-stage-merge.out
-    exit 1
+    conflicted_paths="$(git -C "$REPO_ROOT" diff --name-only --diff-filter=U)"
+    if [[ -n "$conflicted_paths" ]]; then
+      conflicts=1
+      # No `git merge --abort` and no reset here on purpose: the conflicts ARE
+      # the stage, and discarding them would throw away the only place the
+      # two sides exist together. require_clean_worktree() already proved the
+      # destination tree was clean, so nothing of the user's can be stranded
+      # by leaving this in place -- and with `--squash` git records no
+      # MERGE_HEAD, so an abort would not even fully unwind it.
+      print_warning "git merge --squash '$branch' produced conflicts. Leaving the conflicted working tree and index untouched for you to resolve."
+      print_status "Conflicted files (resolve the markers in each):"
+      printf '%s\n' "$conflicted_paths"
+    else
+      print_error "git merge --squash failed for '$branch' and left no conflicted paths; nothing was staged."
+      # Both of these are no-ops when git recorded no merge state. They only
+      # clear a half-started merge so the next attempt is not blocked. Never a
+      # `git reset --hard`: the tree was clean before this squash, so any
+      # leftover file came from the merge itself and resetting would silently
+      # destroy evidence of what went wrong.
+      git merge --abort 2>/dev/null || true
+      git merge --quit 2>/dev/null || true
+      print_status "Current status:"
+      git status --short
+      rm -f /tmp/agent-stage-merge.out
+      exit 1
+    fi
   fi
   rm -f /tmp/agent-stage-merge.out
 
@@ -307,7 +346,14 @@ main() {
     print_status "Freed dispatch slot IMPLEMENT-$slot"
   fi
 
-  print_status "Next step: review the staged changes, then commit with kommit. agent-stage never commits, deletes the branch, or pushes."
+  if [[ "$conflicts" -eq 1 ]]; then
+    # The .agent/ cleanup, the status listing, the branch log and any --slot
+    # cleanup above all ran: the stage succeeded, it just needs a human to
+    # settle the conflicts before anything can be committed.
+    print_status "Next step: resolve the conflict markers in the files listed above, stage each resolved file with 'git add', then commit with kommit. kommit cannot commit while the index still holds unresolved entries, so committing is blocked until every conflict is resolved. agent-stage never commits, deletes the branch, or pushes."
+  else
+    print_status "Next step: review the staged changes, then commit with kommit. agent-stage never commits, deletes the branch, or pushes."
+  fi
 }
 
 main "$@"
