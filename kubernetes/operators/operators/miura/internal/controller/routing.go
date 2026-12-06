@@ -59,24 +59,12 @@ func (r *FunctionReconciler) reconcileRouting(ctx context.Context, fn *miurav1al
 		return r.deleteVirtualService(ctx, fn)
 	}
 
-	host := http.Hostname
-	if host == "" {
-		host = fmt.Sprintf("%s.%s", fn.Name, r.Config.DefaultDomain)
-	}
+	host, _ := r.httpHost(fn)
 	pathPrefix := http.PathPrefix
 	if pathPrefix == "" {
 		pathPrefix = "/"
 	}
-	gwName := r.Config.DefaultGatewayName
-	gwNamespace := r.Config.DefaultGatewayNamespace
-	if http.Gateway != nil {
-		if http.Gateway.Name != "" {
-			gwName = http.Gateway.Name
-		}
-		if http.Gateway.Namespace != "" {
-			gwNamespace = http.Gateway.Namespace
-		}
-	}
+	gwNamespace, gwName := r.gatewayRef(fn)
 
 	vs := &unstructured.Unstructured{}
 	vs.SetGroupVersionKind(istioVirtualServiceGVK)
@@ -141,6 +129,40 @@ func (r *FunctionReconciler) reconcileRouting(ctx context.Context, fn *miurav1al
 	// IMPLEMENTERS.md.
 	fn.Status.URL = fmt.Sprintf("http://%s%s", host, pathPrefix)
 	return nil
+}
+
+// httpHost returns the external hostname fn's HTTP trigger is served at
+// (spec.triggers.http.hostname when set, else "<name>.<--default-domain>")
+// and whether triggers.http is set at all. It is shared with the
+// AuthorizationPolicy builder in gateway.go so a Function's route and its
+// ingress allow rule can never disagree about the host.
+func (r *FunctionReconciler) httpHost(fn *miurav1alpha1.Function) (string, bool) {
+	http := fn.Spec.Triggers.HTTP
+	if http == nil {
+		return "", false
+	}
+	if http.Hostname != "" {
+		return http.Hostname, true
+	}
+	return fmt.Sprintf("%s.%s", fn.Name, r.Config.DefaultDomain), true
+}
+
+// gatewayRef returns the namespace and name of the Istio Gateway fn's HTTP
+// trigger routes through: the per-Function spec.triggers.http.gateway
+// override where set, else the operator-wide
+// --default-gateway-name/--default-gateway-namespace.
+func (r *FunctionReconciler) gatewayRef(fn *miurav1alpha1.Function) (namespace, name string) {
+	namespace = r.Config.DefaultGatewayNamespace
+	name = r.Config.DefaultGatewayName
+	if http := fn.Spec.Triggers.HTTP; http != nil && http.Gateway != nil {
+		if http.Gateway.Name != "" {
+			name = http.Gateway.Name
+		}
+		if http.Gateway.Namespace != "" {
+			namespace = http.Gateway.Namespace
+		}
+	}
+	return namespace, name
 }
 
 // deleteVirtualService removes fn's VirtualService, if any, used when

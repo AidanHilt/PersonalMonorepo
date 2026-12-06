@@ -87,9 +87,11 @@ operator level, not per-`Function` (each is called out inline as "op
 default" in docs/function.md): build registry (an external registry
 reachable from the cluster — miura has no internal/in-chart registry and
 assumes pushed images are public), default JWT issuer/JWKS URI, default
-gateway, default domain (for `triggers.http.hostname`), default runtime
-resources, default `source.pollInterval`, default `runtime.maxScale`,
-and the build history length cap for `status.builds`.
+gateway (including which workloads implement it, and whether miura
+manages the external serving network at all — see "External serving
+network" above), default domain (for `triggers.http.hostname`), default
+runtime resources, default `source.pollInterval`, default
+`runtime.maxScale`, and the build history length cap for `status.builds`.
 
 ## Reconciler implementation (`internal/controller/`)
 
@@ -119,8 +121,13 @@ fold described at the top of this file:
 - `build.go` — the build `Job`. See "Build Job design" below.
 - `serving.go` — the Knative `Service`. See "Why unstructured, not a
   typed client" below.
-- `routing.go` — the Istio `VirtualService`. See "VirtualService routing
-  choice" below.
+- `routing.go` — the Istio `VirtualService`, and the two small helpers
+  (`httpHost`, `gatewayRef`) that decide a Function's hostname and which
+  Gateway it routes through. See "VirtualService routing choice" below.
+- `gateway.go` — the operator's *external* serving network objects: the
+  shared Istio `Gateway` and one `ALLOW` `AuthorizationPolicy` per HTTP
+  Function, plus the label-based sweep that cleans them up. See "External
+  serving network" below.
 - `status.go` — computes the `Ready` condition as the logical AND of
   whichever of `SourceResolved`/`Built`/`Routed` currently apply (see
   `presentConditionTypes`); deliberately excludes `AuthConfigured` since
@@ -136,9 +143,13 @@ fold described at the top of this file:
 
 This implementation round targets `test/fixtures/valid/minimal.yaml`
 (HTTP trigger, `auth.mode: None`) end-to-end. Deliberately **not**
-implemented: JWT auth (`RequestAuthentication`/`AuthorizationPolicy`,
-the `AuthConfigured` condition — `triggers.http.auth.mode: Jwt` is
-accepted by the API but the reconciler does nothing extra for it yet),
+implemented: JWT auth (a `RequestAuthentication` plus a
+`AuthorizationPolicy` scoped to the *Function*, and the
+`AuthConfigured` condition — `triggers.http.auth.mode: Jwt` is accepted
+by the API but the reconciler does nothing extra for it yet; this is
+unrelated to the host-scoped `ALLOW` `AuthorizationPolicy` that
+`gateway.go` attaches to the *gateway* workloads, which is implemented
+and documented under "External serving network"),
 `triggers.events`/`triggers.schedules` (`Trigger`/`PingSource`),
 `source.secretRef` (private repository support — only public repos
 resolve/clone), and `FunctionRepository`.
@@ -236,14 +247,15 @@ that it has an `auths` entry for the target registry.
 
 ### Why unstructured, not a typed client
 
-The Knative `Service` and Istio `VirtualService` are built and
-reconciled as `unstructured.Unstructured` with their GVK set
-explicitly, rather than importing `knative.dev/serving`/`istio.io/api`
-client-go types. This keeps miura's own `go.mod` free of two more large
-dependency trees (each with their own transitive version constraints to
-reconcile against the pinned `k8s.io/*`/`sigs.k8s.io/controller-runtime`
-versions) for what is, from miura's side, a small, mostly-static shape
-of object. `controller-runtime`'s `client.Client` and `controllerutil`
+The Knative `Service`, Istio `VirtualService`, Istio `Gateway` and Istio
+`AuthorizationPolicy` are built and reconciled as
+`unstructured.Unstructured` with their GVK set explicitly, rather than
+importing `knative.dev/serving`/`istio.io/api` client-go types. This keeps
+miura's own `go.mod` free of two more large dependency trees (each with
+their own transitive version constraints to reconcile against the pinned
+`k8s.io/*`/`sigs.k8s.io/controller-runtime` versions) for what is, from
+miura's side, a small, mostly-static shape of object.
+`controller-runtime`'s `client.Client` and `controllerutil`
 (`CreateOrUpdate`, `SetControllerReference`) work against
 `unstructured.Unstructured` exactly as they do against typed objects —
 the only extra step is setting the GVK before `Get`/`Owns()`, since
@@ -271,6 +283,118 @@ directly — was not used, since it would require watching more
 Knative-owned objects (racy against their own reconciliation) for no
 benefit over the static gateway hostname.
 
+### External serving network (Gateway + AuthorizationPolicy)
+
+`gateway.go` owns the *external* half of a Function's networking: the
+`Gateway` object traffic enters through, and the per-Function rule that
+lets this Function's host through whatever the edge already enforces.
+User-facing description: [docs/function.md](docs/function.md),
+"External serving network (Gateway + AuthorizationPolicy)".
+
+**Option A: select the gateway workload, never deploy one.** Miura
+reconciles an Istio `Gateway` *object*, not the `Deployment`/`Service`
+that terminates connections. A real environment already runs the
+upstream istio `gateway` chart's workload (the same one this repo's
+`istio-ingress-config` chart attaches to), and reusing it is what lets a
+Function's route and its allow rule coexist with everything else served
+there — one fewer workload to feed, patch, expose and certificate. The
+consequence to remember: the operator must be told how to *find* that
+workload, hence `--default-gateway-selector` (`istio=gateway` by
+default), which is rendered into both the managed `Gateway`'s
+`spec.selector` and every generated `AuthorizationPolicy`'s
+`spec.selector.matchLabels`. Getting it wrong means the operator's
+objects attach to nothing. `GatewaySelectorLabels` rejects an empty or
+malformed selector instead of falling back to `{}`, which would select
+every pod in the namespace.
+
+The managed `Gateway` is named/placed by the existing
+`--default-gateway-name`/`--default-gateway-namespace` (the same values
+`routing.go` already binds `VirtualService`es to), serves HTTP/80 on
+`*.<--default-domain>` (a single-label Istio wildcard, so a new Function
+needs no `Gateway` edit; `*` when no default domain is configured,
+because `*.` is not a valid Istio host), and carries no owner reference:
+it is shared by every Function, and no single Function may own — or
+delete — it. `miura.io/managed=true` is its ownership marker.
+
+**Label scheme.** Objects miura creates outside a Function's own
+namespace are tagged, because an owner reference is impossible for
+cross-namespace objects and undesirable for the shared `Gateway`:
+
+- `miura.io/managed=true` — the sweep's only selection criterion.
+- `miura.io/function`, `miura.io/function-namespace` — which `Function`
+the policy describes (the pair, not the name alone: names are unique
+only within a namespace).
+- `miura.io/host` — the host the policy was written for, so a policy
+whose Function's effective host changed is detected as stale rather
+than left admitting the old host alongside the new one.
+
+`setManagedLabels` merges rather than replaces, so labels someone else
+put on the object survive.
+
+**Deterministic names.** A policy is named
+`miura-allow-<function-name>-<function-namespace>` (`ingressPolicyName`).
+Function names are capped at 40 characters and namespaces at 63, so the
+worst case is 116 characters, well inside the 253-character object-name
+limit. Deriving the name rather than recording it somewhere means
+`ensureFunctionIngressPolicy` and `deleteIngressPolicy` can both address
+the object without a lookup, and `CreateOrUpdate` is a single `GET` in
+steady state.
+
+**Only the operator's own Gateway gets policies.** A Function that
+overrides `triggers.http.gateway.name`/`.namespace` still gets a
+`VirtualService` bound to that Gateway, but no managed `ALLOW` policy:
+miura cannot know which workloads that Gateway selects, or what
+policies they already carry, so that Function's edge access stays with
+whoever owns the Gateway (`usesManagedGateway`). If such a Function
+previously used the operator's Gateway, its now-obsolete policy is
+deleted.
+
+**Sweep instead of a finalizer.** Cleanup is label-driven and runs at
+the end of every Function reconcile: list the managed policies in
+`--default-gateway-namespace`, and delete any whose `(function,
+namespace)` no longer resolves to a live `Function`, that has no
+`triggers.http` any more, that no longer routes through the managed
+`Gateway`, or whose recorded host no longer matches its Function's
+(`sweepFunctionIngressPolicies`). The reconciling Function's own policy
+is skipped by name, since the informer cache may not yet reflect the
+write that just happened. Policies without the function labels are left
+alone — a version of miura that did not attribute them must not be
+blamed for them.
+
+A `finalizer` on `Function` would make cleanup guaranteed rather than
+eventual: deletion would block until the operator removed the policy, so
+a Function deleted while the operator was down would not leave a stale
+allow rule behind. It is deliberately **not** used in this round and is
+recorded as a future nice-to-have ([docs/function.md](docs/function.md),
+"Lifecycle and finalizers"). The operator's own lifecycle in development
+churns — restarted, rebuilt and reinstalled constantly — and a finalizer
+whose controller is not running leaves `Function` objects stuck in
+`Terminating`, which is a far worse failure mode than an allow rule
+outliving the host that had no Function left to serve. The accepted
+cost is stated where it matters: with no Functions reconciled at all, a
+stale policy survives until the next reconcile of *any* Function; and
+changing `--default-gateway-namespace` leaves the old namespace's
+policies behind, findable by `miura.io/managed=true`.
+
+**RBAC.** `function_controller.go` carries
+`+kubebuilder:rbac` markers for `networking.istio.io` `gateways` and
+`security.istio.io` `authorizationpolicies`. controller-gen cannot scope
+a marker to a namespace, so these are cluster-wide grants in the
+generated role; the operator only ever writes them in
+`--default-gateway-namespace`, which is the Gateway workloads' namespace
+(the same one the existing `--default-gateway-namespace` flag already
+names).
+
+**Tests.** `gateway_test.go` covers the builders (`populateGateway`,
+`populateAuthorizationPolicy`, `gatewayHosts`, `ingressPolicyName`),
+the shared host derivation (`httpHost`), the managed-Gateway predicate,
+and the opt-out gate. They are builder-level on purpose: the repo has no
+fake-client harness (its `test/` tree is hand-authored fixtures, not Go
+tests), and the interesting behavior here is pure data shaping. The gate
+test is the load-bearing one — it runs `reconcileExternalAccess` with a
+`nil` `Client`, so any API access on the `--ensure-function-gateway=false`
+path panics the test rather than silently reaching the cluster.
+
 ### Operator-wide flags (`internal/config`)
 
 `cmd/main.go` parses `internal/config.Config` from flags (each with an
@@ -284,7 +408,19 @@ flag above with placeholder values — a real install is expected to
 override at least `--default-registry` (and usually
 `--default-push-secret`/`--default-domain`) via `--set-string`/`-f` at
 install time, since there's no single correct default for those across
-environments. `operators/miura/chart/templates/_helpers.tpl` is an
+environments.
+
+The external-serving-network flags are the exception in the other
+direction: `--ensure-function-gateway` defaults to `true` (the feature is
+on unless opted out — a production-shaped edge needs an explicit allow
+rule for every host) and `--default-gateway-selector` defaults to
+`istio=gateway`. A deployment that already reconciles its own `Gateway`
+and edge policies for these hosts sets `--ensure-function-gateway=false`,
+which makes `reconcileExternalAccess` a no-op before its first API call —
+no read or write in the gateway namespace at all. See "External serving
+network" above.
+
+`operators/miura/chart/templates/_helpers.tpl` is an
 empty Helm partial (leading-underscore filename, never rendered as a
 manifest) that exists purely so `chart/templates/` is a non-empty
 directory git will actually track — see

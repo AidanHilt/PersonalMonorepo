@@ -16,6 +16,19 @@ manager:
     - --default-domain=apps.example.internal
     - --default-gateway-name=knative-ingress-gateway
     - --default-gateway-namespace=istio-system
+    # Label selector of the gateway workload(s) the managed Gateway and the
+    # per-Function ALLOW AuthorizationPolicies attach to. `istio: gateway` is
+    # the label the istio `gateway` chart puts on its workload and the one
+    # the repo's istio-ingress-config Gateways select by; the values in that
+    # chart's AuthorizationPolicies use `app: istio-gateway` instead, which
+    # the gateway pods also carry — set this to whichever label the real
+    # workload actually has.
+    - --default-gateway-selector=istio=gateway
+    # Manage the external serving network: reconcile the Gateway object and
+    # one ALLOW AuthorizationPolicy per HTTP Function. Set to false to leave
+    # both to whatever already provides them (no writes in
+    # default-gateway-namespace at all).
+    - --ensure-function-gateway=true
     - --default-poll-interval=5m
     - --default-base-image=cgr.dev/chainguard/static:latest
     - --ko-image=ghcr.io/ko-build/ko:latest

@@ -52,10 +52,14 @@ is `miura`, its CRD kind is `Function` (group `miura.io`, short name
 `fn`), and its reconciler is `FunctionReconciler`. The `Function` fold is
 implemented end-to-end for the minimal shape (HTTP trigger, `auth.mode:
 None`) — source resolution, build `Job`, Knative `Service`, Istio
-`VirtualService`. JWT auth, event/schedule triggers and
-`FunctionRepository` are not reconciled yet; see
-`operators/miura/IMPLEMENTERS.md` for the design, and its "Scope of this
-round" for the exact boundary.
+`VirtualService`, and the external serving network objects (an Istio
+`Gateway` plus one host-scoped `ALLOW` `AuthorizationPolicy` per HTTP
+`Function`, written in the Gateway's namespace and cleaned up by a
+label sweep rather than owner references). JWT auth, event/schedule
+triggers and `FunctionRepository` are not reconciled yet; see
+`operators/miura/IMPLEMENTERS.md` for the design ("External serving
+network" covers the Gateway/policy layer), and its "Scope of this round"
+for the exact boundary.
 
 ## Directory layout
 

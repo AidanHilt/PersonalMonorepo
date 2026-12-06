@@ -7,8 +7,10 @@ package config
 
 import (
 	"flag"
+	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -29,8 +31,27 @@ type Config struct {
 	// spec.triggers.http.gateway.name is unset.
 	DefaultGatewayName string
 	// DefaultGatewayNamespace is the Istio Gateway namespace used when
-	// spec.triggers.http.gateway.namespace is unset.
+	// spec.triggers.http.gateway.namespace is unset. It is also the
+	// namespace the operator puts its generated AuthorizationPolicies in:
+	// an AuthorizationPolicy attaches to workloads in its own namespace,
+	// and the workloads implementing the Gateway live in the Gateway's
+	// namespace.
 	DefaultGatewayNamespace string
+	// DefaultGatewaySelector identifies the gateway workload(s) that
+	// implement the Gateway the operator manages, as a comma-separated
+	// list of key=value label pairs (e.g. "istio=gateway"). It is
+	// rendered into the generated Gateway's spec.selector and into every
+	// generated AuthorizationPolicy's spec.selector.matchLabels, so the
+	// operator's policies attach to exactly the pods that serve the
+	// gateway. It never changes which workloads get deployed — the
+	// operator reuses whatever already runs there (see IMPLEMENTERS.md).
+	DefaultGatewaySelector string
+	// EnsureFunctionGateway enables the operator's management of the
+	// external serving network layer: one Istio Gateway object and, per
+	// HTTP Function, one ALLOW AuthorizationPolicy. When false, no object
+	// in the gateway namespace is created, updated or deleted, and the
+	// operator's behavior is otherwise unchanged.
+	EnsureFunctionGateway bool
 	// DefaultPollInterval is used when spec.source.pollInterval is unset.
 	DefaultPollInterval time.Duration
 	// DefaultBaseImage is the ko base image used when spec.build.baseImage
@@ -56,6 +77,8 @@ var defaults = Config{
 	DefaultDomain:           "",
 	DefaultGatewayName:      "",
 	DefaultGatewayNamespace: "",
+	DefaultGatewaySelector:  "istio=gateway",
+	EnsureFunctionGateway:   true,
 	DefaultPollInterval:     5 * time.Minute,
 	DefaultBaseImage:        "cgr.dev/chainguard/static:latest",
 	KoImage:                 "ghcr.io/ko-build/ko:latest",
@@ -101,6 +124,20 @@ func envInt32(name string, def int32) int32 {
 	return int32(n)
 }
 
+// envBool returns the named environment variable parsed as a bool, or def
+// if it is unset, empty, or fails to parse.
+func envBool(name string, def bool) bool {
+	v := os.Getenv(name)
+	if v == "" {
+		return def
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		return def
+	}
+	return b
+}
+
 // envInt returns the named environment variable parsed as an int, or def
 // if it is unset, empty, or fails to parse.
 func envInt(name string, def int) int {
@@ -113,6 +150,33 @@ func envInt(name string, def int) int {
 		return def
 	}
 	return n
+}
+
+// GatewaySelectorLabels splits DefaultGatewaySelector into the label map
+// rendered into the managed Gateway's spec.selector and the generated
+// AuthorizationPolicies' spec.selector.matchLabels. An entry that is not
+// a non-empty key=value pair, or an entirely empty selector, is an error:
+// silently falling back to an empty selector would produce a Gateway that
+// selects every pod in the namespace.
+func (c *Config) GatewaySelectorLabels() (map[string]string, error) {
+	labels := map[string]string{}
+	for _, pair := range strings.Split(c.DefaultGatewaySelector, ",") {
+		pair = strings.TrimSpace(pair)
+		if pair == "" {
+			continue
+		}
+		key, value, ok := strings.Cut(pair, "=")
+		key = strings.TrimSpace(key)
+		value = strings.TrimSpace(value)
+		if !ok || key == "" || value == "" {
+			return nil, fmt.Errorf("invalid --default-gateway-selector entry %q: want key=value", pair)
+		}
+		labels[key] = value
+	}
+	if len(labels) == 0 {
+		return nil, fmt.Errorf("--default-gateway-selector is empty: want at least one key=value pair")
+	}
+	return labels, nil
 }
 
 // int32Value implements flag.Value so an int32 field can be registered
@@ -147,6 +211,8 @@ func (v *int32Value) Set(s string) error {
 //	--default-domain            MIURA_DEFAULT_DOMAIN
 //	--default-gateway-name      MIURA_DEFAULT_GATEWAY_NAME
 //	--default-gateway-namespace MIURA_DEFAULT_GATEWAY_NAMESPACE
+//	--default-gateway-selector  MIURA_DEFAULT_GATEWAY_SELECTOR
+//	--ensure-function-gateway   MIURA_ENSURE_FUNCTION_GATEWAY
 //	--default-poll-interval     MIURA_DEFAULT_POLL_INTERVAL
 //	--default-base-image        MIURA_DEFAULT_BASE_IMAGE
 //	--ko-image                  MIURA_KO_IMAGE
@@ -170,7 +236,16 @@ func ParseFlags(fs *flag.FlagSet) *Config {
 		"Default Istio Gateway name when spec.triggers.http.gateway.name is unset.")
 	fs.StringVar(&cfg.DefaultGatewayNamespace, "default-gateway-namespace",
 		envString("MIURA_DEFAULT_GATEWAY_NAMESPACE", defaults.DefaultGatewayNamespace),
-		"Default Istio Gateway namespace when spec.triggers.http.gateway.namespace is unset.")
+		"Default Istio Gateway namespace when spec.triggers.http.gateway.namespace is unset. "+
+			"Also the namespace of the generated per-Function AuthorizationPolicies.")
+	fs.StringVar(&cfg.DefaultGatewaySelector, "default-gateway-selector",
+		envString("MIURA_DEFAULT_GATEWAY_SELECTOR", defaults.DefaultGatewaySelector),
+		"Comma-separated key=value label pairs selecting the gateway workload(s) the managed "+
+			"Gateway and the generated AuthorizationPolicies attach to (e.g. istio=gateway).")
+	fs.BoolVar(&cfg.EnsureFunctionGateway, "ensure-function-gateway",
+		envBool("MIURA_ENSURE_FUNCTION_GATEWAY", defaults.EnsureFunctionGateway),
+		"Manage the external serving network: reconcile the configured Istio Gateway and one "+
+			"ALLOW AuthorizationPolicy per HTTP Function. Set to false to opt out entirely.")
 	fs.DurationVar(&cfg.DefaultPollInterval, "default-poll-interval",
 		envDuration("MIURA_DEFAULT_POLL_INTERVAL", defaults.DefaultPollInterval),
 		"Default source poll interval when spec.source.pollInterval is unset.")

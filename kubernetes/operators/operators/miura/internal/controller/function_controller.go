@@ -1,12 +1,14 @@
 // Package controller implements miura's Function reconciler: resolving
 // spec.source.ref to a commit, building it with ko in a batch/v1 Job,
-// and reconciling the generated Knative Service and Istio VirtualService
-// — see docs/function.md (authoritative spec) and IMPLEMENTERS.md
-// (design rationale) for the full picture. Reconciliation logic is
-// split by concern: source.go (ref resolution/polling), build.go (the
-// build Job), serving.go (the Knative Service), routing.go (the Istio
-// VirtualService), and status.go (the Ready condition). This file holds
-// the top-level Reconcile orchestration and manager wiring.
+// and reconciling the generated Knative Service, Istio VirtualService and
+// external serving network objects (Gateway + per-Function ALLOW
+// AuthorizationPolicy) — see docs/function.md (authoritative spec) and
+// IMPLEMENTERS.md (design rationale) for the full picture. Reconciliation
+// logic is split by concern: source.go (ref resolution/polling), build.go
+// (the build Job), serving.go (the Knative Service), routing.go (the Istio
+// VirtualService), gateway.go (the managed Gateway and ingress policies),
+// and status.go (the Ready condition). This file holds the top-level
+// Reconcile orchestration and manager wiring.
 package controller
 
 import (
@@ -14,6 +16,8 @@ import (
 	"fmt"
 
 	batchv1 "k8s.io/api/batch/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -42,6 +46,12 @@ type FunctionReconciler struct {
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
 // +kubebuilder:rbac:groups=serving.knative.dev,resources=services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=networking.istio.io,resources=virtualservices,verbs=get;list;watch;create;update;patch;delete
+// Gateway and AuthorizationPolicy are the external serving network objects
+// from gateway.go (gated on --ensure-function-gateway). controller-gen has no
+// way to scope a marker to a namespace, so these are cluster-wide grants; the
+// operator only ever writes them in --default-gateway-namespace.
+// +kubebuilder:rbac:groups=networking.istio.io,resources=gateways,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=security.istio.io,resources=authorizationpolicies,verbs=get;list;watch;create;update;patch;delete
 
 func (r *FunctionReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
@@ -101,6 +111,22 @@ func (r *FunctionReconciler) doReconcile(ctx context.Context, fn *miurav1alpha1.
 	if err := r.reconcileRouting(ctx, fn); err != nil {
 		computeReady(fn)
 		return ctrl.Result{}, fmt.Errorf("reconcile routing: %w", err)
+	}
+
+	if err := r.reconcileExternalAccess(ctx, fn); err != nil {
+		// A failure here leaves the VirtualService in place but the Function's
+		// host not actually reachable through the edge (or reachable without
+		// its allow rule), so report it on Routed rather than leaving Ready at
+		// True from the routing step alone.
+		meta.SetStatusCondition(&fn.Status.Conditions, metav1.Condition{
+			Type:               miurav1alpha1.ConditionRouted,
+			Status:             metav1.ConditionFalse,
+			Reason:             reasonRoutedFailed,
+			Message:            err.Error(),
+			ObservedGeneration: fn.Generation,
+		})
+		computeReady(fn)
+		return ctrl.Result{}, fmt.Errorf("reconcile external access: %w", err)
 	}
 
 	computeReady(fn)

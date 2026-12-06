@@ -147,7 +147,11 @@ Notes:
   The generated `AuthorizationPolicy` must be scoped to the gateway,
   host, and path used by `triggers.http`, not the whole workload —
   otherwise eventing traffic to the same Knative Service would be
-  blocked by a policy meant only for HTTP ingress.
+  blocked by a policy meant only for HTTP ingress. (That is the future
+  JWT-auth `AuthorizationPolicy`; the host-scoped `ALLOW` policy
+  described under "External serving network" below is a different
+  object, attached to the *gateway* workloads rather than to the
+  Function, and only concerns traffic that reaches the edge.)
 - If `triggers.http` is absent, the generated Knative Service is
   cluster-local (`networking.knative.dev/visibility: cluster-local`)
   and no `VirtualService` is created.
@@ -217,12 +221,133 @@ children, created and garbage-collected automatically:
 A `Function` may itself be owned by a `FunctionRepository` if it was
 generated rather than user-authored (see [funcrepo.md](funcrepo.md)).
 
+The operator also manages two kinds of object in the gateway namespace,
+neither of them owned by a `Function` (cross-namespace ownership does not
+exist, and the Gateway is shared by every Function): the Istio `Gateway`
+object, and one `ALLOW` `AuthorizationPolicy` per HTTP Function. See
+"External serving network" below.
+
+## External serving network (Gateway + AuthorizationPolicy)
+
+Unless the operator is installed with `--ensure-function-gateway=false`,
+miura also owns the *external* serving network layer for its Functions, in
+addition to each Function's own `VirtualService`:
+
+- one Istio `Gateway` object, named `--default-gateway-name` in
+  `--default-gateway-namespace` (chart placeholder:
+  `knative-ingress-gateway` in `istio-system`), selecting the gateway
+  workload(s) by `--default-gateway-selector` (default `istio=gateway`)
+  and serving `*.<--default-domain>` on port 80;
+- one `AuthorizationPolicy` per HTTP Function, `action: ALLOW`, named
+  `miura-allow-<function-name>-<function-namespace>`, in the gateway
+  workloads' namespace, selecting the same workloads and allowing exactly
+  that Function's own host (`triggers.http.hostname`, else
+  `<name>.<--default-domain>`).
+
+HTTP only: the `Function` API has no TLS/certificate field, so miura
+configures no HTTPS listener. An HTTPS listener added to the same workload
+by whoever owns the certificates is untouched, and `status.url`/`Routed`
+keep reporting plain `http://`.
+
+### Ownership matrix
+
+| Object | Owner | Notes |
+| --- | --- | --- |
+| gateway `Deployment`/`Service` (the workload) | not miura | Already exists in a real environment (the upstream istio `gateway` chart, labelled `istio: gateway`). Miura *selects* it, never deploys or configures it — no second gateway workload to keep fed, patched and certified. |
+| Istio `Gateway` object | miura, one per install | Named/placed/selected as above; labelled `miura.io/managed=true`, no owner reference (shared by every Function). |
+| per-Function `AuthorizationPolicy` | miura, one per HTTP Function | Labelled `miura.io/managed=true`, `miura.io/function`, `miura.io/function-namespace`, `miura.io/host`; no owner reference (a different namespace from the `Function`). |
+| per-Function `VirtualService` | miura, owned by the `Function` | Binds to the Gateway above by `gateways: [<namespace>/<name>]`; unchanged by this feature. |
+
+### Opting out
+
+`--ensure-function-gateway=false` (or `MIURA_ENSURE_FUNCTION_GATEWAY=false`)
+disables the whole feature: no object in the gateway namespace is created,
+updated, read or deleted, and the operator behaves exactly as it did before
+the feature existed. Use it when another tool already reconciles the
+Gateway and the edge allow policies for these hosts.
+
+### Merging with existing external access
+
+These objects are additive by design, and miura assumes a production-shaped
+edge (deny-by-default is the normal case), not an open one:
+
+- An Istio deny-by-default edge — an empty-spec `AuthorizationPolicy`
+  (`spec: {}`, like this repo's `istio-ingress-config` chart's
+  `explicit-deny-all`) — denies everything on the selected workloads until
+  some `ALLOW` policy matches the request. Istio treats `ALLOW` policies as
+  a union: a request is allowed when *at least one* `ALLOW` policy on the
+  workload matches it. Miura's per-Function policy therefore adds its
+  Function's host without weakening, or even needing to know about, any
+  other `ALLOW` already on the same workloads — an argocd/authentik/Grafana
+  ingress and a miura Function can be served by the same gateway pods at
+  the same time.
+- The same is true of the `Gateway` object: Istio merges the servers of
+  every `Gateway` whose selector matches a workload, so miura's Gateway
+  coexists with whatever per-host Gateways already select the same
+  `istio: gateway` pods.
+- `--default-gateway-selector` must name a label the real workload carries
+  (`istio=gateway` for the upstream gateway chart). This repo's
+  `istio-ingress-config` `AuthorizationPolicy`s select `app: istio-gateway`
+  instead; those pods carry both labels.
+- A *stricter* edge model needs alignment rather than merging. If the edge
+  enforces something beyond a host allow rule — an `action: CUSTOM`
+  authentik policy (like `istio-ingress-config`'s `*-ingress-authentik`), a
+  JWT `RequestAuthentication` + `DENY`, source/IP restrictions — miura's
+  host-only rule does not reproduce it, and because `ALLOW` policies union,
+  miura's policy would be a *wider* hole than intended for its host. In
+  that case bring the Function under the same stricter policy and install
+  with `--ensure-function-gateway=false`, or extend the managed policy's
+  rules by hand; the operator cannot infer which model applies.
+- This layer only decides whether traffic may reach the host. `ALLOW` here
+  does not mean "unauthenticated": any `DENY` policy still denies, and
+  `triggers.http.auth.mode: Jwt` objects still apply to the Function.
+
+### Scope and cleanup
+
+- Only the single configured Gateway is managed. A Function that overrides
+  `triggers.http.gateway.name`/`.namespace` still gets its `VirtualService`
+  bound to that Gateway, but no managed `ALLOW` policy: miura cannot know
+  which workloads that Gateway selects, so the allow rule for that Function
+  stays with whoever owns the Gateway.
+- The Gateway's host list is a wildcard over `--default-domain`, so creating
+  a Function needs no Gateway edit. A Function whose
+  `triggers.http.hostname` falls outside that domain is only reachable if
+  something widens the managed Gateway's `hosts`; the Gateway is
+  declaratively reconciled, so a hand edit is reverted on the next
+  reconcile.
+- Cleanup is label-based, not owner-reference-based. The policies live in
+  the gateway namespace, cannot be owned by a `Function` in another
+  namespace, and the shared Gateway must not be owned by any one Function,
+  so every managed object carries `miura.io/managed=true`. Each Function
+  reconcile lists the managed policies in the gateway namespace and deletes
+  any whose `Function` is gone, no longer has `triggers.http`, no longer
+  routes through the managed Gateway, or whose recorded host is stale.
+  There is no finalizer, so a policy whose Function was deleted while the
+  operator was down survives until the next reconcile of *any* Function
+  (see "Lifecycle and finalizers").
+- The sweep only looks in the namespace it writes to, so changing
+  `--default-gateway-namespace` on an existing install leaves the old
+  namespace's policies behind. They all carry `miura.io/managed=true` and
+  can be deleted by label.
+
 ## Lifecycle and finalizers
 
-No finalizer is used. All generated cluster objects carry an owner
-reference back to the `Function` and are garbage-collected by
-Kubernetes when it is deleted. Built images already pushed to the
-registry are not deleted and remain in the registry.
+No finalizer is used. All generated cluster objects inside the Function's
+namespace carry an owner reference back to the `Function` and are
+garbage-collected by Kubernetes when it is deleted. Built images already
+pushed to the registry are not deleted and remain in the registry. The
+external serving network objects (the shared `Gateway` and the per-Function
+`ALLOW` policy in the gateway namespace) cannot be owner-referenced and are
+cleaned up by the label sweep described above instead.
+
+A finalizer on `Function` — holding deletion open until the operator has
+removed the Function's `ALLOW` policy, so cleanup is guaranteed even if the
+operator was down when the Function was deleted — is a known **future
+nice-to-have** and deliberately not used today. The operator's own
+lifecycle in development churns (it is restarted, rebuilt and reinstalled
+constantly), and a finalizer whose controller is not running leaves objects
+stuck in `Terminating`, a far worse failure mode than a stale allow rule for
+a host that has no Function left to serve.
 
 Immutability: only `source.url` is immutable. All other fields may be
 changed after creation and are reconciled in place.
