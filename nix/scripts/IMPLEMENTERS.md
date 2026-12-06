@@ -426,13 +426,17 @@ change (`agent-plan-create`), implements it in an isolated worktree
   every selected path, independent of file extension, including explicit
   directory overrides). Any path at or below one of those roots is
   "flake-owned": its legacy `LINT`/`BUILD_TEST` checks (shellcheck,
-  `bash -n`, go vet/build/test, yamllint, statix, `terraform validate`,
-  hadolint, helm lint) are suppressed, because the flake's own
-  `checks.<system>.agent-validate` aggregate covers them. `FORMAT` checks are
-  never suppressed. `required_tools_for_profiles` mirrors that split:
-  formatters are required for flake-owned files too,
+  `bash -n`, go vet/build/test, yamllint, statix, luacheck,
+  `terraform validate`, hadolint, helm lint) are suppressed, because the
+  flake's own `checks.<system>.agent-validate` aggregate covers them. `FORMAT`
+  checks are never suppressed. `required_tools_for_profiles` mirrors that
+  split: formatters are required for flake-owned files too,
   `nix` is required for every affected flake, and legacy lint/build tools
-  only when a non-flake path will actually reach them.
+  only when a non-flake path will actually reach them. `*.lua` is its own
+  profile: `stylua` is its `FORMAT` tool and `luacheck` its legacy `LINT` tool
+  (one invocation per file, labelled with the file it covers). This repo's
+  only Lua file is flake-owned, so its `luacheck` coverage comes from the
+  mono-flake's `lua-config` check instead — see that flake's IMPLEMENTERS.md.
 - **Terraform-or-OpenTofu.** `.tf` directories are formatted and validated
   by whichever of `terraform` or OpenTofu's `tofu` is on `PATH`:
   `tf_binary` prefers `terraform` and falls back to `tofu` (printing

@@ -3,7 +3,8 @@
 # (pre-dispatch required-tools check and planning metadata) and agent-validate
 # (actual runtime check execution). Classifies a list of files/directories
 # into file-type "profiles" (bash, go, plain yaml, helm chart templates, helm
-# charts, nix, terraform, dockerfiles), derives the tools each profile needs,
+# charts, nix, lua, terraform, dockerfiles), derives the tools each profile
+# needs,
 # and emits the concrete per-profile LINT/BUILD_TEST commands as
 # `run_check PHASE "name" cmd...` lines of shell text that a caller defining
 # `run_check` can `eval`.
@@ -60,6 +61,7 @@ YAML_FILES=()
 HELM_TEMPLATE_FILES=()
 HELM_CHART_DIRS=()
 NIX_FILES=()
+LUA_FILES=()
 TF_DIRS=()
 DOCKERFILES=()
 AFFECTED_FLAKE_DIRS=()
@@ -266,6 +268,12 @@ classify_file() {
     add_unique NIX_FILES "$f"
     return
     ;;
+  *.lua)
+    # LUA_FILES drives stylua (FORMAT) and luacheck (LINT); like .nix, the
+    # flake itself is recorded by record_flake_ownership above.
+    add_unique LUA_FILES "$f"
+    return
+    ;;
   *.tf)
     add_unique TF_DIRS "$dir"
     return
@@ -294,7 +302,7 @@ classify_dir() {
     classify_file "$f" "$repo_root"
   done < <(find "$d" -type f \( \
     -name '*.sh' -o -name '*.go' -o -name '*.yaml' -o -name '*.yml' \
-    -o -name 'Chart.yaml' -o -name '*.nix' -o -name '*.tf' \
+    -o -name 'Chart.yaml' -o -name '*.nix' -o -name '*.lua' -o -name '*.tf' \
     -o -name 'Dockerfile' -o -name 'Dockerfile.*' -o -name '*.dockerfile' \
     -o -path '*/templates/*.tpl' -o -path '*/templates/*.gotmpl' \
     \) -print0)
@@ -353,7 +361,7 @@ relativize_array() {
 #shellcheck disable=SC2329
 relativize_paths() {
   local repo_root="$1" name
-  for name in BASH_FILES GO_MODULE_DIRS YAML_FILES HELM_TEMPLATE_FILES HELM_CHART_DIRS NIX_FILES AFFECTED_FLAKE_DIRS TF_DIRS DOCKERFILES; do
+  for name in BASH_FILES GO_MODULE_DIRS YAML_FILES HELM_TEMPLATE_FILES HELM_CHART_DIRS NIX_FILES LUA_FILES AFFECTED_FLAKE_DIRS TF_DIRS DOCKERFILES; do
     relativize_array "$name" "$repo_root"
   done
 }
@@ -387,6 +395,7 @@ required_tools_for_profiles() {
   [[ ${#YAML_FILES[@]} -gt 0 ]] && tools+=(yamlfmt)
   [[ ${#HELM_TEMPLATE_FILES[@]} -gt 0 ]] && tools+=(helmfmt)
   [[ ${#NIX_FILES[@]} -gt 0 ]] && tools+=(nixfmt)
+  [[ ${#LUA_FILES[@]} -gt 0 ]] && tools+=(stylua)
   # Terraform-or-OpenTofu: whichever binary tf_binary resolves is the one
   # the FORMAT/LINT checks below invoke, so that is the one to require.
   [[ ${#TF_DIRS[@]} -gt 0 ]] && tools+=("$(tf_binary)")
@@ -404,6 +413,9 @@ required_tools_for_profiles() {
   fi
   if any_non_flake_paths "${NIX_FILES[@]+"${NIX_FILES[@]}"}"; then
     tools+=(statix)
+  fi
+  if any_non_flake_paths "${LUA_FILES[@]+"${LUA_FILES[@]}"}"; then
+    tools+=(luacheck)
   fi
   if any_non_flake_paths "${DOCKERFILES[@]+"${DOCKERFILES[@]}"}"; then
     tools+=(hadolint)
@@ -475,6 +487,14 @@ emit_lint_phase() {
       printf 'run_check LINT "statix check(%s)" statix check %s\n' "$f" "$(quote_list "$f")"
     done
   fi
+  if [[ ${#LUA_FILES[@]} -gt 0 ]]; then
+    # One `luacheck` invocation per file, matching the statix pattern above:
+    # the check label names the file it covered.
+    collect_non_flake_paths legacy "${LUA_FILES[@]+"${LUA_FILES[@]}"}"
+    for f in "${legacy[@]+"${legacy[@]}"}"; do
+      printf 'run_check LINT "luacheck(%s)" luacheck %s\n' "$f" "$(quote_list "$f")"
+    done
+  fi
   if [[ ${#TF_DIRS[@]} -gt 0 ]]; then
     # The label stays "terraform validate" (it names the check, not the
     # binary), while the command runs whichever of terraform/tofu exists.
@@ -537,6 +557,7 @@ emit_flake_build_phase() {
 any_checks_emitted() {
   [[ ${#BASH_FILES[@]} -gt 0 || ${#GO_MODULE_DIRS[@]} -gt 0 || ${#YAML_FILES[@]} -gt 0 ||
     ${#HELM_TEMPLATE_FILES[@]} -gt 0 || ${#HELM_CHART_DIRS[@]} -gt 0 ||
-    ${#NIX_FILES[@]} -gt 0 || ${#AFFECTED_FLAKE_DIRS[@]} -gt 0 ||
+    ${#NIX_FILES[@]} -gt 0 || ${#LUA_FILES[@]} -gt 0 ||
+    ${#AFFECTED_FLAKE_DIRS[@]} -gt 0 ||
     ${#TF_DIRS[@]} -gt 0 || ${#DOCKERFILES[@]} -gt 0 ]]
 }

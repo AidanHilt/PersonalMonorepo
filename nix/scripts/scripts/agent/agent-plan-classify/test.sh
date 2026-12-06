@@ -31,6 +31,7 @@ reset_state() {
   HELM_TEMPLATE_FILES=()
   HELM_CHART_DIRS=()
   NIX_FILES=()
+  LUA_FILES=()
   TF_DIRS=()
   DOCKERFILES=()
   AFFECTED_FLAKE_DIRS=()
@@ -195,6 +196,9 @@ mkfile "$PLAIN/chart/docs/example.gotmpl"
 # Non-flake shells and Nix files.
 mkfile "$PLAIN/script.sh"
 mkfile "$PLAIN/tool.nix"
+# Lua, both outside and inside a flake root.
+mkfile "$PLAIN/lua/config.lua"
+mkfile "$FLAKED/home/lua/flake-owned.lua"
 
 # Filenames with a space and with a newline.
 mkfile "$PLAIN/spaces/with space.yaml"
@@ -341,6 +345,55 @@ scenario_format_and_legacy_split() {
   fi
 }
 
+# Lua: *.lua is its own profile. stylua formats every lua file (FORMAT is
+# never suppressed), while luacheck is a legacy LINT check and therefore only
+# covers the non-flake-owned files.
+scenario_lua_profiles() {
+  reset_state
+
+  local lua_dir="$PLAIN/lua"
+  local flaked_lua_dir="$FLAKED/home/lua"
+  classify_paths "$ROOT" "$lua_dir" "$flaked_lua_dir"
+
+  assert_count LUA_FILES 2 "lua: only the two fixture .lua files are classified"
+  assert_contains LUA_FILES "$lua_dir/config.lua" "lua: a non-flake .lua file is classified"
+  assert_contains LUA_FILES "$flaked_lua_dir/flake-owned.lua" "lua: a flake-owned .lua file is classified"
+  assert_empty UNKNOWN_PATHS "lua: a recognized .lua file must not be reported as unknown"
+
+  local fmt lint
+  fmt="$(agent_format_emit_phase)"
+  assert_output_contains "$fmt" 'run_check FORMAT "stylua"' "lua: stylua is the FORMAT check"
+  assert_output_contains "$fmt" "$lua_dir/config.lua" "lua: stylua gets the non-flake lua file"
+  assert_output_contains "$fmt" "$flaked_lua_dir/flake-owned.lua" "lua: a flake-owned lua file keeps stylua"
+
+  lint="$(emit_lint_phase)"
+  assert_output_contains "$lint" 'run_check LINT "luacheck(' "lua: a non-flake lua file keeps legacy luacheck"
+  assert_output_contains "$lint" "luacheck($lua_dir/config.lua)" "lua: the luacheck label names the file it covers"
+  assert_output_not_contains "$lint" "$flaked_lua_dir/flake-owned.lua" "lua: a flake-owned lua file must not reach legacy luacheck"
+}
+
+# Lua tools: stylua always (a formatter), luacheck only when a non-flake lua
+# file will actually reach it.
+scenario_lua_tools() {
+  reset_state
+
+  classify_paths "$ROOT" "$PLAIN/lua"
+
+  local tool_list
+  tool_list="$(required_tools_for_profiles)"
+  assert_tool_required "$tool_list" stylua "lua-tools: stylua for a non-flake lua file"
+  assert_tool_required "$tool_list" luacheck "lua-tools: luacheck for a non-flake lua file"
+  assert_tool_not_required "$tool_list" nix "lua-tools: no affected flake, so no nix"
+
+  reset_state
+  classify_paths "$ROOT" "$FLAKED/home/lua"
+
+  tool_list="$(required_tools_for_profiles)"
+  assert_tool_required "$tool_list" stylua "lua-tools: stylua still runs for a flake-owned lua file"
+  assert_tool_required "$tool_list" nix "lua-tools: an affected flake requires nix"
+  assert_tool_not_required "$tool_list" luacheck "lua-tools: flake-owned lua files never require legacy luacheck"
+}
+
 # Terraform directories: terraform-or-OpenTofu. tf_binary picks whichever
 # binary is on PATH and both emitted phases invoke it, while the check labels
 # keep naming terraform -- they name the check, not the binary.
@@ -480,6 +533,8 @@ scenario_file_docs_flake_ownership
 scenario_directory_override_flakes
 scenario_format_and_legacy_split
 scenario_tf_or_tofu
+scenario_lua_profiles
+scenario_lua_tools
 scenario_tools_non_flake
 scenario_tools_flake_owned
 scenario_tools_mixed

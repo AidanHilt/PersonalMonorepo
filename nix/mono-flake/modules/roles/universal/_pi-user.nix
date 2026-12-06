@@ -28,7 +28,7 @@
 }:
 
 let
-  platformPackages = if ! pkgs.stdenv.hostPlatform.isDarwin then [pkgs.acl] else [];
+  platformPackages = if !pkgs.stdenv.hostPlatform.isDarwin then [ pkgs.acl ] else [ ];
 in
 
 {
@@ -69,7 +69,12 @@ in
     pkgs.shellcheck
     pkgs.nixfmt
     pkgs.statix
+    # Lua: stylua is the FORMAT tool, luacheck the LINT one (the lua profile in
+    # nix/scripts' agent-format/agent-plan-classify, and the mono-flake's
+    # lua-config fixture). luacheck lives in lua52Packages; nixpkgs has no
+    # top-level `luacheck` attribute.
     pkgs.stylua
     pkgs.lua52Packages.luacheck
-  ] ++ platformPackages;
+  ]
+  ++ platformPackages;
 }

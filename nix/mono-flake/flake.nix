@@ -211,6 +211,30 @@
                   touch $out
                 '';
 
+            # home-manager/config-files/*.lua (currently just the Hammerspoon
+            # config) has no other automated coverage. `stylua --check` is
+            # deliberately read-only: the lua FORMAT profile in nix/scripts'
+            # agent-format is what actually reformats an unformatted file, so
+            # this fixture only fails when one is left unformatted. luacheck
+            # covers the flake-owned LINT side of that profile (agent-validate
+            # suppresses legacy luacheck for flake-owned paths) and reads
+            # .luacheckrc from this directory, which is where `hs` -- the
+            # global the Hammerspoon host injects -- is declared.
+            lua-config =
+              pkgs.runCommand "lua-config-check"
+                {
+                  nativeBuildInputs = [
+                    pkgs.lua52Packages.luacheck
+                    pkgs.stylua
+                  ];
+                }
+                ''
+                  cd ${./.}
+                  stylua --check home-manager/config-files/*.lua
+                  luacheck --no-color home-manager/config-files
+                  touch $out
+                '';
+
             # helmfmt is not in nixpkgs and is consumed via `callPackage`
             # rather than an overlay (see packages/helmfmt.nix), so nothing
             # else in this flake would realize it. Its per-system release

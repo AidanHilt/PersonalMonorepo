@@ -331,6 +331,19 @@ directly with `nix build .#checks.<system>.<name>`:
   findings gate, and warning/style-level bash advice is not enforced —
   enforcing it would mean rewriting the script for bash (see
   [IMPROVEMENTS.md](IMPROVEMENTS.md)'s "Darwin install flow").
+- `lua-config` — `stylua --check` plus `luacheck --no-color` over
+  `home-manager/config-files`, which today holds only
+  `hammerspoon-init.lua`. Nothing else in this flake (or `nix/scripts`) lints
+  Lua, and because the file is flake-owned, `agent-validate` suppresses its
+  legacy `luacheck` check entirely — this fixture is what replaces it.
+  `stylua --check` is read-only on purpose: reformatting is the `lua`
+  `FORMAT` profile's job in `nix/scripts`' `agent-format`, so a stale
+  formatting here fails the check rather than being silently rewritten. The
+  `.luacheckrc` at this flake's root configures luacheck: it selects
+  `std = "lua54"`, pins `max_line_length = 120` to match stylua's default
+  `column_width` (so the two tools cannot disagree about line length), and
+  declares the Hammerspoon-injected `hs` global read-only for the one file
+  that needs it.
 - `helmfmt` — `pkgs.callPackage ./packages/helmfmt.nix { }`. `helmfmt` is
   consumed via `callPackage` rather than an overlay (see "Directory layout"
   above), so nothing else in this flake realizes it; this fixture is what

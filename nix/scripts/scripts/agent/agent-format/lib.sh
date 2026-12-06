@@ -1,8 +1,9 @@
 #!/bin/bash
 # Shared FORMAT-phase check emission for agent-validate. Owns the "what does
 # the formatting phase run?" question so it can evolve independently of path
-# classification: shell (shfmt), Go (go fmt), Nix (nixfmt), Terraform
-# (terraform fmt), plain YAML (yamlfmt) and Helm chart templates (helmfmt).
+# classification: shell (shfmt), Go (go fmt), Nix (nixfmt), Lua (stylua),
+# Terraform (terraform fmt), plain YAML (yamlfmt) and Helm chart templates
+# (helmfmt).
 # Terraform directories are handled by whichever of `terraform` or OpenTofu's
 # `tofu` is on PATH (see tf_binary in agent-plan-classify).
 #
@@ -25,10 +26,11 @@
 
 #include agent-plan-classify
 
-# The classified path arrays (BASH_FILES, GO_MODULE_DIRS, NIX_FILES, TF_DIRS,
-# YAML_FILES, HELM_TEMPLATE_FILES) and the quote_list/tf_binary helpers are
-# provided by agent-plan-classify -- shellcheck sees this file on its own, so
-# those cross-lib references are not assigned here. YAML_FILES is plain
+# The classified path arrays (BASH_FILES, GO_MODULE_DIRS, NIX_FILES,
+# LUA_FILES, TF_DIRS, YAML_FILES, HELM_TEMPLATE_FILES) and the
+# quote_list/tf_binary helpers are provided by agent-plan-classify -- shellcheck
+# sees this file on its own, so those cross-lib references are not assigned
+# here. YAML_FILES is plain
 # YAML only, so yamlfmt and yamllint see the same set; Helm chart templates
 # are in HELM_TEMPLATE_FILES and are formatted by helmfmt alone. Flake ownership is
 # irrelevant here: formatters run over flake-owned files too.
@@ -50,6 +52,14 @@ agent_format_emit_phase() {
   fi
   if [[ ${#NIX_FILES[@]} -gt 0 ]]; then
     printf 'run_check FORMAT "nixfmt" nixfmt %s\n' "$(quote_list "${NIX_FILES[@]}")"
+  fi
+  if [[ ${#LUA_FILES[@]} -gt 0 ]]; then
+    # stylua rewrites files in place by default (`--check` is the read-only
+    # mode), so the bare invocation is the mutating FORMAT step, exactly like
+    # shfmt/nixfmt. Formatting config discovery applies as usual; there is no
+    # stylua.toml in this repo, so stylua's defaults (column_width 120, tab
+    # indentation) are what luacheck's max_line_length is kept aligned with.
+    printf 'run_check FORMAT "stylua" stylua %s\n' "$(quote_list "${LUA_FILES[@]}")"
   fi
   if [[ ${#TF_DIRS[@]} -gt 0 ]]; then
     # Whichever of terraform/tofu is on PATH formats; the label keeps naming
