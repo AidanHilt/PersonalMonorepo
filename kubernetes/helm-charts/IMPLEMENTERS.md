@@ -16,11 +16,15 @@ Two kinds of chart live here:
   support multiple apps, or use the configuration from an app.
 
 This directory generally does not document individual charts — see each
-chart's own `Chart.yaml`/`values.yaml` for that. The exception is
+chart's own `Chart.yaml`/`values.yaml` for that. Two charts carry an
+`IMPLEMENTERS.md` because their behaviour is not obvious from those files:
 [`k8s-resources/knative-config/IMPLEMENTERS.md`](k8s-resources/knative-config/IMPLEMENTERS.md),
 which records why the Knative control-plane namespaces are excluded from
-Istio sidecar injection. What follows are the conventions shared across
-charts.
+Istio sidecar injection, and
+[`k8s-resources/istio-ingress-config/IMPLEMENTERS.md`](k8s-resources/istio-ingress-config/IMPLEMENTERS.md),
+which covers the shared `internal-gateway` that `multiHost` ingresses bind and
+the two gateway-rendering templates. What follows are the conventions shared
+across charts.
 
 ## Directory layout
 
