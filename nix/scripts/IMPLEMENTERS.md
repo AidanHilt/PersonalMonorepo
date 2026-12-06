@@ -501,6 +501,20 @@ change (`agent-plan-create`), implements it in an isolated worktree
 - `nix run .#<group>` does not work — group bundles are `symlinkJoin`s,
   not apps; use `nix shell .#<group>` or `nix develop .#<group>`
   instead. `nix run .#<name>` still works for individual scripts.
+- Helm charts that declare dependencies are `helm dependency build`-ed before
+  they are linted, as a separate `LINT` check entry ahead of `helm lint`
+  (`chart_needs_dependency_build`/`emit_lint_phase` in
+  `agent-plan-classify/lib.sh`). The reason is dispatch isolation, not chart
+  hygiene: an IMPLEMENT worktree is a detached checkout, so it never contains
+  the gitignored `charts/*.tgz` subcharts that resolution writes, and linting
+  such a tree fails on the first `include` of a subchart template (e.g. "no
+  template common.mergeGroupOverrides associated with template gotpl") instead
+  of on anything the dispatch changed. Build reads the tracked `Chart.lock`
+  and writes only into the chart's own gitignored `charts/` directory; `helm
+  dependency update` is never used, since it would rewrite `Chart.lock` and
+  dirty the tree `agent-stage` compares its `tree_sha` against. A chart with
+  no `Chart.lock` gets no dependency build (build refuses to run without one),
+  as does one whose `dependencies:` is absent or an empty list.
 - A `test.sh` on its own never makes a directory a leaf: a directory
   holding only `test.sh` still classifies as a group (and throws if it is
   nested). A harness only ever attaches to an already-recognized

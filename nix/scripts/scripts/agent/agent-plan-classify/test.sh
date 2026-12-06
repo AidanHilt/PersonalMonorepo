@@ -113,6 +113,17 @@ assert_output_not_contains() {
   return 0
 }
 
+assert_emitted_before() {
+  # assert_emitted_before <output> <first> <second> <label>: check order
+  # matters where a later check depends on an earlier one having succeeded.
+  local out="$1" first="$2" second="$3" label="$4"
+  if [[ "$out" != *"$first"*"$second"* ]]; then
+    fail "$label: expected '$first' to be emitted before '$second'; got:"
+    printf '%s\n' "$out" >&2
+  fi
+  return 0
+}
+
 line_with() {
   # Prints the first line of <output> containing <marker>, if any.
   local out="$1" marker="$2" line
@@ -192,6 +203,60 @@ mkfile "$PLAIN/chart/templates/_helpers.tpl"
 mkfile "$PLAIN/chart/templates/NOTES.gotmpl"
 # A chart-root .gotmpl doc: not below templates/, so not a template source.
 mkfile "$PLAIN/chart/docs/example.gotmpl"
+
+# Charts with declared dependencies. This is exactly the state a dispatch
+# worktree checks out: no charts/ directory at all, because the `charts/*.tgz`
+# subcharts that dependency resolution writes are gitignored build artifacts.
+DEPCHART="$PLAIN/chart-with-deps"
+mkfile "$DEPCHART/templates/deploy.yaml"
+printf '%s\n' \
+  'apiVersion: v2' \
+  'name: chart-with-deps' \
+  'version: 0.1.0' \
+  'dependencies:' \
+  '  - name: common' \
+  '    repository: file://../../lib/common' \
+  '    version: 0.1.0' >"$DEPCHART/Chart.yaml"
+# The lock file `helm dependency build` builds from.
+mkfile "$DEPCHART/Chart.lock"
+
+# The same shape, but its dependency cannot be resolved (nothing exists at the
+# file:// path).
+BROKENDEPCHART="$PLAIN/chart-broken-dep"
+mkfile "$BROKENDEPCHART/templates/deploy.yaml"
+printf '%s\n' \
+  'apiVersion: v2' \
+  'name: chart-broken-dep' \
+  'version: 0.1.0' \
+  'dependencies:' \
+  '  - name: missing' \
+  '    repository: file://../../lib/does-not-exist' \
+  '    version: 0.1.0' >"$BROKENDEPCHART/Chart.yaml"
+mkfile "$BROKENDEPCHART/Chart.lock"
+
+# A chart that declares dependencies but ships no Chart.lock: `helm dependency
+# build` refuses to run without one, so only lint may be emitted for it.
+NOLOCKCHART="$PLAIN/chart-no-lock"
+mkfile "$NOLOCKCHART/templates/deploy.yaml"
+printf '%s\n' \
+  'apiVersion: v2' \
+  'name: chart-no-lock' \
+  'version: 0.1.0' \
+  'dependencies:' \
+  '  - name: common' \
+  '    repository: https://example.invalid/helm-charts/' \
+  '    version: 0.1.0' >"$NOLOCKCHART/Chart.yaml"
+
+# A chart with an explicitly empty dependency list: nothing to resolve, so no
+# dependency build either.
+EMPTYDEPSCHART="$PLAIN/chart-empty-deps"
+mkfile "$EMPTYDEPSCHART/templates/deploy.yaml"
+printf '%s\n' \
+  'apiVersion: v2' \
+  'name: chart-empty-deps' \
+  'version: 0.1.0' \
+  'dependencies: []' >"$EMPTYDEPSCHART/Chart.yaml"
+mkfile "$EMPTYDEPSCHART/Chart.lock"
 
 # Non-flake shells and Nix files.
 mkfile "$PLAIN/script.sh"
@@ -527,6 +592,64 @@ scenario_flake_build_phase() {
   fi
 }
 
+# A chart that declares dependencies is dependency-built before it is linted.
+# Dispatch worktrees never hold the gitignored charts/*.tgz subcharts, so
+# linting first fails on a missing subchart template ("no template ...
+# associated with template") instead of on anything in the change. The
+# dependency build is its own check entry, ahead of the lint, so its failure is
+# recorded against "helm dependency build(...)" rather than surfacing as a
+# confusing lint error -- which is what makes an unresolvable dependency
+# attributable. The resolution itself is helm's to run and is deliberately not
+# executed here: a harness only exercises the classification/emission
+# functions and never a project linter (see "Adding a test for a script, lib,
+# or source function" in IMPLEMENTERS.md), so what is asserted is that the
+# checks are emitted, labelled, and ordered the way a resolution failure needs
+# them to be.
+scenario_helm_dependency_build() {
+  reset_state
+
+  classify_paths "$ROOT" "$DEPCHART" "$BROKENDEPCHART"
+  assert_count HELM_CHART_DIRS 2 "deps: both dependency-bearing charts are recorded once each"
+  assert_contains HELM_CHART_DIRS "$DEPCHART" "deps: the chart with a resolvable file:// dependency is recorded"
+  assert_contains HELM_CHART_DIRS "$BROKENDEPCHART" "deps: the chart with an unresolvable dependency is recorded"
+
+  local lint
+  lint="$(emit_lint_phase)"
+
+  # A resolvable dependency, in a checkout with no charts/ directory: the
+  # dependency build runs first, then the lint that now has its subchart.
+  assert_output_contains "$lint" "helm dependency build($DEPCHART)" \
+    "deps: a resolvable dependency gets its own dependency-build check"
+  assert_output_contains "$lint" "helm lint($DEPCHART)" "deps: the lint check is still emitted after the resolution"
+  assert_emitted_before "$lint" "helm dependency build($DEPCHART)" "helm lint($DEPCHART)" \
+    "deps: the resolvable chart's dependency build is emitted before its lint"
+
+  # An unresolvable dependency: the failure belongs to the dependency build,
+  # which is emitted (and therefore labelled) separately from the lint.
+  assert_output_contains "$lint" "helm dependency build($BROKENDEPCHART)" \
+    "deps: an unresolvable dependency gets its own dependency-build check"
+  assert_emitted_before "$lint" "helm dependency build($BROKENDEPCHART)" "helm lint($BROKENDEPCHART)" \
+    "deps: the unresolvable chart's failure is attributed to its dependency build, not its lint"
+}
+
+# Nothing to resolve means helm is never asked to resolve: a chart without a
+# Chart.lock cannot be dependency-built at all, and an explicitly empty
+# dependency list has nothing to build. Both are still linted as before.
+scenario_helm_no_dependency_build() {
+  reset_state
+
+  classify_paths "$ROOT" "$NOLOCKCHART" "$EMPTYDEPSCHART"
+
+  local lint
+  lint="$(emit_lint_phase)"
+  assert_output_not_contains "$lint" "helm dependency build($NOLOCKCHART)" \
+    "deps: a chart without a Chart.lock gets no dependency build"
+  assert_output_not_contains "$lint" "helm dependency build($EMPTYDEPSCHART)" \
+    "deps: an explicitly empty dependency list gets no dependency build"
+  assert_output_contains "$lint" "helm lint($NOLOCKCHART)" "deps: a lock-less chart is still linted as before"
+  assert_output_contains "$lint" "helm lint($EMPTYDEPSCHART)" "deps: an empty-dependency chart is still linted as before"
+}
+
 scenario_chart_profiles
 scenario_array_safety
 scenario_file_docs_flake_ownership
@@ -539,6 +662,8 @@ scenario_tools_non_flake
 scenario_tools_flake_owned
 scenario_tools_mixed
 scenario_flake_build_phase
+scenario_helm_dependency_build
+scenario_helm_no_dependency_build
 
 if [[ "$failures" -ne 0 ]]; then
   printf '%s assertion(s) failed\n' "$failures" >&2

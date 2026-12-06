@@ -13,7 +13,8 @@
 # handed, so Helm template sources (.yaml/.yml/.tpl/.gotmpl below a chart's
 # templates/ directory) never appear in it. Those live in
 # HELM_TEMPLATE_FILES, which helmfmt formats, while HELM_CHART_DIRS records
-# the chart roots needing helm lint.
+# the chart roots needing helm lint -- and, when such a chart declares
+# dependencies it can resolve, a `helm dependency build` before that lint.
 #
 # Flake ownership is tracked separately from file type. AFFECTED_FLAKE_DIRS
 # holds the nearest flake.nix root (inside the repo) enclosing every
@@ -447,6 +448,62 @@ quote_list() {
   printf '%s' "${out% }"
 }
 
+# True (0) when a chart has to have its dependencies resolved before it can be
+# linted: its Chart.yaml declares a non-empty `dependencies:` list, and a
+# Chart.lock is present for `helm dependency build` to build that list from.
+#
+# Why this exists: a dispatch runs in a detached git worktree, which never
+# contains untracked (gitignored) build artifacts -- including the
+# `charts/*.tgz` subcharts that dependency resolution writes. Linting such a
+# checkout reports "chart directory is missing these dependencies" and then
+# fails on the first `include` of a subchart template (e.g. "no template
+# common.mergeGroupOverrides associated with template gotpl"), blocking an
+# entire dispatch over an artifact of worktree isolation, however unrelated
+# the change. Resolving first makes the lint reproducible in any checkout.
+#
+# `helm dependency build`, deliberately not `update`: build reads the tracked
+# Chart.lock and writes only `charts/*.tgz` (gitignored, and confined to the
+# chart's own charts/ directory), whereas update would rewrite Chart.lock and
+# dirty the tree agent-stage compares its tree_sha against. A chart with no
+# Chart.lock is skipped because build refuses to run without one (its error
+# says to run `helm dependency update`), so the gate keeps such charts' lint
+# behavior unchanged instead of turning a missing lock into a hard failure.
+#shellcheck disable=SC2329
+chart_needs_dependency_build() {
+  local chart_dir="$1" chart_yaml="$1/Chart.yaml"
+  local line body in_deps=0
+  [[ -f "$chart_yaml" && -f "$chart_dir/Chart.lock" ]] || return 1
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ $in_deps -eq 0 ]]; then
+      # Only a column-0 `dependencies:` is the chart's own list; an indented
+      # one belongs to something nested in the document (e.g. a values block).
+      case "$line" in
+      dependencies:*) ;;
+      *) continue ;;
+      esac
+      body="${line#dependencies:}"
+      body="${body#"${body%%[![:space:]]*}"}" # trim leading whitespace
+      body="${body%"${body##*[![:space:]]}"}" # trim trailing whitespace
+      case "$body" in
+      # A bare `dependencies:` opens a block, `[]` is an explicitly empty one.
+      "" | "[]") in_deps=1 ;;
+      # Anything else is an inline flow sequence with entries, e.g.
+      # `dependencies: [{name: common}]`.
+      *) return 0 ;;
+      esac
+      continue
+    fi
+    # Inside the block: blank lines and comments do not make it non-empty, and
+    # the first line that is neither has to be a list entry (`- name: ...`) for
+    # dependencies to exist. Any column-0 line ends the block.
+    [[ $line == [[:space:]]* ]] || break
+    body="${line#"${line%%[![:space:]]*}"}"
+    [[ -z "$body" || "$body" == "#"* ]] && continue
+    return 0
+  done <"$chart_yaml"
+  return 1
+}
+
 #shellcheck disable=SC2329
 emit_lint_phase() {
   local f d legacy=()
@@ -468,6 +525,15 @@ emit_lint_phase() {
   if [[ ${#HELM_CHART_DIRS[@]} -gt 0 ]]; then
     collect_non_flake_paths legacy "${HELM_CHART_DIRS[@]+"${HELM_CHART_DIRS[@]}"}"
     for d in "${legacy[@]+"${legacy[@]}"}"; do
+      # Resolve subchart dependencies first when the chart declares any: a
+      # dispatch worktree never sees the gitignored charts/*.tgz artifacts, so
+      # linting straight away fails on a missing subchart template instead of
+      # on something in the change. It is its own check entry so a resolution
+      # failure is attributed to the resolution, not reported as a confusing
+      # lint error.
+      if chart_needs_dependency_build "$d"; then
+        printf 'run_check LINT "helm dependency build(%s)" helm dependency build %s\n' "$d" "$(quote_list "$d")"
+      fi
       printf 'run_check LINT "helm lint(%s)" helm lint %s\n' "$d" "$(quote_list "$d")"
     done
   fi
