@@ -339,8 +339,40 @@ Reading the log:
   time) defaulting `spec.template` fields, or a second controller patching
   the Knative Service. The named paths say which fields, so the fix is to
   render that field in `populateKnativeService` (agreeing with the other
-  writer), or to teach `templateDrift` to ignore it — not to widen the
+  writer), or to teach the comparison to ignore it — not to widen the
   write.
+
+#### Ignoring Knative's webhook defaulting surface
+
+One recurring family of those paths is Knative's own defaulting webhook, and
+it is handled by normalizing the live template before comparing rather than
+by rendering the defaults. For a `Function` that sets none of the optional
+runtime fields, the webhook fills `spec.template` with `containerConcurrency:
+0`, `timeoutSeconds: 300`, `containers[].name: user-container`,
+`containers[].ports[].protocol: TCP`, `containers[].resources: {}` and
+`containers[].readinessProbe: {successThreshold: 1, tcpSocket: {port: 0}}`.
+miura renders none of them (it renders only what `spec.runtime` sets), so
+`templateDrift` read all six as `(removed)`, the guard rewrote the template
+without them, the webhook put them back — 154 `ksvc template drift` lines and
+15 Revisions minted in about five minutes on 2026-12-06, every line naming the
+same six paths.
+
+`unstructured.go`'s `knativeWebhookDefaults` is that surface as a named table
+(one entry per field, each with the reason it exists), applied by
+`stripWebhookDefaults` to the *live* copy in `applyKnativeService`. A live
+field is dropped only when its path is in the table, its value is exactly the
+defaulted value, **and** the desired template says nothing about it at all.
+Value equality is the load-bearing property: a live `timeoutSeconds: 600` left
+over after `spec.runtime.timeout` was removed is not the webhook's 300, so it
+still reads as `(removed)` and is still written — the strip can only hide
+filler the webhook added to a template miura would otherwise have left alone.
+The defaulted `readinessProbe` is why this is a comparison-side ignore rather
+than a rendering-side fix: it carries `port: 0`, which the API rejects when set
+explicitly, and is only legal because the webhook injects it after validation.
+
+The write path is unchanged: when real drift exists the desired template (with
+no webhook defaults) is written wholesale, the webhook re-defaults it, and the
+next reconcile strips those defaults and finds nothing.
 
 ### VirtualService routing choice
 
@@ -365,18 +397,30 @@ to forward to the cluster-local
 `Host` — Knative's internal routing is Host-header-based once traffic is in
 the mesh. That pattern was implemented here first and **abandoned**: it only
 works if something actually serves that Service. `knative-local-gateway`
-selects workloads labelled `istio=ingressgateway`, and an install where the
-operator owns only the shared edge gateway (see "External serving network":
-the upstream `istio: gateway` workload, `--default-gateway-selector`
-`istio=gateway`) runs **no** workload carrying `istio=ingressgateway`. The
-Service therefore had empty Endpoints and every external request to a
-Function died at that hop with `503 no healthy upstream` — observed live on
-a `minimal` Function's fully-ready (3/3 pods) Knative Service, while its
-generated mesh `VirtualService` was already proving the direct route works.
-Deploying an `istio=ingressgateway` workload to make the hop functional is
-serving infrastructure, not operator work, and it would put a second proxy
-in a serving path the operator otherwise owns end to end; the direct-mesh
-destination keeps that path single-owner.
+selects workloads labelled `istio=ingressgateway`, and at the time no
+workload carried it (the operator owns only the shared edge gateway, then
+labelled `istio: gateway` and selected by `--default-gateway-selector`
+`istio=gateway`), so the Service had empty Endpoints and every external
+request to a Function died at that hop with `503 no healthy upstream` —
+observed live on a `minimal` Function's fully-ready (3/3 pods) Knative
+Service, while its generated mesh `VirtualService` was already proving the
+direct route works. Deploying an `istio=ingressgateway` workload to make the
+hop functional is serving infrastructure, not operator work, and it would
+put a second proxy in a serving path the operator otherwise owns end to
+end; the direct-mesh destination keeps that path single-owner.
+
+That label gap was closed in the workload's own chart rather than here
+(2026-12-06): the shared edge gateway's pod template now carries
+`istio: ingressgateway` — Knative's standard value, and the one key that
+gap was about — and every repo-owned selector that used to say
+`istio: gateway` now says `app: istio-gateway`, a label the same pods carry
+(see "External serving network" below). So the `knative-local-gateway` hop
+is served now, and a Function's cluster-local `Service` (an `ExternalName`
+to that Service) resolves back to these same gateway pods. miura's route
+destination is unchanged and deliberately still the direct mesh host: it
+does not depend on that hop being served at all. What *does* depend on it is
+the per-Function `ALLOW` policy, which therefore admits both hosts — see
+"Both the external and the cluster-local host are allowed" below.
 
 The alternative *not* worth revisiting — reading the Knative Service's own
 `status.address`/generated child `Service`/`VirtualService` and pointing at
@@ -400,13 +444,30 @@ upstream istio `gateway` chart's workload (the same one this repo's
 Function's route and its allow rule coexist with everything else served
 there — one fewer workload to feed, patch, expose and certificate. The
 consequence to remember: the operator must be told how to *find* that
-workload, hence `--default-gateway-selector` (`istio=gateway` by
+workload, hence `--default-gateway-selector` (`app=istio-gateway` by
 default), which is rendered into both the managed `Gateway`'s
 `spec.selector` and every generated `AuthorizationPolicy`'s
 `spec.selector.matchLabels`. Getting it wrong means the operator's
 objects attach to nothing. `GatewaySelectorLabels` rejects an empty or
 malformed selector instead of falling back to `{}`, which would select
 every pod in the namespace.
+
+**Why the default selector names `app` and not `istio`.** `istio` is a
+single-valued label key, so a pod cannot satisfy both of the values that
+matter here: Knative's `knative-local-gateway` `Service` and `Gateway`
+hardcode `istio=ingressgateway` (the ingress-service default), while this
+repo's own `Gateway` objects and policies used to select
+`istio=gateway`. Since the workload can only carry one of them, the
+repo unified on Knative's standard on 2026-12-06: the edge gateway's pod
+template is labelled `istio: ingressgateway` (master-stack's
+`istio-gateway` dependentApp), and every repo-owned selector moved to
+`app: istio-gateway` — a label those pods carry too, and one this
+operator therefore selects by default. That keeps miura's `Gateway` and
+policies attached to the pods regardless of the `istio` value, and makes
+Knative's local-gateway hop resolve to them instead of standing up a
+second proxy for it. The flip is a one-time `Deployment` recreate: the
+`istio` label is part of the chart's immutable selector, so ArgoCD
+cannot patch it in place.
 
 The managed `Gateway` is named/placed by the existing
 `--default-gateway-name`/`--default-gateway-namespace` (the same values
@@ -449,6 +510,22 @@ policies they already carry, so that Function's edge access stays with
 whoever owns the Gateway (`usesManagedGateway`). If such a Function
 previously used the operator's Gateway, its now-obsolete policy is
 deleted.
+
+**Both the external and the cluster-local host are allowed.**
+`populateAuthorizationPolicy` writes two hosts into the policy's single
+`to[0].operation.hosts` entry: the external host `httpHost` derives, and
+`functionServiceHost(fn)` — the
+`<name>.<namespace>.svc.cluster.local` host the Function's own
+`VirtualService` rewrites `Host` to. Routing past the gateway is
+Host-header based and a Function's cluster-local `Service` is an
+`ExternalName` to `knative-local-gateway`, which selects
+`istio=ingressgateway` — so the rewritten request loops back into the
+same gateway pods and is evaluated against this policy a second time. A
+policy that admitted only the external host would deny that loopback
+with `403`. Both values come from the same helpers `routing.go` routes
+with, so the allow rule and the route cannot disagree; the labels,
+selector, sweep and `miura.io/host` bookkeeping still describe the
+external host only.
 
 **Sweep instead of a finalizer.** Cleanup is label-driven and runs at
 the end of every Function reconcile: list the managed policies in
@@ -496,11 +573,16 @@ test is the load-bearing one — it runs `reconcileExternalAccess` with a
 `nil` `Client`, so any API access on the `--ensure-function-gateway=false`
 path panics the test rather than silently reaching the cluster. The same
 file also holds the template drift tests (`TestTemplateDrift`,
-`TestTemplateDriftAfterJSONRoundTrip`) for the `spec.template` write guard
-described under "Knative Service template drift guard" above: they pin the
-added/removed/changed paths the helper reports, and — the reason the guard
-is safe to rely on — that a template read back through JSON (integers as
-float64 rather than int64) does not read as drift.
+`TestTemplateDriftAfterJSONRoundTrip`, `TestStripWebhookDefaults`,
+`TestApplyKnativeServiceIgnoresWebhookDefaults`) for the `spec.template`
+write guard described under "Knative Service template drift guard" above:
+they pin the added/removed/changed paths the helper reports, that a template
+read back through JSON (integers as float64 rather than int64) does not read
+as drift, that the webhook's defaults are invisible while any non-default
+value at the same path (a user-set `timeoutSeconds: 600`, a real
+`readinessProbe`, non-empty `resources`) is still reported, and that applying
+a webhook-defaulted template writes nothing while a real spec change is still
+written.
 `routing_test.go` covers `populateVirtualService`/`functionServiceHost` the
 same builder-level way, and pins the load-bearing bit of "VirtualService
 routing choice": the route destination is the Function's own Knative
@@ -525,7 +607,9 @@ The external-serving-network flags are the exception in the other
 direction: `--ensure-function-gateway` defaults to `true` (the feature is
 on unless opted out — a production-shaped edge needs an explicit allow
 rule for every host) and `--default-gateway-selector` defaults to
-`istio=gateway`. A deployment that already reconciles its own `Gateway`
+`app=istio-gateway` (see "External serving network" for why the selector
+names `app` and not the single-valued `istio` key). A deployment that
+already reconciles its own `Gateway`
 and edge policies for these hosts sets `--ensure-function-gateway=false`,
 which makes `reconcileExternalAccess` a no-op before its first API call —
 no read or write in the gateway namespace at all. See "External serving

@@ -20,8 +20,8 @@ import (
 // ALLOW AuthorizationPolicy per HTTP Function. It deliberately does NOT own
 // the gateway *workload* — the Deployment/Service that actually terminates
 // connections. Those already exist in a real environment (the upstream
-// istio `gateway` chart, selected by the same `istio: gateway` label the
-// repo's istio-ingress-config chart uses), and reusing them is what lets
+// istio `gateway` chart, selected by the `app: istio-gateway` label the repo's
+// istio-ingress-config chart also uses), and reusing them is what lets
 // miura's routes coexist with everything else already served there. See
 // IMPLEMENTERS.md "External serving network" for the full rationale, and
 // docs/function.md for the user-facing description.
@@ -218,13 +218,26 @@ func (r *FunctionReconciler) ensureFunctionIngressPolicy(ctx context.Context, fn
 }
 
 // populateAuthorizationPolicy fills ap with an action: ALLOW policy that
-// admits requests for exactly one host on the selected gateway workloads,
-// with no source restriction (anyone the edge lets through). This is
+// admits requests for exactly one Function's hosts on the selected gateway
+// workloads, with no source restriction (anyone the edge lets through). This is
 // additive to whatever else is attached to the same workloads: an Istio
 // deny-by-default edge (an empty-spec AuthorizationPolicy plus a per-service
 // ALLOW, the idiom the repo's istio-ingress-config chart uses) keeps denying
 // everything else, and this policy just adds one more allowed host — see
 // docs/function.md's "External serving network" section.
+//
+// Two hosts are allowed, both for the same Function and both derived from the
+// helpers routing.go routes with: host (the external hostname the generated
+// VirtualService matches) and functionServiceHost(fn) (the
+// <name>.<namespace>.svc.cluster.local host that same VirtualService rewrites
+// Host to before forwarding). The second is not decoration. Routing after the
+// gateway is Host-header based, and a Function's cluster-local Service is an
+// ExternalName to knative-local-gateway, which selects istio=ingressgateway —
+// so the rewritten request loops back into these same gateway pods (see the
+// master-stack istio-gateway entry: the workload's pod template carries that
+// label, along with the app: istio-gateway label this operator selects by) and
+// is evaluated against this policy a second time. A policy admitting only the
+// external host would deny that loopback with 403.
 func populateAuthorizationPolicy(ap *unstructured.Unstructured, fn *miurav1alpha1.Function, host string, selector map[string]string) error {
 	setManagedLabels(ap, map[string]string{
 		labelFunction:          fn.Name,
@@ -245,7 +258,7 @@ func populateAuthorizationPolicy(ap *unstructured.Unstructured, fn *miurav1alpha
 				"to": []interface{}{
 					map[string]interface{}{
 						"operation": map[string]interface{}{
-							"hosts": []interface{}{host},
+							"hosts": []interface{}{host, functionServiceHost(fn)},
 						},
 					},
 				},

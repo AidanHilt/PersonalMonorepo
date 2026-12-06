@@ -15,13 +15,13 @@ func TestGatewaySelectorLabels(t *testing.T) {
 	}{
 		{
 			name:     "single pair, the default",
-			selector: "istio=gateway",
-			want:     map[string]string{"istio": "gateway"},
+			selector: "app=istio-gateway",
+			want:     map[string]string{"app": "istio-gateway"},
 		},
 		{
 			name:     "multiple pairs with surrounding spaces",
-			selector: " istio=gateway , app=istio-gateway ",
-			want:     map[string]string{"istio": "gateway", "app": "istio-gateway"},
+			selector: " app=istio-gateway , istio=ingressgateway ",
+			want:     map[string]string{"app": "istio-gateway", "istio": "ingressgateway"},
 		},
 		{
 			name:     "empty selector is an error, not a match-everything selector",
@@ -76,17 +76,17 @@ func TestParseFlagsGatewayDefaults(t *testing.T) {
 	if !cfg.EnsureFunctionGateway {
 		t.Error("EnsureFunctionGateway = false by default, want true")
 	}
-	if want := "istio=gateway"; cfg.DefaultGatewaySelector != want {
+	if want := "app=istio-gateway"; cfg.DefaultGatewaySelector != want {
 		t.Errorf("DefaultGatewaySelector = %q, want %q", cfg.DefaultGatewaySelector, want)
 	}
 
-	if err := fs.Parse([]string{"--ensure-function-gateway=false", "--default-gateway-selector=app=istio-gateway"}); err != nil {
+	if err := fs.Parse([]string{"--ensure-function-gateway=false", "--default-gateway-selector=istio=ingressgateway"}); err != nil {
 		t.Fatalf("parse flags: %v", err)
 	}
 	if cfg.EnsureFunctionGateway {
 		t.Error("EnsureFunctionGateway = true after --ensure-function-gateway=false")
 	}
-	if want := "app=istio-gateway"; cfg.DefaultGatewaySelector != want {
+	if want := "istio=ingressgateway"; cfg.DefaultGatewaySelector != want {
 		t.Errorf("DefaultGatewaySelector = %q, want %q", cfg.DefaultGatewaySelector, want)
 	}
 }

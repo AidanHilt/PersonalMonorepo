@@ -140,3 +140,188 @@ func asFloat(v interface{}) (float64, bool) {
 	}
 	return 0, false
 }
+
+// Knative's Serving defaulting webhook writes a number of spec.template fields
+// into the stored object that miura never renders, because miura renders only
+// what a Function's spec sets. A live template read back from the API server is
+// therefore a superset of the desired one for exactly those fields:
+// templateDrift (above) names them "(removed)", the guard rewrites the template
+// without them, the webhook puts them back, and the next reconcile names the
+// same paths again — the churn the guard exists to prevent, caused by the guard
+// itself. Observed live on 2026-12-06: 154+ "ksvc template drift" log lines and
+// 15 Revisions minted in about five minutes, every line naming the same six
+// removed paths.
+//
+// knativeWebhookDefaults is that defaulting surface, named once and applied as
+// data (stripWebhookDefaults) rather than as scattered special cases inside
+// templateDrift. Paths are relative to spec.template, the tree templateDrift
+// compares; "*" matches any element of a list (containers[], ports[]).
+var knativeWebhookDefaults = []webhookDefault{
+	// 0 means "unset/unlimited"; populateKnativeService renders the field only
+	// when spec.runtime.concurrency is set.
+	{path: []string{"spec", "containerConcurrency"}, value: int64(0)},
+
+	// Knative's own default timeout, rendered only when spec.runtime.timeout is
+	// set.
+	{path: []string{"spec", "timeoutSeconds"}, value: int64(300)},
+
+	// The webhook names the single user container "user-container". miura
+	// leaves the name to Knative on purpose: it is part of the Serving
+	// contract, not of the Function API.
+	{path: []string{"spec", "containers", "*", "name"}, value: "user-container"},
+
+	// The webhook fills in the protocol for the one containerPort miura
+	// renders (populateKnativeService sets the port number and nothing else).
+	{path: []string{"spec", "containers", "*", "ports", "*", "protocol"}, value: "TCP"},
+
+	// An empty ResourceRequirements, injected even though miura omits the
+	// field entirely when spec.runtime.resources is unset (resourcesSet in
+	// serving.go).
+	{path: []string{"spec", "containers", "*", "resources"}, value: map[string]interface{}{}},
+
+	// The webhook's "no probe configured" probe: a tcpSocket on port 0 with
+	// successThreshold 1. This shape MUST NOT be rendered by
+	// populateKnativeService — an explicitly-set probe on port 0 fails API
+	// validation and is only legal because the webhook injects it *after*
+	// validation — which is why this entry exists on the comparison side
+	// instead of the rendering side.
+	{path: []string{"spec", "containers", "*", "readinessProbe"}, value: map[string]interface{}{
+		"successThreshold": int64(1),
+		"tcpSocket":        map[string]interface{}{"port": int64(0)},
+	}},
+}
+
+// webhookDefault is one field Knative's Serving webhook defaults into
+// spec.template: at path (relative to spec.template, "*" matching any list
+// index), with exactly value.
+type webhookDefault struct {
+	path  []string
+	value interface{}
+}
+
+// stripWebhookDefaults removes Knative's webhook-defaulted fields from live —
+// the copy of the live template about to be compared — where all of the
+// following hold: the field's path is in knativeWebhookDefaults, the value
+// found there is *exactly* the defaulted value, and the desired template has no
+// counterpart for it at all.
+//
+// Value equality is the load-bearing part. A field whose live value is not the
+// webhook's default was written by something with an opinion — most tellingly
+// the user, e.g. spec.runtime.timeout removed now but 600s live from an earlier
+// spec — and hiding it from the comparison would hide a removal miura must
+// write. Only what the webhook defaulted into a template miura would otherwise
+// leave alone is invisible.
+//
+// live is pruned in place. serving.go passes the map it read with
+// unstructured.NestedMap, which returns a deep copy, so the live object itself
+// is untouched.
+func stripWebhookDefaults(desired, live map[string]interface{}) {
+	stripDefaultedFields(nil, desired, live)
+}
+
+// stripDefaultedFields walks live alongside desired, deleting every live entry
+// stripWebhookDefaults may drop and recursing into everything else: maps by
+// key, lists pairwise with a wildcard path segment (a missing desired element
+// is nil, so a live list longer than the desired one still has its extras
+// examined).
+func stripDefaultedFields(path []string, desired, live interface{}) {
+	if liveMap, ok := live.(map[string]interface{}); ok {
+		desiredMap, _ := desired.(map[string]interface{})
+		for key, liveValue := range liveMap {
+			childPath := appendPath(path, key)
+			desiredValue, inDesired := desiredMap[key]
+			if def, isDefaultable := webhookDefaultAt(childPath); isDefaultable && !inDesired && webhookValueMatches(def.value, liveValue) {
+				delete(liveMap, key)
+				continue
+			}
+			stripDefaultedFields(childPath, desiredValue, liveValue)
+		}
+		return
+	}
+	if liveSlice, ok := live.([]interface{}); ok {
+		desiredSlice, _ := desired.([]interface{})
+		for i, liveItem := range liveSlice {
+			var desiredItem interface{}
+			if i < len(desiredSlice) {
+				desiredItem = desiredSlice[i]
+			}
+			stripDefaultedFields(appendPath(path, wildcardPathSegment), desiredItem, liveItem)
+		}
+	}
+}
+
+// wildcardPathSegment is the path segment in knativeWebhookDefaults that
+// matches any element of a list.
+const wildcardPathSegment = "*"
+
+// appendPath returns path with segment appended, without aliasing path's
+// backing array across the siblings of a recursive walk.
+func appendPath(path []string, segment string) []string {
+	out := make([]string, len(path)+1)
+	copy(out, path)
+	out[len(path)] = segment
+	return out
+}
+
+// webhookDefaultAt returns knativeWebhookDefaults' entry for path, if any.
+func webhookDefaultAt(path []string) (webhookDefault, bool) {
+	for _, def := range knativeWebhookDefaults {
+		if pathMatches(def.path, path) {
+			return def, true
+		}
+	}
+	return webhookDefault{}, false
+}
+
+// pathMatches reports whether path matches pattern, where "*" in pattern
+// matches any single segment.
+func pathMatches(pattern, path []string) bool {
+	if len(pattern) != len(path) {
+		return false
+	}
+	for i := range pattern {
+		if pattern[i] != wildcardPathSegment && pattern[i] != path[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// webhookValueMatches reports whether live is exactly the defaulted value want:
+// the same keys in every map, lists of the same length, and numbers compared
+// numerically through scalarEqual (the API server hands integers back as
+// int64, never as the float64 a JSON round trip produces). "Exactly" is
+// deliberate: a probe, resources block or port protocol that carries anything
+// beyond the default is somebody's configuration, not the webhook's filler.
+func webhookValueMatches(want, live interface{}) bool {
+	wantMap, wantIsMap := want.(map[string]interface{})
+	liveMap, liveIsMap := live.(map[string]interface{})
+	if wantIsMap || liveIsMap {
+		if !wantIsMap || !liveIsMap || len(wantMap) != len(liveMap) {
+			return false
+		}
+		for key, wantValue := range wantMap {
+			liveValue, ok := liveMap[key]
+			if !ok || !webhookValueMatches(wantValue, liveValue) {
+				return false
+			}
+		}
+		return true
+	}
+
+	wantSlice, wantIsSlice := want.([]interface{})
+	liveSlice, liveIsSlice := live.([]interface{})
+	if wantIsSlice || liveIsSlice {
+		if !wantIsSlice || !liveIsSlice || len(wantSlice) != len(liveSlice) {
+			return false
+		}
+		for i := range wantSlice {
+			if !webhookValueMatches(wantSlice[i], liveSlice[i]) {
+				return false
+			}
+		}
+		return true
+	}
+
+	return scalarEqual(want, live)
+}

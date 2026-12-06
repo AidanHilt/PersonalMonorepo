@@ -2,83 +2,83 @@
 {{- $processedCerts := dict }}
 {{- $processedGateways := dict }}
 {{- range $ingressName, $ingress := .Values }}
-{{- if ne $ingressName "hostnames" }}
-{{- $create := not (hasKey $ingress "multiHost" | ternary $ingress.multiHost false) }}
-{{- $enabled := or $ingress.enabled (include "common.isItemEnabled" (dict "item" $ingress "Values" $.Values)) }}
-{{- $ingressDetails := include "common.mergeGroupOverrides" (dict "item" $ingress "itemName" $ingressName) | fromYaml }}
-{{- if and $enabled $create $ingress.destinationSvc }}
-{{- $namespace := $ingressDetails.namespace | default "istio-system" }}
-{{- $prefixes := $ingressDetails.prefixes | default (list "/") }}
+  {{- if ne $ingressName "hostnames" }}
+    {{- $create := not (hasKey $ingress "multiHost" | ternary $ingress.multiHost false) }}
+    {{- $enabled := or $ingress.enabled (include "common.isItemEnabled" (dict "item" $ingress "Values" $.Values)) }}
+    {{- $ingressDetails := include "common.mergeGroupOverrides" (dict "item" $ingress "itemName" $ingressName) | fromYaml }}
+    {{- if and $enabled $create $ingress.destinationSvc }}
+      {{- $namespace := $ingressDetails.namespace | default "istio-system" }}
+      {{- $prefixes := $ingressDetails.prefixes | default (list "/") }}
 
-{{- /* Split hostnames into actual DNS hostnames vs IP addresses */ -}}
-{{- $ipAddresses := list }}
-{{- $actualHostnames := list }}
-{{- range $host := $.Values.hostnames }}
-{{- if regexMatch "^[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}$" $host }}
-{{- $ipAddresses = append $ipAddresses $host }}
-{{- else }}
-{{- $fqdn := $host }}
-{{- if $ingressDetails.subdomain }}
-{{- $fqdn = printf "%s.%s" $ingressDetails.subdomain $host }}
-{{- end }}
-{{- $actualHostnames = append $actualHostnames $fqdn }}
-{{- end }}
-{{- end }}
+      {{- /* Split hostnames into actual DNS hostnames vs IP addresses */ -}}
+      {{- $ipAddresses := list }}
+      {{- $actualHostnames := list }}
+      {{- range $host := $.Values.hostnames }}
+        {{- if regexMatch "^[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}$" $host }}
+          {{- $ipAddresses = append $ipAddresses $host }}
+        {{- else }}
+          {{- $fqdn := $host }}
+          {{- if $ingressDetails.subdomain }}
+            {{- $fqdn = printf "%s.%s" $ingressDetails.subdomain $host }}
+          {{- end }}
+          {{- $actualHostnames = append $actualHostnames $fqdn }}
+        {{- end }}
+      {{- end }}
 
-{{- /* The first real hostname's cert secret is reused by IP gateways for TLS.
-       If no subdomain is set, that secret is the shared root cert. */ -}}
-{{- $primarySecretName := "" }}
-{{- if gt (len $actualHostnames) 0 }}
-{{- $firstFqdn := first $actualHostnames }}
-{{- $firstSafeHostname := $firstFqdn | replace "." "-" }}
-{{- if $ingressDetails.subdomain }}
-{{- $primarySecretName = printf "%s-%s-tls" $ingressName $firstSafeHostname }}
-{{- else }}
-{{- $primarySecretName = printf "shared-%s-tls" $firstSafeHostname }}
-{{- end }}
-{{- end }}
+      {{- /* The first real hostname's cert secret is reused by IP gateways for TLS.
+             If no subdomain is set, that secret is the shared root cert. */ -}}
+      {{- $primarySecretName := "" }}
+      {{- if gt (len $actualHostnames) 0 }}
+        {{- $firstFqdn := first $actualHostnames }}
+        {{- $firstSafeHostname := $firstFqdn | replace "." "-" }}
+        {{- if $ingressDetails.subdomain }}
+          {{- $primarySecretName = printf "%s-%s-tls" $ingressName $firstSafeHostname }}
+        {{- else }}
+          {{- $primarySecretName = printf "shared-%s-tls" $firstSafeHostname }}
+        {{- end }}
+      {{- end }}
 
-{{- /* ---- Real hostnames: Issuer + Certificate + Gateway + VirtualService ---- */ -}}
-{{- range $fqdn := $actualHostnames }}
+      {{- /* ---- Real hostnames: Issuer + Certificate + Gateway + VirtualService ---- */ -}}
+      {{- range $fqdn := $actualHostnames }}
 
-{{- $matchedRoot := "" }}
+        {{- $matchedRoot := "" }}
 
-{{- range $root := $.Values.hostnames }}
-  {{- if or (eq $fqdn $root) (hasSuffix (printf ".%s" $root) $fqdn) }}
-    {{- $matchedRoot = $root }}
-  {{- end }}
-{{- end }}
+        {{- range $root := $.Values.hostnames }}
+          {{- if or (eq $fqdn $root) (hasSuffix (printf ".%s" $root) $fqdn) }}
+            {{- $matchedRoot = $root }}
+          {{- end }}
+        {{- end }}
 
-{{- $safeRoot := $matchedRoot | replace "." "-" }}
-{{- $safeHostname := $fqdn | replace "." "-" }}
-{{- $resourceName := printf "%s-%s" $ingressName $safeRoot }}
-{{- $vaultRole := printf "cert-manager-%s" $safeRoot }}
+        {{- $safeRoot := $matchedRoot | replace "." "-" }}
+        {{- $safeHostname := $fqdn | replace "." "-" }}
+        {{- $resourceName := printf "%s-%s" $ingressName $safeRoot }}
+        {{- $vaultRole := printf "cert-manager-%s" $safeRoot }}
 
-{{- /* No subdomain means $fqdn IS the root hostname - share one cert (and one
-       gateway) across every ingress that requests the bare root in this
-       namespace, instead of minting a new Issuer/Certificate/Gateway per ingress. */ -}}
-{{- $useCommonCert := not $ingressDetails.subdomain }}
-{{- $certSecretName := "" }}
-{{- $issuerName := "" }}
-{{- $certResourceName := "" }}
-{{- $gatewayName := "" }}
-{{- if $useCommonCert }}
-{{- $certSecretName = printf "shared-%s-tls" $safeRoot }}
-{{- $issuerName = printf "shared-%s-issuer" $safeRoot }}
-{{- $certResourceName = printf "shared-%s" $safeRoot }}
-{{- $gatewayName = printf "shared-%s-gateway" $safeRoot }}
-{{- else }}
-{{- $certSecretName = printf "%s-tls" $resourceName }}
-{{- $issuerName = printf "%s-issuer" $resourceName }}
-{{- $certResourceName = $resourceName }}
-{{- $gatewayName = printf "%s-gateway" $resourceName }}
-{{- end }}
+        {{- /* No subdomain means $fqdn IS the root hostname - share one cert (and one
+               gateway) across every ingress that requests the bare root in this
+               namespace, instead of minting a new Issuer/Certificate/Gateway per ingress. */ -}}
+        {{- $useCommonCert := not $ingressDetails.subdomain }}
+        {{- $certSecretName := "" }}
+        {{- $issuerName := "" }}
+        {{- $certResourceName := "" }}
+        {{- $gatewayName := "" }}
+        {{- if $useCommonCert }}
+          {{- $certSecretName = printf "shared-%s-tls" $safeRoot }}
+          {{- $issuerName = printf "shared-%s-issuer" $safeRoot }}
+          {{- $certResourceName = printf "shared-%s" $safeRoot }}
+          {{- $gatewayName = printf "shared-%s-gateway" $safeRoot }}
+        {{- else }}
+          {{- $certSecretName = printf "%s-tls" $resourceName }}
+          {{- $issuerName = printf "%s-issuer" $resourceName }}
+          {{- $certResourceName = $resourceName }}
+          {{- $gatewayName = printf "%s-gateway" $resourceName }}
+        {{- end }}
 
-{{- $certKey := printf "%s/%s" $namespace $certSecretName }}
-{{- $needsCert := or (not $useCommonCert) (not (hasKey $processedCerts $certKey)) }}
+        {{- $certKey := printf "%s/%s" $namespace $certSecretName }}
+        {{- $needsCert := or (not $useCommonCert) (not (hasKey $processedCerts $certKey)) }}
 
-{{- if $needsCert }}
-{{- $_ := set $processedCerts $certKey true }}
+        {{- if $needsCert }}
+          {{- $_ := set $processedCerts $certKey true }}
 ---
 apiVersion: cert-manager.io/v1
 kind: Issuer
@@ -106,23 +106,23 @@ spec:
   commonName: {{ $fqdn }}
   dnsNames:
     - {{ $fqdn }}
-  {{- if gt (len $ipAddresses) 0 }}
+          {{- if gt (len $ipAddresses) 0 }}
   ipAddresses:
-    {{- range $ipAddresses }}
+            {{- range $ipAddresses }}
     - {{ . }}
-    {{- end }}
-  {{- end }}
+            {{- end }}
+          {{- end }}
   issuerRef:
     name: {{ $issuerName }}
     kind: Issuer
     group: cert-manager.io
-{{- end }}
+        {{- end }}
 
-{{- $gatewayKey := printf "%s/%s" $namespace $gatewayName }}
-{{- $needsGateway := or (not $useCommonCert) (not (hasKey $processedGateways $gatewayKey)) }}
+        {{- $gatewayKey := printf "%s/%s" $namespace $gatewayName }}
+        {{- $needsGateway := or (not $useCommonCert) (not (hasKey $processedGateways $gatewayKey)) }}
 
-{{- if $needsGateway }}
-{{- $_ := set $processedGateways $gatewayKey true }}
+        {{- if $needsGateway }}
+          {{- $_ := set $processedGateways $gatewayKey true }}
 ---
 apiVersion: networking.istio.io/v1alpha3
 kind: Gateway
@@ -131,7 +131,12 @@ metadata:
   namespace: {{ $namespace }}
 spec:
   selector:
-    istio: gateway
+    # Selects the upstream istio `gateway` chart's workload by the app label it
+    # carries, not by `istio: ...`: that label key is single-valued, and this
+    # install sets it to `ingressgateway` (Knative's standard, which net-istio's
+    # `knative-local-gateway` Service and Gateways hardcode) — see the
+    # `istio-gateway` dependentApp in master-stack/values.yaml.
+    app: istio-gateway
   servers:
     - port:
         number: 80
@@ -148,7 +153,7 @@ spec:
         credentialName: {{ $certSecretName }}
       hosts:
         - {{ $fqdn }}
-{{- end }}
+        {{- end }}
 ---
 apiVersion: networking.istio.io/v1alpha3
 kind: VirtualService
@@ -162,34 +167,34 @@ spec:
     - {{ $gatewayName }}
   http:
     - match:
-      {{- range $prefixes }}
+        {{- range $prefixes }}
         - uri:
             prefix: {{ . }}
-      {{- end }}
-      {{- with $ingressDetails.rewrite }}
+        {{- end }}
+        {{- with $ingressDetails.rewrite }}
       rewrite:
         {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- end }}
       route:
         - destination:
             host: {{ $ingressDetails.destinationSvc }}
             port:
               number: {{ $ingressDetails.destinationPort | default 80 }}
-          {{- with $ingressDetails.headers }}
+        {{- with $ingressDetails.headers }}
           headers:
             {{- toYaml . | nindent 12 }}
-          {{- end }}
-{{- end }}
+        {{- end }}
+      {{- end }}
 
-{{- /* ---- IP addresses: Gateway (reusing primary cert, shared across ingresses) + VirtualService, no Issuer/Certificate ---- */ -}}
-{{- range $ip := $ipAddresses }}
-{{- $safeIp := $ip | replace "." "-" }}
-{{- $resourceName := printf "%s-%s" $ingressName $safeIp }}
-{{- if not $ingressDetails.subdomain }}
-{{- $gatewayName := printf "shared-%s-gateway" $safeIp }}
-{{- $gatewayKey := printf "%s/%s" $namespace $gatewayName }}
-{{- if not (hasKey $processedGateways $gatewayKey) }}
-{{- $_ := set $processedGateways $gatewayKey true }}
+      {{- /* ---- IP addresses: Gateway (reusing primary cert, shared across ingresses) + VirtualService, no Issuer/Certificate ---- */ -}}
+      {{- range $ip := $ipAddresses }}
+        {{- $safeIp := $ip | replace "." "-" }}
+        {{- $resourceName := printf "%s-%s" $ingressName $safeIp }}
+        {{- if not $ingressDetails.subdomain }}
+          {{- $gatewayName := printf "shared-%s-gateway" $safeIp }}
+          {{- $gatewayKey := printf "%s/%s" $namespace $gatewayName }}
+          {{- if not (hasKey $processedGateways $gatewayKey) }}
+            {{- $_ := set $processedGateways $gatewayKey true }}
 ---
 apiVersion: networking.istio.io/v1alpha3
 kind: Gateway
@@ -198,7 +203,7 @@ metadata:
   namespace: {{ $namespace }}
 spec:
   selector:
-    istio: gateway
+    app: istio-gateway
   servers:
     - port:
         number: 80
@@ -215,7 +220,7 @@ spec:
         credentialName: {{ $primarySecretName }}
       hosts:
         - {{ $ip }}
-{{- end }}
+          {{- end }}
 ---
 apiVersion: networking.istio.io/v1alpha3
 kind: VirtualService
@@ -229,14 +234,14 @@ spec:
     - {{ $gatewayName }}
   http:
     - match:
-      {{- range $prefixes }}
+          {{- range $prefixes }}
         - uri:
             prefix: {{ . }}
-      {{- end }}
-      {{- with $ingressDetails.rewrite }}
+          {{- end }}
+          {{- with $ingressDetails.rewrite }}
       rewrite:
         {{- toYaml . | nindent 8 }}
-      {{- end }}
+          {{- end }}
       route:
         - destination:
             host: {{ $ingressDetails.destinationSvc }}
@@ -246,11 +251,11 @@ spec:
           headers:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-{{- end }}
-{{- end }}
+        {{- end }}
+      {{- end }}
 
-{{- if not (hasKey $processedNamespaces $namespace) }}
-{{- $_ := set $processedNamespaces $namespace true }}
+      {{- if not (hasKey $processedNamespaces $namespace) }}
+        {{- $_ := set $processedNamespaces $namespace true }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -282,8 +287,8 @@ subjects:
   - kind: ServiceAccount
     name: cert-manager
     namespace: cert-manager
-{{- end }}
+      {{- end }}
 
-{{- end }}
-{{- end }}
+    {{- end }}
+  {{- end }}
 {{- end }}

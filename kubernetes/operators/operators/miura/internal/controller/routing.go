@@ -33,17 +33,21 @@ const (
 	// forwards matched external requests straight to that Service (see
 	// functionServiceHost), rather than through the shared
 	// knative-local-gateway hop the documented Knative-behind-a-custom-
-	// Gateway pattern normally uses. WHY that hop is not used here: it
-	// is only functional if something in the cluster actually serves
-	// it. knative-local-gateway.istio-system.svc.cluster.local selects
-	// workloads labelled istio=ingressgateway, and an install where the
-	// operator owns only the shared edge gateway (--default-gateway-
-	// selector, istio=gateway by default) has no such workload, so that
-	// Service has empty Endpoints and every external request dies there
-	// with 503 no-healthy-upstream (observed live). Addressing the
-	// Function's Service host directly keeps the serving path
-	// single-owner: Knative's own mesh-mode routing is what terminates
-	// the forwarding of a request to the right revision.
+	// Gateway pattern normally uses. WHY that hop is not used here: at the
+	// time it was tried, nothing in the cluster served it.
+	// knative-local-gateway.istio-system.svc.cluster.local selects
+	// workloads labelled istio=ingressgateway, and the install owned only
+	// the shared edge gateway (then labelled istio=gateway), so that
+	// Service had empty Endpoints and every external request died there
+	// with 503 no-healthy-upstream (observed live). The label gap has
+	// since been closed in the gateway workload's own chart (its pod
+	// template now carries istio: ingressgateway, and repo selectors use
+	// app: istio-gateway — see IMPLEMENTERS.md "External serving
+	// network"), but the destination stays the direct one: addressing the
+	// Function's Service host keeps the serving path single-owner and
+	// independent of how the edge workload is labelled, and Knative's own
+	// mesh-mode routing is what terminates the forwarding of a request to
+	// the right revision either way.
 	//
 	// The direct destination needs no Knative child object to be looked
 	// up: Knative's net-istio controller generates a mesh-mode

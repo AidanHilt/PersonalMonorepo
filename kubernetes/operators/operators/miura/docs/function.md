@@ -254,13 +254,16 @@ addition to each Function's own `VirtualService`:
 - one Istio `Gateway` object, named `--default-gateway-name` in
   `--default-gateway-namespace` (chart placeholder:
   `knative-ingress-gateway` in `istio-system`), selecting the gateway
-  workload(s) by `--default-gateway-selector` (default `istio=gateway`)
-  and serving `*.<--default-domain>` on port 80;
+  workload(s) by `--default-gateway-selector` (default
+  `app=istio-gateway`) and serving `*.<--default-domain>` on port 80;
 - one `AuthorizationPolicy` per HTTP Function, `action: ALLOW`, named
   `miura-allow-<function-name>-<function-namespace>`, in the gateway
-  workloads' namespace, selecting the same workloads and allowing exactly
-  that Function's own host (`triggers.http.hostname`, else
-  `<name>.<--default-domain>`).
+  workloads' namespace, selecting the same workloads and allowing that
+  Function's own host (`triggers.http.hostname`, else
+  `<name>.<--default-domain>`) **and** the Function's cluster-local Knative
+  Service host `<name>.<namespace>.svc.cluster.local` — the host its
+  `VirtualService` rewrites `Host` to, which comes back to the same gateway
+  pods (see below).
 
 HTTP only: the `Function` API has no TLS/certificate field, so miura
 configures no HTTPS listener. An HTTPS listener added to the same workload
@@ -275,19 +278,28 @@ the mesh* to the Function's Knative Service, at
 header set to that same cluster-local hostname. That host is what Knative's
 own mesh-mode `VirtualService` for the Service matches, so Knative applies
 the revision routing and the `Knative-Serving-Namespace`/`-Revision` headers
-itself. Miura deliberately does **not** hop through
-`knative-local-gateway.istio-system.svc.cluster.local`: that Service is
-selected by `istio=ingressgateway`, and an installation where the operator
-owns only the shared edge gateway (the `istio: gateway` workload above) has
-no workload matching it — the Service then has no Endpoints and every
-external request fails there with `503 no healthy upstream`. See
-[../IMPLEMENTERS.md](../IMPLEMENTERS.md), "VirtualService routing choice".
+itself. Miura deliberately does **not** name
+`knative-local-gateway.istio-system.svc.cluster.local` as the destination:
+the direct mesh host keeps the serving path single-owner, and it works
+whatever the gateway workload is labelled — see
+[../IMPLEMENTERS.md](../IMPLEMENTERS.md), "VirtualService routing choice",
+for the original failure that prompted it.
+
+That cluster-local host is also why miura's `AuthorizationPolicy` lists two
+hosts. A Function's cluster-local `Service` is an `ExternalName` to
+`knative-local-gateway`, whose selector is `istio=ingressgateway` (Knative's
+ingress-service default), so the rewritten request loops back into the *same*
+gateway pods and is evaluated against that policy a second time. The gateway
+workload carries `istio: ingressgateway` for exactly that reason (this
+install's unified value; the pods also carry `app: istio-gateway`, which is
+what miura selects them by) — and the policy admits both the external host
+and the cluster-local one, or that loopback would be denied with `403`.
 
 ### Ownership matrix
 
 | Object | Owner | Notes |
 | --- | --- | --- |
-| gateway `Deployment`/`Service` (the workload) | not miura | Already exists in a real environment (the upstream istio `gateway` chart, labelled `istio: gateway`). Miura *selects* it, never deploys or configures it — no second gateway workload to keep fed, patched and certified. |
+| gateway `Deployment`/`Service` (the workload) | not miura | Already exists in a real environment (the upstream istio `gateway` chart, labelled `istio: ingressgateway` and `app: istio-gateway`). Miura *selects* it, never deploys or configures it — no second gateway workload to keep fed, patched and certified. |
 | Istio `Gateway` object | miura, one per install | Named/placed/selected as above; labelled `miura.io/managed=true`, no owner reference (shared by every Function). |
 | per-Function `AuthorizationPolicy` | miura, one per HTTP Function | Labelled `miura.io/managed=true`, `miura.io/function`, `miura.io/function-namespace`, `miura.io/host`; no owner reference (a different namespace from the `Function`). |
 | per-Function `VirtualService` | miura, owned by the `Function` | Binds to the Gateway above by `gateways: [<namespace>/<name>]`, then routes directly to the Function's own Knative Service in the mesh (`<name>.<namespace>.svc.cluster.local:80`, `Host` rewritten to the same); unchanged by this feature. |
@@ -317,12 +329,16 @@ edge (deny-by-default is the normal case), not an open one:
   the same time.
 - The same is true of the `Gateway` object: Istio merges the servers of
   every `Gateway` whose selector matches a workload, so miura's Gateway
-  coexists with whatever per-host Gateways already select the same
-  `istio: gateway` pods.
-- `--default-gateway-selector` must name a label the real workload carries
-  (`istio=gateway` for the upstream gateway chart). This repo's
-  `istio-ingress-config` `AuthorizationPolicy`s select `app: istio-gateway`
-  instead; those pods carry both labels.
+  coexists with whatever per-host Gateways already select the same pods.
+- `--default-gateway-selector` must name a label the real workload carries.
+  The operator default is `app=istio-gateway`, which this repo's
+  istio-ingress-config Gateways and AuthorizationPolicies select by too.
+  Selecting on `app` rather than on `istio` is deliberate: `istio` is a
+  single-valued key and this install sets it to `ingressgateway` — Knative's
+  standard, hardcoded by net-istio's `knative-local-gateway` `Service` and
+  `Gateway` — while the pods also carry `app: istio-gateway`. Selecting on
+  `app` therefore survives that value (see [../IMPLEMENTERS.md](../IMPLEMENTERS.md),
+  "External serving network", for the 2026-12-06 unification).
 - A *stricter* edge model needs alignment rather than merging. If the edge
   enforces something beyond a host allow rule — an `action: CUSTOM`
   authentik policy (like `istio-ingress-config`'s `*-ingress-authentik`), a

@@ -67,6 +67,10 @@ func (r *FunctionReconciler) reconcileServing(ctx context.Context, fn *miurav1al
 // writer has to put it back, on every reconcile. Labels live on the Knative
 // Service's own metadata, create no Revisions, and are cheap, so they are
 // always synced.
+//
+// The comparison is against the live template with Knative's webhook-defaulted
+// values stripped (stripWebhookDefaults, unstructured.go), so only the
+// differences a Function's spec explains count as drift.
 func (r *FunctionReconciler) applyKnativeService(ctx context.Context, fn *miurav1alpha1.Function, svc *unstructured.Unstructured) error {
 	// The desired template is assembled on a copy of the live object so it
 	// can be compared with the live template before anything is written.
@@ -88,6 +92,12 @@ func (r *FunctionReconciler) applyKnativeService(ctx context.Context, fn *miurav
 	}
 
 	if liveExists {
+		// The live template carries whatever Knative's defaulting webhook put
+		// into it; drop exactly those defaults (and only where the desired
+		// template says nothing about the field) before comparing, or the guard
+		// fights the webhook rather than the spec — see knativeWebhookDefaults
+		// in unstructured.go.
+		stripWebhookDefaults(desiredTemplate, liveTemplate)
 		changed := templateDrift(desiredTemplate, liveTemplate)
 		if len(changed) == 0 {
 			// Already exactly what we would write: leave the live template

@@ -39,12 +39,17 @@ type Config struct {
 	DefaultGatewayNamespace string
 	// DefaultGatewaySelector identifies the gateway workload(s) that
 	// implement the Gateway the operator manages, as a comma-separated
-	// list of key=value label pairs (e.g. "istio=gateway"). It is
+	// list of key=value label pairs (e.g. "app=istio-gateway"). It is
 	// rendered into the generated Gateway's spec.selector and into every
 	// generated AuthorizationPolicy's spec.selector.matchLabels, so the
 	// operator's policies attach to exactly the pods that serve the
 	// gateway. It never changes which workloads get deployed — the
 	// operator reuses whatever already runs there (see IMPLEMENTERS.md).
+	// The default selects on `app` rather than the `istio` label key
+	// because that key is single-valued: this install sets it to
+	// `ingressgateway` (Knative's standard, hardcoded by net-istio's
+	// knative-local-gateway Service and Gateways), while the same pods
+	// also carry `app: istio-gateway`.
 	DefaultGatewaySelector string
 	// EnsureFunctionGateway enables the operator's management of the
 	// external serving network layer: one Istio Gateway object and, per
@@ -77,7 +82,7 @@ var defaults = Config{
 	DefaultDomain:           "",
 	DefaultGatewayName:      "",
 	DefaultGatewayNamespace: "",
-	DefaultGatewaySelector:  "istio=gateway",
+	DefaultGatewaySelector:  "app=istio-gateway",
 	EnsureFunctionGateway:   true,
 	DefaultPollInterval:     5 * time.Minute,
 	DefaultBaseImage:        "cgr.dev/chainguard/static:latest",
@@ -241,7 +246,7 @@ func ParseFlags(fs *flag.FlagSet) *Config {
 	fs.StringVar(&cfg.DefaultGatewaySelector, "default-gateway-selector",
 		envString("MIURA_DEFAULT_GATEWAY_SELECTOR", defaults.DefaultGatewaySelector),
 		"Comma-separated key=value label pairs selecting the gateway workload(s) the managed "+
-			"Gateway and the generated AuthorizationPolicies attach to (e.g. istio=gateway).")
+			"Gateway and the generated AuthorizationPolicies attach to (e.g. app=istio-gateway).")
 	fs.BoolVar(&cfg.EnsureFunctionGateway, "ensure-function-gateway",
 		envBool("MIURA_ENSURE_FUNCTION_GATEWAY", defaults.EnsureFunctionGateway),
 		"Manage the external serving network: reconcile the configured Istio Gateway and one "+

@@ -17,13 +17,14 @@ manager:
     - --default-gateway-name=knative-ingress-gateway
     - --default-gateway-namespace=istio-system
     # Label selector of the gateway workload(s) the managed Gateway and the
-    # per-Function ALLOW AuthorizationPolicies attach to. `istio: gateway` is
-    # the label the istio `gateway` chart puts on its workload and the one
-    # the repo's istio-ingress-config Gateways select by; the values in that
-    # chart's AuthorizationPolicies use `app: istio-gateway` instead, which
-    # the gateway pods also carry — set this to whichever label the real
-    # workload actually has.
-    - --default-gateway-selector=istio=gateway
+    # per-Function ALLOW AuthorizationPolicies attach to. `app: istio-gateway`
+    # is a label the upstream istio `gateway` chart's pods carry and the one
+    # the repo's istio-ingress-config objects select by. It is deliberately not
+    # `istio: <x>`: that key is single-valued and this install sets it to
+    # `ingressgateway` (Knative's standard, hardcoded by net-istio's
+    # knative-local-gateway Service/Gateway), so selecting on `app` keeps the
+    # operator attached to the same pods regardless of the `istio` value.
+    - --default-gateway-selector=app=istio-gateway
     # Manage the external serving network: reconcile the Gateway object and
     # one ALLOW AuthorizationPolicy per HTTP Function. Set to false to leave
     # both to whatever already provides them (no writes in

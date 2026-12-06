@@ -11,6 +11,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
 	miurav1alpha1 "miura/api/v1alpha1"
@@ -27,8 +28,10 @@ import (
 // at all, which a nil Client proves.
 //
 // The tail of the file holds the pure-function tests for the Knative Service
-// template drift helper (templateDrift, unstructured.go) and for the guard
-// itself: see the comment above TestTemplateDrift.
+// template drift helper (templateDrift, unstructured.go), for the guard's
+// normalization of Knative's webhook-defaulted fields (stripWebhookDefaults,
+// unstructured.go) and for the guard itself: see the comment above
+// TestTemplateDrift.
 
 func testFunction(name, namespace string) *miurav1alpha1.Function {
 	return &miurav1alpha1.Function{
@@ -66,7 +69,7 @@ func TestPopulateGateway(t *testing.T) {
 	gw := &unstructured.Unstructured{}
 	gw.SetGroupVersionKind(istioGatewayGVK)
 
-	selector := map[string]string{"istio": "gateway"}
+	selector := map[string]string{"app": "istio-gateway"}
 	if err := populateGateway(gw, cfg, selector); err != nil {
 		t.Fatalf("populateGateway: %v", err)
 	}
@@ -112,7 +115,7 @@ func TestPopulateGateway(t *testing.T) {
 
 func TestPopulateAuthorizationPolicy(t *testing.T) {
 	fn := testFunction("hello", "team-a")
-	selector := map[string]string{"istio": "gateway", "app": "istio-gateway"}
+	selector := map[string]string{"app": "istio-gateway", "istio": "ingressgateway"}
 	ap := &unstructured.Unstructured{}
 	ap.SetGroupVersionKind(istioAuthorizationPolicyGVK)
 
@@ -145,6 +148,41 @@ func TestPopulateAuthorizationPolicy(t *testing.T) {
 		t.Errorf("spec.selector.matchLabels = %v, want %v", gotSelector, selector)
 	}
 
+	// The external host the VirtualService matches on, plus the Function's own
+	// cluster-local Knative Service host that same VirtualService rewrites Host
+	// to — the loopback hop re-enters these pods and would otherwise be denied.
+	wantHosts := []string{"hello.apps.example.internal", "hello.team-a.svc.cluster.local"}
+	if got := allowedHosts(t, ap); !reflect.DeepEqual(got, wantHosts) {
+		t.Errorf("allowed hosts = %v, want %v", got, wantHosts)
+	}
+}
+
+// The internal host in an allow rule is the Function's own, derived in the
+// Function's namespace rather than being some cluster-wide constant, and it is
+// always present alongside the external host. Functions that route through a
+// Gateway other than the managed one never reach this builder at all —
+// reconcileExternalAccess deletes their policy instead, and TestUsesManagedGateway
+// pins that predicate.
+func TestPopulateAuthorizationPolicyInternalHost(t *testing.T) {
+	fn := testFunction("report", "team-b")
+	selector := map[string]string{"app": "istio-gateway"}
+	ap := &unstructured.Unstructured{}
+	ap.SetGroupVersionKind(istioAuthorizationPolicyGVK)
+
+	if err := populateAuthorizationPolicy(ap, fn, "report.example.com", selector); err != nil {
+		t.Fatalf("populateAuthorizationPolicy: %v", err)
+	}
+
+	if want := []string{"report.example.com", "report.team-b.svc.cluster.local"}; !reflect.DeepEqual(allowedHosts(t, ap), want) {
+		t.Errorf("allowed hosts = %v, want %v", allowedHosts(t, ap), want)
+	}
+}
+
+// allowedHosts reads spec.rules[0].to[0].operation.hosts out of a generated
+// AuthorizationPolicy. It walks the lists by hand because NestedField* only
+// indexes maps, so a nested-slice path cannot be expressed there.
+func allowedHosts(t *testing.T, ap *unstructured.Unstructured) []string {
+	t.Helper()
 	rules, found, err := unstructured.NestedSlice(ap.Object, "spec", "rules")
 	if err != nil || !found || len(rules) != 1 {
 		t.Fatalf("read spec.rules: rules=%v found=%v err=%v", rules, found, err)
@@ -153,8 +191,6 @@ func TestPopulateAuthorizationPolicy(t *testing.T) {
 	if !ok {
 		t.Fatalf("spec.rules[0] is %T, want map[string]interface{}", rules[0])
 	}
-	// Walk the one-element to[] list by hand: NestedField* only indexes
-	// maps, so a nested-slice path cannot be expressed there.
 	to, found, err := unstructured.NestedSlice(rule, "to")
 	if err != nil || !found || len(to) != 1 {
 		t.Fatalf("read spec.rules[0].to: to=%v found=%v err=%v", to, found, err)
@@ -167,9 +203,7 @@ func TestPopulateAuthorizationPolicy(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("read spec.rules[0].to[0].operation.hosts: found=%v got=%v err=%v", found, hosts, err)
 	}
-	if want := []string{"hello.apps.example.internal"}; !reflect.DeepEqual(hosts, want) {
-		t.Errorf("allowed hosts = %v, want %v", hosts, want)
-	}
+	return hosts
 }
 
 func TestHTTPHost(t *testing.T) {
@@ -382,6 +416,247 @@ func TestTemplateDriftAfterJSONRoundTrip(t *testing.T) {
 	}
 	if got := templateDrift(desired, liveFromServer); len(got) != 0 {
 		t.Fatalf("templateDrift() against API-shaped live template = %v, want none", got)
+	}
+}
+
+// TestStripWebhookDefaults pins both halves of the pre-comparison
+// normalization: the fields Knative's Serving webhook defaults into the stored
+// template are invisible to templateDrift, and everything else — including a
+// field whose live value only *looks* like a defaulted one — is still drift.
+// Over-ignoring is the dangerous direction: it would silently stop miura from
+// applying a removal the user asked for.
+func TestStripWebhookDefaults(t *testing.T) {
+	fn := testFunction("hello", "team-a")
+	fn.Status.Image = "registry.example/team/fn@sha256:abc"
+	desired := desiredKnativeTemplate(t, fn, &config.Config{DefaultMaxScale: 3})
+
+	// What the API server hands back for a template miura wrote for a Function
+	// that sets none of the optional runtime fields: the webhook's defaults, at
+	// exactly the values reported in the 2026-12-06 drift log.
+	const webhookDefaultedLive = `{
+		"metadata": {"annotations": {"autoscaling.knative.dev/max-scale": "3"}},
+		"spec": {
+			"containerConcurrency": 0,
+			"timeoutSeconds": 300,
+			"containers": [{
+				"name": "user-container",
+				"image": "registry.example/team/fn@sha256:abc",
+				"ports": [{"containerPort": 8080, "protocol": "TCP"}],
+				"resources": {},
+				"readinessProbe": {"successThreshold": 1, "tcpSocket": {"port": 0}}
+			}]
+		}
+	}`
+
+	cases := []struct {
+		name string
+		live string
+		want []string
+	}{
+		{
+			name: "every webhook default is invisible",
+			live: webhookDefaultedLive,
+			want: nil,
+		},
+		{
+			name: "a user-set value still reads as changed",
+			live: `{
+				"metadata": {"annotations": {"autoscaling.knative.dev/max-scale": "3"}},
+				"spec": {
+					"containerConcurrency": 0,
+					"containers": [{
+						"name": "user-container",
+						"image": "registry.example/team/fn@sha256:old",
+						"ports": [{"containerPort": 8080, "protocol": "TCP"}],
+						"resources": {}
+					}]
+				}
+			}`,
+			want: []string{"spec.template.spec.containers[0].image (changed)"},
+		},
+		{
+			name: "a non-default timeout is still a removal",
+			live: `{
+				"metadata": {"annotations": {"autoscaling.knative.dev/max-scale": "3"}},
+				"spec": {
+					"containerConcurrency": 0,
+					"timeoutSeconds": 600,
+					"containers": [{
+						"name": "user-container",
+						"image": "registry.example/team/fn@sha256:abc",
+						"ports": [{"containerPort": 8080, "protocol": "TCP"}],
+						"resources": {}
+					}]
+				}
+			}`,
+			want: []string{"spec.template.spec.timeoutSeconds (removed)"},
+		},
+		{
+			name: "a non-default readiness probe is still a removal",
+			live: `{
+				"metadata": {"annotations": {"autoscaling.knative.dev/max-scale": "3"}},
+				"spec": {
+					"containers": [{
+						"image": "registry.example/team/fn@sha256:abc",
+						"ports": [{"containerPort": 8080, "protocol": "TCP"}],
+						"readinessProbe": {"httpGet": {"path": "/healthz", "port": 8080}}
+					}]
+				}
+			}`,
+			want: []string{"spec.template.spec.containers[0].readinessProbe (removed)"},
+		},
+		{
+			name: "non-empty resources are still a removal",
+			live: `{
+				"metadata": {"annotations": {"autoscaling.knative.dev/max-scale": "3"}},
+				"spec": {
+					"containers": [{
+						"image": "registry.example/team/fn@sha256:abc",
+						"ports": [{"containerPort": 8080, "protocol": "TCP"}],
+						"resources": {"limits": {"cpu": "500m"}}
+					}]
+				}
+			}`,
+			want: []string{"spec.template.spec.containers[0].resources (removed)"},
+		},
+		{
+			name: "a container name other than the webhook's is still a removal",
+			live: `{
+				"metadata": {"annotations": {"autoscaling.knative.dev/max-scale": "3"}},
+				"spec": {
+					"containers": [{
+						"name": "queue-sidecar",
+						"image": "registry.example/team/fn@sha256:abc",
+						"ports": [{"containerPort": 8080, "protocol": "TCP"}]
+					}]
+				}
+			}`,
+			want: []string{"spec.template.spec.containers[0].name (removed)"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			live := map[string]interface{}{}
+			if err := json.Unmarshal([]byte(tc.live), &live); err != nil {
+				t.Fatalf("unmarshal live template: %v", err)
+			}
+			stripWebhookDefaults(desired, live)
+			if got := templateDrift(desired, live); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("templateDrift() after stripWebhookDefaults() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	// The strip must also hold when the defaulted values arrive as int64
+	// (straight from the API server, as the JSON literal above is unmarshalled)
+	// and as float64 (a JSON round trip through any client-side re-encode).
+	roundTripped := roundTripThroughJSON(t, func() map[string]interface{} {
+		live := map[string]interface{}{}
+		if err := json.Unmarshal([]byte(webhookDefaultedLive), &live); err != nil {
+			t.Fatalf("unmarshal live template: %v", err)
+		}
+		return live
+	}())
+	stripWebhookDefaults(desired, roundTripped)
+	if got := templateDrift(desired, roundTripped); len(got) != 0 {
+		t.Fatalf("templateDrift() for float64-defaulted live template = %v, want none", got)
+	}
+}
+
+// TestApplyKnativeServiceIgnoresWebhookDefaults is the guard's own behavior,
+// not just the helper's: applying a webhook-defaulted live template must leave
+// spec.template byte-for-byte as it was (no write means no new Revision), while
+// a real spec change must still be written.
+func TestApplyKnativeServiceIgnoresWebhookDefaults(t *testing.T) {
+	r := &FunctionReconciler{Config: &config.Config{DefaultMaxScale: 3}}
+	fn := testFunction("hello", "team-a")
+	fn.Status.Image = "registry.example/team/fn@sha256:abc"
+
+	// The live object: what miura wrote, defaulted by Knative's webhook (and
+	// carrying int64s, as the API server hands them over).
+	live := roundTripThroughJSON(t, desiredKnativeTemplate(t, fn, r.Config))
+	applyWebhookDefaults(t, live)
+
+	svc := &unstructured.Unstructured{Object: map[string]interface{}{
+		"spec": map[string]interface{}{"template": live},
+	}}
+	if err := r.applyKnativeService(context.Background(), fn, svc); err != nil {
+		t.Fatalf("applyKnativeService: %v", err)
+	}
+	got, found, err := unstructured.NestedMap(svc.Object, "spec", "template")
+	if err != nil || !found {
+		t.Fatalf("read spec.template after applyKnativeService: found=%v err=%v", found, err)
+	}
+	if !reflect.DeepEqual(got, live) {
+		t.Fatalf("applyKnativeService rewrote a webhook-defaulted template (a new Revision):\n got  %v\n want %v", got, live)
+	}
+
+	// A change the Function's spec does explain must still reach the object.
+	fn.Status.Image = "registry.example/team/fn@sha256:def"
+	if err := r.applyKnativeService(context.Background(), fn, svc); err != nil {
+		t.Fatalf("applyKnativeService after an image change: %v", err)
+	}
+	containers, found, err := unstructured.NestedSlice(svc.Object, "spec", "template", "spec", "containers")
+	if err != nil || !found || len(containers) != 1 {
+		t.Fatalf("read spec.template.spec.containers: containers=%v found=%v err=%v", containers, found, err)
+	}
+	container, ok := containers[0].(map[string]interface{})
+	if !ok {
+		t.Fatalf("spec.template.spec.containers[0] is %T, want map[string]interface{}", containers[0])
+	}
+	if want := fn.Status.Image; container["image"] != want {
+		t.Errorf("container image = %v, want %q (a real spec change was not written)", container["image"], want)
+	}
+}
+
+// desiredKnativeTemplate is the template populateKnativeService produces for
+// fn, which is what the guard compares the live template against.
+func desiredKnativeTemplate(t *testing.T, fn *miurav1alpha1.Function, cfg *config.Config) map[string]interface{} {
+	t.Helper()
+	r := &FunctionReconciler{Config: cfg}
+	svc := &unstructured.Unstructured{Object: map[string]interface{}{}}
+	if err := r.populateKnativeService(fn, svc); err != nil {
+		t.Fatalf("populateKnativeService: %v", err)
+	}
+	template, found, err := unstructured.NestedMap(svc.Object, "spec", "template")
+	if err != nil || !found {
+		t.Fatalf("read desired template: found=%v err=%v", found, err)
+	}
+	return template
+}
+
+// applyWebhookDefaults writes every field in knativeWebhookDefaults into
+// template, at the paths those entries name ("*" meaning every element of the
+// list there), producing the shape the API server stores after Knative's
+// webhook has defaulted a template miura wrote. It reads the same table the
+// strip reads, so a newly documented default is covered on both sides of the
+// tests automatically.
+func applyWebhookDefaults(t *testing.T, template map[string]interface{}) {
+	t.Helper()
+	for _, def := range knativeWebhookDefaults {
+		applyWebhookDefault(t, template, def.path, def.value)
+	}
+}
+
+func applyWebhookDefault(t *testing.T, node interface{}, path []string, value interface{}) {
+	t.Helper()
+	if len(path) == 0 {
+		return
+	}
+	switch typed := node.(type) {
+	case map[string]interface{}:
+		if len(path) == 1 {
+			// Deep-copy the table's value: one container per Function today, but
+			// a shared map across list elements would be a trap.
+			typed[path[0]] = runtime.DeepCopyJSONValue(value)
+			return
+		}
+		applyWebhookDefault(t, typed[path[0]], path[1:], value)
+	case []interface{}:
+		for _, item := range typed {
+			applyWebhookDefault(t, item, path[1:], value)
+		}
 	}
 }
 
