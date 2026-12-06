@@ -2,38 +2,106 @@
        hostname, and all of them bind to the single `internal-gateway` below —
        but nothing else in the repository defines that Gateway, so this template
        has to. The hostname each VirtualService serves is computed once, here,
-       and collected into $ingressHosts (per ingress) and $gatewayHosts (the
-       union across ingresses), so the Gateway's `hosts:` and the
-       VirtualServices' `hosts:` come from the same expression and cannot drift
-       apart. A subdomain-qualified ingress cannot serve a bare IP address
-       hostname, so those are dropped for it. */ -}}
+       and collected into three dicts: $ingressHosts (per ingress),
+       $gatewayHosts (the union across ingresses, which backs the Gateway's
+       port-80 server) and $rootHosts (the same hosts grouped by root hostname,
+       which backs the per-root port-443 servers and their aggregated
+       Issuer/Certificate). The Gateway's `hosts:`, the Certificates' `dnsNames:`
+       and the VirtualServices' `hosts:` therefore all read from the same
+       expressions and cannot drift apart. A subdomain-qualified ingress cannot
+       serve a bare IP address hostname, so those are dropped for it — and even
+       for an ingress without a subdomain a bare-IP root is left out of
+       $rootHosts, because a Vault PKI dNSName entry that is an IP literal is
+       rejected (main.yaml likewise mints no Issuer/Certificate for its IP-only
+       gateways), so such a host stays on the plaintext port-80 server. */ -}}
 {{- $gatewayHosts := dict }}
 {{- $ingressHosts := dict }}
+{{- $rootHosts := dict }}
 {{- range $ingressName, $ingress := .Values }}
   {{- if ne $ingressName "hostnames" }}
     {{- if and $ingress.enabled $ingress.destinationSvc ($ingress.multiHost | default false) }}
       {{- $hosts := list }}
       {{- range $hostname := $.Values.hostnames }}
+        {{- $safeRoot := $hostname | replace "." "-" }}
         {{- if not (and $ingress.subdomain (regexMatch "^[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}$" $hostname)) }}
           {{- $host := $hostname }}
           {{- if $ingress.subdomain }}
             {{- $host = printf "%s.%s" $ingress.subdomain $hostname }}
           {{- end }}
-          {{- $hosts = append $hosts (dict "host" $host "name" ($hostname | replace "." "-")) }}
+          {{- $hosts = append $hosts (dict "host" $host "name" $safeRoot) }}
           {{- $_ := set $gatewayHosts $host true }}
+          {{- if not (regexMatch "^[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}$" $hostname) }}
+            {{- $rootHostSet := index $rootHosts $safeRoot }}
+            {{- if not $rootHostSet }}
+              {{- $rootHostSet = dict }}
+              {{- $_ := set $rootHosts $safeRoot $rootHostSet }}
+            {{- end }}
+            {{- $_ := set $rootHostSet $host true }}
+          {{- end }}
         {{- end }}
       {{- end }}
       {{- $_ := set $ingressHosts $ingressName $hosts }}
     {{- end }}
   {{- end }}
 {{- end }}
-{{- /* One gateway shared by every multiHost ingress, rendered only when at least
-       one of them is actually enabled, so an unused `multiHost: true` does not
-       leave a dead object behind. HTTP only for now: this template mints no
-       certificates (the Issuer/Certificate blocks in main.yaml skip multiHost
-       ingresses), so there is no credentialName an HTTPS server could point at.
-       See IMPLEMENTERS.md. */ -}}
+{{- /* One Issuer/Certificate pair per root hostname, each Certificate covering
+       every multiHost FQDN beneath that root. One Vault issuance per root — and
+       one renewal of all of its hosts at once — is accepted: a multiHost family
+       (today just homepage) is a stable, low-churn set of names under a single
+       root. The Vault server/path/role and auth method mirror main.yaml's
+       Issuer exactly and are derived from the root alone: `pki_int_<safeRoot>`
+       and the `cert-manager-<safeRoot>` role, with `safeRoot` being the root
+       hostname with dots replaced by dashes. The `<root>` prefix here is
+       `multihost-<safeRoot>` rather than main.yaml's `shared-<safeRoot>`
+       (subdomain-less) or `<ingress>-<safeRoot>` (subdomain-qualified) so the
+       two templates can never mint the same object. These objects live in
+       istio-system beside the Gateway, because Istio resolves a
+       `credentialName` in the gateway workload's own namespace and the
+       `cert-issuer` ServiceAccount/Vault role main.yaml installs there is the
+       identity this Issuer authenticates as. */ -}}
 {{- if gt (len $gatewayHosts) 0 }}
+  {{- range $safeRoot, $rootHostSet := $rootHosts }}
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: multihost-{{ $safeRoot }}-issuer
+  namespace: istio-system
+spec:
+  vault:
+    server: http://hashi-vault.vault.svc.cluster.local:8200
+    path: pki_int_{{ $safeRoot }}/sign/cert-manager
+    auth:
+      kubernetes:
+        role: cert-manager-{{ $safeRoot }}
+        mountPath: /v1/auth/kubernetes
+        serviceAccountRef:
+          name: cert-issuer
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: multihost-{{ $safeRoot }}-tls
+  namespace: istio-system
+spec:
+  secretName: multihost-{{ $safeRoot }}-tls
+  commonName: {{ first (keys $rootHostSet | sortAlpha) }}
+  dnsNames:
+    {{- range $host := keys $rootHostSet | sortAlpha }}
+    - {{ $host }}
+    {{- end }}
+  issuerRef:
+    name: multihost-{{ $safeRoot }}-issuer
+    kind: Issuer
+    group: cert-manager.io
+---
+  {{- end }}
+  {{- /* One gateway shared by every multiHost ingress, rendered only when at least
+         one of them is actually enabled, so an unused `multiHost: true` does not
+         leave a dead object behind. The port-80 server serves the whole union of
+         hosts; each root additionally gets its own port-443 server whose
+         `credentialName` names that root's aggregated Certificate above, so hosts
+         under different roots (or a bare-IP root, which has no certificate) never
+         end up sharing a TLS credential. */ -}}
 apiVersion: networking.istio.io/v1alpha3
 kind: Gateway
 metadata:
@@ -55,6 +123,19 @@ spec:
       hosts:
   {{- range $host := keys $gatewayHosts | sortAlpha }}
         - {{ $host }}
+  {{- end }}
+  {{- range $safeRoot, $rootHostSet := $rootHosts }}
+    - port:
+        number: 443
+        name: https-multihost-{{ $safeRoot }}
+        protocol: HTTPS
+      tls:
+        mode: SIMPLE
+        credentialName: multihost-{{ $safeRoot }}-tls
+      hosts:
+    {{- range $host := keys $rootHostSet | sortAlpha }}
+        - {{ $host }}
+    {{- end }}
   {{- end }}
 ---
 {{- end }}

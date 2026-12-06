@@ -29,7 +29,7 @@ not this chart.)
 | File | Renders | Gated on |
 | --- | --- | --- |
 | `templates/main.yaml` | per-hostname `Issuer`/`Certificate` (Vault PKI), shared or per-ingress `Gateway`s, one `VirtualService` per hostname, plus the `cert-issuer` ServiceAccount/Role/RoleBinding per namespace | `enabled && destinationSvc && !multiHost` |
-| `templates/multihost.yaml` | the one `internal-gateway` `Gateway`, plus one `VirtualService` per hostname per ingress | `enabled && destinationSvc && multiHost` |
+| `templates/multihost.yaml` | the one `internal-gateway` `Gateway` (port-80 union server plus one 443 server per root hostname), one aggregated `Issuer`/`Certificate` per root hostname, plus one `VirtualService` per hostname per ingress | `enabled && destinationSvc && multiHost` |
 | `templates/auth.yaml` | per-ingress `AuthorizationPolicy`s (authentik `CUSTOM` policy and an `ALLOW` policy) | `enabled && destinationSvc && !multiHost`, authentik policies need `authentik.enabled` too |
 | `templates/auth-static.yaml` | the namespace-wide deny-all/intra-cluster `ALLOW` policies and the authentik outpost policies | `authentik.enabled` only |
 
@@ -45,19 +45,25 @@ per ingress by the `multiHost` key, and they share no code:
   (`Issuer`/`Certificate` in the same file) produce the `credentialName` its
   HTTPS server references.
 - **`multihost.yaml` — one shared `internal-gateway`.** Every `multiHost`
-  ingress binds all of its VirtualServices to that single Gateway.
+  ingress binds all of its VirtualServices to that single Gateway, and this
+  file mints its own certificates for it — one aggregated
+  `Issuer`/`Certificate` per *root* hostname rather than `main.yaml`'s one per
+  FQDN (see "HTTPS: one aggregated certificate per root hostname").
 
-The `multiHost` split is implemented the same way in `main.yaml` and
-`auth.yaml`:
+The `multiHost` split is implemented by the same expression in `main.yaml`
+and `auth.yaml`:
 
 ```gotemplate
 {{- $create := not (hasKey $ingress "multiHost" | ternary $ingress.multiHost false) }}
 ```
 
-i.e. an ingress with `multiHost: true` gets **no** certs, **no** per-hostname
-Gateway and **no** `AuthorizationPolicy` from those two files. Anything such an
-ingress needs has to be provided by `multihost.yaml`, which is exactly the bug
-described below.
+In `main.yaml` it hides the whole body, so an ingress with `multiHost: true`
+gets **no** certs and **no** per-hostname Gateway from that file. In `auth.yaml`
+it now only selects the *path-scoped* variant of the `ALLOW` policy (see
+Gotchas) — `multiHost` ingresses do get policies there. Anything the cert/gateway
+side needs has to be provided by `multihost.yaml` — which is how the missing
+Gateway was fixed (see below), and now also how the certificates behind its 443
+servers are minted.
 
 ## `internal-gateway`
 
@@ -74,17 +80,19 @@ else in the repository defines that Gateway, so this template has to.
   rationale comment at the `istio-gateway` dependentApp in
   [`master-stack/values.yaml`](../master-stack/values.yaml) (that label key is
   single-valued and is pinned to Knative's `ingressgateway`).
-- **Hosts.** The union of the hostnames of every enabled `multiHost` ingress,
-  computed once in the same pass that feeds the VirtualServices
-  (`$ingressHosts`/`$gatewayHosts`), so the Gateway's `hosts:` and the
-  VirtualServices' `hosts:` cannot drift apart. A subdomain-qualified ingress
-  cannot serve a bare IP hostname, so IPs are dropped for those.
+- **Hosts.** Computed once in the pass that feeds the VirtualServices, into
+  three dicts: `$ingressHosts` (per ingress), `$gatewayHosts` (the union, which
+  backs the port-80 server) and `$rootHosts` (the same hosts grouped by root
+  hostname, which back the 443 servers and certificates). The Gateway's
+  `hosts:`, the Certificates' `dnsNames:` and the VirtualServices' `hosts:`
+  therefore cannot drift apart. A subdomain-qualified ingress cannot serve a
+  bare IP hostname, so IPs are dropped for those.
+- **Port 80 and 443.** One plaintext server serves the whole union of hosts;
+  each root additionally gets a 443 server with its own `credentialName`. See
+  "HTTPS: one aggregated certificate per root hostname" below.
 - **Rendered only when used.** An `enabled: false` `multiHost` ingress
-  contributes neither hosts nor a Gateway — the file does not leave a dead
-  object behind when the feature is off.
-- **HTTP only.** The Gateway serves port 80 and nothing else: this template
-  mints no certificates, so there is no `credentialName` an HTTPS server could
-  name. See "HTTPS is not wired" below.
+  contributes neither hosts, certificates nor a Gateway — the file does not
+  leave a dead object behind when the feature is off.
 
 ### The 2026-12-06 discovery
 
@@ -103,26 +111,56 @@ what they actually rendered depends on that branch's state.) Fix: render the
 missing Gateway here rather than rebinding `multiHost` VirtualServices to
 `main.yaml`'s per-hostname gateways (which do not exist for them — see above).
 
-### HTTPS is not wired
+### HTTPS: one aggregated certificate per root hostname
 
-The Gateway is HTTP-only on purpose. The `multiHost` path has no cert issuance
-at all: `main.yaml`'s `Issuer`/`Certificate` blocks are behind the `$create`
-guard, and reproducing them here would mean duplicating Vault path/role
-derivation per hostname *and* per `subdomain`. Reusing `main.yaml`'s
-`shared-<host>-tls` Secret is not safe either — it only exists when some
+`main.yaml`'s `Issuer`/`Certificate` blocks are behind the `$create` guard, so
+the `multiHost` path mints its own — but **aggregated per root**, not per FQDN:
+one `Issuer`/`Certificate` pair covers every `multiHost` FQDN under a root, and
+the Gateway exposes one 443 server per root. Reusing `main.yaml`'s
+`shared-<root>-tls` Secret was rejected: it only exists when some
 non-`multiHost`, subdomain-less ingress happens to be enabled for the same root
-hostname, which is incidental, not guaranteed. So `multiHost` routes are
-plaintext HTTP today; adding HTTPS/mTLS to them is an open design decision, not
-an oversight (deliberately not guessed at: a `credentialName` pointing at a
-Secret that may not exist is the same class of dangling reference this
-IMPLEMENTERS.md exists to document).
+hostname, which is incidental, not guaranteed.
+
+- **Grouping.** `$rootHosts` (built alongside `$gatewayHosts`, in the same
+  single computation site) maps `safeRoot` → the *set* of `multiHost` FQDNs
+  under that root. The Certificate's `dnsNames`, the 443 server's `hosts` and
+  the VirtualServices' `hosts` all read from it, so SANs and Gateway hosts
+  cannot drift. The port-80 server still serves the plain union of every host.
+- **Names.** `multihost-<safeRoot>` for the Certificate (and its
+  `secretName`/`credentialName`, `multihost-<safeRoot>-tls`),
+  `multihost-<safeRoot>-issuer` for the Issuer, `https-multihost-<safeRoot>` for
+  the 443 server's port name. The `multihost-` prefix keeps them distinct from
+  `main.yaml`'s `shared-<safeRoot>` (subdomain-less) and
+  `<ingress>-<safeRoot>` (subdomain-qualified) objects.
+- **Shape.** The same Vault Issuer shape `main.yaml` uses, derived from the
+  root hostname with no values inputs:
+  `http://hashi-vault.vault.svc.cluster.local:8200`,
+  `pki_int_<safeRoot>/sign/cert-manager`, kubernetes auth role
+  `cert-manager-<safeRoot>`, `serviceAccountRef: cert-issuer`, where
+  `safeRoot` is the root hostname with dots replaced by dashes.
+- **Namespace.** The Issuer/Certificate live in `istio-system` beside the
+  Gateway, because Istio resolves `credentialName` in the gateway workload's
+  own namespace — a certificate minted in the ingress's namespace would not be
+  found.
+- **Bare IPs get no certificate.** An IP literal is not a valid Vault PKI
+  `dNSName` (it would need `ipAddresses`, which `main.yaml` only ever borrows
+  from a real certificate), so a bare-IPv4 root stays off `$rootHosts` and is
+  served plaintext by the port-80 server only. The IP hostnames a
+  subdomain-qualified ingress drops entirely are unaffected by this.
+- **Renewal blast radius.** One issuance per root means one renewal re-issues
+  every `multiHost` FQDN under that root at once. Accepted: the only such family
+  today (`homepage`) is a stable, low-churn set of names under a single root.
 
 ## The `homepage` / `homepage-config` flow
 
 `homepage` is the only `multiHost: true` entry. Because its links embed the
 hostname, it runs as one release *per hostname*, which is why
 `master-stack/templates/multihost.yaml` (not `main.yaml`) renders it and its
-`homepage-config` dependentApp. That has two consequences for this chart:
+`homepage-config` dependentApp. It is also the only consumer of the aggregated
+per-root certificates: `multihost-<safeRoot>-tls` covers every hostname
+`homepage` releases an instance for, so TLS needs no per-ingress opt-in.
+
+That has two consequences for how the VirtualService is built:
 
 - The VirtualService for a `multiHost` ingress does **not** route to
   `destinationSvc` verbatim; it rewrites the name to
@@ -138,20 +176,27 @@ hostname, it runs as one release *per hostname*, which is why
 - Publish a new app through the ingress: add an entry to `values.yaml` here
   **and** an `enabled` flag for the same key in the cluster's
   `master-stack.yaml` (that is what the `followMasterConfig` rewrite copies in).
-- Add a `multiHost: true` ingress: expect no certs, no per-hostname Gateway and
-  no `AuthorizationPolicy` unless you extend `multihost.yaml` — see Gotchas.
+- Add a `multiHost: true` ingress: it automatically gets the aggregated per-root
+  `Issuer`/`Certificate` and its root's 443 server from `multihost.yaml`, but no
+  per-hostname Gateway and no `AuthorizationPolicy` — see Gotchas.
 - `helm lint` is the only check. Its dependency on `lib/k8s-resources-common`
   must be resolved first (`helm dependency build .`); without that, linting
   fails on the undefined `common.mergeGroupOverrides`.
 
 ## Gotchas
 
-- **`multiHost` ingresses get no `AuthorizationPolicy`.** `auth.yaml` skips them
-  entirely (the `$create` guard), so if `authentik.enabled` is set — which turns
-  on `auth-static.yaml`'s namespace-wide `explicit-deny-all` in `istio-system` —
-  a `multiHost` host has no `ALLOW` policy covering it and the mesh returns 403
-  even once the Gateway exists. Reasoned from the two templates, not observed
-  live. Whoever wires HTTPS should wire this at the same time.
+- **`multiHost` hosts get an `ALLOW` policy, but never the path-scoped one.**
+  `auth.yaml` renders `<ingress>-ingress-istio` for every enabled ingress with a
+  `destinationSvc`, `multiHost` ones included, and its `hosts` are computed the
+  same way `multihost.yaml` computes them, so `auth-static.yaml`'s namespace-wide
+  `explicit-deny-all` in `istio-system` does not 403 them. The `$create` guard
+  still gates the `paths:` block, so `multiHost` `ALLOW` policies are host-only
+  and cannot be narrowed by path — the price of one virtual host carrying every
+  hostname of its family. (An earlier revision of this file claimed these
+  ingresses had no policy at all and would 403; that predates the current
+  `auth.yaml`.) The authentik `CUSTOM` policy is gated on
+  `auth.proxy.enabled` like everywhere else, so a `multiHost` app that wants
+  SSO has to opt in.
 - **`multiHost` entries bypass `k8s-resources-common`.** `multihost.yaml` reads
   an ingress's own values directly (`$ingress.enabled`, `$ingress.prefixes`, …)
   and never calls `common.isItemEnabled`/`common.mergeGroupOverrides`, unlike
@@ -159,10 +204,21 @@ hostname, it runs as one release *per hostname*, which is why
   `groupName` and group-level overrides do not apply to it. Nothing needs
   either today (`homepage` is the only such entry), but adopting `multiHost`
   for a grouped app would silently drop them.
-- **The Gateway is shared and its hosts are global.** All `multiHost` ingresses
-  land on one port-80 server with a single combined `hosts` list, so per-host
-  server settings (TLS, per-host redirects) cannot be expressed without
-  splitting it into per-host servers.
+- **Server settings are shared per port.** All `multiHost` ingresses land on
+  one port-80 server with a single combined `hosts` list; TLS is the one
+  setting that is split out, into one 443 server per *root* hostname. Per-host
+  redirects or per-host TLS modes still cannot be expressed without splitting
+  further.
+- **`multihost.yaml`'s Issuer borrows `main.yaml`'s `cert-issuer` identity.**
+  The `cert-issuer` ServiceAccount plus the `cert-manager-token-request`
+  Role/RoleBinding that let cert-manager mint tokens for it are rendered by
+  `main.yaml`, for the namespaces of its own (non-`multiHost`) ingresses only.
+  `multihost.yaml`'s Issuer is in `istio-system` and authenticates as
+  `cert-issuer` there, so it depends on some enabled non-`multiHost`
+  `istio-system` ingress creating that identity — incidental rather than
+  guaranteed, the same sharp edge as the `shared-*` objects below. A cluster
+  whose only istio ingresses were `multiHost` ones would fail to authenticate
+  to Vault.
 - **`hostname` values are shared with the VirtualService.** Both sides come from
   `$ingressHosts`, so changing the hostname computation changes the Gateway and
   the VirtualService together — but also changes the VS *name* (`safeHostname`)
@@ -170,4 +226,6 @@ hostname, it runs as one release *per hostname*, which is why
   releases are addressed.
 - **`main.yaml`'s `shared-*` objects are per root hostname.** They exist only
   for subdomain-less ingresses, so “some ingress serves that host” is not a
-  guarantee that `shared-<root>-tls` or `shared-<root>-gateway` exists.
+  guarantee that `shared-<root>-tls` or `shared-<root>-gateway` exists. The
+  `multiHost` path does not rely on them: its own `multihost-<safeRoot>-tls`
+  exists for every root that has at least one enabled `multiHost` ingress.
