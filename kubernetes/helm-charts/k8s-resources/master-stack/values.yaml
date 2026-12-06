@@ -272,6 +272,7 @@ postgres:
   repo: https://cloudnative-pg.github.io/charts
   chart: cloudnative-pg
   destinationNamespace: postgres
+  syncWave: "5"
   version: 0.26.0
   serverSideApply: true
   dependentApps:
