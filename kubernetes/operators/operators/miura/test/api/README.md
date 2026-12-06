@@ -18,9 +18,10 @@ file to generate and nothing in this repository updates the GUI for you:
 
 1. Bruno → *Open Collection* (or *Create Collection* → *Open existing*).
 2. Pick this directory: `kubernetes/operators/operators/miura/test/api`.
-3. Copy an environment (`environments/staging.bru` or
-   `environments/local.bru`) and fill in the values, or use the GUI's
-   environment editor — see "Configuration contract" below.
+3. Pick an environment (`environments/staging.bru` or
+   `environments/local.bru`) — the committed routing values work as they
+   are for the environment they name — or use the GUI's environment editor;
+   see "Configuration contract" below.
 
 ## Headless use
 
@@ -74,40 +75,61 @@ Host and path are per request rather than one shared `hostHeader` and
 own URL, and (for the two with `triggers.http`) its own `VirtualService`
 host: one environment can address all five functions at once.
 
-The committed environments are empty on purpose, so a fresh clone fails
-until it is configured. What a filled-in environment looks like (values are
-illustrative — the function names below are the fixture names, the hosts and
-paths are placeholders):
+The committed environments carry the non-secret routing values for the
+environment they name — `staging.bru` points at the staging cluster's Istio
+gateway and at the function hosts miura routes there — so a fresh clone can
+run against that cluster without editing anything. An environment for
+somewhere else (a different cluster, a port-forward, the cluster-local
+Knative gateway) is a copy with different values; what one looks like (values
+are illustrative — the hosts and the gateway address are placeholders):
 
 ```
 vars {
   baseUrl: https://miura.example.internal
   authToken:
   hostHeaderMinimal: minimal.example.internal
-  functionPathMinimal: minimal
-  hostHeaderSchedule: schedule.my-namespace.svc.cluster.local
-  functionPathSchedule: schedule
-  hostHeaderEvents: events.my-namespace.svc.cluster.local
-  functionPathEvents: events
-  hostHeaderEventsAndSchedule: events-and-schedule.my-namespace.svc.cluster.local
-  functionPathEventsAndSchedule: events-and-schedule
+  functionPathMinimal:
+  hostHeaderSchedule: schedule.apps.example.internal
+  functionPathSchedule:
+  hostHeaderEvents: events.apps.example.internal
+  functionPathEvents:
+  hostHeaderEventsAndSchedule: events-and-schedule.apps.example.internal
+  functionPathEventsAndSchedule:
   hostHeaderHttpJwt: http-jwt.example.internal
-  functionPathHttpJwt: http-jwt
+  functionPathHttpJwt:
 }
 ```
+
+The `functionPath<Fixture>` values are empty because routing is by the `Host`
+header alone: the request URL is `{{baseUrl}}/{{functionPath<Fixture>}}`, so
+an empty path is the single `/` at the gateway root, which the
+`VirtualService` for that host matches. Only fill in a path if something in
+front of the gateway needs one.
 
 ## Adding an environment
 
 1. Copy `environments/staging.bru` to `environments/<name>.bru`.
-2. Change values only. Do not add, rename or drop variables, and never edit
-   a file under `fixtures/`.
+2. Change values only — but leave `authToken` empty and put credentials in
+   `<name>-private.bru` (see "Credentials"). Do not add, rename or drop
+   variables, and never edit a file under `fixtures/`.
 3. Select it with `bru run --env <name>`, or as the active environment in
    the GUI's environment selector.
 
+`environments/local.bru` is the deliberate exception to "committed values
+work as they are": its `baseUrl` is empty, because "local" means whatever
+the operator points a port-forward or a cluster-local gateway at, and there
+is no single right guess. Fill it in locally (or in a `local-private.bru`);
+its `hostHeader<Fixture>` values are the same function hosts as `staging`.
+
 ## Credentials
 
-The committed environment files hold empty placeholders and must stay that
-way: `authToken` in particular is a credential. Real values belong in
+Routing values are not secrets, and the committed environment files hold
+them so a fresh clone works with no local edit: `baseUrl`, `hostHeader<Fixture>`
+and `functionPath<Fixture>` are shared across machines and are expected in
+git.
+
+Credentials are different. `authToken` is empty in every committed file and
+must stay that way; real values belong in
 
 - `environments/<name>-private.bru` — ignored by
   [`.gitignore`](.gitignore), so a local copy with real values never shows up
@@ -115,8 +137,8 @@ way: `authToken` in particular is a credential. Real values belong in
 - the GUI's own environment, if you would rather keep it out of the tree
   entirely.
 
-Leaving `authToken` empty is not an accident in either case: it is the
-unauthenticated case the `http-jwt` request asserts (see below).
+Leaving `authToken` empty in the committed files is not an accident: it is
+the unauthenticated case the `http-jwt` request asserts (see below).
 
 ## What each request asserts
 
