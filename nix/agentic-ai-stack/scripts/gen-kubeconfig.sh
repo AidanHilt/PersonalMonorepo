@@ -176,6 +176,13 @@ fi
 kubectl --context "$CONTEXT" -n "$NAMESPACE" create serviceaccount "$SA_NAME" \
   --dry-run=client -o yaml | kubectl --context "$CONTEXT" apply -f -
 
+# CONVENTION: the YAML below is an UNQUOTED heredoc body, so the shell still
+# performs parameter expansion, command substitution and arithmetic expansion
+# on it. Any comment text inside it must therefore be shell-inert: no
+# backticks, no dollar signs, no backslashes and no quote characters. A
+# backtick-quoted fragment here is EXECUTED as a command and its stdout is
+# spliced into the manifest, which silently produces invalid YAML (this
+# happened on 2026-12-12 and cost the ClusterRole apply).
 cat <<EOF | kubectl --context "$CONTEXT" apply -f -
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -192,20 +199,20 @@ rules:
   - apiGroups: ["*"]
     resources: ["*"]
     verbs: ["get", "list", "watch"]
-  # Diagnostics only (2026-12-12, miura staging-cluster debugging): $(create)
-  # on exactly these two subresources is what $(istioctl proxy-config)/
-  # $(inspect) needs to port-forward to istiod's 15014 debug port, and what a
-  # manual $(kubectl exec … curl) needs when debugging the revision sidecar
-  # path (which istiod revision a pod is actually on, its xDS endpoints,
-  # envoy bootstrap). Neither one mutates an API object: a subresource
-  # CREATE opens a stream/tunnel, returns, and leaves cluster state alone,
-  # so the role stays effectively read-only and there is deliberately no
-  # pods create/delete/patch/update here. Honest caveat, same
-  # owner-approved-trade-off style as the Secrets note above: an exec into
-  # an arbitrary pod runs with THAT pod's own identity and mounted material,
-  # so this is not a no-consequences grant — it is scoped to the
-  # dev/staging contexts this script is documented to target, and the
-  # ServiceAccount still cannot write anything through the API.
+  # Diagnostics only (2026-12-12, miura staging-cluster debugging): the
+  # create verb on exactly these two subresources is what istioctl
+  # proxy-config / inspect needs to port-forward to the istiod 15014 debug
+  # port, and what a manual exec-based curl needs when debugging the
+  # revision sidecar path (which istiod revision a pod is actually on, its
+  # xDS endpoints, envoy bootstrap). Neither one mutates an API object: a
+  # subresource CREATE opens a stream/tunnel, returns, and leaves cluster
+  # state alone, so the role stays effectively read-only and there is
+  # deliberately no pods create/delete/patch/update here. Honest caveat,
+  # same owner-approved-trade-off style as the Secrets note above: an exec
+  # into an arbitrary pod runs with the identity and mounted material of
+  # that pod itself, so this is not a no-consequences grant — it is scoped
+  # to the dev/staging contexts this script is documented to target, and
+  # the ServiceAccount still cannot write anything through the API.
   - apiGroups: [""]
     resources: ["pods/portforward", "pods/exec"]
     verbs: ["create"]
