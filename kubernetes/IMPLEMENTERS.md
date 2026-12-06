@@ -112,6 +112,20 @@ than pinning a digest/tag).
   [knative-config's](helm-charts/k8s-resources/knative-config/IMPLEMENTERS.md)
   for the control-plane webhook case that motivates the current exclusions.
 
+- **The mesh root namespace is `istio-system`, so selector-less
+  `AuthorizationPolicy`s there are enforced cluster-wide.** Excluding a
+  namespace from Istio injection is therefore not a self-contained opt-out: it
+  also removes that namespace's pods from the mesh's *identity* model, so the
+  `principals: [cluster.local/*]` tier of
+  [`istio-ingress-config`'s `allow-intra-cluster`](helm-charts/k8s-resources/istio-ingress-config/templates/auth-static.yaml)
+  can no longer match their inbound traffic, and they need a CIDR allowance
+  instead (that policy's second `from` entry,
+  `.Values.internalPodCIDRs`). Missing that is exactly why the un-injected
+  Knative control plane's probes were answered `403 RBAC: access denied` —
+  activator pod-probes hung, net-istio's ingress probes failed, diagnosed live
+  2026-12-12. See
+  [the chart's IMPLEMENTERS.md](helm-charts/k8s-resources/istio-ingress-config/IMPLEMENTERS.md#authorizationpolicy-layering).
+
 - **`secureValues` suppresses `configuration.enabled`.** `main.yaml` only
   adds the per-app values file when the Helm (non-plugin) branch is
   taken; an app with `secureValues` set ignores

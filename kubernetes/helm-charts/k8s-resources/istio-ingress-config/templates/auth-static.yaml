@@ -16,11 +16,42 @@ metadata:
   namespace: istio-system
 spec:
   action: ALLOW
+  # Two-tier source rule: a caller is allowed if it either (a) holds a mesh
+  # identity, or (b) reaches us from inside the cluster's pod network.
+  #
+  # istio-system is the mesh ROOT namespace (rootNamespace), so this
+  # selector-less policy is enforced CLUSTER-WIDE, not just on this
+  # namespace's workloads. (a) alone is not enough for that: a pod without a
+  # sidecar has no SPIFFE identity, so `principals` can never match it. Since
+  # 2026-12-06 the Knative control plane (activator, autoscaler, net-istio-*)
+  # is deliberately un-injected, so every probe it sent into a revision pod
+  # was answered `403 RBAC: access denied` and hung in flight. Live evidence,
+  # 2026-12-12, on a revision pod's inbound sidecar: the activator's
+  # `Failed probing pods ... got 403`, net-istio's ingress probes failed the
+  # same way so the ingress never became Ready, and `curl 127.0.0.1:8012`
+  # returned 200 from inside the pod while `curl <podIP>:8012` through the
+  # sidecar returned exactly `403 RBAC: access denied`. (b) restores those
+  # callers.
+  #
+  # (b) does not widen the edge: an external client's source IP is outside the
+  # pod CIDR, so it still has to match a per-host ALLOW policy (auth.yaml's
+  # `<ingress>-ingress-istio`) and stays deny-by-default.
   rules:
     - from:
       - source:
           principals:
             - "cluster.local/*"
+      # In-cluster peers with no mesh identity — matched by source IP instead.
+      # Override `.Values.internalPodCIDRs` per cluster when the pod network
+      # differs from the default; an empty list drops this tier
+      # (`source: {}` would otherwise match every source).
+  {{- with .Values.internalPodCIDRs }}
+      - source:
+          ipBlocks:
+    {{- range . }}
+            - {{ . }}
+    {{- end }}
+  {{- end }}
 ---
 apiVersion: security.istio.io/v1beta1
 kind: AuthorizationPolicy
@@ -61,9 +92,9 @@ spec:
         - /outpost.goauthentik.io
         - /outpost.goauthentik.io/*
 ---
-{{- range $hostname := .Values.hostnames }}
-{{- $safeHostname := replace "." "-" $hostname }}
-{{- $gatewayName := printf "shared-%s-gateway" $safeHostname }}
+  {{- range $hostname := .Values.hostnames }}
+    {{- $safeHostname := replace "." "-" $hostname }}
+    {{- $gatewayName := printf "shared-%s-gateway" $safeHostname }}
 ---
 apiVersion: networking.istio.io/v1beta1
 kind: VirtualService
@@ -85,5 +116,5 @@ spec:
             port:
               number: 9000
 ---
-{{- end }}
+  {{- end }}
 {{- end }}

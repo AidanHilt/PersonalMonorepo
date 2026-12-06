@@ -2,7 +2,9 @@
 {{- $processedCerts := dict }}
 {{- $processedGateways := dict }}
 {{- range $ingressName, $ingress := .Values }}
-  {{- if ne $ingressName "hostnames" }}
+  {{- /* `hostnames` and `internalPodCIDRs` are chart-wide settings, not
+         ingress entries; every other top-level key is one. */}}
+  {{- if and (ne $ingressName "hostnames") (ne $ingressName "internalPodCIDRs") }}
     {{- $create := not (hasKey $ingress "multiHost" | ternary $ingress.multiHost false) }}
     {{- $enabled := or $ingress.enabled (include "common.isItemEnabled" (dict "item" $ingress "Values" $.Values)) }}
     {{- $ingressDetails := include "common.mergeGroupOverrides" (dict "item" $ingress "itemName" $ingressName) | fromYaml }}

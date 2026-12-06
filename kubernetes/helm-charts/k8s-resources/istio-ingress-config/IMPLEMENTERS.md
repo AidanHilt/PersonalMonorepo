@@ -12,7 +12,13 @@ chart conventions.
 ## Overview
 
 The chart is driven by one `values.yaml` entry per published app (`argocd`,
-`jellyfin`, `immich`, …) plus the `hostnames` list. `master-stack` renders it as
+`jellyfin`, `immich`, …) plus two chart-wide settings that are *not* ingress
+entries — the `hostnames` list and `internalPodCIDRs` (see
+["AuthorizationPolicy layering"](#authorizationpolicy-layering)). Every template
+that ranges over `.Values` names both in its skip guard (`main.yaml`,
+`auth.yaml`, and three loops in `multihost.yaml`), so a third chart-wide setting
+has to be added to all five or those loops will treat it as an ingress and fail
+to render — the loop bodies assume a map. `master-stack` renders it as
 its `istio` dependentApp `ingress-config` with `followMasterConfig: true` (see
 [`master-stack/values.yaml`](../master-stack/values.yaml)), which expands to
 `common.generateEnabledValues` from
@@ -64,6 +70,53 @@ Gotchas) — `multiHost` ingresses do get policies there. Anything the cert/gate
 side needs has to be provided by `multihost.yaml` — which is how the missing
 Gateway was fixed (see below), and now also how the certificates behind its 443
 servers are minted.
+
+## AuthorizationPolicy layering
+
+`auth-static.yaml` renders the two namespace-wide policies that set the mesh's
+baseline — `explicit-deny-all` (`spec: {}`, nothing allowed until an `ALLOW`
+matches) and `allow-intra-cluster` (the in-cluster `ALLOW`) — plus the authentik
+outpost policies. They live in `istio-system` because that is the mesh's **root
+namespace**, so a selector-less policy there is enforced cluster-wide, not just
+on this namespace's workloads. Everything else this chart renders (`auth.yaml`'s
+per-ingress `ALLOW`/`CUSTOM` policies, and the per-hostname outpost pair in the
+same file) is the per-host layer stacked on top of those two.
+
+`allow-intra-cluster` therefore carries a **two-tier source rule — mesh identity
+OR in-cluster CIDR** — in a single `rules` entry, so the two are OR'd:
+
+1. `from[0].source.principals: ["cluster.local/*"]` — any mTLS-authenticated
+   mesh workload.
+2. `from[1].source.ipBlocks` — the cluster's pod CIDRs, from
+   `.Values.internalPodCIDRs` (default `10.244.0.0/16`, the kind/kubeadm pod
+   CIDR; a cluster whose pod network differs overrides it, which today means
+   enabling `configuration` on `master-stack`'s `ingress-config` dependentApp and
+   adding a `configuration-data/<cluster>/ingress-config.yaml`).
+
+Tier 2 exists because tier 1 alone silently drops every caller with no sidecar,
+and therefore no SPIFFE identity. That assumption broke when the Knative control
+plane stopped being injected (2026-12-06 — see the sidecar-injection gotcha in
+[helm-charts/IMPLEMENTERS.md](../../IMPLEMENTERS.md)): activator, autoscaler and
+`net-istio-*` have no identity, so the revision pods' inbound sidecars answered
+their probes `403 RBAC: access denied` and the probes hung in flight. Confirmed
+live 2026-12-12 on a revision pod: the activator logged
+`Failed probing pods ... got 403`, net-istio's ingress probes failed the same way
+(the ingress never went Ready), and `curl 127.0.0.1:8012` returned 200 from
+*inside* the pod while `curl <podIP>:8012` through the sidecar returned exactly
+`403 RBAC: access denied`.
+
+Tier 2 does not widen the edge: an external client's source IP is outside the
+pod CIDR, so it still has to match a per-host `ALLOW` policy
+(`<ingress>-ingress-istio` from `auth.yaml`, which is where `hosts:`/`paths:`
+narrowing lives) and remains deny-by-default. Two consequences worth knowing:
+
+- Anything that *adds* un-injected in-cluster callers is a values change here
+  (`internalPodCIDRs`), not a policy rewrite — the failure mode otherwise is
+  `403`s that look like broken networking.
+- An empty/omitted `internalPodCIDRs` drops the tier entirely rather than
+  rendering `source: {}`, which Istio reads as *match every source* — i.e. it
+  would allow the whole cluster through every sidecar. The `with` guard in the
+  template is what prevents that.
 
 ## `internal-gateway`
 

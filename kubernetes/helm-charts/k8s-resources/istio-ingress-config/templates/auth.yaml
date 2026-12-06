@@ -6,7 +6,9 @@
        computes them), so its ALLOW policy carries no path restriction — which is
        the only thing `$create` still selects in this file. */ -}}
 {{- range $ingressName, $ingress := $.Values }}
-  {{- if ne $ingressName "hostnames" }}
+  {{- /* `hostnames` and `internalPodCIDRs` are chart-wide settings, not
+         ingress entries; every other top-level key is one. */}}
+  {{- if and (ne $ingressName "hostnames") (ne $ingressName "internalPodCIDRs") }}
     {{- $create := not (hasKey $ingress "multiHost" | ternary $ingress.multiHost false) }}
     {{- if and $ingress.enabled $ingress.destinationSvc }}
       {{- if and $ingress.auth $ingress.auth.proxy $ingress.auth.proxy.enabled $.Values.authentik.enabled }}
