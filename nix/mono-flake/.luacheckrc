@@ -3,9 +3,10 @@
 -- lua-config fixture in flake.nix, which runs luacheck from this directory.
 --
 -- Formatting is not luacheck's job: stylua owns it (the lua FORMAT profile in
--- nix/scripts' agent-format), and this repo has no stylua.toml, so stylua's
--- defaults apply. max_line_length is spelled out only to pin the two tools to
--- the same number -- luacheck's default matches stylua's 120 anyway -- so
+-- nix/scripts' agent-format), and stylua.toml alongside this file is what
+-- stylua reads here (indent_type = "Spaces", indent_width = 2,
+-- column_width = 120), so its built-in defaults do not apply. max_line_length
+-- restates that same 120 only to pin the two tools to the same number, so
 -- neither can start flagging what the other deliberately produces.
 std = "lua54"
 max_line_length = 120

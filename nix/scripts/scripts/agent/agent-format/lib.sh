@@ -56,9 +56,11 @@ agent_format_emit_phase() {
   if [[ ${#LUA_FILES[@]} -gt 0 ]]; then
     # stylua rewrites files in place by default (`--check` is the read-only
     # mode), so the bare invocation is the mutating FORMAT step, exactly like
-    # shfmt/nixfmt. Formatting config discovery applies as usual; there is no
-    # stylua.toml in this repo, so stylua's defaults (column_width 120, tab
-    # indentation) are what luacheck's max_line_length is kept aligned with.
+    # shfmt/nixfmt. Formatting config discovery applies as usual: stylua reads
+    # the nearest stylua.toml -- today the one at nix/mono-flake's root, which
+    # pins indent_type = "Spaces", indent_width = 2 and column_width = 120 --
+    # and only falls back to its own defaults where no config exists. That 120
+    # is the number luacheck's max_line_length is kept aligned with.
     printf 'run_check FORMAT "stylua" stylua %s\n' "$(quote_list "${LUA_FILES[@]}")"
   fi
   if [[ ${#TF_DIRS[@]} -gt 0 ]]; then
