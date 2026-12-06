@@ -33,7 +33,8 @@ permission:
     # broader "rm *"/"git rm *" allows must come *before* the narrower
     # "rm -rf *" deny for the recursive-force case to still win.
     "rm *": allow
-    "git rm *": allow
+    "git rm *": allow,
+    "for *": allow,
     # Explicitly out of reach for this agent: fetching things directly is
     # never allowed; staging a finished branch onto the user's branch is
     # the main agent's job, after this agent's worktree is done.
