@@ -1,0 +1,4 @@
+# Local environments carry real hosts and tokens; the committed
+# environments/<name>.bru files only ever hold empty placeholders.
+# See README.md, "Credentials".
+environments/*-private.bru

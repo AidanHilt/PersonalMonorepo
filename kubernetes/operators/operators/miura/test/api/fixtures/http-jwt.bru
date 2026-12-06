@@ -1,0 +1,38 @@
+meta {
+  name: http-jwt
+  type: http
+  seq: 5
+}
+
+get {
+  url: {{baseUrl}}/{{functionPathHttpJwt}}
+  body: none
+  auth: none
+}
+
+headers {
+  Host: {{hostHeaderHttpJwt}}
+}
+
+script:pre-request {
+  // TODO(auth-token-source): how a caller is supposed to obtain a JWT for
+  // this function is an open question -- see README.md, "Open questions".
+  // Until it is answered, the only supported input is an already-issued
+  // token in the authToken environment variable; leave it empty to send the
+  // request unauthenticated.
+  const token = bru.getEnvVar("authToken");
+  if (token) {
+    req.setHeader("Authorization", "Bearer " + token);
+  }
+}
+
+tests {
+  test("401 without a token, 200 with one", function() {
+    const token = bru.getEnvVar("authToken");
+    if (token) {
+      expect(res.getStatus()).to.equal(200);
+    } else {
+      expect(res.getStatus()).to.equal(401);
+    }
+  });
+}

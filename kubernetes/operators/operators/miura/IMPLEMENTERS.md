@@ -337,6 +337,10 @@ stops at `test/functions/go.mod`).
   `bad-source-path`, `pollinterval-too-short`. These also use the
   `${FIXTURE_REPO_URL}`/`${FIXTURE_REF}` placeholders wherever `source.url`
   itself isn't the thing under test.
+- `test/api/` — Bruno collection with one HTTP request per `valid/`
+  fixture above, for driving a deployed installation by hand; see
+  [test/api/README.md](test/api/README.md) and
+  [../../IMPLEMENTERS.md](../../IMPLEMENTERS.md), "API test collection".
 - `FunctionRepository` has no fixtures — it isn't implemented yet (see
   [docs/funcrepo.md](docs/funcrepo.md)).
 

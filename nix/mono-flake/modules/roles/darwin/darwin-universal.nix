@@ -103,6 +103,10 @@
     };
 
     casks = [
+      # Bruno GUI for the API collection at
+      # kubernetes/operators/operators/miura/test/api; the headless `bru` CLI
+      # is installed by the personal-development role.
+      "bruno"
       "firefox"
       "google-chrome"
       "flux-app"

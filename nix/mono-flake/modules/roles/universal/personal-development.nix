@@ -26,6 +26,11 @@ in
 
       act
       agenix
+      # Headless Bruno runner for the API collection at
+      # kubernetes/operators/operators/miura/test/api. Every personal machine
+      # gets the CLI; the GUI is per platform (pkgs.bruno on NixOS desktops,
+      # the Homebrew cask on macOS).
+      bruno-cli
       cocogitto
       coreutils
       dotenvx
