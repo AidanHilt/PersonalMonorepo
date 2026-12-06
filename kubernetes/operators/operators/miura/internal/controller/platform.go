@@ -265,8 +265,14 @@ func apiTypeServed(disco discovery.DiscoveryInterface, gvk schema.GroupVersionKi
 //
 //	config.domain                    <- --default-domain
 //	config.network.domainTemplate   <- the "<name>.<domain>" shape (constant)
-//	config.istio.external-gateways  <- --default-gateway-selector (labelSelector)
-//	                                   and --edge-gateway-service (service)
+//	config.istio.external-gateways  <- the ingress gateway's name (constant),
+//	                                   --knative-serving-namespace (namespace)
+//	                                   and --edge-gateway-service (service).
+//	                                   No selector: net-istio derives the
+//	                                   Gateway's from the Service (see
+//	                                   istioGatewayConfig), and
+//	                                   --default-gateway-selector is not an
+//	                                   input here at all.
 func desiredKnativeServing(cfg *config.Config) (*unstructured.Unstructured, error) {
 	specConfig, err := knativeServingConfig(cfg)
 	if err != nil {
@@ -298,11 +304,17 @@ func desiredKnativeServing(cfg *config.Config) (*unstructured.Unstructured, erro
 // blocked staging's first bootstrap on 2026-12-06, when config.istio carried a
 // nested gateways map instead of net-istio's string-valued keys.
 func knativeServingConfig(cfg *config.Config) (map[string]interface{}, error) {
-	selectorLabels, err := cfg.GatewaySelectorLabels()
-	if err != nil {
+	// --default-gateway-selector is no longer an input to config-istio: net-istio
+	// rejects a selector on an external-gateways entry and derives the Gateway's
+	// selector from the backing Service instead (see istioGatewayConfig). It is
+	// still parsed here, and a malformed one still fails the reconcile, because it
+	// is the selector every generated ALLOW AuthorizationPolicy is written with
+	// (gateway.go). Validating it on the platform path means the first reconcile
+	// after startup reports it, rather than the first Function that needs a policy.
+	if _, err := cfg.GatewaySelectorLabels(); err != nil {
 		return nil, err
 	}
-	externalGateways, err := istioExternalGateways(cfg, selectorLabels)
+	externalGateways, err := istioExternalGateways(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -342,23 +354,25 @@ func knativeServingConfig(cfg *config.Config) (map[string]interface{}, error) {
 // istioGatewayConfig is one entry of config-istio's external-gateways list, in
 // the field spelling net-istio 1.21 parses: pkg/reconciler/ingress/config/
 // istio.go reads the externalGatewaysKey string into []Gateway{Namespace, Name,
-// Service, LabelSelector}. The JSON tags are therefore net-istio's wire format,
-// not a Go API choice. The Gateway net-istio derives from an entry takes its
-// spec.selector from labelSelector.matchLabels (the pods that must implement it)
-// and its target workload from service.
+// Service, LabelSelector}, and then its parseNewFormat admits only "exactly one
+// external gateway with no selector" (the operator's InstallSucceeded=False
+// "failed to parse configmap: exactly one external gateway with no selector can
+// be defined, here: []", live on the recreated staging cluster 2026-12-06). The
+// JSON tags are therefore net-istio's wire format, not a Go API choice, and an
+// entry is exactly name/namespace/service.
+//
+// The Gateway object's selector is net-istio's to derive, from the backing
+// Service's spec.selector. Observed live even while the config above was being
+// rejected: net-istio had already created miura-serving/knative-ingress-gateway
+// and miura-serving/knative-local-gateway, both selecting {istio: ingressgateway}
+// — straight from the istio-gateway Service's {app: istio-gateway,
+// istio: ingressgateway}. The label set miura's own ALLOW AuthorizationPolicies
+// select on is still --default-gateway-selector, and is deliberately not
+// restated here: the two derivations are independent by construction.
 type istioGatewayConfig struct {
-	Name          string             `json:"name"`
-	Namespace     string             `json:"namespace"`
-	Service       string             `json:"service"`
-	LabelSelector istioLabelSelector `json:"labelSelector"`
-}
-
-// istioLabelSelector is net-istio's metav1.LabelSelector, narrowed to the one
-// half miura renders. matchLabels is the same label set the per-Function ALLOW
-// policies select on, so a Function's route and its allow rule can never end up
-// on different workloads.
-type istioLabelSelector struct {
-	MatchLabels map[string]string `json:"matchLabels"`
+	Name      string `json:"name"`
+	Namespace string `json:"namespace"`
+	Service   string `json:"service"`
 }
 
 // istioExternalGateways renders config-istio's external-gateways value: a JSON
@@ -368,17 +382,13 @@ type istioLabelSelector struct {
 // The rendering is deterministic on purpose. The value is opaque text to both
 // the operator and the API server (it becomes one ConfigMap data entry), so the
 // same config must render byte-identical or every reconcile rewrites the CR.
-// encoding/json emits struct fields in declaration order and map keys sorted,
-// and the selector arrives already parsed as a map[string]string by
-// GatewaySelectorLabels, so nothing here iterates a map by hand.
-func istioExternalGateways(cfg *config.Config, selector map[string]string) (string, error) {
+// encoding/json emits struct fields in declaration order and no field here is a
+// map, so the output is a fixed literal for a given config.
+func istioExternalGateways(cfg *config.Config) (string, error) {
 	rendered, err := json.Marshal([]istioGatewayConfig{{
 		Name:      knativeIngressGatewayName,
 		Namespace: cfg.KnativeServingNamespace,
 		Service:   cfg.EdgeGatewayService,
-		LabelSelector: istioLabelSelector{
-			MatchLabels: selector,
-		},
 	}})
 	if err != nil {
 		return "", fmt.Errorf("render config-istio external-gateways: %w", err)

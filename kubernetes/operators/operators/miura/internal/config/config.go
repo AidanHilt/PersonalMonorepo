@@ -45,10 +45,13 @@ type Config struct {
 	// label pairs (e.g. "app=istio-gateway"). It is rendered into every
 	// generated AuthorizationPolicy's spec.selector.matchLabels, so the
 	// operator's policies attach to exactly the pods that serve the
-	// gateway, and into the owned KnativeServing's config-istio
-	// gatewaySelector, so net-istio generates its ingress Gateway against
-	// the same pods. It never changes which workloads get deployed — the
-	// operator reuses whatever already runs there (see IMPLEMENTERS.md).
+	// gateway. It is deliberately not an input to the owned KnativeServing's
+	// config-istio any more: net-istio rejects a selector on an
+	// external-gateways entry and derives its ingress Gateway's selector
+	// from the backing Service (see platform.go and IMPLEMENTERS.md,
+	// "Knative platform ownership"). It never changes which workloads get
+	// deployed — the operator reuses whatever already runs there (see
+	// IMPLEMENTERS.md).
 	// The default selects on `app` rather than the `istio` label key
 	// because that key is single-valued: this install sets it to
 	// `ingressgateway` (Knative's standard, hardcoded by net-istio's

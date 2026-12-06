@@ -81,18 +81,18 @@ func TestDesiredKnativeServing(t *testing.T) {
 	// single ingress Gateway it creates in the instance's OWN namespace (see
 	// istioGatewayConfig). The value is a JSON string because config-istio's
 	// data — like every other KnativeServing spec.config value — is the raw data
-	// of a ConfigMap, so it can only hold strings.
+	// of a ConfigMap, so it can only hold strings. An entry carries only
+	// name/namespace/service: net-istio 1.21 rejects a selector there and derives
+	// the Gateway's from the backing Service, so a labelSelector key appearing at
+	// all is an install failure, not a stylistic slip.
 	externalGateways, found, err := unstructured.NestedString(cr.Object, "spec", "config", "istio", "external-gateways")
 	if err != nil || !found {
 		t.Fatalf("read spec.config.istio.external-gateways: found=%v err=%v", found, err)
 	}
 	var gateways []struct {
-		Name          string `json:"name"`
-		Namespace     string `json:"namespace"`
-		Service       string `json:"service"`
-		LabelSelector struct {
-			MatchLabels map[string]string `json:"matchLabels"`
-		} `json:"labelSelector"`
+		Name      string `json:"name"`
+		Namespace string `json:"namespace"`
+		Service   string `json:"service"`
 	}
 	if err := json.Unmarshal([]byte(externalGateways), &gateways); err != nil {
 		t.Fatalf("spec.config.istio.external-gateways = %q, want it to parse as net-istio's []Gateway: %v",
@@ -112,9 +112,13 @@ func TestDesiredKnativeServing(t *testing.T) {
 	if want := "istio-gateway.istio-system.svc.cluster.local"; gateway.Service != want {
 		t.Errorf("external-gateways[0].service = %q, want %q", gateway.Service, want)
 	}
-	if want := map[string]string{"app": "istio-gateway"}; !reflect.DeepEqual(gateway.LabelSelector.MatchLabels, want) {
-		t.Errorf("external-gateways[0].labelSelector.matchLabels = %v, want %v",
-			gateway.LabelSelector.MatchLabels, want)
+	// Asserted on the rendered text, not just through the struct above: an extra
+	// key would be dropped by that struct silently, and this one is fatal to the
+	// install (net-istio's parseNewFormat: "exactly one external gateway with no
+	// selector").
+	if strings.Contains(externalGateways, "labelSelector") {
+		t.Errorf("spec.config.istio.external-gateways = %q, want no labelSelector key: "+
+			"net-istio derives the Gateway's selector from the backing Service", externalGateways)
 	}
 
 	// local-gateways is deliberately not written: net-istio's default local
@@ -151,9 +155,11 @@ func TestDesiredKnativeServingWithoutDomain(t *testing.T) {
 }
 
 // TestDesiredKnativeServingInvalidSelector pins that a malformed
-// --default-gateway-selector is an error rather than a labelSelector that
-// selects every pod in the cluster. The parse happens before the JSON is
-// rendered, so the failure propagates instead of being baked into junk.
+// --default-gateway-selector is an error rather than a platform CR built with a
+// selector nothing can parse. The flag is no longer an input to config-istio
+// (net-istio derives the Gateway's selector from the Service), but it is still
+// the selector the ALLOW AuthorizationPolicies use, so the platform path keeps
+// validating it and the first reconcile after startup is where it fails.
 func TestDesiredKnativeServingInvalidSelector(t *testing.T) {
 	cfg := platformTestConfig()
 	cfg.DefaultGatewaySelector = "istio"
