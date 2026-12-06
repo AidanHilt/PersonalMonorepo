@@ -90,6 +90,17 @@ type Config struct {
 	// only thing that connects net-istio's generated ingress route to the
 	// workload that terminates external connections.
 	EdgeGatewayService string
+	// PlatformReadyTimeout bounds how long startup waits, after writing the
+	// KnativeServing CR, for the knative-operator to install the Knative
+	// Serving CRDs (serving.knative.dev/v1) miura's watches need. The
+	// manager cannot start a controller whose watch sources cannot start, so
+	// the process exits with an explicit error naming the operator rather
+	// than crash-looping on controller-runtime's own message (see
+	// IMPLEMENTERS.md, "Startup order"). It is a flag because how long a
+	// serving install takes is an environment property: a slow or
+	// registry-throttled cluster needs a bigger number, and a wrong one
+	// should not need a rebuild.
+	PlatformReadyTimeout time.Duration
 	// DefaultPollInterval is used when spec.source.pollInterval is unset.
 	DefaultPollInterval time.Duration
 	// DefaultBaseImage is the ko base image used when spec.build.baseImage
@@ -121,6 +132,7 @@ var defaults = Config{
 	KnativeServingName:      "miura-serving",
 	KnativeServingVersion:   "1.21.1",
 	EdgeGatewayService:      "istio-gateway.istio-system.svc.cluster.local",
+	PlatformReadyTimeout:    5 * time.Minute,
 	DefaultPollInterval:     5 * time.Minute,
 	DefaultBaseImage:        "cgr.dev/chainguard/static:latest",
 	KoImage:                 "ghcr.io/ko-build/ko:latest",
@@ -259,6 +271,7 @@ func (v *int32Value) Set(s string) error {
 //	--knative-serving-name      MIURA_KNATIVE_SERVING_NAME
 //	--knative-serving-version   MIURA_KNATIVE_SERVING_VERSION
 //	--edge-gateway-service      MIURA_EDGE_GATEWAY_SERVICE
+//	--platform-ready-timeout    MIURA_PLATFORM_READY_TIMEOUT
 //	--default-poll-interval     MIURA_DEFAULT_POLL_INTERVAL
 //	--default-base-image        MIURA_DEFAULT_BASE_IMAGE
 //	--ko-image                  MIURA_KO_IMAGE
@@ -305,6 +318,10 @@ func ParseFlags(fs *flag.FlagSet) *Config {
 		envString("MIURA_EDGE_GATEWAY_SERVICE", defaults.EdgeGatewayService),
 		"The edge gateway's Service, in <service>.<namespace>.svc.cluster.local form, that net-istio "+
 			"sends a Function's public host to (config-istio gateway serviceName).")
+	fs.DurationVar(&cfg.PlatformReadyTimeout, "platform-ready-timeout",
+		envDuration("MIURA_PLATFORM_READY_TIMEOUT", defaults.PlatformReadyTimeout),
+		"How long startup waits for the knative-operator to install the serving.knative.dev CRDs before "+
+			"exiting with an error (the manager cannot start the Function reconciler's watches without them).")
 	fs.DurationVar(&cfg.DefaultPollInterval, "default-poll-interval",
 		envDuration("MIURA_DEFAULT_POLL_INTERVAL", defaults.DefaultPollInterval),
 		"Default source poll interval when spec.source.pollInterval is unset.")

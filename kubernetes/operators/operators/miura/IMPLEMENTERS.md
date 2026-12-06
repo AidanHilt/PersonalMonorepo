@@ -160,18 +160,14 @@ fold described at the top of this file:
 
 - `function_controller.go` — top-level `Reconcile` orchestration (always
   patches `status` exactly once, via `client.MergeFrom`, regardless of
-  which stage below returns early), RBAC markers, `SetupWithManager`
+  which stage below returns early), RBAC markers, and `SetupWithManager`
   (owns `batch/v1` `Job` plus the unstructured Knative `Service`, and
   *watches* the two knative-operator CRs described below — `Owns()` accepts
   `unstructured.Unstructured` as long as its GVK is set before being
   passed in, but the CRs are watched through a map function because no
-  Function owns them), and — below a
-  `--- Platform (KnativeServing/KnativeEventing ownership) ---` banner — the
-  Knative platform reconciler: the `KnativeServing` instance (created and
-  reconciled, with only `spec.version`/`spec.config` re-asserted), the
-  lazily-installed `KnativeEventing` instance, the namespaces both live in,
-  and the derivation of `PlatformReady`/`EventingReady` from the operator's
-  own status conditions. See "Knative platform ownership" below.
+  Function owns them). Every one of those unstructured sources needs its CRD
+  served before `Start`, which is why the platform bootstrap runs first — see
+  "Startup order" below.
 - `source.go` — resolves `spec.source.ref` using `go-git`'s `Remote.List`
   (an in-process, no-clone equivalent of `git ls-remote`) against an
   in-memory `storage/memory.Storage`; matches a branch first, then a
@@ -188,11 +184,14 @@ fold described at the top of this file:
 - `build.go` — the build `Job`. See "Build Job design" below.
 - `serving.go` — the Knative `Service`. See "Why unstructured, not a
   typed client" and "Knative Service template drift guard" below.
-- `platform.go` — **empty placeholder, safe to delete.** The platform block
-  from `function_controller.go` belongs here; it sits in that file because a
-  newly created file is invisible to the operators flake's git source filter
-  (`src = ./operators + "/${name}"` only sees committed files) until it is
-  committed. The block is self-contained and can be moved verbatim.
+- `platform.go` — the Knative platform reconciler: the `KnativeServing`
+  instance (created and reconciled, with only `spec.version`/`spec.config`
+  re-asserted), the lazily-installed `KnativeEventing` instance, the
+  namespaces both live in, the derivation of `PlatformReady`/`EventingReady`
+  from the operator's own status conditions, and — above the same banner — the
+  pre-`manager.Start()` bootstrap (`BootstrapPlatform`) that runs those same
+  functions at startup. Self-contained (its own GVKs, constants, RBAC markers
+  and helpers). See "Knative platform ownership" and "Startup order" below.
 - `gateway.go` — the edge allow rules: one `ALLOW` `AuthorizationPolicy`
   per HTTP Function, plus the label-based sweep that cleans them up, and
   the two small helpers (`httpHost`, `gatewayRef`) that decide a Function's
@@ -218,6 +217,57 @@ fold described at the top of this file:
   recursive diff that decides whether the Knative Service's
   `spec.template` is written at all and names the paths that differ. See
   "Knative Service template drift guard" below.
+
+### Startup order: bootstrap before `manager.Start()`
+
+`cmd/main.go` brings the Knative control plane up **synchronously, before**
+`ctrl.NewManager`/`mgr.Start`, via `controller.BootstrapPlatform`
+(`platform.go`). The reason is a deadlock, not tidiness: the Function
+reconciler watches the Knative `Service` (`serving.knative.dev/v1`), and
+controller-runtime starts no controller until *all* of its watch sources have
+started — while the only writer that asks the knative-operator to install
+those CRDs is the platform reconciler inside that very controller. On a fresh
+cluster the process therefore never ran a single reconcile: it logged
+`if kind is a CRD, it should be installed before calling Start: no matches for
+kind Service.serving.knative.dev` every 10s and crash-looped (diagnosed live
+on the recreated staging cluster, 2026-12-06: `miura-serving` namespace absent,
+no `KnativeServing` CR, Functions with no status conditions at all, one restart
+per ~2.5 minutes). The chart that used to pre-install Knative before miura
+started is retired by design, so this ordering cannot come back from outside
+the operator.
+
+The bootstrap runs one code path with the reconciler — it builds an *uncached*
+`client.Client` (the manager's cache is not running yet, so a cached read would
+fail) and drives the same `ensureNamespace`/`ensureKnativeServing` the in-loop
+`reconcilePlatform` uses — in this order, which is load-bearing:
+
+1. wait for the knative-operator's own CRD (`operator.knative.dev/v1beta1`) to
+   be **served**, because miura creates the `KnativeServing` CR and cannot
+   before that (miura consumes the operator, never installs it);
+2. write the namespace and the `KnativeServing` CR — the only thing in the
+   cluster that triggers a Knative Serving install;
+3. wait for `serving.knative.dev/v1` to be served, i.e. until the operator has
+   acted on that CR, because that is the watch source that blocked Start.
+
+The waits poll API discovery every 2s (not the client's `RESTMapper`, which
+caches what it discovered) and are bounded by `--platform-ready-timeout`
+(`MIURA_PLATFORM_READY_TIMEOUT`, default `5m`). On timeout the process exits
+with an error that names the knative-operator and the `KnativeServing` CR to
+inspect, so the resulting `CrashLoopBackOff` reads as a diagnosis rather than
+as controller-runtime's `no matches for kind`. **A crash-looping miura with
+that message is the healthy failure signal for a broken install** — it means
+the operator is missing, not that miura is buggy; the fix is on the operator
+side (or a larger timeout for a slow install). The in-loop `reconcilePlatform`
+stays exactly as it was: it is drift repair, idempotent, and cheap when
+settled, and the bootstrap deliberately does not grow a second copy of it.
+
+Expected sequence on a freshly recreated cluster: pod start ->
+`bootstrapping platform` -> namespace + CR within seconds -> the operator
+installs serving, so `serving.knative.dev/v1` served after roughly 1-2 minutes
+-> `platform is ready; starting manager` -> the manager starts and Functions
+reconcile (`PlatformReady`/`Built`/`Routed`) -> the Bruno collection returns
+200. On an already-settled cluster the whole bootstrap is a couple of API round
+trips. See also the `operator.knative.dev` gotcha below.
 
 ### Scope of this round
 
@@ -689,10 +739,12 @@ direction: `--ensure-function-gateway` defaults to `true` (the feature is
 on unless opted out — a production-shaped edge needs an explicit allow
 rule for every host), `--default-gateway-selector` defaults to
 `app=istio-gateway` (see "Edge allow policies" for why the selector
-names `app` and not the single-valued `istio` key), and the four flags that
+names `app` and not the single-valued `istio` key), and the five flags that
 describe miura's own Knative control plane are
-`--knative-serving-namespace`/`-name`/`-version` and
-`--edge-gateway-service` (see "Knative platform ownership"). A deployment that
+`--knative-serving-namespace`/`-name`/`-version`,
+`--edge-gateway-service` and `--platform-ready-timeout` (the last one how
+long startup waits for the operator to install the serving CRDs before
+exiting — see "Startup order"; see "Knative platform ownership"). A deployment that
 already reconciles its own edge policies for these hosts sets
 `--ensure-function-gateway=false`, which makes `reconcileIngressPolicies` a no-op
 before its first API call —
@@ -778,7 +830,10 @@ fixtures themselves.
   knative-operator installed fails every Function reconcile with a
   "no matches for kind" error rather than degrading. That is the contract's
   first prerequisite, not a bug — but it is why nothing else may be expected to
-  create that CR for miura.
+  create that CR for miura. Since the bootstrap moved ahead of
+  `manager.Start()`, this now fails *earlier and more legibly*: startup waits
+  (bounded by `--platform-ready-timeout`) for that CRD and then for the serving
+  CRDs it leads to, and exits naming the operator. See "Startup order".
 - **`miura-serving` is not migrated from anywhere.** A cluster that still has
   the retired chart's `knative-serving`/`knative-eventing` CRs has *two* Knative
   instances; miura never adopts, edits or deletes them. Delete them (or recreate

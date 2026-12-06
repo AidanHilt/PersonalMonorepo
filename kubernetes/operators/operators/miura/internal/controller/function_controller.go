@@ -170,6 +170,12 @@ func soonest(ds ...time.Duration) time.Duration {
 	return result
 }
 
+// SetupWithManager wires the Function controller. Every unstructured source it
+// watches below — the Knative Service, the two knative-operator CRs — needs its CRD
+// served by the API server before Start, not merely created: controller-runtime
+// refuses to start a controller whose sources cannot start, and would then never
+// reconcile anything. That is what BootstrapPlatform (platform.go) exists to
+// guarantee before this runs; see IMPLEMENTERS.md, "Startup order".
 func (r *FunctionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	ksvc := &unstructured.Unstructured{}
 	ksvc.SetGroupVersionKind(knativeServiceGVK)

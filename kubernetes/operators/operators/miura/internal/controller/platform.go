@@ -10,7 +10,10 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/discovery"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -109,6 +112,149 @@ const (
 // +kubebuilder:rbac:groups=operator.knative.dev,resources=knativeservings,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=operator.knative.dev,resources=knativeeventings,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;create
+
+// --- Startup bootstrap (before manager.Start) --------------------------------
+//
+// The bootstrap is the pre-start half of this file: the same ensure* functions the
+// reconcile loop calls, in the one order that works on a fresh cluster, plus the
+// wait that keeps the manager from being started too early. See IMPLEMENTERS.md,
+// "Startup order".
+
+// platformBootstrapPollInterval is how often the bootstrap re-probes the API
+// server while it waits for a CRD to be served. A serving install takes one to two
+// minutes on a fresh cluster, so this is a cheap poll rather than a busy loop, and
+// it is deliberately not a flag: the overall wait is what an install tunes
+// (--platform-ready-timeout).
+const platformBootstrapPollInterval = 2 * time.Second
+
+// BootstrapPlatform brings miura's Knative control plane up synchronously, before
+// the manager starts, and returns only once serving.knative.dev/v1 is served.
+//
+// Why it cannot be left to the reconciler: the Function reconciler watches Knative
+// Services (SetupWithManager), and controller-runtime starts no controller until
+// *all* of its sources have started. On a fresh cluster that source cannot start —
+// the serving CRDs do not exist, and the only writer that asks the knative-operator
+// to create them is this platform reconciler. So the controller never ran a single
+// reconcile: no namespace, no KnativeServing CR, no CRDs, forever (diagnosed live
+// 2026-12-06, crash-looping on "if kind is a CRD, it should be installed before
+// calling Start"). Writing the CR before Start breaks that cycle, and waiting for
+// the CRDs it produces is what makes the watches startable.
+//
+// Order, and it is not negotiable:
+//
+//	(a) the knative-operator's own CRD (operator.knative.dev/v1beta1) is served.
+//	    miura creates the KnativeServing CR, so the operator has to be installed
+//	    already; miura consumes it and never installs it.
+//	(b) the namespace and the KnativeServing CR are written — the only thing in the
+//	    cluster that asks the operator to install Knative Serving.
+//	(c) serving.knative.dev/v1 is served, which happens only once the operator has
+//	    acted on that CR.
+//
+// Every step is a no-op GET (plus discovery) on a cluster that is already settled,
+// so a steady-state restart pays a round trip or two, not a wait.
+func BootstrapPlatform(ctx context.Context, restConfig *rest.Config, scheme *runtime.Scheme, cfg *config.Config) error {
+	// The manager's cache is not running yet, so nothing here may be read through it
+	// (a cached read before Start fails with "cache is not started, can not read
+	// objects"). One uncached client, driven through the same reconciler methods the
+	// in-loop platform reconciler calls, keeps this a single code path: the CR the
+	// bootstrap writes and the CR every later reconcile re-asserts cannot disagree.
+	direct, err := client.New(restConfig, client.Options{Scheme: scheme})
+	if err != nil {
+		return fmt.Errorf("build a direct client for the platform bootstrap: %w", err)
+	}
+	disco, err := discovery.NewDiscoveryClientForConfig(restConfig)
+	if err != nil {
+		return fmt.Errorf("build a discovery client for the platform bootstrap: %w", err)
+	}
+
+	logger := log.FromContext(ctx)
+	logger.Info("bootstrapping platform",
+		"knativeserving", cfg.KnativeServingNamespace+"/"+cfg.KnativeServingName,
+		"version", cfg.KnativeServingVersion,
+		"readyTimeout", cfg.PlatformReadyTimeout.String())
+
+	waitCtx, cancel := context.WithTimeout(ctx, cfg.PlatformReadyTimeout)
+	defer cancel()
+
+	// (a)
+	if err := waitForAPIType(waitCtx, disco, knativeServingGVK); err != nil {
+		return fmt.Errorf("the knative-operator's %s CRD never appeared (is the knative-operator installed and "+
+			"running?): %w", knativeServingGVK.GroupVersion().String(), err)
+	}
+
+	// (b)
+	bootstrapper := &FunctionReconciler{Client: direct, Scheme: scheme, Config: cfg}
+	cr, err := bootstrapper.ensureKnativeServing(ctx)
+	if err != nil {
+		return fmt.Errorf("ensure the knative serving instance: %w", err)
+	}
+	// The operator's verdict on the CR just written, for the log only: generation 0
+	// because nothing is recorded here (the reconciler records it on the Function).
+	install := operatorInstallCondition(cr, miurav1alpha1.ConditionPlatformReady, 0)
+	logger.Info("wrote knative serving instance",
+		"knativeserving", cr.GetNamespace()+"/"+cr.GetName(),
+		"reason", install.Reason, "detail", install.Message)
+
+	// (c)
+	if err := waitForAPIType(waitCtx, disco, knativeServiceGVK); err != nil {
+		return fmt.Errorf("serving.knative.dev CRDs never appeared: is the knative-operator installed and "+
+			"running? check the status of KnativeServing %s/%s (raise --platform-ready-timeout if the "+
+			"install is just slow): %w", cfg.KnativeServingNamespace, cfg.KnativeServingName, err)
+	}
+
+	logger.Info("platform is ready; starting manager")
+	return nil
+}
+
+// waitForAPIType polls discovery until gvk is served, or until ctx is done.
+//
+// Discovery, not the client's RESTMapper: the mapper caches what it discovered, so
+// a CRD installed while the process is running has to be observed by asking the API
+// server again, not read back out of the mapper's cache.
+func waitForAPIType(ctx context.Context, disco discovery.DiscoveryInterface, gvk schema.GroupVersionKind) error {
+	logger := log.FromContext(ctx).WithValues("apiVersion", gvk.GroupVersion().String(), "kind", gvk.Kind)
+
+	ticker := time.NewTicker(platformBootstrapPollInterval)
+	defer ticker.Stop()
+
+	start := time.Now()
+	for attempt := 1; ; attempt++ {
+		served, err := apiTypeServed(disco, gvk)
+		if served {
+			logger.Info("api type is served", "waited", time.Since(start).Round(time.Second).String())
+			return nil
+		}
+
+		select {
+		case <-ctx.Done():
+			if err != nil {
+				return fmt.Errorf("%w (last probe: %v)", ctx.Err(), err)
+			}
+			return ctx.Err()
+		case <-ticker.C:
+		}
+
+		if attempt%15 == 0 {
+			logger.Info("still waiting for api type", "elapsed", time.Since(start).Round(time.Second).String())
+		}
+	}
+}
+
+// apiTypeServed reports whether the API server currently serves a resource of
+// gvk's kind. A CRD *object* existing is not enough — the API server takes a moment
+// to start serving it, and it is serving (not merely created) that a watch needs.
+func apiTypeServed(disco discovery.DiscoveryInterface, gvk schema.GroupVersionKind) (bool, error) {
+	resources, err := disco.ServerResourcesForGroupVersion(gvk.GroupVersion().String())
+	if err != nil {
+		return false, err
+	}
+	for i := range resources.APIResources {
+		if resources.APIResources[i].Kind == gvk.Kind {
+			return true, nil
+		}
+	}
+	return false, nil
+}
 
 // desiredKnativeServing builds the KnativeServing instance miura owns: the
 // whole object for a create, and the source of the fields miura re-asserts on

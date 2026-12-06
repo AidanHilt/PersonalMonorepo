@@ -31,7 +31,26 @@ func main() {
 	cfg := config.ParseFlags(flag.CommandLine)
 	flag.Parse()
 
-	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
+	restConfig := ctrl.GetConfigOrDie()
+	ctx := ctrl.SetupSignalHandler()
+
+	// The platform comes up before the manager does, synchronously. The Function
+	// reconciler watches Knative Services, and controller-runtime starts no
+	// controller until all of its sources have started — so the CRDs that watch
+	// needs must exist before Start, and the only thing that creates them is the
+	// KnativeServing CR written here. BootstrapPlatform also bounds the wait and
+	// names the knative-operator when it times out, which is what makes a broken
+	// install's CrashLoopBackOff readable. See IMPLEMENTERS.md, "Startup order".
+	if err := controller.BootstrapPlatform(ctx, restConfig, scheme, cfg); err != nil {
+		if ctx.Err() != nil {
+			setupLog.Info("shutting down before the platform bootstrap finished")
+			return
+		}
+		setupLog.Error(err, "unable to bootstrap the knative platform")
+		os.Exit(1)
+	}
+
+	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
 		Scheme: scheme,
 	})
 	if err != nil {
@@ -49,7 +68,7 @@ func main() {
 	}
 
 	setupLog.Info("starting manager")
-	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
+	if err := mgr.Start(ctx); err != nil {
 		setupLog.Error(err, "problem running manager")
 		os.Exit(1)
 	}
