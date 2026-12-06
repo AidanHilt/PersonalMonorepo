@@ -438,6 +438,7 @@ func TestStripWebhookDefaults(t *testing.T) {
 		"spec": {
 			"containerConcurrency": 0,
 			"timeoutSeconds": 300,
+			"enableServiceLinks": false,
 			"containers": [{
 				"name": "user-container",
 				"image": "registry.example/team/fn@sha256:abc",
@@ -490,6 +491,28 @@ func TestStripWebhookDefaults(t *testing.T) {
 				}
 			}`,
 			want: []string{"spec.template.spec.timeoutSeconds (removed)"},
+		},
+		{
+			// The boolean counterpart of the case above, and the load-bearing
+			// asymmetry of this table: miura never renders enableServiceLinks, so
+			// a live true cannot be the webhook's filler — somebody else set it,
+			// and the removal must still be written.
+			name: "enableServiceLinks true is not the webhook's default and is still a removal",
+			live: `{
+				"metadata": {"annotations": {"autoscaling.knative.dev/max-scale": "3"}},
+				"spec": {
+					"containerConcurrency": 0,
+					"timeoutSeconds": 300,
+					"enableServiceLinks": true,
+					"containers": [{
+						"name": "user-container",
+						"image": "registry.example/team/fn@sha256:abc",
+						"ports": [{"containerPort": 8080, "protocol": "TCP"}],
+						"resources": {}
+					}]
+				}
+			}`,
+			want: []string{"spec.template.spec.enableServiceLinks (removed)"},
 		},
 		{
 			name: "a non-default readiness probe is still a removal",
@@ -577,6 +600,14 @@ func TestApplyKnativeServiceIgnoresWebhookDefaults(t *testing.T) {
 	// carrying int64s, as the API server hands them over).
 	live := roundTripThroughJSON(t, desiredKnativeTemplate(t, fn, r.Config))
 	applyWebhookDefaults(t, live)
+
+	// enableServiceLinks is planted from the same table as the rest, and it is
+	// the one that cost two Revisions per Function per controller deploy before
+	// it was in that table, so pin that it is really there: the no-write
+	// assertion below is what covers it.
+	if enableServiceLinks, found, err := unstructured.NestedBool(live, "spec", "enableServiceLinks"); err != nil || !found || enableServiceLinks {
+		t.Fatalf("applyWebhookDefaults planted spec.enableServiceLinks = %v (found=%v err=%v), want false", enableServiceLinks, found, err)
+	}
 
 	svc := &unstructured.Unstructured{Object: map[string]interface{}{
 		"spec": map[string]interface{}{"template": live},

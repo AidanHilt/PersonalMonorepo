@@ -165,6 +165,16 @@ var knativeWebhookDefaults = []webhookDefault{
 	// set.
 	{path: []string{"spec", "timeoutSeconds"}, value: int64(300)},
 
+	// The webhook sets enableServiceLinks false, keeping every Service in the
+	// namespace out of the Pods' environment. miura never renders it, and it is
+	// the one field this table's original six left uncovered: post-fix, the drift
+	// log named only this path, once per Function, and every Function minted a
+	// second Revision (the initial template, then this drift rewrite) at each
+	// controller deploy (2026-12-06 19:48Z). Only false is the webhook's value —
+	// a live true is somebody's configuration, and the removal still has to be
+	// written.
+	{path: []string{"spec", "enableServiceLinks"}, value: false},
+
 	// The webhook names the single user container "user-container". miura
 	// leaves the name to Knative on purpose: it is part of the Serving
 	// contract, not of the Function API.

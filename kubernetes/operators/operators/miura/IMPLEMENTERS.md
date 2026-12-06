@@ -348,14 +348,23 @@ One recurring family of those paths is Knative's own defaulting webhook, and
 it is handled by normalizing the live template before comparing rather than
 by rendering the defaults. For a `Function` that sets none of the optional
 runtime fields, the webhook fills `spec.template` with `containerConcurrency:
-0`, `timeoutSeconds: 300`, `containers[].name: user-container`,
-`containers[].ports[].protocol: TCP`, `containers[].resources: {}` and
-`containers[].readinessProbe: {successThreshold: 1, tcpSocket: {port: 0}}`.
-miura renders none of them (it renders only what `spec.runtime` sets), so
-`templateDrift` read all six as `(removed)`, the guard rewrote the template
-without them, the webhook put them back — 154 `ksvc template drift` lines and
-15 Revisions minted in about five minutes on 2026-12-06, every line naming the
-same six paths.
+0`, `timeoutSeconds: 300`, `enableServiceLinks: false`,
+`containers[].name: user-container`, `containers[].ports[].protocol: TCP`,
+`containers[].resources: {}` and `containers[].readinessProbe:
+{successThreshold: 1, tcpSocket: {port: 0}}`. miura renders none of them (it
+renders only what `spec.runtime` sets), so `templateDrift` read all six as
+`(removed)`, the guard rewrote the template without them, the webhook put them
+back — 154 `ksvc template drift` lines and 15 Revisions minted in about five
+minutes on 2026-12-06, every line naming the same six paths.
+
+`enableServiceLinks` is the seventh entry, and the one that first surface
+missed. With the other six already stripped, the drift log of the next
+deployment (2026-12-06 19:48Z) named only
+`spec.template.spec.enableServiceLinks (removed)`, once per Function, and every
+Function minted two Revisions there — the initial template, then that one
+drift rewrite. It also shows why the value comparison is per-type rather than
+per-path: `false` is the webhook's default and is invisible, while a live
+`true` is somebody else's configuration and is still written as a removal.
 
 `unstructured.go`'s `knativeWebhookDefaults` is that surface as a named table
 (one entry per field, each with the reason it exists), applied by
@@ -579,8 +588,9 @@ write guard described under "Knative Service template drift guard" above:
 they pin the added/removed/changed paths the helper reports, that a template
 read back through JSON (integers as float64 rather than int64) does not read
 as drift, that the webhook's defaults are invisible while any non-default
-value at the same path (a user-set `timeoutSeconds: 600`, a real
-`readinessProbe`, non-empty `resources`) is still reported, and that applying
+value at the same path (a user-set `timeoutSeconds: 600`, a live
+`enableServiceLinks: true`, a real `readinessProbe`, non-empty `resources`) is
+still reported, and that applying
 a webhook-defaulted template writes nothing while a real spec change is still
 written.
 `routing_test.go` covers `populateVirtualService`/`functionServiceHost` the
