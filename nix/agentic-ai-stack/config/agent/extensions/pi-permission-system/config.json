@@ -80,6 +80,7 @@
       "which *": "allow",
       "helm *": "allow",
       "tr *": "allow",
+      "luacheck *": "allow",
       "helm install *": "deny",
       "helm upgrade *": "deny",
       "python3": "deny",
