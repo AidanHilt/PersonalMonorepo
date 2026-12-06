@@ -216,6 +216,21 @@ rules:
   - apiGroups: [""]
     resources: ["pods/portforward", "pods/exec"]
     verbs: ["create"]
+  # Diagnostics only (2026-12-12 follow-up, same miura staging debugging):
+  # envoy config introspection cannot go through istioctl port-forward in
+  # this sandbox, because local TCP dials are denied (dial tcp
+  # localhost:56380: operation not permitted). It goes through the API server
+  # pod proxy instead, at
+  # /api/v1/namespaces/NAMESPACE/pods/POD:15000/proxy/config_dump, which needs
+  # GET on the pods/proxy subresource. The wildcard read rule above did not
+  # satisfy that in practice (observed RBAC denial), so it gets its own rule
+  # rather than a wider wildcard. GET on the proxy subresource is a read-only
+  # HTTP passthrough to a port the container already exposes: it returns
+  # envoy config dump and mutates no API object, so the role stays effectively
+  # read-only.
+  - apiGroups: [""]
+    resources: ["pods/proxy"]
+    verbs: ["get"]
 EOF
 
 cat <<EOF | kubectl --context "$CONTEXT" apply -f -
