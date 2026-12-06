@@ -4,12 +4,56 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
 // This file holds the helpers miura uses to read and write
 // unstructured.Unstructured object trees, without taking on a knative/istio
 // client dependency (see IMPLEMENTERS.md's style guide: "No typed
 // knative/istio client imports").
+
+// statusCondition returns obj's status.conditions entry of type condType, read
+// out of the unstructured tree. It exists because miura has no typed client for
+// the objects whose status it reads (the Knative Service in serving.go, the
+// knative-operator CRs in platform.go), so the standard condition list has to be
+// walked by hand; "the condition is absent" is reported as found == false rather
+// than as an error, since every one of those readers treats absence as its own
+// state (still installing, not routed yet).
+func statusCondition(obj *unstructured.Unstructured, condType string) (metav1.Condition, bool) {
+	conditions, found, err := unstructured.NestedSlice(obj.Object, "status", "conditions")
+	if err != nil || !found {
+		return metav1.Condition{}, false
+	}
+	for _, entry := range conditions {
+		raw, ok := entry.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		foundType, _, _ := unstructured.NestedString(raw, "type")
+		if foundType != condType {
+			continue
+		}
+		status, _, _ := unstructured.NestedString(raw, "status")
+		reason, _, _ := unstructured.NestedString(raw, "reason")
+		message, _, _ := unstructured.NestedString(raw, "message")
+		return metav1.Condition{
+			Type:    foundType,
+			Status:  metav1.ConditionStatus(status),
+			Reason:  reason,
+			Message: message,
+		}, true
+	}
+	return metav1.Condition{}, false
+}
+
+// statusString returns obj's string field at status.<field>, or "" when it is
+// unset. Used for the Knative Service's status.url.
+func statusString(obj *unstructured.Unstructured, field string) string {
+	value, _, _ := unstructured.NestedString(obj.Object, "status", field)
+	return value
+}
 
 // toJSONValue round-trips v through JSON to produce a plain
 // map[string]interface{}/[]interface{}/scalar tree suitable for

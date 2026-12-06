@@ -183,19 +183,13 @@ knative:
   chart: knative-operator
   version: 1.21.1
   destinationNamespace: knative
-knative-config:
-  enabled: false
-  groupName: knative
-  gitPath: kubernetes/helm-charts/k8s-resources/knative-config
-  destinationNamespace: ""
-  # CRs are gated on explicit enabled flags (kubeconform has no Knative CRD
-  # schemas), so ArgoCD must turn them on here.
-  defaultValues: |
-    version: 1.21.1
-    knative-serving:
-      enabled: true
-    knative-eventing:
-      enabled: true
+# The knative-config chart this used to enable was retired on 2026-12-12: miura
+# now owns the KnativeServing/KnativeEventing custom resources itself (see
+# kubernetes/operators/operators/miura/IMPLEMENTERS.md, "Knative platform
+# ownership"). Only the operator above remains an environment prerequisite, and
+# nothing else in this repository may write Knative configuration — a second
+# writer would fight miura's config-domain/config-istio and reintroduce the
+# cluster-local-only ingresses that broke external traffic.
 kyverno:
   enabled: false
   repo: https://kyverno.github.io/kyverno

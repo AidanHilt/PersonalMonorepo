@@ -1,26 +1,12 @@
-# Both namespaces opt out of Istio sidecar injection through the
-# default-istio-injection Kyverno ClusterPolicy's designed per-namespace
-# opt-out annotation (they are also in that policy's exclude list, in
-# k8s-resources/kyverno-policies). Their admission webhooks are dialed by
-# kube-apiserver on Service port 443 -> targetPort 8443, and that TLS stream
-# does not survive passthrough through an injected istio-proxy -- admission
-# calls then fail with EOF and Knative cannot create revision Deployments.
-# Nothing in this control plane needs sidecar-mediated mTLS; revision pods run
-# in the function's own (still injected) namespace. A hard
-# istio-injection: "disabled" label is deliberately NOT used: the policy's
-# +(istio-injection): enabled patch would overwrite it.
-# The operator's `knative` namespace has no manifest here; the policy's exclude
-# list is all that protects it.
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: knative-serving
-  annotations:
-    istio.io/injection-policy: "disabled"
----
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: knative-eventing
-  annotations:
-    istio.io/injection-policy: "disabled"
+# Retired 2026-12-12 — nothing renders here.
+#
+# This template used to create the knative-serving/knative-eventing Namespaces
+# (and, with them, the istio-injection opt-out annotation) for the Knative
+# control plane. Miura creates and owns those namespaces now:
+# internal/controller/platform.go creates miura-serving and miura-eventing and
+# sets the same istio.io/injection-policy: "disabled" annotation, and both are
+# in the default-istio-injection Kyverno policy's exclude list
+# (k8s-resources/kyverno-policies).
+#
+# The file is kept only because the dispatch that retired the chart could not
+# delete files. See ./README.md.

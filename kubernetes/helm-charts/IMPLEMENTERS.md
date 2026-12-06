@@ -16,15 +16,19 @@ Two kinds of chart live here:
   support multiple apps, or use the configuration from an app.
 
 This directory generally does not document individual charts — see each
-chart's own `Chart.yaml`/`values.yaml` for that. Two charts carry an
-`IMPLEMENTERS.md` because their behaviour is not obvious from those files:
-[`k8s-resources/knative-config/IMPLEMENTERS.md`](k8s-resources/knative-config/IMPLEMENTERS.md),
-which records why the Knative control-plane namespaces are excluded from
-Istio sidecar injection, and
+chart's own `Chart.yaml`/`values.yaml` for that. One chart carries an
+`IMPLEMENTERS.md` because its behaviour is not obvious from those files:
 [`k8s-resources/istio-ingress-config/IMPLEMENTERS.md`](k8s-resources/istio-ingress-config/IMPLEMENTERS.md),
 which covers the shared `internal-gateway` that `multiHost` ingresses bind and
 the two gateway-rendering templates. What follows are the conventions shared
 across charts.
+
+The Knative control plane is **not** a chart here. The retired
+`k8s-resources/knative-config` chart (a comment-only stub as of 2026-12-12, see
+its `IMPLEMENTERS.md`) used to create the `KnativeServing`/`KnativeEventing`
+custom resources and their namespaces; miura owns both now —
+`kubernetes/operators/operators/miura` creates and reconciles them, and is the
+single writer of Knative configuration.
 
 ## Directory layout
 
@@ -139,11 +143,13 @@ slated for deletion.
   `Namespace` manifest. Do not use a hard `istio-injection: "disabled"`
   label — the policy's `+(istio-injection): enabled` patch overwrites it.
   Namespaces created outside a chart here (e.g. operator/`destinationNamespace`
-  namespaces created by ArgoCD's `CreateNamespace=true`) can only rely on the
-  exclude list. See
-  [`knative-config`](k8s-resources/knative-config/IMPLEMENTERS.md) for the
-  worked case and the reason it matters (kube-apiserver-dialed admission
-  webhooks break TLS behind a sidecar).
+  namespaces created by ArgoCD's `CreateNamespace=true`, or miura's
+  `miura-serving`/`miura-eventing`) can only rely on the exclude list. That
+  list is where the Knative control plane's namespaces now come from, since the
+  `knative-config` chart that used to own them was retired on 2026-12-12; the
+  rationale it documented (kube-apiserver-dialed admission webhooks break TLS
+  behind a sidecar) still applies and is recorded in miura's
+  [`IMPLEMENTERS.md`](../operators/operators/miura/IMPLEMENTERS.md).
 
 - **`randAlphaNum` defaults re-render under ArgoCD.** Several charts
   (`jellyfin`, `jellyseerr`, `lidarr`, `prowlarr`, `radarr`, `sonarr`,

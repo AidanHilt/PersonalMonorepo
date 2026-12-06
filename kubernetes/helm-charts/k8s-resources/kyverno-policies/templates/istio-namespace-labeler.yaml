@@ -5,12 +5,15 @@
 # passthrough through an injected istio-proxy, so every admission call fails
 # (observed live: net-istio-webhook logging "http: TLS handshake error ...
 # EOF" while kube-apiserver reported "failed calling webhook ...: EOF" for
-# every Knative revision Deployment). The knative-* namespaces are listed here
-# as the designed opt-out; knative-serving and knative-eventing also carry the
-# istio.io/injection-policy: "disabled" annotation in their repo-defined
-# Namespace manifests (k8s-resources/knative-config), while the operator's
-# knative namespace has no repo-defined manifest and is covered by this list
-# alone.
+# every Knative revision Deployment).
+#
+# Since 2026-12-12 the Knative Serving and Eventing instances live in miura's
+# own namespaces (miura-serving, miura-eventing), created by the operator rather
+# than by a chart, so this list is their only protection from the label; miura
+# also sets the istio.io/injection-policy: "disabled" annotation on the
+# Namespaces it creates, which is this policy's other designed opt-out.
+# The knative-* entries are that retired chart's namespaces, kept for rollback
+# (kubernetes/helm-charts/k8s-resources/knative-config).
 apiVersion: kyverno.io/v1
 kind: ClusterPolicy
 metadata:
@@ -43,6 +46,10 @@ spec:
           - postgres
           - local-path-storage
           - nvidia
+          - miura-serving
+          - miura-eventing
+          # Vestigial: the retired knative-config chart's namespaces, kept so a
+          # rollback to that chart still works.
           - knative
           - knative-serving
           - knative-eventing

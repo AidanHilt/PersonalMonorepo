@@ -7,11 +7,12 @@ import (
 
 // Condition types set on Function.status.conditions.
 //
-// Routed and AuthConfigured are only present when applicable: Routed is
-// only set when spec.triggers.http is configured, and AuthConfigured is
-// only set when spec.triggers.http.auth.mode is Jwt. Ready is the logical
-// AND of whichever of SourceResolved/Built/Routed/AuthConfigured are
-// present for the current spec.
+// Routed, AuthConfigured and EventingReady are only present when applicable:
+// Routed is only set when spec.triggers.http is configured, AuthConfigured is
+// only set when spec.triggers.http.auth.mode is Jwt, and EventingReady is only
+// set when spec.triggers has events or schedules. PlatformReady is always
+// present once reconciliation has run past the paused check. Ready is the
+// logical AND of whichever of the others are present for the current spec.
 const (
 	// ConditionSourceResolved tracks whether spec.source.ref has been
 	// resolved to a commit.
@@ -19,8 +20,18 @@ const (
 	// ConditionBuilt tracks whether the resolved commit has a successful
 	// build.
 	ConditionBuilt = "Built"
-	// ConditionRouted tracks whether HTTP routing (VirtualService) has
-	// been reconciled. Only present when spec.triggers.http is set.
+	// ConditionPlatformReady tracks whether the Knative Serving instance
+	// miura owns (the KnativeServing CR described in IMPLEMENTERS.md,
+	// "Knative platform ownership") is Ready. It gates the serving
+	// pipeline: while it is False, no Knative Service is applied, while
+	// builds keep running.
+	ConditionPlatformReady = "PlatformReady"
+	// ConditionEventingReady tracks whether the Knative Eventing instance
+	// miura installs on demand is Ready. Only present when spec.triggers
+	// has events or schedules.
+	ConditionEventingReady = "EventingReady"
+	// ConditionRouted tracks whether the Function's Knative Service is
+	// reporting ready routes. Only present when spec.triggers.http is set.
 	ConditionRouted = "Routed"
 	// ConditionAuthConfigured tracks whether JWT authentication objects
 	// (RequestAuthentication/AuthorizationPolicy) have been reconciled.
@@ -61,6 +72,27 @@ const (
 	// ReasonReadyPaused is set on Ready (status False) when
 	// spec.paused is true.
 	ReasonReadyPaused = "Paused"
+	// ReasonPlatformReady is set on PlatformReady/EventingReady when the
+	// Knative operator reports the instance Ready.
+	ReasonPlatformReady = "Ready"
+	// ReasonPlatformInstalling is set on PlatformReady/EventingReady while
+	// the Knative operator is still installing the instance (no terminal
+	// condition yet).
+	ReasonPlatformInstalling = "Installing"
+	// ReasonPlatformInstallFailed is set on PlatformReady/EventingReady
+	// when the Knative operator reports that the install failed.
+	ReasonPlatformInstallFailed = "InstallFailed"
+	// ReasonPlatformDependenciesNotInstalled is set on
+	// PlatformReady/EventingReady when the Knative operator reports that
+	// the release's dependency manifests are not available — the
+	// failure observed for Knative Eventing 1.21.1 on 2026-12-06, which is
+	// why eventing is installed lazily rather than at startup.
+	ReasonPlatformDependenciesNotInstalled = "DependenciesNotInstalled"
+	// ReasonPlatformReconcileFailed is set on PlatformReady/EventingReady
+	// when miura could not write the namespace or CR itself (RBAC, a
+	// missing CRD, an API error) — a miura-side failure, not an install
+	// failure.
+	ReasonPlatformReconcileFailed = "ReconcileFailed"
 )
 
 // AuthMode selects how triggers.http requests are authenticated.
@@ -236,8 +268,12 @@ type RuntimeSpec struct {
 	Probes *RuntimeProbes `json:"probes,omitempty"`
 }
 
-// GatewayRef names the Istio Gateway a Function's VirtualService is
-// attached to.
+// GatewayRef names the Istio Gateway a Function is expected to be reached
+// through. Since 2026-12-12 the generated ingress route is net-istio's, bound
+// to the operator-owned Knative Serving instance's configured gateway, so this
+// only decides whether miura writes the Function's edge ALLOW policy (it does,
+// for the operator's own gateway; it leaves other Gateways' allow rules to
+// whoever owns them).
 type GatewayRef struct {
 	// Name is the Gateway's name. When unset, the operator-wide default
 	// applies.
@@ -300,8 +336,9 @@ type AuthSpec struct {
 	JWT *JWTAuthSpec `json:"jwt,omitempty"`
 }
 
-// HTTPTrigger configures HTTP ingress for a Function via a generated
-// Istio VirtualService.
+// HTTPTrigger configures HTTP ingress for a Function. The generated Knative
+// Service's ingress (and therefore the public route) is the Knative Serving
+// instance's, provided by net-istio; miura publishes no route of its own.
 type HTTPTrigger struct {
 	// Hostname is the DNS name routed to this function. When unset, it
 	// defaults to "<name>.<operator-default-domain>".
@@ -309,9 +346,11 @@ type HTTPTrigger struct {
 	// +kubebuilder:validation:MaxLength=253
 	Hostname string `json:"hostname,omitempty"`
 
-	// PathPrefix is the URL path prefix routed to this function; it is
-	// passed through to the generated VirtualService unchanged (no
-	// rewriting).
+	// PathPrefix is the URL path prefix routed to this function. It is no
+	// longer enforced: routing is net-istio's (see IMPLEMENTERS.md,
+	// "Knative platform ownership"), which routes a Function's whole host
+	// to its Knative Service. status.url therefore mirrors the Knative
+	// Service's own URL and carries no path suffix.
 	// +optional
 	// +kubebuilder:default="/"
 	// +kubebuilder:validation:MaxLength=256
@@ -376,7 +415,8 @@ type ScheduleTrigger struct {
 // +kubebuilder:validation:XValidation:rule="has(self.http) || size(self.events) > 0 || size(self.schedules) > 0",message="at least one of triggers.http, triggers.events, triggers.schedules must be set"
 type TriggersSpec struct {
 	// HTTP configures HTTP ingress. When unset, the generated Knative
-	// Service is cluster-local and no VirtualService is created.
+	// Service is cluster-local: it receives no ingress traffic and no
+	// edge allow rule is written for it.
 	// +optional
 	HTTP *HTTPTrigger `json:"http,omitempty"`
 
@@ -489,7 +529,9 @@ type FunctionStatus struct {
 	Image string `json:"image,omitempty"`
 
 	// URL is the externally reachable URL, set only when
-	// spec.triggers.http is configured.
+	// spec.triggers.http is configured. It mirrors the generated Knative
+	// Service's own status.url, so it is empty until that Service reports
+	// one.
 	// +optional
 	URL string `json:"url,omitempty"`
 

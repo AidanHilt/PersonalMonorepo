@@ -1,8 +1,11 @@
 package controller
 
 import (
+	"fmt"
+
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	miurav1alpha1 "miura/api/v1alpha1"
 )
@@ -10,20 +13,35 @@ import (
 const (
 	reasonReady    = "Ready"
 	reasonNotReady = "ComponentNotReady"
+
+	// Routed's reasons. Since 2026-12-12 Routed simply reports the generated
+	// Knative Service's own routing state (see applyServingStatus), so these name
+	// the three states that state can be in rather than anything miura decides.
+	reasonRoutedConfigured = "Configured"
+	reasonRoutedFailed     = "Failed"
+	reasonRoutedNotReady   = "NotReady"
 )
 
 // presentConditionTypes returns the condition types expected for fn's
-// current spec. SourceResolved and Built are always present once
-// reconciliation has run past the paused check; Routed is only present
-// when triggers.http is set. AuthConfigured is deliberately excluded:
-// JWT auth (triggers.http.auth.mode: Jwt) is out of scope for this
-// round's reconciler (see IMPLEMENTERS.md) and is never set, so
-// including it here would wedge Ready at False forever for every
-// Function, not just ones using it.
+// current spec. SourceResolved, Built and PlatformReady are always present
+// once reconciliation has run past the paused check (PlatformReady gates the
+// serving pipeline, see platform.go); Routed is only present when
+// triggers.http is set and EventingReady only when triggers has events or
+// schedules. AuthConfigured is deliberately excluded: JWT auth
+// (triggers.http.auth.mode: Jwt) is out of scope for this round's reconciler
+// (see IMPLEMENTERS.md) and is never set, so including it here would wedge
+// Ready at False forever for every Function, not just ones using it.
 func presentConditionTypes(fn *miurav1alpha1.Function) []string {
-	types := []string{miurav1alpha1.ConditionSourceResolved, miurav1alpha1.ConditionBuilt}
+	types := []string{
+		miurav1alpha1.ConditionSourceResolved,
+		miurav1alpha1.ConditionBuilt,
+		miurav1alpha1.ConditionPlatformReady,
+	}
 	if fn.Spec.Triggers.HTTP != nil {
 		types = append(types, miurav1alpha1.ConditionRouted)
+	}
+	if triggersNeedEventing(fn) {
+		types = append(types, miurav1alpha1.ConditionEventingReady)
 	}
 	return types
 }
@@ -62,14 +80,58 @@ func computeReady(fn *miurav1alpha1.Function) {
 }
 
 // setPaused sets Ready=False/Paused and leaves every other condition
-// (and any existing Knative Service/VirtualService) untouched, per
-// spec.paused's documented behavior in docs/function.md.
+// (and any existing Knative Service) untouched, per spec.paused's
+// documented behavior in docs/function.md.
 func setPaused(fn *miurav1alpha1.Function) {
 	meta.SetStatusCondition(&fn.Status.Conditions, metav1.Condition{
 		Type:               miurav1alpha1.ConditionReady,
 		Status:             metav1.ConditionFalse,
 		Reason:             miurav1alpha1.ReasonReadyPaused,
 		Message:            "spec.paused is true; polling and new builds are stopped",
+		ObservedGeneration: fn.Generation,
+	})
+}
+
+// applyServingStatus copies the generated Knative Service's own routing state
+// onto fn: the Routed condition from the Service's RoutesReady condition, and
+// status.url from the Service's status.url.
+//
+// Miura stopped authoring the external route on 2026-12-12 (net-istio does it
+// from the Knative Serving instance's configuration — see IMPLEMENTERS.md,
+// "Knative platform ownership"), so reporting the Knative Service's status is
+// both the only honest answer and the one that cannot drift from what is
+// actually routable. status.url therefore mirrors the Service's URL exactly: no
+// path suffix, because the Function's pathPrefix is no longer part of any route.
+//
+// With no triggers.http the Service is cluster-local, so it has no external URL
+// and no Routed condition, exactly as before.
+func applyServingStatus(fn *miurav1alpha1.Function, svc *unstructured.Unstructured) {
+	if fn.Spec.Triggers.HTTP == nil {
+		fn.Status.URL = ""
+		meta.RemoveStatusCondition(&fn.Status.Conditions, miurav1alpha1.ConditionRouted)
+		return
+	}
+
+	fn.Status.URL = statusString(svc, "url")
+
+	status := metav1.ConditionFalse
+	reason := reasonRoutedNotReady
+	message := fmt.Sprintf("%s %s/%s has not reported RoutesReady yet", svc.GetKind(), svc.GetNamespace(), svc.GetName())
+	if routes, found := statusCondition(svc, "RoutesReady"); found {
+		if routes.Status == metav1.ConditionTrue {
+			status = metav1.ConditionTrue
+			reason = reasonRoutedConfigured
+			message = fmt.Sprintf("knative service routes ready: %s", fn.Status.URL)
+		} else {
+			reason = reasonRoutedFailed
+			message = conditionDetail("knative service routes are not ready", routes)
+		}
+	}
+	meta.SetStatusCondition(&fn.Status.Conditions, metav1.Condition{
+		Type:               miurav1alpha1.ConditionRouted,
+		Status:             status,
+		Reason:             reason,
+		Message:            message,
 		ObservedGeneration: fn.Generation,
 	})
 }

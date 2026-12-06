@@ -1,5 +1,11 @@
-version: "1.21.1"
-knative-serving:
-  enabled: false
-knative-eventing:
-  enabled: false
+# Retired 2026-12-12 — miura owns the KnativeServing CR.
+#
+# This chart's values (`version`, `knative-serving.enabled`,
+# `knative-eventing.enabled`) are gone: the Knative version and the instances'
+# names/namespaces are operator flags now
+# (`--knative-serving-version`, `--knative-serving-name`,
+# `--knative-serving-namespace`), documented in
+# kubernetes/operators/operators/miura/docs/function.md and IMPLEMENTERS.md.
+#
+# Left as an empty document rather than deleted so no `index .Values` lookup in
+# a stale template can fail the chart; see ./README.md.

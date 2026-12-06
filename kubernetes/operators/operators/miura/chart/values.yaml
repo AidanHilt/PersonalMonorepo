@@ -13,22 +13,35 @@ manager:
   args:
     - --default-registry=ghcr.io/aidanhilt
     - --default-push-secret=miura-config-secret
+    # The domain miura hands the KnativeServing instance it owns (config-domain)
+    # and therefore the suffix of every Function's public host,
+    # <name>.<domain>. Empty here means "no domain configured", which leaves every
+    # Function ingress cluster-local — a real install must set it.
     - --default-domain=apps.example.internal
+    # miura owns its Knative Serving instance (2026-12-12): these name it, the
+    # release the knative-operator installs, and the edge Service net-istio sends
+    # a Function's public host to.
+    - --knative-serving-namespace=miura-serving
+    - --knative-serving-name=miura-serving
+    - --knative-serving-version=1.21.1
+    - --edge-gateway-service=istio-gateway.istio-system.svc.cluster.local
+    # The gateway a Function is reached through, and the label selector of the
+    # workload(s) implementing it. The selector is rendered into the
+    # KnativeServing's config-istio gatewaySelector and into every per-Function
+    # ALLOW AuthorizationPolicy, so routing and the allow rule always land on the
+    # same pods. `app: istio-gateway` is a label the upstream istio `gateway`
+    # chart's pods carry and the one the repo's istio-ingress-config objects select
+    # by. It is deliberately not `istio: <x>`: that key is single-valued and this
+    # install sets it to `ingressgateway` (Knative's standard, hardcoded by
+    # net-istio's knative-local-gateway Service/Gateway), so selecting on `app`
+    # keeps the operator attached to the same pods regardless of the `istio` value.
     - --default-gateway-name=knative-ingress-gateway
     - --default-gateway-namespace=istio-system
-    # Label selector of the gateway workload(s) the managed Gateway and the
-    # per-Function ALLOW AuthorizationPolicies attach to. `app: istio-gateway`
-    # is a label the upstream istio `gateway` chart's pods carry and the one
-    # the repo's istio-ingress-config objects select by. It is deliberately not
-    # `istio: <x>`: that key is single-valued and this install sets it to
-    # `ingressgateway` (Knative's standard, hardcoded by net-istio's
-    # knative-local-gateway Service/Gateway), so selecting on `app` keeps the
-    # operator attached to the same pods regardless of the `istio` value.
     - --default-gateway-selector=app=istio-gateway
-    # Manage the external serving network: reconcile the Gateway object and
-    # one ALLOW AuthorizationPolicy per HTTP Function. Set to false to leave
-    # both to whatever already provides them (no writes in
-    # default-gateway-namespace at all).
+    # Manage the edge allow rules: one ALLOW AuthorizationPolicy per HTTP Function.
+    # Set to false to leave them to whatever already provides them (no writes in
+    # default-gateway-namespace at all). Miura no longer creates a Gateway object or
+    # a VirtualService — routing is net-istio's, from the KnativeServing config above.
     - --ensure-function-gateway=true
     - --default-poll-interval=5m
     - --default-base-image=cgr.dev/chainguard/static:latest

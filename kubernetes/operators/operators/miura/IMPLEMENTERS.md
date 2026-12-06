@@ -3,9 +3,12 @@
 Miura is the Go operator that unfolds a `Function` (and, in future, a
 `FunctionRepository`) into everything needed to run a Knative function
 with Istio networking and JWT authentication. "miura" is the name of
-this fold: spec in, generated cluster objects (build `Job`, Knative
-`Service`, `VirtualService`, `RequestAuthentication` /
-`AuthorizationPolicy`, `Trigger`, `PingSource`) out.
+this fold: spec in, generated cluster objects (build `Job`, the
+`KnativeServing`/`KnativeEventing` instances miura owns, Knative
+`Service`, edge `AuthorizationPolicy`, `RequestAuthentication`, `Trigger`,
+`PingSource`) out. It publishes no Istio `VirtualService`/`Gateway` of its
+own: routing is net-istio's (see the decision log's "Knative platform
+ownership" entry).
 
 See [../../IMPLEMENTERS.md](../../IMPLEMENTERS.md) for how this operator
 is built (Nix discovery, CRD/RBAC generation, chart assembly) — this
@@ -63,7 +66,59 @@ deferred; see docs/function.md's open questions.
 **Istio VirtualService over Gateway API.** Routing is expressed with
 Istio's native `VirtualService` rather than the Kubernetes Gateway API,
 matching how the rest of this environment's Istio installation is
-configured elsewhere in the repo.
+configured elsewhere in the repo. (Since 2026-12-12 the `VirtualService`es
+serving a Function are net-istio's, not miura's — see "Knative platform
+ownership" below.)
+
+**Knative platform ownership (2026-12-12).** Miura owns its own Knative
+Serving instance. `internal/controller/platform.go` creates and reconciles a
+`KnativeServing` CR (`operator.knative.dev/v1beta1`, namespace and name from
+`--knative-serving-namespace`/`--knative-serving-name`, both `miura-serving`
+by default) and derives everything in `spec.config` from its own flags:
+`domain` from `--default-domain`, `network.domainTemplate`
+`{{ .Name }}.{{ .Domain }}` (Function URLs of the shape
+`<name>.apps.example.internal`, the shape the Bruno collection addresses), and
+one `istio.gateways` entry keyed `<serving-namespace>/knative-ingress-gateway`
+with `gatewaySelector` from `--default-gateway-selector` and `serviceName` from
+`--edge-gateway-service`.
+
+What this replaced, and why:
+
+- The `kubernetes/helm-charts/k8s-resources/knative-config` chart is retired.
+  It created a `KnativeServing` with nothing but `spec.version`, which left
+  `config-domain` empty — and with no domain, Knative marks every ingress
+  `ClusterLocal`. Diagnosed live on 2026-12-06: `route.status.url` was
+  `minimal.miura-dev.svc.cluster.local`, the ingress `Visibility` was
+  `ClusterLocal`, hosts were only `<name>.<ns>[.svc[.cluster.local]]`, no
+  net-istio external `VirtualService` existed at all, and every external request
+  died in the self-referential `ExternalName` hop with a 503 connection reset.
+- It also owned the domain/config split in the wrong place. Configuration that
+  has to agree with an operator's own flags (`--default-domain`,
+  `--default-gateway-selector`) belongs with the operator; a chart can only
+  restate it, and did not.
+- **Single writer.** Miura re-asserts only `spec.version` and `spec.config` on
+  a reconcile, so anything else on the CR (resources, pod templates, extra spec
+  keys) survives. But *within* `spec.version`/`spec.config` miura is the only
+  writer: a second writer — a chart, a hand edit — would fight `config-domain`
+  and `config-istio` and reintroduce the cluster-local-only ingresses above.
+- **Lazy eventing.** `KnativeEventing` (namespace `miura-eventing`) is created
+  the first time a Function sets `triggers.events` or `triggers.schedules`.
+  Nothing in v1alpha1 delivers those events yet, and knative 1.21.1's eventing
+  install fails on staging ("manifests of the target version 1.21.1 are not
+  available to this release") while serving installs fine — installing lazily,
+  and reporting it on `EventingReady` instead of failing the reconcile, keeps
+  that failure out of the serving path entirely.
+- **Contract.** (1) the knative-operator is installed and healthy — miura
+  consumes it, never installs it; (2) an LB-exposed Istio edge gateway workload
+  exists and is selected by `--default-gateway-selector`; (3) miura owns the
+  `KnativeServing`/`KnativeEventing` lifecycle and is the designated cluster
+  owner of Knative configuration.
+- **Shared-`istio-system`-names caveat.** net-istio generates fixed-name
+  ingress plumbing in `istio-system` (notably the `knative-local-gateway`
+  `Service`), so two concurrent net-istio-based `KnativeServing` instances in
+  one cluster collide. Miura's isolation holds only while it is the sole
+  net-istio consumer; the live cluster is expected to be recreated rather than
+  migrated, and there is deliberately no migration code.
 
 **`ko` as the builder.** Functions are built with `ko` rather than
 buildpacks or a hand-rolled `go build` + image-assembly step: `ko` is
@@ -90,8 +145,11 @@ push Secret (mounted into the build `Job`, and attached to the Knative
 `Service` as `imagePullSecrets` — see "Runtime image pull Secret"
 below), default JWT issuer/JWKS URI, default
 gateway (including which workloads implement it, and whether miura
-manages the external serving network at all — see "External serving
-network" above), default domain (for `triggers.http.hostname`), default
+manages the edge allow rules at all — see "Edge allow policies"
+below), default domain (for `triggers.http.hostname`, and for the
+`config-domain` of the Knative Serving instance miura owns), the Knative
+Serving instance's namespace/name/version and the edge gateway's
+`serviceName` (see "Knative platform ownership" below), default
 runtime resources, default `source.pollInterval`, default
 `runtime.maxScale`, and the build history length cap for `status.builds`.
 
@@ -102,11 +160,18 @@ fold described at the top of this file:
 
 - `function_controller.go` — top-level `Reconcile` orchestration (always
   patches `status` exactly once, via `client.MergeFrom`, regardless of
-  which stage below returns early), RBAC markers, and `SetupWithManager`
-  (owns `batch/v1` `Job`, plus the unstructured Knative `Service` and
-  Istio `VirtualService` described below — `Owns()` accepts
+  which stage below returns early), RBAC markers, `SetupWithManager`
+  (owns `batch/v1` `Job` plus the unstructured Knative `Service`, and
+  *watches* the two knative-operator CRs described below — `Owns()` accepts
   `unstructured.Unstructured` as long as its GVK is set before being
-  passed in).
+  passed in, but the CRs are watched through a map function because no
+  Function owns them), and — below a
+  `--- Platform (KnativeServing/KnativeEventing ownership) ---` banner — the
+  Knative platform reconciler: the `KnativeServing` instance (created and
+  reconciled, with only `spec.version`/`spec.config` re-asserted), the
+  lazily-installed `KnativeEventing` instance, the namespaces both live in,
+  and the derivation of `PlatformReady`/`EventingReady` from the operator's
+  own status conditions. See "Knative platform ownership" below.
 - `source.go` — resolves `spec.source.ref` using `go-git`'s `Remote.List`
   (an in-process, no-clone equivalent of `git ls-remote`) against an
   in-memory `storage/memory.Storage`; matches a branch first, then a
@@ -123,27 +188,36 @@ fold described at the top of this file:
 - `build.go` — the build `Job`. See "Build Job design" below.
 - `serving.go` — the Knative `Service`. See "Why unstructured, not a
   typed client" and "Knative Service template drift guard" below.
-- `routing.go` — the Istio `VirtualService`, the two small helpers
-  (`httpHost`, `gatewayRef`) that decide a Function's hostname and which
-  Gateway it routes through, and `populateVirtualService`/`functionServiceHost`
-  (the route's destination). See "VirtualService routing choice" below.
-- `gateway.go` — the operator's *external* serving network objects: the
-  shared Istio `Gateway` and one `ALLOW` `AuthorizationPolicy` per HTTP
-  Function, plus the label-based sweep that cleans them up. See "External
-  serving network" below.
+- `platform.go` — **empty placeholder, safe to delete.** The platform block
+  from `function_controller.go` belongs here; it sits in that file because a
+  newly created file is invisible to the operators flake's git source filter
+  (`src = ./operators + "/${name}"` only sees committed files) until it is
+  committed. The block is self-contained and can be moved verbatim.
+- `gateway.go` — the edge allow rules: one `ALLOW` `AuthorizationPolicy`
+  per HTTP Function, plus the label-based sweep that cleans them up, and
+  the two small helpers (`httpHost`, `gatewayRef`) that decide a Function's
+  hostname and whether miura is responsible for its edge access. See "Edge
+  allow policies" below.
+- `routing.go` — **retired stub, no code.** It held miura's own Istio
+  `VirtualService` plus `populateVirtualService`/`functionServiceHost`, all
+  removed on 2026-12-12. The file exists only because the dispatch that
+  retired it could not delete files; delete it. Same for `routing_test.go`.
 - `status.go` — computes the `Ready` condition as the logical AND of
-  whichever of `SourceResolved`/`Built`/`Routed` currently apply (see
-  `presentConditionTypes`); deliberately excludes `AuthConfigured` since
-  this round never sets it (see "Scope of this round" below) —
-  including an condition type the reconciler never sets in that AND
-  would wedge `Ready` at `False` forever.
+  whichever of `SourceResolved`/`Built`/`PlatformReady`/`Routed`/
+  `EventingReady` currently apply (see `presentConditionTypes`), and holds
+  `applyServingStatus`, which copies the Knative Service's own `RoutesReady`
+  condition and `status.url` onto the Function — deliberately excludes
+  `AuthConfigured` since this round never sets it (see "Scope of this
+  round" below) — including an condition type the reconciler never sets in
+  that AND would wedge `Ready` at `False` forever.
 - `unstructured.go` — `toJSONValue`, which round-trips a typed `corev1`
   value (e.g. `[]corev1.EnvVar`, `corev1.Probe`) through JSON into a plain
   `map[string]interface{}`/`[]interface{}` tree for embedding into the
-  unstructured Knative Service, and `templateDrift`, the recursive diff
-  that decides whether the Knative Service's `spec.template` is written at
-  all and names the paths that differ. See "Knative Service template drift
-  guard" below.
+  unstructured Knative Service, `statusCondition`/`statusString` for
+  reading a status out of one of those trees, and `templateDrift`, the
+  recursive diff that decides whether the Knative Service's
+  `spec.template` is written at all and names the paths that differ. See
+  "Knative Service template drift guard" below.
 
 ### Scope of this round
 
@@ -154,9 +228,12 @@ implemented: JWT auth (a `RequestAuthentication` plus a
 `AuthConfigured` condition — `triggers.http.auth.mode: Jwt` is accepted
 by the API but the reconciler does nothing extra for it yet; this is
 unrelated to the host-scoped `ALLOW` `AuthorizationPolicy` that
-`gateway.go` attaches to the *gateway* workloads, which is implemented
-and documented under "External serving network"),
-`triggers.events`/`triggers.schedules` (`Trigger`/`PingSource`),
+`gateway.go` attaches to the *edge gateway* workloads, which is implemented
+and documented under "Edge allow policies"),
+delivery of `triggers.events`/`triggers.schedules` (`Trigger`/`PingSource` —
+only the lazy `KnativeEventing` install and its `EventingReady` condition
+exist, so a Function asking for events gets a platform report but no
+delivery),
 `source.secretRef` (private repository support — only public repos
 resolve/clone), and `FunctionRepository`.
 
@@ -287,18 +364,19 @@ shaping.
 
 ### Why unstructured, not a typed client
 
-The Knative `Service`, Istio `VirtualService`, Istio `Gateway` and Istio
-`AuthorizationPolicy` are built and reconciled as
+The Knative `Service`, the `KnativeServing`/`KnativeEventing` operator CRs
+and the Istio `AuthorizationPolicy` are built and reconciled as
 `unstructured.Unstructured` with their GVK set explicitly, rather than
-importing `knative.dev/serving`/`istio.io/api` client-go types. This keeps
-miura's own `go.mod` free of two more large dependency trees (each with
+importing `knative.dev/serving`/`knative.dev/operator`/`istio.io/api` client-go
+types. This keeps
+miura's own `go.mod` free of three more large dependency trees (each with
 their own transitive version constraints to reconcile against the pinned
 `k8s.io/*`/`sigs.k8s.io/controller-runtime` versions) for what is, from
 miura's side, a small, mostly-static shape of object.
 `controller-runtime`'s `client.Client` and `controllerutil`
 (`CreateOrUpdate`, `SetControllerReference`) work against
 `unstructured.Unstructured` exactly as they do against typed objects —
-the only extra step is setting the GVK before `Get`/`Owns()`, since
+the only extra step is setting the GVK before `Get`/`Owns()`/`Watches()`, since
 there's no registration in `runtime.Scheme` to infer it from.
 
 ### Knative Service template drift guard
@@ -383,70 +461,62 @@ The write path is unchanged: when real drift exists the desired template (with
 no webhook defaults) is written wholesale, the webhook re-defaults it, and the
 next reconcile strips those defaults and finds nothing.
 
-### VirtualService routing choice
+### Routing: why miura publishes none (retired 2026-12-12)
 
-The generated `VirtualService` routes matched external requests **directly
-into the mesh**, to the Function's own Knative Service:
-`route[].destination.host` is `<name>.<namespace>.svc.cluster.local` on
-port 80, and an HTTP header operation (`headers.request.set`) rewrites
-`Host` to that same cluster-local hostname. That host is exactly what the
-mesh-mode `VirtualService` Knative's net-istio controller generates for the
-Service (`gateways: [mesh]`, `hosts: <name>.<namespace>...`) matches, and
-that object is what applies the revision routing and sets the
-`Knative-Serving-Namespace`/`Knative-Serving-Revision` headers — so matching
-its host is all miura has to do. The destination host and the rewritten
-`Host` header come from one helper (`functionServiceHost`), so they cannot
-drift apart.
+`routing.go` used to build an Istio `VirtualService` per HTTP Function: it
+matched the Function's external host on the shared edge `Gateway` and routed
+**directly into the mesh** to `<name>.<namespace>.svc.cluster.local:80`, with
+`Host` rewritten to that same cluster-local name so the mesh-mode
+`VirtualService` net-istio generates for the Knative `Service` would match it
+and apply the revision routing.
 
-**Why not the documented `knative-local-gateway` hop.** The
-frequently-published pattern for fronting a Knative Service with a
-hand-authored `VirtualService` on a custom (non-Knative-owned) `Gateway` is
-to forward to the cluster-local
-`knative-local-gateway.istio-system.svc.cluster.local` Service and rewrite
-`Host` — Knative's internal routing is Host-header-based once traffic is in
-the mesh. That pattern was implemented here first and **abandoned**: it only
-works if something actually serves that Service. `knative-local-gateway`
-selects workloads labelled `istio=ingressgateway`, and at the time no
-workload carried it (the operator owns only the shared edge gateway, then
-labelled `istio: gateway` and selected by `--default-gateway-selector`
-`istio=gateway`), so the Service had empty Endpoints and every external
-request to a Function died at that hop with `503 no healthy upstream` —
-observed live on a `minimal` Function's fully-ready (3/3 pods) Knative
-Service, while its generated mesh `VirtualService` was already proving the
-direct route works. Deploying an `istio=ingressgateway` workload to make the
-hop functional is serving infrastructure, not operator work, and it would
-put a second proxy in a serving path the operator otherwise owns end to
-end; the direct-mesh destination keeps that path single-owner.
+That whole layer is gone, and the reason is a host collision rather than a
+change of taste. net-istio generates an **external** `VirtualService` for every
+public Knative `Service` — `gateways: [<serving-ns>/knative-ingress-gateway]`,
+`hosts: [<name>.<domain>]`, destination the revision `Service` — which is
+exactly `miura-serving/knative-ingress-gateway` since miura's own
+`KnativeServing` config names it (see "Knative platform ownership" above). Two
+`VirtualService`s claiming one host on one listener is undefined, and istiod
+said so: the live symptom was its `duplicate domain from service` dedupe metric
+plus the `-ingress` `VirtualService`'s vhosts being dropped from the gateway's
+8081 listener, while miura's own `VirtualService` was the only claimant of
+`minimal.apps.example.internal`.
 
-That label gap was closed in the workload's own chart rather than here
-(2026-12-06): the shared edge gateway's pod template now carries
-`istio: ingressgateway` — Knative's standard value, and the one key that
-gap was about — and every repo-owned selector that used to say
-`istio: gateway` now says `app: istio-gateway`, a label the same pods carry
-(see "External serving network" below). So the `knative-local-gateway` hop
-is served now, and a Function's cluster-local `Service` (an `ExternalName`
-to that Service) resolves back to these same gateway pods. miura's route
-destination is unchanged and deliberately still the direct mesh host: it
-does not depend on that hop being served at all. What *does* depend on it is
-the per-Function `ALLOW` policy, which therefore admits both hosts — see
-"Both the external and the cluster-local host are allowed" below.
+One owner for the host is the fix, and it has to be net-istio — it is what knows
+a Function's revision set. So miura publishes no route at all and reports the
+route it gets instead (`applyServingStatus`, status.go): `Routed` mirrors the
+Knative `Service`'s `RoutesReady` condition and `status.url` mirrors its
+`status.url`. Two documented consequences: `triggers.http.pathPrefix` is no
+longer enforced (net-istio routes the whole host), and `status.url` carries no
+path suffix.
 
-The alternative *not* worth revisiting — reading the Knative Service's own
-`status.address`/generated child `Service`/`VirtualService` and pointing at
-those — is still not used: it would mean watching more Knative-owned objects
-(racy against their own reconciliation) to learn a hostname that is
-derivable from the `Function` itself.
+The earlier history is worth keeping because it explains the workload's labels.
+Before this, the documented pattern miura used was the
+`knative-local-gateway.istio-system.svc.cluster.local` hop, and it was
+**abandoned**: it only works if something actually serves that `Service`.
+`knative-local-gateway` selects workloads labelled `istio=ingressgateway`, and
+at the time no workload carried it, so the `Service` had empty Endpoints and
+every external request died there with `503 no healthy upstream` — observed live
+on a `minimal` Function's fully-ready Knative `Service`. That label gap was
+closed in the workload's own chart (2026-12-06): the edge gateway's pod template
+now carries `istio: ingressgateway`, Knative's standard value, and every
+repo-owned selector moved to `app: istio-gateway`, which those pods also carry.
+Nothing depends on the hop now: net-istio's external route sends the public host
+straight to the revision `Service`, and the per-Function `ALLOW` policy admits
+the external host only (see below).
 
-### External serving network (Gateway + AuthorizationPolicy)
+### Edge allow policies (AuthorizationPolicy)
 
-`gateway.go` owns the *external* half of a Function's networking: the
-`Gateway` object traffic enters through, and the per-Function rule that
-lets this Function's host through whatever the edge already enforces.
+`gateway.go` owns the *edge allow rule* half of a Function's networking: the
+per-Function rule that lets this Function's host through whatever the edge
+already enforces. It no longer owns a `Gateway` object (retired 2026-12-12
+with miura's `VirtualService` — the `Gateway` serving a Function is net-istio's,
+generated from the `KnativeServing` config in platform.go).
 User-facing description: [docs/function.md](docs/function.md),
-"External serving network (Gateway + AuthorizationPolicy)".
+"Edge allow policies".
 
 **Option A: select the gateway workload, never deploy one.** Miura
-reconciles an Istio `Gateway` *object*, not the `Deployment`/`Service`
+reconciles an `ALLOW` `AuthorizationPolicy`, not the `Deployment`/`Service`
 that terminates connections. A real environment already runs the
 upstream istio `gateway` chart's workload (the same one this repo's
 `istio-ingress-config` chart attaches to), and reusing it is what lets a
@@ -454,10 +524,11 @@ Function's route and its allow rule coexist with everything else served
 there — one fewer workload to feed, patch, expose and certificate. The
 consequence to remember: the operator must be told how to *find* that
 workload, hence `--default-gateway-selector` (`app=istio-gateway` by
-default), which is rendered into both the managed `Gateway`'s
-`spec.selector` and every generated `AuthorizationPolicy`'s
-`spec.selector.matchLabels`. Getting it wrong means the operator's
-objects attach to nothing. `GatewaySelectorLabels` rejects an empty or
+default), which is rendered into every generated `AuthorizationPolicy`'s
+`spec.selector.matchLabels` **and** into the owned `KnativeServing`'s
+`config-istio` `gatewaySelector`. Getting it wrong means the operator's
+objects attach to nothing — and, now, that net-istio generates its ingress
+`Gateway` selecting nothing either. `GatewaySelectorLabels` rejects an empty or
 malformed selector instead of falling back to `{}`, which would select
 every pod in the namespace.
 
@@ -471,25 +542,21 @@ repo unified on Knative's standard on 2026-12-06: the edge gateway's pod
 template is labelled `istio: ingressgateway` (master-stack's
 `istio-gateway` dependentApp), and every repo-owned selector moved to
 `app: istio-gateway` — a label those pods carry too, and one this
-operator therefore selects by default. That keeps miura's `Gateway` and
-policies attached to the pods regardless of the `istio` value, and makes
+operator therefore selects by default. That keeps miura's policies
+attached to the pods regardless of the `istio` value, and makes
 Knative's local-gateway hop resolve to them instead of standing up a
 second proxy for it. The flip is a one-time `Deployment` recreate: the
 `istio` label is part of the chart's immutable selector, so ArgoCD
 cannot patch it in place.
 
-The managed `Gateway` is named/placed by the existing
-`--default-gateway-name`/`--default-gateway-namespace` (the same values
-`routing.go` already binds `VirtualService`es to), serves HTTP/80 on
-`*.<--default-domain>` (a single-label Istio wildcard, so a new Function
-needs no `Gateway` edit; `*` when no default domain is configured,
-because `*.` is not a valid Istio host), and carries no owner reference:
-it is shared by every Function, and no single Function may own — or
-delete — it. `miura.io/managed=true` is its ownership marker.
+The per-Function policy is named/placed by the existing
+`--default-gateway-name`/`--default-gateway-namespace` (as
+`--default-gateway-namespace` was already the namespace miura writes
+generated policies in).
 
 **Label scheme.** Objects miura creates outside a Function's own
 namespace are tagged, because an owner reference is impossible for
-cross-namespace objects and undesirable for the shared `Gateway`:
+cross-namespace objects:
 
 - `miura.io/managed=true` — the sweep's only selection criterion.
 - `miura.io/function`, `miura.io/function-namespace` — which `Function`
@@ -511,37 +578,34 @@ limit. Deriving the name rather than recording it somewhere means
 the object without a lookup, and `CreateOrUpdate` is a single `GET` in
 steady state.
 
-**Only the operator's own Gateway gets policies.** A Function that
-overrides `triggers.http.gateway.name`/`.namespace` still gets a
-`VirtualService` bound to that Gateway, but no managed `ALLOW` policy:
-miura cannot know which workloads that Gateway selects, or what
+**Only the gateway miura is configured for gets policies.** A Function that
+overrides `triggers.http.gateway.name`/`.namespace` gets no managed `ALLOW`
+policy: miura cannot know which workloads that Gateway selects, or what
 policies they already carry, so that Function's edge access stays with
 whoever owns the Gateway (`usesManagedGateway`). If such a Function
-previously used the operator's Gateway, its now-obsolete policy is
-deleted.
+previously used the operator's gateway, its now-obsolete policy is
+deleted. Note that the override no longer affects where the Function is
+*routed* — net-istio binds every Function's ingress to the gateway miura's
+`KnativeServing` config names — so this predicate now only answers "does
+miura own this Function's edge allow rule".
 
-**Both the external and the cluster-local host are allowed.**
-`populateAuthorizationPolicy` writes two hosts into the policy's single
-`to[0].operation.hosts` entry: the external host `httpHost` derives, and
-`functionServiceHost(fn)` — the
-`<name>.<namespace>.svc.cluster.local` host the Function's own
-`VirtualService` rewrites `Host` to. Routing past the gateway is
-Host-header based and a Function's cluster-local `Service` is an
-`ExternalName` to `knative-local-gateway`, which selects
-`istio=ingressgateway` — so the rewritten request loops back into the
-same gateway pods and is evaluated against this policy a second time. A
-policy that admitted only the external host would deny that loopback
-with `403`. Both values come from the same helpers `routing.go` routes
-with, so the allow rule and the route cannot disagree; the labels,
-selector, sweep and `miura.io/host` bookkeeping still describe the
-external host only.
+**Only the external host is allowed.** `populateAuthorizationPolicy` writes a
+single host into the policy's single `to[0].operation.hosts` entry: the host
+`httpHost` derives. Until 2026-12-12 it also admitted
+`<name>.<namespace>.svc.cluster.local`, because miura's own `VirtualService`
+rewrote `Host` to that and the request looped back into the same gateway pods.
+That route is gone: net-istio's external `VirtualService` sends the public host
+straight to the revision `Service`, so nothing re-enters the gateway pods under
+the cluster-local host and admitting it would only widen the rule. The labels,
+selector, sweep and `miura.io/host` bookkeeping describe the external host only,
+as before.
 
 **Sweep instead of a finalizer.** Cleanup is label-driven and runs at
 the end of every Function reconcile: list the managed policies in
 `--default-gateway-namespace`, and delete any whose `(function,
 namespace)` no longer resolves to a live `Function`, that has no
-`triggers.http` any more, that no longer routes through the managed
-`Gateway`, or whose recorded host no longer matches its Function's
+`triggers.http` any more, that is served by a different gateway, or whose
+recorded host no longer matches its Function's
 (`sweepFunctionIngressPolicies`). The reconciling Function's own policy
 is skipped by name, since the informer cache may not yet reflect the
 write that just happened. Policies without the function labels are left
@@ -564,21 +628,27 @@ changing `--default-gateway-namespace` leaves the old namespace's
 policies behind, findable by `miura.io/managed=true`.
 
 **RBAC.** `function_controller.go` carries
-`+kubebuilder:rbac` markers for `networking.istio.io` `gateways` and
-`security.istio.io` `authorizationpolicies`. controller-gen cannot scope
-a marker to a namespace, so these are cluster-wide grants in the
-generated role; the operator only ever writes them in
-`--default-gateway-namespace`, which is the Gateway workloads' namespace
-(the same one the existing `--default-gateway-namespace` flag already
-names).
+the `+kubebuilder:rbac` marker for `security.istio.io`
+`authorizationpolicies`; `platform.go` carries the ones for
+`operator.knative.dev` `knativeservings`/`knativeeventings` and for
+cluster-scoped `namespaces` (get/list/watch/create). controller-gen cannot
+scope a marker to a namespace, so these are cluster-wide grants in the
+generated role; the operator only ever writes policies in
+`--default-gateway-namespace` and Knative objects in
+`--knative-serving-namespace`/`miura-eventing`. There is deliberately no
+`networking.istio.io` grant any more: miura creates no `VirtualService` and no
+`Gateway`.
 
-**Tests.** `gateway_test.go` covers the builders (`populateGateway`,
-`populateAuthorizationPolicy`, `gatewayHosts`, `ingressPolicyName`),
-the shared host derivation (`httpHost`), the managed-Gateway predicate,
-and the opt-out gate. They are builder-level on purpose: the repo has no
+**Tests.** `gateway_test.go` covers the builders (`populateAuthorizationPolicy`,
+`ingressPolicyName`), the shared host derivation (`httpHost`), the
+managed-gateway predicate, and the opt-out gate. `platform_test.go` covers the
+two CR shapes miura writes (including the `<serving-namespace>/<gateway>` key),
+the "only miura's fields on update" rule, and the `PlatformReady`/`EventingReady`
+derivation from the operator's status conditions. They are builder-level on
+purpose: the repo has no
 fake-client harness (its `test/` tree is hand-authored fixtures, not Go
 tests), and the interesting behavior here is pure data shaping. The gate
-test is the load-bearing one — it runs `reconcileExternalAccess` with a
+test is the load-bearing one — it runs `reconcileIngressPolicies` with a
 `nil` `Client`, so any API access on the `--ensure-function-gateway=false`
 path panics the test rather than silently reaching the cluster. The same
 file also holds the template drift tests (`TestTemplateDrift`,
@@ -593,10 +663,11 @@ value at the same path (a user-set `timeoutSeconds: 600`, a live
 still reported, and that applying
 a webhook-defaulted template writes nothing while a real spec change is still
 written.
-`routing_test.go` covers `populateVirtualService`/`functionServiceHost` the
-same builder-level way, and pins the load-bearing bit of "VirtualService
-routing choice": the route destination is the Function's own Knative
-Service host, never the `knative-local-gateway` hop.
+`routing_test.go` is a retirement stub (miura publishes no route any more); its
+host coverage lives in `gateway_test.go` (`TestHTTPHost`) and its status coverage
+in `serving_test.go` (`TestApplyServingStatus`). `serving_test.go` also pins that
+`status.url`/`Routed` mirror the Knative `Service` rather than anything miura
+derives.
 
 ### Operator-wide flags (`internal/config`)
 
@@ -613,17 +684,21 @@ override at least `--default-registry` (and usually
 install time, since there's no single correct default for those across
 environments.
 
-The external-serving-network flags are the exception in the other
+The edge and platform flags are the exception in the other
 direction: `--ensure-function-gateway` defaults to `true` (the feature is
 on unless opted out — a production-shaped edge needs an explicit allow
-rule for every host) and `--default-gateway-selector` defaults to
-`app=istio-gateway` (see "External serving network" for why the selector
-names `app` and not the single-valued `istio` key). A deployment that
-already reconciles its own `Gateway`
-and edge policies for these hosts sets `--ensure-function-gateway=false`,
-which makes `reconcileExternalAccess` a no-op before its first API call —
-no read or write in the gateway namespace at all. See "External serving
-network" above.
+rule for every host), `--default-gateway-selector` defaults to
+`app=istio-gateway` (see "Edge allow policies" for why the selector
+names `app` and not the single-valued `istio` key), and the four flags that
+describe miura's own Knative control plane are
+`--knative-serving-namespace`/`-name`/`-version` and
+`--edge-gateway-service` (see "Knative platform ownership"). A deployment that
+already reconciles its own edge policies for these hosts sets
+`--ensure-function-gateway=false`, which makes `reconcileIngressPolicies` a no-op
+before its first API call —
+no read or write in the gateway namespace at all. It does **not** opt out of
+Knative platform ownership: the `KnativeServing` instance is what Functions run
+on. See "Edge allow policies" above.
 
 `operators/miura/chart/templates/_helpers.tpl` is an
 empty Helm partial (leading-underscore filename, never rendered as a
@@ -698,3 +773,18 @@ fixtures themselves.
   gitignored. A plain `go build`/`go vet` run outside that Nix build
   will fail to compile `api/v1alpha1` until you generate it yourself
   (`controller-gen object paths=./api/...`).
+- **Miura needs the `operator.knative.dev` CRDs to exist.** Its very first
+  reconcile writes a `KnativeServing` (platform.go), so a cluster without the
+  knative-operator installed fails every Function reconcile with a
+  "no matches for kind" error rather than degrading. That is the contract's
+  first prerequisite, not a bug — but it is why nothing else may be expected to
+  create that CR for miura.
+- **`miura-serving` is not migrated from anywhere.** A cluster that still has
+  the retired chart's `knative-serving`/`knative-eventing` CRs has *two* Knative
+  instances; miura never adopts, edits or deletes them. Delete them (or recreate
+  the cluster) — see "Knative platform ownership".
+- **The Knative Service is only written while `PlatformReady` is True.** A
+  Function that has built an image but sits at `Ready=False` with reason
+  `Installing` is expected behavior during an install, not a serving bug:
+  builds keep running, and `Routed`/`status.url` stay unset until the platform is
+  ready and net-istio has reported on the Service.

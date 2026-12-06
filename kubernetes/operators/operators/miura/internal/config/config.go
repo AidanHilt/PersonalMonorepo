@@ -28,22 +28,26 @@ type Config struct {
 	// hostname when spec.triggers.http.hostname is unset.
 	DefaultDomain string
 	// DefaultGatewayName is the Istio Gateway name used when
-	// spec.triggers.http.gateway.name is unset.
+	// spec.triggers.http.gateway.name is unset. Since 2026-12-12 routing is
+	// net-istio's job, so this no longer names a Gateway object miura
+	// creates or binds a VirtualService to; it is only the gateway
+	// reference a Function's edge allow rule is (not) written for (see
+	// DefaultGatewayNamespace).
 	DefaultGatewayName string
 	// DefaultGatewayNamespace is the Istio Gateway namespace used when
 	// spec.triggers.http.gateway.namespace is unset. It is also the
 	// namespace the operator puts its generated AuthorizationPolicies in:
 	// an AuthorizationPolicy attaches to workloads in its own namespace,
-	// and the workloads implementing the Gateway live in the Gateway's
-	// namespace.
+	// and the edge gateway workloads live in the gateway's namespace.
 	DefaultGatewayNamespace string
 	// DefaultGatewaySelector identifies the gateway workload(s) that
-	// implement the Gateway the operator manages, as a comma-separated
-	// list of key=value label pairs (e.g. "app=istio-gateway"). It is
-	// rendered into the generated Gateway's spec.selector and into every
+	// implement the edge gateway, as a comma-separated list of key=value
+	// label pairs (e.g. "app=istio-gateway"). It is rendered into every
 	// generated AuthorizationPolicy's spec.selector.matchLabels, so the
 	// operator's policies attach to exactly the pods that serve the
-	// gateway. It never changes which workloads get deployed — the
+	// gateway, and into the owned KnativeServing's config-istio
+	// gatewaySelector, so net-istio generates its ingress Gateway against
+	// the same pods. It never changes which workloads get deployed — the
 	// operator reuses whatever already runs there (see IMPLEMENTERS.md).
 	// The default selects on `app` rather than the `istio` label key
 	// because that key is single-valued: this install sets it to
@@ -51,12 +55,41 @@ type Config struct {
 	// knative-local-gateway Service and Gateways), while the same pods
 	// also carry `app: istio-gateway`.
 	DefaultGatewaySelector string
-	// EnsureFunctionGateway enables the operator's management of the
-	// external serving network layer: one Istio Gateway object and, per
-	// HTTP Function, one ALLOW AuthorizationPolicy. When false, no object
-	// in the gateway namespace is created, updated or deleted, and the
-	// operator's behavior is otherwise unchanged.
+	// EnsureFunctionGateway enables the operator's management of the edge
+	// allow rules: one ALLOW AuthorizationPolicy per HTTP Function. When
+	// false, no object in the gateway namespace is created, updated or
+	// deleted, and the operator's behavior is otherwise unchanged. It no
+	// longer covers an Istio Gateway object: miura stopped managing one on
+	// 2026-12-12, when routing moved to net-istio (see IMPLEMENTERS.md,
+	// "Knative platform ownership").
 	EnsureFunctionGateway bool
+	// KnativeServingNamespace is the namespace miura creates and owns its
+	// KnativeServing instance in. Miura is the single writer of that
+	// instance's spec.config (see IMPLEMENTERS.md, "Knative platform
+	// ownership") — no chart or hand edit sets Knative configuration any
+	// more, which is why the namespace is operator-configurable rather than
+	// a constant: an install that already runs its own KnativeServing can
+	// move miura's instance instead of colliding with it.
+	KnativeServingNamespace string
+	// KnativeServingName is the name of the KnativeServing instance miura
+	// owns, in KnativeServingNamespace.
+	KnativeServingName string
+	// KnativeServingVersion is the Knative release miura asks the
+	// knative-operator to install (spec.version on the KnativeServing CR).
+	// It is a flag rather than a constant because the version has to track
+	// the installed knative-operator's supported manifests, and an upgrade
+	// should not require rebuilding the operator.
+	KnativeServingVersion string
+	// EdgeGatewayService is the LB-exposed Service in front of the Istio
+	// edge gateway workload, in
+	// <Service>.<namespace>.svc.cluster.local form. It is rendered into the
+	// owned KnativeServing's config-istio entry as the gateway's
+	// serviceName, which is how net-istio learns where to send traffic for
+	// a Function's public host: miura no longer publishes an edge
+	// VirtualService of its own (2026-12-12), so the serviceName here is the
+	// only thing that connects net-istio's generated ingress route to the
+	// workload that terminates external connections.
+	EdgeGatewayService string
 	// DefaultPollInterval is used when spec.source.pollInterval is unset.
 	DefaultPollInterval time.Duration
 	// DefaultBaseImage is the ko base image used when spec.build.baseImage
@@ -84,6 +117,10 @@ var defaults = Config{
 	DefaultGatewayNamespace: "",
 	DefaultGatewaySelector:  "app=istio-gateway",
 	EnsureFunctionGateway:   true,
+	KnativeServingNamespace: "miura-serving",
+	KnativeServingName:      "miura-serving",
+	KnativeServingVersion:   "1.21.1",
+	EdgeGatewayService:      "istio-gateway.istio-system.svc.cluster.local",
 	DefaultPollInterval:     5 * time.Minute,
 	DefaultBaseImage:        "cgr.dev/chainguard/static:latest",
 	KoImage:                 "ghcr.io/ko-build/ko:latest",
@@ -218,6 +255,10 @@ func (v *int32Value) Set(s string) error {
 //	--default-gateway-namespace MIURA_DEFAULT_GATEWAY_NAMESPACE
 //	--default-gateway-selector  MIURA_DEFAULT_GATEWAY_SELECTOR
 //	--ensure-function-gateway   MIURA_ENSURE_FUNCTION_GATEWAY
+//	--knative-serving-namespace MIURA_KNATIVE_SERVING_NAMESPACE
+//	--knative-serving-name      MIURA_KNATIVE_SERVING_NAME
+//	--knative-serving-version   MIURA_KNATIVE_SERVING_VERSION
+//	--edge-gateway-service      MIURA_EDGE_GATEWAY_SERVICE
 //	--default-poll-interval     MIURA_DEFAULT_POLL_INTERVAL
 //	--default-base-image        MIURA_DEFAULT_BASE_IMAGE
 //	--ko-image                  MIURA_KO_IMAGE
@@ -251,6 +292,19 @@ func ParseFlags(fs *flag.FlagSet) *Config {
 		envBool("MIURA_ENSURE_FUNCTION_GATEWAY", defaults.EnsureFunctionGateway),
 		"Manage the external serving network: reconcile the configured Istio Gateway and one "+
 			"ALLOW AuthorizationPolicy per HTTP Function. Set to false to opt out entirely.")
+	fs.StringVar(&cfg.KnativeServingNamespace, "knative-serving-namespace",
+		envString("MIURA_KNATIVE_SERVING_NAMESPACE", defaults.KnativeServingNamespace),
+		"Namespace of the KnativeServing instance miura creates and owns.")
+	fs.StringVar(&cfg.KnativeServingName, "knative-serving-name",
+		envString("MIURA_KNATIVE_SERVING_NAME", defaults.KnativeServingName),
+		"Name of the KnativeServing instance miura creates and owns.")
+	fs.StringVar(&cfg.KnativeServingVersion, "knative-serving-version",
+		envString("MIURA_KNATIVE_SERVING_VERSION", defaults.KnativeServingVersion),
+		"Knative release installed by the KnativeServing instance miura owns (spec.version).")
+	fs.StringVar(&cfg.EdgeGatewayService, "edge-gateway-service",
+		envString("MIURA_EDGE_GATEWAY_SERVICE", defaults.EdgeGatewayService),
+		"The edge gateway's Service, in <service>.<namespace>.svc.cluster.local form, that net-istio "+
+			"sends a Function's public host to (config-istio gateway serviceName).")
 	fs.DurationVar(&cfg.DefaultPollInterval, "default-poll-interval",
 		envDuration("MIURA_DEFAULT_POLL_INTERVAL", defaults.DefaultPollInterval),
 		"Default source poll interval when spec.source.pollInterval is unset.")

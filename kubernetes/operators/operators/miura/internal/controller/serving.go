@@ -35,7 +35,9 @@ const (
 
 // reconcileServing creates or updates fn's Knative Service once a built
 // image is known (fn.Status.Image is set); it is a no-op before the
-// first successful build.
+// first successful build. It also copies the Service's own routing state onto
+// the Function (see applyServingStatus in status.go): net-istio, not miura,
+// authors the external route since 2026-12-12.
 func (r *FunctionReconciler) reconcileServing(ctx context.Context, fn *miurav1alpha1.Function) error {
 	if fn.Status.Image == "" {
 		return nil
@@ -55,6 +57,10 @@ func (r *FunctionReconciler) reconcileServing(ctx context.Context, fn *miurav1al
 	if err != nil {
 		return fmt.Errorf("reconcile knative service: %w", err)
 	}
+
+	// svc is the live object after CreateOrUpdate (its status included), so the
+	// Service's RoutesReady condition and URL are read without a second API call.
+	applyServingStatus(fn, svc)
 	return nil
 }
 
@@ -119,8 +125,10 @@ func (r *FunctionReconciler) applyKnativeService(ctx context.Context, fn *miurav
 
 // populateKnativeService fills in svc's labels and spec.template from
 // fn. If triggers.http is unset, the Service is labeled cluster-local so
-// it receives no ingress traffic and routing.go creates no
-// VirtualService for it.
+// it receives no ingress traffic. With triggers.http set the Service is left
+// public: net-istio generates the ingress route for it from the Knative Serving
+// instance miura owns (platform.go), which is the only reason its public host
+// resolves at all.
 func (r *FunctionReconciler) populateKnativeService(fn *miurav1alpha1.Function, svc *unstructured.Unstructured) error {
 	labels := svc.GetLabels()
 	if labels == nil {

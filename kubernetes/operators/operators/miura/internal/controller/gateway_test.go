@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
 	miurav1alpha1 "miura/api/v1alpha1"
@@ -19,13 +21,14 @@ import (
 )
 
 // These are builder-level unit tests: they exercise the pure functions that
-// shape the managed Gateway and the per-Function AuthorizationPolicy, plus
-// the opt-out gate, without a fake client. The repo has no fake-client test
-// harness (its test/ tree is hand-authored fixtures, not Go tests), and the
-// interesting parts here — hosts derivation, label scheme, selector wiring —
-// are pure data anyway. The gating test is the important one: with
-// --ensure-function-gateway off, reconcileExternalAccess must touch no client
-// at all, which a nil Client proves.
+// shape the per-Function AuthorizationPolicy (miura's only remaining edge object
+// since the Gateway and VirtualService were retired on 2026-12-12), plus the
+// opt-out gate, without a fake client. The repo has no fake-client test harness
+// (its test/ tree is hand-authored fixtures, not Go tests), and the interesting
+// parts here — host derivation, label scheme, selector wiring — are pure data
+// anyway. The gating test is the important one: with --ensure-function-gateway
+// off, reconcileIngressPolicies must touch no client at all, which a nil Client
+// proves.
 //
 // The tail of the file holds the pure-function tests for the Knative Service
 // template drift helper (templateDrift, unstructured.go), for the guard's
@@ -39,77 +42,10 @@ func testFunction(name, namespace string) *miurav1alpha1.Function {
 	}
 }
 
-func TestGatewayHosts(t *testing.T) {
-	cases := []struct {
-		name   string
-		domain string
-		want   []interface{}
-	}{
-		{name: "wildcard over the default domain", domain: "apps.example.internal", want: []interface{}{"*.apps.example.internal"}},
-		{name: "no default domain configured", domain: "", want: []interface{}{"*"}},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := gatewayHosts(tc.domain); !reflect.DeepEqual(got, tc.want) {
-				t.Fatalf("gatewayHosts(%q) = %v, want %v", tc.domain, got, tc.want)
-			}
-		})
-	}
-}
-
 func TestIngressPolicyName(t *testing.T) {
 	fn := testFunction("hello", "team-a")
 	if got, want := ingressPolicyName(fn), "miura-allow-hello-team-a"; got != want {
 		t.Fatalf("ingressPolicyName() = %q, want %q", got, want)
-	}
-}
-
-func TestPopulateGateway(t *testing.T) {
-	cfg := &config.Config{DefaultDomain: "apps.example.internal"}
-	gw := &unstructured.Unstructured{}
-	gw.SetGroupVersionKind(istioGatewayGVK)
-
-	selector := map[string]string{"app": "istio-gateway"}
-	if err := populateGateway(gw, cfg, selector); err != nil {
-		t.Fatalf("populateGateway: %v", err)
-	}
-
-	if got := gw.GetLabels()[labelManaged]; got != labelManagedValue {
-		t.Errorf("gateway label %s = %q, want %q", labelManaged, got, labelManagedValue)
-	}
-
-	gotSelector, found, err := unstructured.NestedStringMap(gw.Object, "spec", "selector")
-	if err != nil || !found {
-		t.Fatalf("read spec.selector: found=%v err=%v", found, err)
-	}
-	if !reflect.DeepEqual(gotSelector, selector) {
-		t.Errorf("spec.selector = %v, want %v", gotSelector, selector)
-	}
-
-	servers, found, err := unstructured.NestedSlice(gw.Object, "spec", "servers")
-	if err != nil || !found || len(servers) != 1 {
-		t.Fatalf("read spec.servers: servers=%v found=%v err=%v", servers, found, err)
-	}
-	server, ok := servers[0].(map[string]interface{})
-	if !ok {
-		t.Fatalf("spec.servers[0] is %T, want map[string]interface{}", servers[0])
-	}
-
-	port, found, err := unstructured.NestedInt64(server, "port", "number")
-	if err != nil || !found || port != int64(gatewayHTTPPort) {
-		t.Errorf("spec.servers[0].port.number = %d (found=%v err=%v), want %d", port, found, err, gatewayHTTPPort)
-	}
-	protocol, _, _ := unstructured.NestedString(server, "port", "protocol")
-	if protocol != "HTTP" {
-		t.Errorf("spec.servers[0].port.protocol = %q, want HTTP", protocol)
-	}
-
-	hosts, found, err := unstructured.NestedStringSlice(server, "hosts")
-	if err != nil || !found {
-		t.Fatalf("read spec.servers[0].hosts: found=%v err=%v", found, err)
-	}
-	if want := []string{"*.apps.example.internal"}; !reflect.DeepEqual(hosts, want) {
-		t.Errorf("spec.servers[0].hosts = %v, want %v", hosts, want)
 	}
 }
 
@@ -148,33 +84,14 @@ func TestPopulateAuthorizationPolicy(t *testing.T) {
 		t.Errorf("spec.selector.matchLabels = %v, want %v", gotSelector, selector)
 	}
 
-	// The external host the VirtualService matches on, plus the Function's own
-	// cluster-local Knative Service host that same VirtualService rewrites Host
-	// to — the loopback hop re-enters these pods and would otherwise be denied.
-	wantHosts := []string{"hello.apps.example.internal", "hello.team-a.svc.cluster.local"}
+	// Exactly one host is admitted: the external host the Function is served
+	// under. The cluster-local loopback entry that used to sit beside it went away
+	// with miura's own VirtualService (2026-12-12) — net-istio's external route
+	// sends the public host straight to the revision Service, so nothing re-enters
+	// these pods under the cluster-local host any more.
+	wantHosts := []string{"hello.apps.example.internal"}
 	if got := allowedHosts(t, ap); !reflect.DeepEqual(got, wantHosts) {
 		t.Errorf("allowed hosts = %v, want %v", got, wantHosts)
-	}
-}
-
-// The internal host in an allow rule is the Function's own, derived in the
-// Function's namespace rather than being some cluster-wide constant, and it is
-// always present alongside the external host. Functions that route through a
-// Gateway other than the managed one never reach this builder at all —
-// reconcileExternalAccess deletes their policy instead, and TestUsesManagedGateway
-// pins that predicate.
-func TestPopulateAuthorizationPolicyInternalHost(t *testing.T) {
-	fn := testFunction("report", "team-b")
-	selector := map[string]string{"app": "istio-gateway"}
-	ap := &unstructured.Unstructured{}
-	ap.SetGroupVersionKind(istioAuthorizationPolicyGVK)
-
-	if err := populateAuthorizationPolicy(ap, fn, "report.example.com", selector); err != nil {
-		t.Fatalf("populateAuthorizationPolicy: %v", err)
-	}
-
-	if want := []string{"report.example.com", "report.team-b.svc.cluster.local"}; !reflect.DeepEqual(allowedHosts(t, ap), want) {
-		t.Errorf("allowed hosts = %v, want %v", allowedHosts(t, ap), want)
 	}
 }
 
@@ -248,15 +165,15 @@ func TestUsesManagedGateway(t *testing.T) {
 	}
 }
 
-func TestReconcileExternalAccessGatedOff(t *testing.T) {
+func TestReconcileIngressPoliciesGatedOff(t *testing.T) {
 	// A nil Client proves the opt-out path performs no API access at all:
 	// any Get/List/Create would panic here.
 	r := &FunctionReconciler{Config: &config.Config{EnsureFunctionGateway: false}}
 	fn := testFunction("hello", "team-a")
 	fn.Spec.Triggers.HTTP = &miurav1alpha1.HTTPTrigger{}
 
-	if err := r.reconcileExternalAccess(context.Background(), fn); err != nil {
-		t.Fatalf("reconcileExternalAccess with --ensure-function-gateway=false: %v", err)
+	if err := r.reconcileIngressPolicies(context.Background(), fn); err != nil {
+		t.Fatalf("reconcileIngressPolicies with --ensure-function-gateway=false: %v", err)
 	}
 }
 
@@ -703,3 +620,450 @@ func roundTripThroughJSON(t *testing.T, value interface{}) map[string]interface{
 	}
 	return out
 }
+
+// --- Platform (KnativeServing/KnativeEventing ownership) ---------------------
+//
+// Builder-level tests for the Knative control plane miura owns (the platform
+// section at the bottom of function_controller.go): the two CR shapes miura
+// writes, the "only miura's fields on update" rule, and the derivation of
+// PlatformReady/EventingReady from the knative-operator's own status. There is no
+// fake-client harness in this repo (see the comment at the top of this file), so
+// the load-bearing logic is deliberately in pure functions that can be exercised
+// without a cluster: what miura asks the operator for, and how it reads back what
+// the operator says.
+//
+// These tests belong beside the platform reconciler, not here; they live in this
+// file because a new test file is invisible to the operators flake's git source
+// filter until it is committed (see IMPLEMENTERS.md "Reconciler implementation").
+
+func platformTestConfig() *config.Config {
+	return &config.Config{
+		KnativeServingNamespace: "miura-serving",
+		KnativeServingName:      "miura-serving",
+		KnativeServingVersion:   "1.21.1",
+		EdgeGatewayService:      "istio-gateway.istio-system.svc.cluster.local",
+		DefaultGatewaySelector:  "app=istio-gateway",
+		DefaultDomain:           "apps.example.internal",
+	}
+}
+
+func TestDesiredKnativeServing(t *testing.T) {
+	cr, err := desiredKnativeServing(platformTestConfig())
+	if err != nil {
+		t.Fatalf("desiredKnativeServing: %v", err)
+	}
+
+	if got, want := cr.GroupVersionKind(), knativeServingGVK; got != want {
+		t.Errorf("GVK = %v, want %v", got, want)
+	}
+	if got, want := cr.GetName(), "miura-serving"; got != want {
+		t.Errorf("name = %q, want %q", got, want)
+	}
+	if got, want := cr.GetNamespace(), "miura-serving"; got != want {
+		t.Errorf("namespace = %q, want %q", got, want)
+	}
+	if version, _, _ := unstructured.NestedString(cr.Object, "spec", "version"); version != "1.21.1" {
+		t.Errorf("spec.version = %q, want 1.21.1", version)
+	}
+
+	// config-domain: the one entry that makes Knative mark Function ingresses
+	// PUBLIC. Without it every route stays cluster-local (the live 2026-12-06
+	// symptom this whole change exists to fix).
+	domain, found, err := unstructured.NestedStringMap(cr.Object, "spec", "config", "domain")
+	if err != nil || !found {
+		t.Fatalf("read spec.config.domain: found=%v err=%v", found, err)
+	}
+	if want := map[string]string{"apps.example.internal": ""}; !reflect.DeepEqual(domain, want) {
+		t.Errorf("spec.config.domain = %v, want %v", domain, want)
+	}
+
+	// config-network: the flat "<name>.<domain>" URL shape.
+	template, found, err := unstructured.NestedString(cr.Object, "spec", "config", "network", "domainTemplate")
+	if err != nil || !found {
+		t.Fatalf("read spec.config.network.domainTemplate: found=%v err=%v", found, err)
+	}
+	if want := "{{ .Name }}.{{ .Domain }}"; template != want {
+		t.Errorf("spec.config.network.domainTemplate = %q, want %q", template, want)
+	}
+
+	// config-istio: the gateway key is "<serving-namespace>/<gateway-name>", i.e.
+	// the instance's OWN namespace — miura-serving/knative-ingress-gateway, not the
+	// knative-serving/... every Knative document shows.
+	gateways, found, err := unstructured.NestedMap(cr.Object, "spec", "config", "istio", "gateways")
+	if err != nil || !found {
+		t.Fatalf("read spec.config.istio.gateways: found=%v err=%v", found, err)
+	}
+	if got, want := len(gateways), 1; got != want {
+		t.Fatalf("spec.config.istio.gateways has %d entries, want %d: %v", got, want, gateways)
+	}
+	gateway, found := gateways["miura-serving/knative-ingress-gateway"]
+	if !found {
+		t.Fatalf("spec.config.istio.gateways keys = %v, want miura-serving/knative-ingress-gateway", keysOf(gateways))
+	}
+	gatewayMap, ok := gateway.(map[string]interface{})
+	if !ok {
+		t.Fatalf("gateway entry is %T, want map[string]interface{}", gateway)
+	}
+	selector, found, err := unstructured.NestedStringMap(gatewayMap, "gatewaySelector")
+	if err != nil || !found {
+		t.Fatalf("read gatewaySelector: found=%v err=%v", found, err)
+	}
+	if want := map[string]string{"app": "istio-gateway"}; !reflect.DeepEqual(selector, want) {
+		t.Errorf("gatewaySelector = %v, want %v", selector, want)
+	}
+	serviceName, found, err := unstructured.NestedString(gatewayMap, "serviceName")
+	if err != nil || !found {
+		t.Fatalf("read serviceName: found=%v err=%v", found, err)
+	}
+	if want := "istio-gateway.istio-system.svc.cluster.local"; serviceName != want {
+		t.Errorf("serviceName = %q, want %q", serviceName, want)
+	}
+}
+
+// TestDesiredKnativeServingWithoutDomain pins that an unset --default-domain
+// omits config-domain rather than writing an empty domain, which is not a valid
+// ConfigMap key and would leave the operator rejecting the CR.
+func TestDesiredKnativeServingWithoutDomain(t *testing.T) {
+	cfg := platformTestConfig()
+	cfg.DefaultDomain = ""
+
+	cr, err := desiredKnativeServing(cfg)
+	if err != nil {
+		t.Fatalf("desiredKnativeServing: %v", err)
+	}
+	if _, found, err := unstructured.NestedMap(cr.Object, "spec", "config", "domain"); err != nil || found {
+		t.Errorf("spec.config.domain present with an empty --default-domain (found=%v err=%v), want it omitted", found, err)
+	}
+}
+
+// TestDesiredKnativeServingInvalidSelector pins that a malformed
+// --default-gateway-selector is an error rather than a gatewaySelector that
+// selects every pod in the cluster.
+func TestDesiredKnativeServingInvalidSelector(t *testing.T) {
+	cfg := platformTestConfig()
+	cfg.DefaultGatewaySelector = "istio"
+
+	if _, err := desiredKnativeServing(cfg); err == nil {
+		t.Fatal("desiredKnativeServing accepted an empty/ malformed gateway selector, want an error")
+	}
+}
+
+func TestDesiredKnativeEventing(t *testing.T) {
+	cr := desiredKnativeEventing(platformTestConfig())
+
+	if got, want := cr.GroupVersionKind(), knativeEventingGVK; got != want {
+		t.Errorf("GVK = %v, want %v", got, want)
+	}
+	if got, want := cr.GetName(), "miura-eventing"; got != want {
+		t.Errorf("name = %q, want %q", got, want)
+	}
+	if got, want := cr.GetNamespace(), "miura-eventing"; got != want {
+		t.Errorf("namespace = %q, want %q", got, want)
+	}
+	if version, _, _ := unstructured.NestedString(cr.Object, "spec", "version"); version != "1.21.1" {
+		t.Errorf("spec.version = %q, want 1.21.1", version)
+	}
+}
+
+// TestApplyKnativeServing is the single-writer rule, which is the one thing about
+// owning a CR that can silently hurt: on create miura writes the whole spec, and
+// on every later reconcile it re-asserts only spec.version and spec.config, so
+// anything else somebody put on the instance (resources, pod templates, extra
+// spec keys) survives a reconcile.
+func TestApplyKnativeServing(t *testing.T) {
+	desired, err := desiredKnativeServing(platformTestConfig())
+	if err != nil {
+		t.Fatalf("desiredKnativeServing: %v", err)
+	}
+
+	t.Run("create writes the whole spec", func(t *testing.T) {
+		cr := &unstructured.Unstructured{Object: map[string]interface{}{}}
+		cr.SetGroupVersionKind(knativeServingGVK)
+		cr.SetName("miura-serving")
+		cr.SetNamespace("miura-serving")
+
+		if err := applyKnativeServing(cr, desired); err != nil {
+			t.Fatalf("applyKnativeServing: %v", err)
+		}
+		version, _, _ := unstructured.NestedString(cr.Object, "spec", "version")
+		if want := "1.21.1"; version != want {
+			t.Errorf("spec.version = %q, want %q", version, want)
+		}
+		if _, found, err := unstructured.NestedMap(cr.Object, "spec", "config", "domain"); err != nil || !found {
+			t.Errorf("spec.config.domain absent after a create (found=%v err=%v)", found, err)
+		}
+	})
+
+	t.Run("update keeps fields miura does not own", func(t *testing.T) {
+		// A live CR somebody has extended beyond what miura renders.
+		cr := &unstructured.Unstructured{Object: map[string]interface{}{
+			"metadata": map[string]interface{}{"resourceVersion": "42"},
+			"spec": map[string]interface{}{
+				"version": "1.20.0",
+				"resources": []interface{}{
+					map[string]interface{}{
+						"container": map[string]interface{}{"name": "controller"},
+					},
+				},
+				"config": map[string]interface{}{
+					"domain": map[string]interface{}{"stale.example.internal": ""},
+				},
+			},
+		}}
+		cr.SetGroupVersionKind(knativeServingGVK)
+		cr.SetName("miura-serving")
+		cr.SetNamespace("miura-serving")
+
+		if err := applyKnativeServing(cr, desired); err != nil {
+			t.Fatalf("applyKnativeServing: %v", err)
+		}
+
+		// Owned fields are re-asserted.
+		if version, _, _ := unstructured.NestedString(cr.Object, "spec", "version"); version != "1.21.1" {
+			t.Errorf("spec.version = %q, want it updated to 1.21.1", version)
+		}
+		domain, found, err := unstructured.NestedStringMap(cr.Object, "spec", "config", "domain")
+		if err != nil || !found {
+			t.Fatalf("read spec.config.domain: found=%v err=%v", found, err)
+		}
+		if want := map[string]string{"apps.example.internal": ""}; !reflect.DeepEqual(domain, want) {
+			t.Errorf("spec.config.domain = %v, want %v (a stale domain must be replaced, not merged)", domain, want)
+		}
+
+		// Everything else survives.
+		resources, found, err := unstructured.NestedSlice(cr.Object, "spec", "resources")
+		if err != nil || !found || len(resources) != 1 {
+			t.Errorf("spec.resources = %v (found=%v err=%v), want somebody else's one entry preserved", resources, found, err)
+		}
+	})
+}
+
+// TestApplyKnativeEventing pins the same rule for the eventing CR, which miura
+// only ever asserts a version on.
+func TestApplyKnativeEventing(t *testing.T) {
+	desired := desiredKnativeEventing(platformTestConfig())
+	cr := &unstructured.Unstructured{Object: map[string]interface{}{
+		"metadata": map[string]interface{}{"resourceVersion": "7"},
+		"spec":     map[string]interface{}{"version": "1.20.0", "config": map[string]interface{}{"x": "y"}},
+	}}
+	cr.SetGroupVersionKind(knativeEventingGVK)
+
+	if err := applyKnativeEventing(cr, desired); err != nil {
+		t.Fatalf("applyKnativeEventing: %v", err)
+	}
+	if version, _, _ := unstructured.NestedString(cr.Object, "spec", "version"); version != "1.21.1" {
+		t.Errorf("spec.version = %q, want 1.21.1", version)
+	}
+	if config, found, _ := unstructured.NestedStringMap(cr.Object, "spec", "config"); !found || config["x"] != "y" {
+		t.Errorf("spec.config = %v (found=%v), want the untouched entry preserved", config, found)
+	}
+}
+
+// TestOperatorInstallCondition pins the mapping from the knative-operator's own
+// conditions onto miura's. Which operator condition is False is what tells a
+// still-installing instance apart from a failed one, and DependenciesInstalled
+// is the one that names knative 1.21.1 eventing's real failure on staging
+// ("manifests of the target version are not available"), which is why it gets its
+// own reason instead of being folded into InstallFailed.
+func TestOperatorInstallCondition(t *testing.T) {
+	const readyTrue = `[{"type":"Ready","status":"True","reason":"Deploying","message":"all good"},
+		{"type":"InstallSucceeded","status":"True"},{"type":"DependenciesInstalled","status":"True"}]`
+	const installFailed = `[{"type":"Ready","status":"False","reason":"InstallFailed"},
+		{"type":"InstallSucceeded","status":"False","reason":"InstallFailed",
+		 "message":"failed to install: manifest not found"},{"type":"DependenciesInstalled","status":"True"}]`
+	const dependenciesMissing = `[{"type":"Ready","status":"False","reason":"DependencyMissing"},
+		{"type":"InstallSucceeded","status":"True"},
+		{"type":"DependenciesInstalled","status":"False","reason":"InstallFailed",
+		 "message":"manifests of the target version 1.21.1 are not available to this release"}]`
+	const deploying = `[{"type":"Ready","status":"Unknown","reason":"Deploying","message":"waiting for deployment"}]`
+
+	cases := []struct {
+		name        string
+		conditions  string
+		wantStatus  metav1.ConditionStatus
+		wantReason  string
+		wantContain string
+	}{
+		{
+			name:       "ready instance",
+			conditions: readyTrue,
+			wantStatus: metav1.ConditionTrue,
+			wantReason: miurav1alpha1.ReasonPlatformReady,
+		},
+		{
+			name:        "install failure carries the operator's message",
+			conditions:  installFailed,
+			wantStatus:  metav1.ConditionFalse,
+			wantReason:  miurav1alpha1.ReasonPlatformInstallFailed,
+			wantContain: "failed to install: manifest not found",
+		},
+		{
+			name:        "unavailable dependency manifests get their own reason",
+			conditions:  dependenciesMissing,
+			wantStatus:  metav1.ConditionFalse,
+			wantReason:  miurav1alpha1.ReasonPlatformDependenciesNotInstalled,
+			wantContain: "manifests of the target version 1.21.1 are not available",
+		},
+		{
+			name:        "still deploying is installing, with the operator's message",
+			conditions:  deploying,
+			wantStatus:  metav1.ConditionFalse,
+			wantReason:  miurav1alpha1.ReasonPlatformInstalling,
+			wantContain: "waiting for deployment",
+		},
+		{
+			name:       "a CR the operator has not touched yet is installing",
+			conditions: "",
+			wantStatus: metav1.ConditionFalse,
+			wantReason: miurav1alpha1.ReasonPlatformInstalling,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cr := crWithConditions(t, knativeServingGVK, tc.conditions)
+			cond := operatorInstallCondition(cr, miurav1alpha1.ConditionPlatformReady, 3)
+
+			if cond.Type != miurav1alpha1.ConditionPlatformReady {
+				t.Errorf("condition type = %q, want %q", cond.Type, miurav1alpha1.ConditionPlatformReady)
+			}
+			if cond.Status != tc.wantStatus {
+				t.Errorf("condition status = %q, want %q", cond.Status, tc.wantStatus)
+			}
+			if cond.Reason != tc.wantReason {
+				t.Errorf("condition reason = %q, want %q", cond.Reason, tc.wantReason)
+			}
+			if tc.wantContain != "" && !strings.Contains(cond.Message, tc.wantContain) {
+				t.Errorf("condition message = %q, want it to contain %q", cond.Message, tc.wantContain)
+			}
+			if cond.ObservedGeneration != 3 {
+				t.Errorf("observedGeneration = %d, want 3", cond.ObservedGeneration)
+			}
+		})
+	}
+}
+
+// TestTriggersNeedEventing pins the gate for the lazy eventing install: nothing
+// else in miura may install Knative Eventing, and a Function that asks for events
+// or schedules must.
+func TestTriggersNeedEventing(t *testing.T) {
+	cases := []struct {
+		name string
+		spec miurav1alpha1.TriggersSpec
+		want bool
+	}{
+		{
+			name: "http only needs no eventing",
+			spec: miurav1alpha1.TriggersSpec{HTTP: &miurav1alpha1.HTTPTrigger{}},
+		},
+		{
+			name: "events need eventing",
+			spec: miurav1alpha1.TriggersSpec{Events: []miurav1alpha1.EventTrigger{{Broker: "default"}}},
+			want: true,
+		},
+		{
+			name: "schedules need eventing",
+			spec: miurav1alpha1.TriggersSpec{Schedules: []miurav1alpha1.ScheduleTrigger{{Cron: "0 2 * * *"}}},
+			want: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fn := testFunction("hello", "team-a")
+			fn.Spec.Triggers = tc.spec
+			if got := triggersNeedEventing(fn); got != tc.want {
+				t.Errorf("triggersNeedEventing() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestPresentConditionTypes pins which conditions participate in Ready. Including
+// a condition the reconciler never sets would wedge Ready at False forever (the
+// reason AuthConfigured is excluded), so the always-present set is deliberately
+// the conditions a reconcile past the paused check always writes.
+func TestPresentConditionTypes(t *testing.T) {
+	cases := []struct {
+		name string
+		spec miurav1alpha1.TriggersSpec
+		want []string
+	}{
+		{
+			name: "http only",
+			spec: miurav1alpha1.TriggersSpec{HTTP: &miurav1alpha1.HTTPTrigger{}},
+			want: []string{
+				miurav1alpha1.ConditionSourceResolved,
+				miurav1alpha1.ConditionBuilt,
+				miurav1alpha1.ConditionPlatformReady,
+				miurav1alpha1.ConditionRouted,
+			},
+		},
+		{
+			name: "events add EventingReady",
+			spec: miurav1alpha1.TriggersSpec{
+				HTTP:   &miurav1alpha1.HTTPTrigger{},
+				Events: []miurav1alpha1.EventTrigger{{Broker: "default"}},
+			},
+			want: []string{
+				miurav1alpha1.ConditionSourceResolved,
+				miurav1alpha1.ConditionBuilt,
+				miurav1alpha1.ConditionPlatformReady,
+				miurav1alpha1.ConditionRouted,
+				miurav1alpha1.ConditionEventingReady,
+			},
+		},
+		{
+			name: "no http trigger means no Routed",
+			spec: miurav1alpha1.TriggersSpec{
+				Schedules: []miurav1alpha1.ScheduleTrigger{{Cron: "0 2 * * *"}},
+			},
+			want: []string{
+				miurav1alpha1.ConditionSourceResolved,
+				miurav1alpha1.ConditionBuilt,
+				miurav1alpha1.ConditionPlatformReady,
+				miurav1alpha1.ConditionEventingReady,
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fn := testFunction("hello", "team-a")
+			fn.Spec.Triggers = tc.spec
+			if got := presentConditionTypes(fn); !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("presentConditionTypes() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// crWithConditions builds an operator.knative.dev CR carrying conditionsJSON
+// (a JSON array of status conditions) as status.conditions, the way the API
+// server hands them over.
+func crWithConditions(t *testing.T, gvk schema.GroupVersionKind, conditionsJSON string) *unstructured.Unstructured {
+	t.Helper()
+	cr := &unstructured.Unstructured{Object: map[string]interface{}{}}
+	cr.SetGroupVersionKind(gvk)
+	cr.SetName("miura-serving")
+	cr.SetNamespace("miura-serving")
+	if conditionsJSON == "" {
+		return cr
+	}
+	conditions := []interface{}{}
+	if err := json.Unmarshal([]byte(conditionsJSON), &conditions); err != nil {
+		t.Fatalf("unmarshal conditions: %v", err)
+	}
+	if err := unstructured.SetNestedSlice(cr.Object, conditions, "status", "conditions"); err != nil {
+		t.Fatalf("set status.conditions: %v", err)
+	}
+	return cr
+}
+
+func keysOf(m map[string]interface{}) []string {
+	keys := make([]string, 0, len(m))
+	for key := range m {
+		keys = append(keys, key)
+	}
+	return keys
+}
+
+// --- end Platform -------------------------------------------------------------

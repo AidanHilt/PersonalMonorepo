@@ -51,15 +51,17 @@ which is what reaches a cluster whose node lives on another host). See
 is `miura`, its CRD kind is `Function` (group `miura.io`, short name
 `fn`), and its reconciler is `FunctionReconciler`. The `Function` fold is
 implemented end-to-end for the minimal shape (HTTP trigger, `auth.mode:
-None`) — source resolution, build `Job`, Knative `Service`, Istio
-`VirtualService`, and the external serving network objects (an Istio
-`Gateway` plus one host-scoped `ALLOW` `AuthorizationPolicy` per HTTP
-`Function`, written in the Gateway's namespace and cleaned up by a
-label sweep rather than owner references). JWT auth, event/schedule
-triggers and `FunctionRepository` are not reconciled yet; see
-`operators/miura/IMPLEMENTERS.md` for the design ("External serving
-network" covers the Gateway/policy layer), and its "Scope of this round"
-for the exact boundary.
+None`) — source resolution, build `Job`, the Knative Serving instance the
+operator owns (`KnativeServing`, plus a lazily-installed `KnativeEventing`),
+the Knative `Service`, and one host-scoped `ALLOW` `AuthorizationPolicy` per
+HTTP `Function`, written in the edge gateway workloads' namespace and cleaned
+up by a label sweep rather than owner references. Miura publishes no Istio
+`VirtualService` or `Gateway`: routing is net-istio's, generated from the
+Knative Serving instance miura configures (retired 2026-12-12). JWT auth,
+event/schedule delivery and `FunctionRepository` are not reconciled yet; see
+`operators/miura/IMPLEMENTERS.md` for the design ("Knative platform ownership"
+covers the control plane, "Edge allow policies" the policy layer), and its
+"Scope of this round" for the exact boundary.
 
 ## Directory layout
 
