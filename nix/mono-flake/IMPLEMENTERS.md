@@ -340,10 +340,15 @@ directly with `nix build .#checks.<system>.<name>`:
   `FORMAT` profile's job in `nix/scripts`' `agent-format`, so a stale
   formatting here fails the check rather than being silently rewritten. The
   `.luacheckrc` at this flake's root configures luacheck: it selects
-  `std = "lua54"`, pins `max_line_length = 120` to match stylua's default
-  `column_width` (so the two tools cannot disagree about line length), and
-  declares the Hammerspoon-injected `hs` global read-only for the one file
-  that needs it.
+  `std = "lua54"`, pins `max_line_length = 120` to match the `column_width`
+  stylua is given here (so the two tools cannot disagree about line length),
+  and declares the Hammerspoon-injected `hs` global read-only for the one file
+  that needs it. `stylua.toml`, alongside it, is what supplies that
+  `column_width` and the rest of the formatter profile (`indent_type =
+  "Spaces"`, `indent_width = 2`) — without it stylua would fall back to its
+  tab-indented defaults, which is the same file the `lua` `FORMAT` profile in
+  `nix/scripts`' `agent-format` picks up. Keep it tracked: it is what makes the
+  fixture and the formatter agree.
 - `helmfmt` — `pkgs.callPackage ./packages/helmfmt.nix { }`. `helmfmt` is
   consumed via `callPackage` rather than an overlay (see "Directory layout"
   above), so nothing else in this flake realizes it; this fixture is what

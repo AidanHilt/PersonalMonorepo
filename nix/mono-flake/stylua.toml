@@ -1,0 +1,11 @@
+# stylua profile for this flake's Lua sources -- read by the `lua-config`
+# fixture in flake.nix (stylua --check) and by the `lua` FORMAT profile in
+# nix/scripts' agent-format, so both agree on what "formatted" means.
+#
+# Spaces rather than stylua's tab default: the Hammerspoon config is the only
+# Lua here, and 2-space indentation is what this repo's other hand-read config
+# files use. column_width restates stylua's default to pin it to
+# .luacheckrc's max_line_length, so the two tools cannot disagree.
+indent_type = "Spaces"
+indent_width = 2
+column_width = 120
