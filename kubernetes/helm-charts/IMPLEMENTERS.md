@@ -15,9 +15,12 @@ Two kinds of chart live here:
 - A **k8s-resources chart** (`k8s-resources/`) creates resources that can
   support multiple apps, or use the configuration from an app.
 
-This directory does not document individual charts — see each chart's own
-`Chart.yaml`/`values.yaml` for that. What follows are the conventions
-shared across charts.
+This directory generally does not document individual charts — see each
+chart's own `Chart.yaml`/`values.yaml` for that. The exception is
+[`k8s-resources/knative-config/IMPLEMENTERS.md`](k8s-resources/knative-config/IMPLEMENTERS.md),
+which records why the Knative control-plane namespaces are excluded from
+Istio sidecar injection. What follows are the conventions shared across
+charts.
 
 ## Directory layout
 
@@ -121,6 +124,22 @@ slated for deletion.
   `common.yaml` pattern above.
 
 ## Gotchas
+
+- **Istio sidecar injection is default-on for every namespace.** The
+  `default-istio-injection` ClusterPolicy
+  ([`k8s-resources/kyverno-policies`](k8s-resources/kyverno-policies/templates/istio-namespace-labeler.yaml))
+  labels every new namespace `istio-injection: enabled`. A `Namespace` in a
+  chart here that must *not* be injected has two designed opt-outs, and the
+  convention is to use both: the namespace's name in that policy's exclude
+  list, and the `istio.io/injection-policy: "disabled"` annotation on the
+  `Namespace` manifest. Do not use a hard `istio-injection: "disabled"`
+  label — the policy's `+(istio-injection): enabled` patch overwrites it.
+  Namespaces created outside a chart here (e.g. operator/`destinationNamespace`
+  namespaces created by ArgoCD's `CreateNamespace=true`) can only rely on the
+  exclude list. See
+  [`knative-config`](k8s-resources/knative-config/IMPLEMENTERS.md) for the
+  worked case and the reason it matters (kube-apiserver-dialed admission
+  webhooks break TLS behind a sidecar).
 
 - **`randAlphaNum` defaults re-render under ArgoCD.** Several charts
   (`jellyfin`, `jellyseerr`, `lidarr`, `prowlarr`, `radarr`, `sonarr`,

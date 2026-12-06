@@ -101,6 +101,17 @@ than pinning a digest/tag).
 
 ## Gotchas
 
+- **Namespace-wide Istio sidecar injection is not per-cluster config.** The
+  `default-istio-injection` Kyverno ClusterPolicy (in
+  `helm-charts/k8s-resources/kyverno-policies`) labels every new namespace
+  `istio-injection: enabled`. Opting a namespace out is a chart edit, not a
+  `configuration-data/<cluster>/` value, so it applies to every cluster that
+  syncs that chart — and it does not un-label a namespace that is already
+  labelled. See the Gotcha in
+  [helm-charts/IMPLEMENTERS.md](helm-charts/IMPLEMENTERS.md#gotchas) and
+  [knative-config's](helm-charts/k8s-resources/knative-config/IMPLEMENTERS.md)
+  for the control-plane webhook case that motivates the current exclusions.
+
 - **`secureValues` suppresses `configuration.enabled`.** `main.yaml` only
   adds the per-app values file when the Helm (non-plugin) branch is
   taken; an app with `secureValues` set ignores
