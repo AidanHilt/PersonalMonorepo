@@ -41,9 +41,9 @@ hs.menuIcon(true)
 -- down, each later one is `factor` * the previous interval later, and the
 -- interval never drops below `minMs`.
 local TIMING = {
-  startMs = 120,
-  minMs = 15,
-  factor = 0.9,
+  startMs = 60,
+  minMs = 1,
+  factor = 0.6,
 }
 
 local TUNING = {
