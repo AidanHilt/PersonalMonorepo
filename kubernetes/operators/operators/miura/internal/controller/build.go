@@ -66,7 +66,11 @@ const (
 // otherwise the operator-wide --default-push-secret, otherwise "" (no
 // push Secret configured at all). Both the push-secret preflight below
 // and desiredBuildJob call it, so the Secret that is checked and the
-// Secret that is mounted can't drift apart.
+// Secret that is mounted can't drift apart. serving.go calls it too, to
+// attach the same Secret as the Knative Service's imagePullSecrets — the
+// credential that can push can pull, and a private registry package is
+// otherwise unpullable by the runtime Pods even though the build Job
+// pushed it successfully.
 func (r *FunctionReconciler) effectivePushSecret(fn *miurav1alpha1.Function) string {
 	if fn.Spec.Build.PushSecretRef != nil && fn.Spec.Build.PushSecretRef.Name != "" {
 		return fn.Spec.Build.PushSecretRef.Name

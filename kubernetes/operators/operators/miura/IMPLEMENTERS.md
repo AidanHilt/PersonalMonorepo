@@ -85,8 +85,10 @@ webhook-based rebuild as a possible future addition).
 **Operator-wide defaults.** The following are configured once at the
 operator level, not per-`Function` (each is called out inline as "op
 default" in docs/function.md): build registry (an external registry
-reachable from the cluster — miura has no internal/in-chart registry and
-assumes pushed images are public), default JWT issuer/JWKS URI, default
+reachable from the cluster — miura has no internal/in-chart registry) and
+push Secret (mounted into the build `Job`, and attached to the Knative
+`Service` as `imagePullSecrets` — see "Runtime image pull Secret"
+below), default JWT issuer/JWKS URI, default
 gateway (including which workloads implement it, and whether miura
 manages the external serving network at all — see "External serving
 network" above), default domain (for `triggers.http.hostname`), default
@@ -244,6 +246,40 @@ Secret is usable a Job is created and the reason becomes `Building`
 watch would make recovery immediate and is deliberately out of scope for
 this round, as is parsing the `.dockerconfigjson` payload or checking
 that it has an `auths` entry for the target registry.
+
+### Runtime image pull Secret
+
+`populateKnativeService` attaches the *same* effective push Secret
+(`effectivePushSecret`, below and in `build.go`) as
+`spec.template.spec.imagePullSecrets: [{name: <secret>}]` on the Knative
+Service, and omits the field entirely when no push Secret is configured.
+One resolver, two consumers: the Secret the build pushes with and the one
+the serving revision pulls with cannot disagree.
+
+This exists because of a live failure, not a hypothetical: in-cluster
+`ko` build Jobs pushed to `ghcr.io` successfully (Jobs `Completed`, using
+the push Secret's `DOCKER_CONFIG`), while the revision Pods they produced
+sat in `ImagePullBackOff` with `401 Unauthorized` from
+`ghcr.io/token?...scope=repository:<repo>:pull`. A ghcr package is private
+unless someone flips it, and an anonymous pull of a private package is
+denied at the token endpoint — so only the one package that had been made
+public by hand ever ran. The credential that can push can pull, so
+pointing the runtime at the push Secret is the miura-owned fix; it needs
+no new API field or flag (it follows from the operator's existing
+ownership of the build credential) and no registry-credential creation or
+rotation. The Secret is referenced by name only, with no in-cluster
+existence check at serve time: the push-secret preflight already requires
+it to exist before anything reaches `status.image`, and if it is deleted
+later the pull fails exactly as it did before the field existed.
+
+Because `populateKnativeService` replaces `spec.template` wholesale, the
+field is also *removed* deterministically if the effective push Secret
+goes away — no stale pull credential is left behind.
+
+`serving_test.go` covers exactly the three shapes (Function-level push
+Secret, operator default, none configured) builder-level, like
+`gateway_test.go` and for the same reason: the behavior is pure data
+shaping.
 
 ### Why unstructured, not a typed client
 

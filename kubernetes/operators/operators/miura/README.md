@@ -19,7 +19,10 @@ Istio with optional JWT authentication.
 - Authentik as the identity provider (for `triggers.http.auth.mode: Jwt`)
 - A container registry reachable from the cluster, configured operator-
   wide (`build.registry`'s default). Miura ships no in-chart registry;
-  images are assumed public.
+  the effective push secret (`build.pushSecretRef`, else the operator-
+  wide default) is attached to each `Function`'s Knative Service as
+  `imagePullSecrets`, so private registry packages work as long as that
+  credential can pull as well as push.
 
 ## Function contract
 

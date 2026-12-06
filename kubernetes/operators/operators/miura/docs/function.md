@@ -165,11 +165,29 @@ Notes:
   in `api/v1alpha1/function_types.go` — condition `reason` is a
   free-form string in the Kubernetes condition convention, and these
   were simply not called out as constants when the types were written.
+- The generated Knative Service's revision template carries
+  `imagePullSecrets: [{name: <effective push secret>}]` whenever a push
+  secret is configured — the same Secret the build `Job` mounts as
+  `$DOCKER_CONFIG` (`build.pushSecretRef.name`, else the operator-wide
+  `--default-push-secret`; resolved by one shared helper so serving and
+  build cannot disagree). Rationale: a registry credential that can
+  push can generally pull, and a private package is otherwise
+  unpullable at runtime even though the build pushed it fine — with
+  ghcr.io the runtime Pods sit in `ImagePullBackOff` on
+  `401 Unauthorized` for the token's `scope=repository:...:pull`. The
+  Secret is referenced by name only, with no in-cluster existence
+  check at serving time (the build's push-secret preflight above
+  already guarantees it exists before `status.image` is ever set); if
+  no push secret is configured at all, the field is simply absent.
+  There is no flag: like the external serving network, this follows
+  from the operator's ownership model, so it is on by default.
 - Build is Go-only, built with `ko` — no Dockerfile is used or
   supported.
-- Images are assumed public: miura ships no in-chart registry (no
-  bundled Zot or similar), and `build.registry` defaults to an
-  operator-configured external registry when unset.
+- Miura ships no in-chart registry (no bundled Zot or similar), and
+  `build.registry` defaults to an operator-configured external registry
+  when unset. Nothing forces pushed images to be publicly readable: a
+  private registry package works as long as the effective push secret
+  can pull from it (see the `imagePullSecrets` note above).
 
 ## Status and conditions
 
@@ -404,3 +422,12 @@ changed after creation and are reconciled in place.
   `source.secretRef` (private repository support) remains undecided — it
   is out of scope for this round's reconciler, which only resolves and
   clones public repositories.
+- What exactly the push Secret's credential must be allowed to do is
+  not validated either, and now covers two operations, push *and* pull:
+  the same Secret is attached to the Knative Service as
+  `imagePullSecrets`, so a token scoped to pushing only (or to a single
+  repository when `build.imageRepository` varies) will build but not
+  serve from a private registry. For ghcr.io that means a PAT carrying
+  `read:packages` (writing needs `write:packages`); a token that pushed
+  successfully in the reported failure did pull as well. Parsing
+  `.dockerconfigjson` to check registry/scopes is still out of scope.

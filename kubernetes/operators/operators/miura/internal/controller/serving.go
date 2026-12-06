@@ -125,6 +125,30 @@ func (r *FunctionReconciler) populateKnativeService(fn *miurav1alpha1.Function, 
 	templateSpec := map[string]interface{}{
 		"containers": []interface{}{container},
 	}
+	// Attach the build's push Secret as the runtime image pull Secret:
+	// the credential that could push to the configured registry can
+	// generally pull from it, and nothing else grants ghcr.io private
+	// packages access. Live evidence: ko build Jobs (pushing via
+	// $DOCKER_CONFIG) complete, then the revision Pods sit in
+	// ImagePullBackOff with `401 Unauthorized` from
+	// ghcr.io/token?scope=repository:...:pull -- ghcr answers 401 to
+	// unauthenticated pulls of private packages, and only the one package
+	// someone made public by hand ever pulled anonymously.
+	//
+	// effectivePushSecret is build.go's resolver, shared deliberately so
+	// the Secret the build pushes with and the one serving pulls with
+	// cannot disagree. It is attached by name, unconditionally, with no
+	// in-cluster existence check: build's push-secret preflight already
+	// guarantees the Secret exists before anything reaches
+	// status.image, and if it is deleted later the pull fails exactly as
+	// it does today. Setting the field only when non-empty (rather than
+	// always) keeps a Service with no push Secret byte-identical to what
+	// this reconciler wrote before the field existed.
+	if pushSecret := r.effectivePushSecret(fn); pushSecret != "" {
+		templateSpec["imagePullSecrets"] = []interface{}{
+			map[string]interface{}{"name": pushSecret},
+		}
+	}
 	if fn.Spec.Runtime.ServiceAccountName != "" {
 		templateSpec["serviceAccountName"] = fn.Spec.Runtime.ServiceAccountName
 	}
