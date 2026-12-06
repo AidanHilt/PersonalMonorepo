@@ -6,6 +6,7 @@ model: ollama-cloud/deepseek-v4.1-flash
 thinking: medium
 locked: true
 prompt_mode: replace
+max_turns: 160
 permission:
   read: allow
   write: allow
