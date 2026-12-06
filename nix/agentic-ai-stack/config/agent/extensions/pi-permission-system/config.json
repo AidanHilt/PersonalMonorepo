@@ -79,6 +79,7 @@
       "kubeconform": "allow",
       "which *": "allow",
       "helm *": "allow",
+      "tr *": "allow",
       "helm install *": "deny",
       "helm upgrade *": "deny",
       "python3": "deny",
