@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -57,15 +58,14 @@ var (
 
 const (
 	// knativeIngressGatewayName is the name net-istio gives the ingress Gateway
-	// it generates, inside the Knative Serving namespace, from the config-istio
-	// entry below. The KnativeServing key naming it has to be
-	// "<namespace>/<name>", and the namespace must be the serving instance's own
-	// (the operator reads the entry as "<ns>/<name>" and only defaults the
-	// namespace when the key carries no "/"). So the key miura writes is
-	// "<KnativeServingNamespace>/knative-ingress-gateway" — miura-serving/..., not
-	// the knative-serving/... that every Knative document shows, because miura's
-	// instance lives in its own namespace rather than in the operator's default
-	// one.
+	// it generates for miura's Functions, inside the Knative Serving namespace.
+	// It is set here as the name half of the config-istio external-gateways
+	// entry below; net-istio *creates* the Gateway from that entry (miura never
+	// writes the object), and the resulting name — "<namespace>/<name>" in full
+	// — is what its generated external VirtualServices bind to. The namespace is
+	// the serving instance's own, so the Gateway lands in miura-serving/, not in
+	// the knative-serving/ that every Knative document shows: miura's instance
+	// lives in its own namespace rather than in the operator's default one.
 	knativeIngressGatewayName = "knative-ingress-gateway"
 
 	// knativeDomainTemplate is the Knative config-network domainTemplate miura
@@ -263,10 +263,10 @@ func apiTypeServed(disco discovery.DiscoveryInterface, gvk schema.GroupVersionKi
 // spec.config is entirely derived from operator-wide flags, so a Function needs
 // no per-Function Knative configuration and an install's domains are one place:
 //
-//	config.domain                   <- --default-domain
-//	config.network.domainTemplate  <- the "<name>.<domain>" shape (constant)
-//	config.istio.gateways          <- --default-gateway-selector (gatewaySelector)
-//	                                  and --edge-gateway-service (serviceName)
+//	config.domain                    <- --default-domain
+//	config.network.domainTemplate   <- the "<name>.<domain>" shape (constant)
+//	config.istio.external-gateways  <- --default-gateway-selector (labelSelector)
+//	                                   and --edge-gateway-service (service)
 func desiredKnativeServing(cfg *config.Config) (*unstructured.Unstructured, error) {
 	specConfig, err := knativeServingConfig(cfg)
 	if err != nil {
@@ -289,14 +289,22 @@ func desiredKnativeServing(cfg *config.Config) (*unstructured.Unstructured, erro
 // knativeServingConfig assembles the spec.config map: the Knative ConfigMaps
 // miura is the single writer of (config-domain, config-network and
 // config-istio), in the shape the knative-operator applies them.
+//
+// Why every value below is a string (or a map of strings): the operator does not
+// apply spec.config as structured configuration. It writes each key's value
+// verbatim as the *data* of the ConfigMap named "config-<key>", and ConfigMap
+// data is map[string]string — so a nested map anywhere under spec.config is
+// rejected by the CRD schema ("must be of type string"). That is exactly what
+// blocked staging's first bootstrap on 2026-12-06, when config.istio carried a
+// nested gateways map instead of net-istio's string-valued keys.
 func knativeServingConfig(cfg *config.Config) (map[string]interface{}, error) {
 	selectorLabels, err := cfg.GatewaySelectorLabels()
 	if err != nil {
 		return nil, err
 	}
-	gatewaySelector := map[string]interface{}{}
-	for key, value := range selectorLabels {
-		gatewaySelector[key] = value
+	externalGateways, err := istioExternalGateways(cfg, selectorLabels)
+	if err != nil {
+		return nil, err
 	}
 
 	specConfig := map[string]interface{}{
@@ -304,26 +312,18 @@ func knativeServingConfig(cfg *config.Config) (map[string]interface{}, error) {
 			"domainTemplate": knativeDomainTemplate,
 		},
 		"istio": map[string]interface{}{
-			"gateways": map[string]interface{}{
-				// "<serving-namespace>/<gateway-name>": net-istio generates this
-				// Gateway (and binds every Function's ingress VirtualService to
-				// it) inside the Knative Serving namespace, which for miura is
-				// its own instance's namespace rather than knative-serving.
-				fmt.Sprintf("%s/%s", cfg.KnativeServingNamespace, knativeIngressGatewayName): map[string]interface{}{
-					// gatewaySelector is the label set net-istio gives the
-					// generated Gateway's spec.selector, i.e. the pods that must
-					// implement it. It is the same selector the per-Function
-					// ALLOW policies use, so the route and the allow rule can
-					// never end up on different workloads.
-					"gatewaySelector": gatewaySelector,
-					// serviceName is how net-istio reaches those pods: without
-					// it the generated Gateway exists but nothing points traffic
-					// at the edge workload, and this is also the field that makes
-					// the external route work at all (miura no longer publishes
-					// an edge VirtualService, 2026-12-12).
-					"serviceName": cfg.EdgeGatewayService,
-				},
-			},
+			// external-gateways is net-istio's own config-istio key: it parses
+			// the string and *creates* the Gateways it names in the serving
+			// namespace, which is the whole of miura's involvement with the
+			// object — miura never pre-creates or owns it.
+			//
+			// local-gateways is deliberately absent. net-istio's default local
+			// gateway (miura-serving/knative-local-gateway ->
+			// knative-local-gateway.istio-system.svc.cluster.local) already
+			// resolves onto the same edge workload, whose pod template carries
+			// istio=ingressgateway for precisely that purpose, so the
+			// cluster-local path needs no custom entry.
+			"external-gateways": externalGateways,
 		},
 	}
 
@@ -337,6 +337,53 @@ func knativeServingConfig(cfg *config.Config) (map[string]interface{}, error) {
 		specConfig["domain"] = map[string]interface{}{cfg.DefaultDomain: ""}
 	}
 	return specConfig, nil
+}
+
+// istioGatewayConfig is one entry of config-istio's external-gateways list, in
+// the field spelling net-istio 1.21 parses: pkg/reconciler/ingress/config/
+// istio.go reads the externalGatewaysKey string into []Gateway{Namespace, Name,
+// Service, LabelSelector}. The JSON tags are therefore net-istio's wire format,
+// not a Go API choice. The Gateway net-istio derives from an entry takes its
+// spec.selector from labelSelector.matchLabels (the pods that must implement it)
+// and its target workload from service.
+type istioGatewayConfig struct {
+	Name          string             `json:"name"`
+	Namespace     string             `json:"namespace"`
+	Service       string             `json:"service"`
+	LabelSelector istioLabelSelector `json:"labelSelector"`
+}
+
+// istioLabelSelector is net-istio's metav1.LabelSelector, narrowed to the one
+// half miura renders. matchLabels is the same label set the per-Function ALLOW
+// policies select on, so a Function's route and its allow rule can never end up
+// on different workloads.
+type istioLabelSelector struct {
+	MatchLabels map[string]string `json:"matchLabels"`
+}
+
+// istioExternalGateways renders config-istio's external-gateways value: a JSON
+// string naming the single ingress Gateway net-istio should generate for
+// miura's Functions.
+//
+// The rendering is deterministic on purpose. The value is opaque text to both
+// the operator and the API server (it becomes one ConfigMap data entry), so the
+// same config must render byte-identical or every reconcile rewrites the CR.
+// encoding/json emits struct fields in declaration order and map keys sorted,
+// and the selector arrives already parsed as a map[string]string by
+// GatewaySelectorLabels, so nothing here iterates a map by hand.
+func istioExternalGateways(cfg *config.Config, selector map[string]string) (string, error) {
+	rendered, err := json.Marshal([]istioGatewayConfig{{
+		Name:      knativeIngressGatewayName,
+		Namespace: cfg.KnativeServingNamespace,
+		Service:   cfg.EdgeGatewayService,
+		LabelSelector: istioLabelSelector{
+			MatchLabels: selector,
+		},
+	}})
+	if err != nil {
+		return "", fmt.Errorf("render config-istio external-gateways: %w", err)
+	}
+	return string(rendered), nil
 }
 
 // desiredKnativeEventing builds the KnativeEventing instance miura installs on

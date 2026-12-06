@@ -77,43 +77,61 @@ func TestDesiredKnativeServing(t *testing.T) {
 		t.Errorf("spec.config.network.domainTemplate = %q, want %q", template, want)
 	}
 
-	// config-istio: the gateway key is "<serving-namespace>/<gateway-name>", i.e.
-	// the instance's OWN namespace — miura-serving/knative-ingress-gateway, not the
-	// knative-serving/... every Knative document shows.
-	gateways, found, err := unstructured.NestedMap(cr.Object, "spec", "config", "istio", "gateways")
+	// config-istio: one external-gateways entry, which net-istio parses into the
+	// single ingress Gateway it creates in the instance's OWN namespace (see
+	// istioGatewayConfig). The value is a JSON string because config-istio's
+	// data — like every other KnativeServing spec.config value — is the raw data
+	// of a ConfigMap, so it can only hold strings.
+	externalGateways, found, err := unstructured.NestedString(cr.Object, "spec", "config", "istio", "external-gateways")
 	if err != nil || !found {
-		t.Fatalf("read spec.config.istio.gateways: found=%v err=%v", found, err)
+		t.Fatalf("read spec.config.istio.external-gateways: found=%v err=%v", found, err)
+	}
+	var gateways []struct {
+		Name          string `json:"name"`
+		Namespace     string `json:"namespace"`
+		Service       string `json:"service"`
+		LabelSelector struct {
+			MatchLabels map[string]string `json:"matchLabels"`
+		} `json:"labelSelector"`
+	}
+	if err := json.Unmarshal([]byte(externalGateways), &gateways); err != nil {
+		t.Fatalf("spec.config.istio.external-gateways = %q, want it to parse as net-istio's []Gateway: %v",
+			externalGateways, err)
 	}
 	if got, want := len(gateways), 1; got != want {
-		t.Fatalf("spec.config.istio.gateways has %d entries, want %d: %v", got, want, gateways)
+		t.Fatalf("spec.config.istio.external-gateways has %d entries, want %d: %s", got, want, externalGateways)
 	}
-	gateway, found := gateways["miura-serving/knative-ingress-gateway"]
-	if !found {
-		t.Fatalf("spec.config.istio.gateways keys = %v, want miura-serving/knative-ingress-gateway", keysOf(gateways))
+	gateway := gateways[0]
+	if want := "knative-ingress-gateway"; gateway.Name != want {
+		t.Errorf("external-gateways[0].name = %q, want %q", gateway.Name, want)
 	}
-	gatewayMap, ok := gateway.(map[string]interface{})
-	if !ok {
-		t.Fatalf("gateway entry is %T, want map[string]interface{}", gateway)
+	if want := "miura-serving"; gateway.Namespace != want {
+		t.Errorf("external-gateways[0].namespace = %q, want %q (the instance's own namespace, not knative-serving)",
+			gateway.Namespace, want)
 	}
-	selector, found, err := unstructured.NestedStringMap(gatewayMap, "gatewaySelector")
-	if err != nil || !found {
-		t.Fatalf("read gatewaySelector: found=%v err=%v", found, err)
+	if want := "istio-gateway.istio-system.svc.cluster.local"; gateway.Service != want {
+		t.Errorf("external-gateways[0].service = %q, want %q", gateway.Service, want)
 	}
-	if want := map[string]string{"app": "istio-gateway"}; !reflect.DeepEqual(selector, want) {
-		t.Errorf("gatewaySelector = %v, want %v", selector, want)
+	if want := map[string]string{"app": "istio-gateway"}; !reflect.DeepEqual(gateway.LabelSelector.MatchLabels, want) {
+		t.Errorf("external-gateways[0].labelSelector.matchLabels = %v, want %v",
+			gateway.LabelSelector.MatchLabels, want)
 	}
-	serviceName, found, err := unstructured.NestedString(gatewayMap, "serviceName")
-	if err != nil || !found {
-		t.Fatalf("read serviceName: found=%v err=%v", found, err)
-	}
-	if want := "istio-gateway.istio-system.svc.cluster.local"; serviceName != want {
-		t.Errorf("serviceName = %q, want %q", serviceName, want)
+
+	// local-gateways is deliberately not written: net-istio's default local
+	// gateway already lands on the same edge workload (whose pod template
+	// carries istio=ingressgateway), so a custom entry would only be a second
+	// thing to keep in sync.
+	if localGateways, found, err := unstructured.NestedString(cr.Object, "spec", "config", "istio", "local-gateways"); err != nil || found {
+		t.Errorf("spec.config.istio.local-gateways = %q (found=%v err=%v), want it omitted",
+			localGateways, found, err)
 	}
 }
 
 // TestDesiredKnativeServingWithoutDomain pins that an unset --default-domain
 // omits config-domain rather than writing an empty domain, which is not a valid
-// ConfigMap key and would leave the operator rejecting the CR.
+// ConfigMap key and would leave the operator rejecting the CR. The istio entry
+// is unaffected: the ingress gateway is needed whether or not miura serves a
+// public domain.
 func TestDesiredKnativeServingWithoutDomain(t *testing.T) {
 	cfg := platformTestConfig()
 	cfg.DefaultDomain = ""
@@ -125,17 +143,24 @@ func TestDesiredKnativeServingWithoutDomain(t *testing.T) {
 	if _, found, err := unstructured.NestedMap(cr.Object, "spec", "config", "domain"); err != nil || found {
 		t.Errorf("spec.config.domain present with an empty --default-domain (found=%v err=%v), want it omitted", found, err)
 	}
+	gateways, found, err := unstructured.NestedString(cr.Object, "spec", "config", "istio", "external-gateways")
+	if err != nil || !found || gateways == "" {
+		t.Errorf("spec.config.istio.external-gateways = %q (found=%v err=%v), want the gateway entry kept",
+			gateways, found, err)
+	}
 }
 
 // TestDesiredKnativeServingInvalidSelector pins that a malformed
-// --default-gateway-selector is an error rather than a gatewaySelector that
-// selects every pod in the cluster.
+// --default-gateway-selector is an error rather than a labelSelector that
+// selects every pod in the cluster. The parse happens before the JSON is
+// rendered, so the failure propagates instead of being baked into junk.
 func TestDesiredKnativeServingInvalidSelector(t *testing.T) {
 	cfg := platformTestConfig()
 	cfg.DefaultGatewaySelector = "istio"
 
-	if _, err := desiredKnativeServing(cfg); err == nil {
-		t.Fatal("desiredKnativeServing accepted an empty/ malformed gateway selector, want an error")
+	cr, err := desiredKnativeServing(cfg)
+	if err == nil {
+		t.Fatalf("desiredKnativeServing accepted an empty/ malformed gateway selector, want an error (got %v)", cr)
 	}
 }
 
@@ -447,12 +472,4 @@ func crWithConditions(t *testing.T, gvk schema.GroupVersionKind, conditionsJSON 
 		t.Fatalf("set status.conditions: %v", err)
 	}
 	return cr
-}
-
-func keysOf(m map[string]interface{}) []string {
-	keys := make([]string, 0, len(m))
-	for key := range m {
-		keys = append(keys, key)
-	}
-	return keys
 }

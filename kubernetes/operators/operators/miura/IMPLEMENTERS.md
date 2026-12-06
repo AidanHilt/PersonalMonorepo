@@ -78,9 +78,49 @@ by default) and derives everything in `spec.config` from its own flags:
 `domain` from `--default-domain`, `network.domainTemplate`
 `{{ .Name }}.{{ .Domain }}` (Function URLs of the shape
 `<name>.apps.example.internal`, the shape the Bruno collection addresses), and
-one `istio.gateways` entry keyed `<serving-namespace>/knative-ingress-gateway`
-with `gatewaySelector` from `--default-gateway-selector` and `serviceName` from
-`--edge-gateway-service`.
+the istio ingress gateway from `--default-gateway-selector` and
+`--edge-gateway-service`. The rendered shape, for the defaults
+(`--knative-serving-namespace miura-serving`,
+`--default-domain apps.example.internal`,
+`--default-gateway-selector app=istio-gateway`,
+`--edge-gateway-service istio-gateway.istio-system.svc.cluster.local`), is:
+
+```yaml
+spec:
+  version: 1.21.1
+  config:
+    domain:
+      apps.example.internal: ""        # --default-domain (omitted when empty)
+    network:
+      domainTemplate: "{{ .Name }}.{{ .Domain }}"
+    istio:
+      # one line on purpose: a ConfigMap value, not YAML for the operator
+      external-gateways: '[{"name":"knative-ingress-gateway","namespace":"miura-serving","service":"istio-gateway.istio-system.svc.cluster.local","labelSelector":{"matchLabels":{"app":"istio-gateway"}}}]'
+```
+
+Three things about that shape are load-bearing:
+
+- **Every leaf under `spec.config` is a string.** The knative-operator does not
+  apply `spec.config` as structured configuration: it writes each key's value
+  verbatim as the *data* of the ConfigMap `config-<key>`, and ConfigMap data is
+  `map[string]string`. A nested map there is rejected with
+  `spec.config.istio…: Invalid value: "object": must be of type string` — the
+  first bootstrap failure on the recreated staging cluster (2026-12-06) — so
+  everything below `istio` is a JSON/YAML *string*, never a map.
+- **`external-gateways` is net-istio 1.21's key, not `gateways`.** net-istio's
+  `config-istio` (`pkg/reconciler/ingress/config/istio.go` in release-1.21) has
+  exactly `external-gateways` and `local-gateways`, each a string parsed into
+  `[]Gateway{namespace, name, service, labelSelector}`; there is no `gateways`
+  key, and the older `<ns>/<gw> -> {gatewaySelector, serviceName}` shape was
+  never one. net-istio **creates** the `Gateway` object from this entry
+  (`miura-serving/knative-ingress-gateway`, selector from
+  `labelSelector.matchLabels`, target workload from `service`); miura never
+  pre-creates or owns it.
+- **`local-gateways` is deliberately omitted.** net-istio's default local
+  gateway (`miura-serving/knative-local-gateway` ->
+  `knative-local-gateway.istio-system.svc.cluster.local`) already lands on the
+  edge workload, whose pod template carries `istio: ingressgateway` for exactly
+  that purpose, so the cluster-local path needs no custom entry.
 
 What this replaced, and why:
 
@@ -576,9 +616,10 @@ consequence to remember: the operator must be told how to *find* that
 workload, hence `--default-gateway-selector` (`app=istio-gateway` by
 default), which is rendered into every generated `AuthorizationPolicy`'s
 `spec.selector.matchLabels` **and** into the owned `KnativeServing`'s
-`config-istio` `gatewaySelector`. Getting it wrong means the operator's
-objects attach to nothing — and, now, that net-istio generates its ingress
-`Gateway` selecting nothing either. `GatewaySelectorLabels` rejects an empty or
+`config-istio` `external-gateways` entry's `labelSelector.matchLabels`. Getting
+it wrong means the operator's objects attach to nothing — and, now, that
+net-istio generates its ingress `Gateway` selecting nothing either.
+`GatewaySelectorLabels` rejects an empty or
 malformed selector instead of falling back to `{}`, which would select
 every pod in the namespace.
 
