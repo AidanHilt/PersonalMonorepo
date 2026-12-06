@@ -2,9 +2,12 @@
 
 A [Bruno](https://www.usebruno.com) collection with one request per valid
 `Function` fixture in [`../fixtures/valid/`](../fixtures/valid/) — `minimal`,
-`schedule`, `events`, `events-and-schedule` and `http-jwt`. Each request
-calls the deployed function over HTTP and asserts the status the fixture's
-`ko` package (`../../functions/`) replies with.
+`schedule`, `events`, `events-and-schedule` and `http-jwt` — plus three
+claim-level variants of the `http-jwt` request (`http-jwt-no-scope`,
+`http-jwt-wrong-audience`, `http-jwt-no-groups`) that pin one JWT enforcement
+rule each. Each request calls the deployed function over HTTP and asserts the
+status the fixture's `ko` package (`../../functions/`) — or, for the JWT
+cases, the Istio auth layer in front of it — replies with.
 
 The collection is *fully parameterized*: no request file carries a host, a
 path or a credential. Every value comes from a Bruno environment, so moving
@@ -46,7 +49,7 @@ installation, which is not something the Nix checks have.
 | Path | What it is |
 | --- | --- |
 | `bruno.json` | Collection root marker (name, type, ignore list). |
-| `fixtures/` | One request per valid fixture, named after the fixture. |
+| `fixtures/` | One request per valid fixture, plus the three claim-level `http-jwt` variants, named after the fixture. |
 | `environments/` | One `.bru` file per environment. Values only. |
 
 `fixtures/` is a Bruno folder, not a fixtures directory in the
@@ -62,13 +65,19 @@ are never edited to point somewhere else).
 | Variable | Meaning |
 | --- | --- |
 | `baseUrl` | `scheme://host[:port]` of the endpoint fronting the functions, with no trailing slash — e.g. the Istio `Gateway` miura routes through, a port-forward, or the cluster-local Knative gateway. It carries the scheme and the port, so there is no separate scheme/port variable. |
-| `authToken` | Bearer token for the `http-jwt` request. Empty means "send the request unauthenticated"; only `http-jwt` reads it. |
+| `authToken` | Bearer token for the `http-jwt` request (and for `http-jwt-no-groups`, which deliberately reuses it — see below). Empty means "send the request unauthenticated". |
+| `authTokenNoScope` | Bearer token for the `http-jwt-no-scope` request: audience and `groups` correct, but without the function's required `fixture:read` scope. Empty skips that request. |
+| `authTokenWrongAudience` | Bearer token for the `http-jwt-wrong-audience` request: a real Authentik token issued by a different provider, so its `aud` is not accepted. Empty skips that request. |
 | `hostHeader<Fixture>` | Value sent as the `Host` header for that fixture's request. miura's `VirtualService` routes on the `Host` header (see `../../IMPLEMENTERS.md`, "VirtualService routing choice"), so this is the function's own hostname, e.g. `minimal.example.internal`, not the gateway's. |
 | `functionPath<Fixture>` | Path appended to `baseUrl` for that fixture's request. |
 
 `<Fixture>` is one of `Minimal`, `Schedule`, `Events`, `EventsAndSchedule`,
-`HttpJwt` — one pair of variables per request, twelve in all, matching the
-twelve names every environment file declares.
+`HttpJwt` — one host/path pair per request. Tokens are not part of that
+pairing: `authToken` is shared by `http-jwt` and `http-jwt-no-groups` (the same
+function, a different claim set — see "What each request asserts"), and the
+other two tokens each belong to one request. Counting everything, every
+environment file declares fourteen names: `baseUrl`, the three tokens, and ten
+`hostHeader<Fixture>`/`functionPath<Fixture>` values.
 
 Host and path are per request rather than one shared `hostHeader` and
 `functionPath` because each `Function` is its own Knative `Service` with its
@@ -87,6 +96,8 @@ are illustrative — the hosts and the gateway address are placeholders):
 vars {
   baseUrl: https://miura.example.internal
   authToken:
+  authTokenNoScope:
+  authTokenWrongAudience:
   hostHeaderMinimal: minimal.example.internal
   functionPathMinimal:
   hostHeaderSchedule: schedule.apps.example.internal
@@ -109,9 +120,9 @@ front of the gateway needs one.
 ## Adding an environment
 
 1. Copy `environments/staging.bru` to `environments/<name>.bru`.
-2. Change values only — but leave `authToken` empty and put credentials in
-   `<name>-private.bru` (see "Credentials"). Do not add, rename or drop
-   variables, and never edit a file under `fixtures/`.
+2. Change values only — but leave the three token variables empty and put
+   credentials in `<name>-private.bru` (see "Credentials"). Do not add, rename
+   or drop variables, and never edit a file under `fixtures/`.
 3. Select it with `bru run --env <name>`, or as the active environment in
    the GUI's environment selector.
 
@@ -128,8 +139,9 @@ them so a fresh clone works with no local edit: `baseUrl`, `hostHeader<Fixture>`
 and `functionPath<Fixture>` are shared across machines and are expected in
 git.
 
-Credentials are different. `authToken` is empty in every committed file and
-must stay that way; real values belong in
+Credentials are different. `authToken`, `authTokenNoScope` and
+`authTokenWrongAudience` are empty in every committed file and must stay that
+way; real values belong in
 
 - `environments/<name>-private.bru` — ignored by
   [`.gitignore`](.gitignore), so a local copy with real values never shows up
@@ -138,7 +150,9 @@ must stay that way; real values belong in
   entirely.
 
 Leaving `authToken` empty in the committed files is not an accident: it is
-the unauthenticated case the `http-jwt` request asserts (see below).
+the unauthenticated case the `http-jwt` request asserts (see below). The other
+two token variables have no meaning when empty — those requests simply skip
+their assertion.
 
 ## What each request asserts
 
@@ -146,9 +160,38 @@ the unauthenticated case the `http-jwt` request asserts (see below).
 | --- | --- | --- |
 | `minimal` | `cmd/hello` | `200` |
 | `http-jwt` | `cmd/hello` | `401` with an empty `authToken`, `200` with one |
+| `http-jwt-no-scope` | `cmd/hello` | `403` with an `authTokenNoScope` that lacks the required `fixture:read` scope; skipped when empty |
+| `http-jwt-wrong-audience` | `cmd/hello` | `401` with an `authTokenWrongAudience` issued for another audience; skipped when empty |
+| `http-jwt-no-groups` | `cmd/hello` | `403` with an `authToken` that has no `groups` claim; skipped when empty |
 | `schedule` | `cmd/cron-sink` | `204` |
 | `events` | `cmd/event-sink` | `204` |
 | `events-and-schedule` | `cmd/event-sink` | `204` |
+
+The three `http-jwt-*` requests exist because `mode: Jwt` enforcement has three
+independently deniable layers and a single `200` proves none of them (see
+`../../IMPLEMENTERS.md`, "JWT authentication"):
+
+- **`authTokenWrongAudience` → `401`.** `audiences` lives on the
+  `RequestAuthentication`'s `jwtRule`, so a token minted by a *different*
+  provider is not a valid token at all: no principal, and the DENY policy's
+  `notRequestPrincipals` rule answers `401`. Getting `403` here would mean the
+  audience went unchecked and the claim rules did the rejecting instead.
+- **`authTokenNoScope` → `403`.** A valid token that is short one required
+  scope: there *is* a principal, so the answer is `403` from the
+  `requiredScopes` DENY rule, not `401`.
+- **no `groups` claim → `403`.** The `requiredGroups` rule is expressed as
+  `notValues`, which an *absent* claim satisfies (an absent claim never matches
+  the inner matcher, so the negation matches and the request is denied). A
+  token minted without the `profile` scope has no `groups` claim at all, so
+  this request is what pins the fail-closed reading.
+
+`http-jwt-no-groups` reuses `authToken` instead of adding a fourth variable,
+because the unauthenticated case is already `http-jwt` with an empty `authToken`
+and the difference between the two requests is the token's claim set, not the
+request. The two cannot pass in the same run: `http-jwt` wants a token *with*
+the `groups` claim and `http-jwt-no-groups` wants one without it. Mint both with
+`authentik-test-token` (see "Where do the tokens come from?" below) and run
+`http-jwt-no-groups` on its own.
 
 The `204`s are not a typo: `cmd/event-sink`/`cmd/cron-sink` reply
 `204 No Content` to every request (they only log the CloudEvent they were
@@ -180,14 +223,32 @@ already described. Nothing referenced the old path.
 
 ## Open questions
 
-- **Where does `authToken` come from?** Undecided, and deliberately not
-  invented here. A caller needs a JWT whose audience/groups/scopes satisfy
-  the fixture's `triggers.http.auth.jwt` block (`http-jwt-fixture`,
-  `fixture-admins`, `fixture:read`), issued by the Authentik provider
-  Terraform owns. Whether the collection should drive an OIDC flow itself
-  (client credentials, device code, browser PKCE), or just consume a token
-  pasted into `authToken`, is a question for a later discussion. Until it is
-  answered, `http-jwt.bru` supports only an already-issued token.
+- **Where do the tokens come from?** Resolved — `authentik-test-token`
+  (`nix/scripts`, see its
+  [README](../../../../../../nix/scripts/scripts/authentik-test-token/README.md))
+  mints one from the OAuth2 client credentials the `miura-auth` Terraform module
+  writes to Vault, so the collection itself stays credential-free and no
+  request drives an OIDC flow:
+
+  ```sh
+  # 200 for http-jwt: the audience, the groups claim, and the required scope
+  authentik-test-token --entry http-jwt-fixture --authentik-url https://iam.example.internal \
+    --scopes "openid profile fixture:read"
+  # 403 for http-jwt-no-scope: groups present (profile), fixture:read absent
+  authentik-test-token --entry http-jwt-fixture --authentik-url https://iam.example.internal
+  # 403 for http-jwt-no-groups: fixture:read present, no profile => no groups claim
+  authentik-test-token --entry http-jwt-fixture --authentik-url https://iam.example.internal \
+    --scopes fixture:read
+  # 401 for http-jwt-wrong-audience: any other fixture's provider
+  authentik-test-token --entry <some-other-audience> --authentik-url https://iam.example.internal
+  ```
+
+  Feed the results to `bru run` with `--env-var authToken=<token>`
+  (plus `--env-var authTokenNoScope=...`, `--env-var authTokenWrongAudience=...`),
+  or paste them into an ignored `environments/<name>-private.bru`. Either way
+  nothing token-shaped is committed; `--env-var` keeps it out of the tree at the
+  cost of leaving it in shell history, which is why the private env file is the
+  better home for a token you expect to reuse.
 - **JWT enforcement is reconciled.** `triggers.http.auth.mode: Jwt` now
   generates the `RequestAuthentication` and `DENY` `AuthorizationPolicy` for
   the Function's host (see `../../IMPLEMENTERS.md`, "JWT authentication"), so

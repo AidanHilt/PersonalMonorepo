@@ -1,0 +1,116 @@
+# authentik-test-token
+
+Mints an Authentik `client_credentials` access token for one miura fixture
+audience and prints **only the token** on stdout, so it can be captured
+straight into an environment variable:
+
+```sh
+TOKEN="$(authentik-test-token --entry http-jwt-fixture --authentik-url https://iam.example.internal \
+  --scopes "openid profile fixture:read")"
+```
+
+That token is what the miura Bruno collection's `authToken` variables want;
+see
+[test/api/README.md](../../../../kubernetes/operators/operators/miura/test/api/README.md)
+for where each of the three token variables goes and what status each request
+asserts with it. This script does not talk to the cluster, does not write to
+Vault, and is not run by any Nix check — it exists so minting a fixture token
+is a command instead of a set of UI steps.
+
+## The contract it reads
+
+Three names, one string:
+
+| Name | Role |
+| --- | --- |
+| `--entry <audience>` | The Vault KV path, the Authentik application slug in the token URL, and the audience the fixture's `triggers.http.auth.jwt.audiences` expects. |
+
+The Vault side is a single KV entry per audience on mount `miura-auth`,
+path `<entry>`, with these keys:
+
+| Key | Meaning |
+| --- | --- |
+| `client_id` | The Authentik provider's client ID — equal to the audience string by convention, so `aud` comes out right. |
+| `client_secret` | That provider's client secret. Never echoed; passed to `curl` only. |
+| `default_scopes` | Optional. The scopes to request when `--scopes` is not given, as a string (`openid,profile`) or a list. Absent means `openid profile`. |
+
+That mount and those entries are provisioned by the `miura-auth` Terraform
+module (an Authentik provider + service account + scope mappings per fixture,
+with the credentials written to Vault). If the mount does not exist yet, this
+script fails with a `vault read` error saying so, on purpose: it does not
+create the objects itself.
+
+## Usage
+
+```sh
+authentik-test-token [OPTIONS] --entry ENTRY --authentik-url URL
+
+Options:
+  -e, --entry ENTRY       Audience, Vault KV entry and Authentik application
+                          slug -- all the same string (required)
+  -u, --authentik-url URL Base URL of the Authentik instance, with no trailing
+                          slash (default: $AUTHENTIK_URL)
+  -s, --scopes SCOPES     Scopes to request, comma- or space-separated; replaces
+                          the default (default: the Vault entry's
+                          default_scopes, else 'openid profile')
+  -h, --help              Show this help message and exit
+```
+
+The base URL is the cluster's Authentik access URL — for the staging cluster
+that is the `authentik_access_url` in
+[terragrunt/staging-cluster/authentik/terragrunt.hcl](../../../../terragrunt/staging-cluster/authentik/terragrunt.hcl),
+reachable on the LAN. There is no default: a wrong guess would produce a
+confusing DNS error instead of a usage error.
+
+Examples:
+
+```sh
+# 200 for http-jwt: the audience, the `groups` claim (from `profile`) and the
+# required `fixture:read` scope, so every rule passes.
+authentik-test-token --entry http-jwt-fixture --authentik-url https://iam.example.internal \
+  --scopes "openid profile fixture:read"
+
+# 403 for http-jwt-no-scope: the default scopes give the audience and the
+# `groups` claim but not `fixture:read`, so the requiredScopes rule denies it.
+authentik-test-token --entry http-jwt-fixture --authentik-url https://iam.example.internal
+
+# 403 for http-jwt-no-groups: `fixture:read` only, so no `profile` scope and no
+# `groups` claim at all (the audience is still correct) -- the fail-closed DENY
+# rule must still fire.
+authentik-test-token --entry http-jwt-fixture --authentik-url https://iam.example.internal \
+  --scopes fixture:read
+
+# 401 for http-jwt-wrong-audience: a token from a provider whose client_id is
+# some *other* audience, so the RequestAuthentication's audiences reject it
+# outright.
+authentik-test-token --entry some-other-audience --authentik-url https://iam.example.internal
+```
+
+Those four mints cover the collection's three token variables plus the second
+`authToken` value `http-jwt-no-groups` needs; see
+[test/api/README.md](../../../../kubernetes/operators/operators/miura/test/api/README.md),
+"What each request asserts".
+
+## Why stdout carries only the token
+
+Every status/diagnostic line goes to stderr, so `TOKEN="$(...)"` cannot pick
+up anything but the token, and a failure cannot be mistaken for success. The
+last stderr line of a successful run is an `[INFO]` line naming the token URL,
+which makes the issuing provider part of the record.
+
+## Failure modes
+
+Exit is non-zero, with a message naming the step that failed, for: a missing
+`--entry`/`--authentik-url` (exit 2, usage error), the `vault` read (including
+the "mount not provisioned yet" case), a Vault entry without
+`client_id`/`client_secret`, a transport-level `curl` failure, a non-200 token
+response (the body, which is Authentik's error JSON, is included), and a
+response with no `access_token` or no JSON at all.
+
+## Prerequisites
+
+- `vault` on `PATH`, with `VAULT_ADDR`/`VAULT_TOKEN` (or whatever other auth
+  method your Vault CLI is configured with) that can read `miura-auth/*`.
+- `curl` and `jq` on `PATH`.
+- The `miura-auth` Terraform module applied, so the mount, entry and provider
+  exist.
