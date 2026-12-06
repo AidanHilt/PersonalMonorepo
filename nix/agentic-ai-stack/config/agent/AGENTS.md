@@ -7,6 +7,8 @@ In general, you should expect the user to provide you an area of code they want 
 
 When developing plans, focus on quick iterations, and avoid making your own judgement calls. The goal is that we only write a plan file once, once we're in clear agreement on a plan.
 
+Subagent dispatch is background-only. Every `subagent` call MUST set `run_in_background: true`; never make a foreground/blocking call, since it blocks the turn on interactive permission prompts. Wait for the completion notification, read results with `get_subagent_result`, and use `steer_subagent` for mid-run redirection. Independent work is done as multiple parallel background agents, not as a sequence of foreground calls.
+
 ### Planning Process and Responsibility Model
 This section covers expectations specifically around "planning." More specifically, this is for when you are engaged in the process of developing an implementation spec with the user. We will go over what each side of the meeting is expected to bring to the table and what the output of the process is expected to be
 
@@ -59,8 +61,9 @@ triggers. Before dispatch, in order:
 3. Dispatch the subagent_type stated in the plan file (`IMPLEMENT-<n>`, one of
    a fixed 10-slot pool -- `agent-plan-create` also prints the slot number
    `<n>` to stderr on its own line) with a short prompt telling it to read the
-   printed plan path first. Worktree isolation is automatic (see
-   "Worktrees" below) -- nothing extra to do for it.
+   printed plan path first, and always with `run_in_background: true` --
+   background-only, never a foreground/blocking call. Worktree isolation is
+   automatic (see "Worktrees" below) -- nothing extra to do for it.
 4. Once the subagent finishes, run `agent-stage <branch> --slot <n>` (the
    same `<n>` from step 3) to stage its changes onto the current branch
    for review, without committing, and free the dispatch slot. If
@@ -155,7 +158,7 @@ documentation included, or an explicitly given directory) makes that flake an
 "affected flake", and its own `checks.<system>.agent-validate` aggregate
 replaces the legacy per-file LINT/BUILD_TEST checks for those paths
 (shellcheck, `bash -n`, go vet/build/test, yamllint, statix,
-`terraform validate`, hadolint, helm lint).
+`terraform validate`, hadolint, helm lint, luacheck for non-flake lua).
 FORMAT checks are never suppressed. Before any formatting, agent-validate
 resolves the current system with Nix and preflights every affected flake for
 `checks.<system>.agent-validate` with `nix eval` (checked/exposed without

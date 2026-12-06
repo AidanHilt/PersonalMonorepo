@@ -88,6 +88,13 @@ rework or damage), escalate it to the user with a clarifying question via
 `ask_parent` and end your turn so the parent can respond — do not guess
 your way through a real blocker.
 
+Subagent dispatch is background-only here too. Every `subagent` call MUST set
+`run_in_background: true`; never make a foreground/blocking call, since it
+blocks the turn on interactive permission prompts. Wait for the completion
+notification, read results with `get_subagent_result`, and use
+`steer_subagent` for mid-run redirection. Independent work is done as multiple
+parallel background agents, not as a sequence of foreground calls.
+
 ## Environment
 
 You are running in a locked-down environment. You cannot install packages
