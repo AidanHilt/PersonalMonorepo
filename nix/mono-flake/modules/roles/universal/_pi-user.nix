@@ -70,6 +70,6 @@ in
     pkgs.nixfmt
     pkgs.statix
     pkgs.stylua
-    pkgs.luacheck
+    pkgs.lua52Packages.luacheck
   ] ++ platformPackages;
 }
