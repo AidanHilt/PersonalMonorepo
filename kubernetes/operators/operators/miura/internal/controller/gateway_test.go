@@ -2,11 +2,16 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"reflect"
 	"testing"
+	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/util/intstr"
 
 	miurav1alpha1 "miura/api/v1alpha1"
 	"miura/internal/config"
@@ -20,6 +25,10 @@ import (
 // are pure data anyway. The gating test is the important one: with
 // --ensure-function-gateway off, reconcileExternalAccess must touch no client
 // at all, which a nil Client proves.
+//
+// The tail of the file holds the pure-function tests for the Knative Service
+// template drift helper (templateDrift, unstructured.go) and for the guard
+// itself: see the comment above TestTemplateDrift.
 
 func testFunction(name, namespace string) *miurav1alpha1.Function {
 	return &miurav1alpha1.Function{
@@ -215,4 +224,176 @@ func TestReconcileExternalAccessGatedOff(t *testing.T) {
 	if err := r.reconcileExternalAccess(context.Background(), fn); err != nil {
 		t.Fatalf("reconcileExternalAccess with --ensure-function-gateway=false: %v", err)
 	}
+}
+
+// These are pure-function tests for the template drift helper (templateDrift,
+// unstructured.go). The point of the helper is that its verdict decides
+// whether miura writes spec.template at all, so it has to be exactly as
+// forgiving as the API server about representation (numbers that survive a
+// JSON round trip must not read as drift) and exactly as strict as Knative
+// about content.
+
+func TestTemplateDrift(t *testing.T) {
+	container := func(extra map[string]interface{}) map[string]interface{} {
+		c := map[string]interface{}{
+			"image": "registry.example/team/fn@sha256:abc",
+			"ports": []interface{}{map[string]interface{}{"containerPort": int64(8080)}},
+		}
+		for key, value := range extra {
+			c[key] = value
+		}
+		return c
+	}
+	template := func(container map[string]interface{}) map[string]interface{} {
+		return map[string]interface{}{
+			"spec": map[string]interface{}{
+				"containers": []interface{}{container},
+			},
+		}
+	}
+
+	cases := []struct {
+		name    string
+		desired map[string]interface{}
+		live    map[string]interface{}
+		want    []string
+	}{
+		{
+			name:    "identical templates do not drift",
+			desired: template(container(nil)),
+			live:    template(container(nil)),
+			want:    nil,
+		},
+		{
+			name:    "added field is named by its path",
+			desired: template(container(map[string]interface{}{"imagePullSecrets": []interface{}{map[string]interface{}{"name": "regcred"}}})),
+			live:    template(container(nil)),
+			want:    []string{"spec.template.spec.containers[0].imagePullSecrets (added)"},
+		},
+		{
+			name:    "removed field is named by its path",
+			desired: template(container(nil)),
+			live:    template(container(map[string]interface{}{"terminationMessagePolicy": "File"})),
+			want:    []string{"spec.template.spec.containers[0].terminationMessagePolicy (removed)"},
+		},
+		{
+			name:    "changed scalar is named by its path",
+			desired: template(container(map[string]interface{}{"image": "registry.example/team/fn@sha256:def"})),
+			live:    template(container(nil)),
+			want:    []string{"spec.template.spec.containers[0].image (changed)"},
+		},
+		{
+			name: "changed annotation is named by key",
+			desired: map[string]interface{}{
+				"metadata": map[string]interface{}{
+					"annotations": map[string]interface{}{knativeMaxScaleAnnotation: "3"},
+				},
+				"spec": map[string]interface{}{"containers": []interface{}{container(nil)}},
+			},
+			live: map[string]interface{}{
+				"metadata": map[string]interface{}{
+					"annotations": map[string]interface{}{knativeMaxScaleAnnotation: "10"},
+				},
+				"spec": map[string]interface{}{"containers": []interface{}{container(nil)}},
+			},
+			want: []string{"spec.template.metadata.annotations.autoscaling.knative.dev/max-scale (changed)"},
+		},
+		{
+			name:    "slice length mismatch is reported once, on the slice",
+			desired: template(map[string]interface{}{"env": []interface{}{map[string]interface{}{"name": "A", "value": "1"}}}),
+			live:    template(container(nil)),
+			want:    []string{"spec.template.spec.containers[0].env (changed: 1 != 0 entries)"},
+		},
+		{
+			name:    "a container where the live side has a scalar is drift",
+			desired: template(container(nil)),
+			live:    map[string]interface{}{"spec": map[string]interface{}{"containers": "garbage"}},
+			want:    []string{"spec.template.spec.containers (changed)"},
+		},
+		{
+			name:    "numeric representation is not drift",
+			desired: template(container(map[string]interface{}{"timeoutSeconds": int64(300)})),
+			live:    template(container(map[string]interface{}{"timeoutSeconds": float64(300)})),
+			want:    nil,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := templateDrift(tc.desired, tc.live)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("templateDrift() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestTemplateDriftAfterJSONRoundTrip guards the numeric normalization with
+// the real thing: a template assembled by populateKnativeService, read back
+// the way the API server hands it over (integers as int64) and the way
+// toJSONValue hands its own values over (integers as float64). Nothing in
+// that comparison may read as drift, or the guard would rewrite the template
+// and mint a Revision on every single reconcile — the churn it exists to
+// prevent.
+func TestTemplateDriftAfterJSONRoundTrip(t *testing.T) {
+	fn := testFunction("hello", "team-a")
+	fn.Status.Image = "registry.example/team/fn@sha256:abc"
+	fn.Spec.Runtime.Port = 8080
+	fn.Spec.Runtime.Env = []corev1.EnvVar{{Name: "GREETING", Value: "hi"}}
+	fn.Spec.Runtime.Resources = corev1.ResourceRequirements{
+		Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")},
+	}
+	concurrency := int32(10)
+	fn.Spec.Runtime.Concurrency = &concurrency
+	timeout := metav1.Duration{Duration: 5 * time.Minute}
+	fn.Spec.Runtime.Timeout = &timeout
+	fn.Spec.Runtime.Probes = &miurav1alpha1.RuntimeProbes{
+		Readiness: &corev1.Probe{
+			ProbeHandler: corev1.ProbeHandler{
+				HTTPGet: &corev1.HTTPGetAction{Path: "/healthz", Port: intstr.FromInt32(8080)},
+			},
+			InitialDelaySeconds: 3,
+			PeriodSeconds:       10,
+		},
+	}
+
+	r := &FunctionReconciler{Config: &config.Config{DefaultMaxScale: 3}}
+	svc := &unstructured.Unstructured{Object: map[string]interface{}{}}
+	if err := r.populateKnativeService(fn, svc); err != nil {
+		t.Fatalf("populateKnativeService() = %v", err)
+	}
+	desired, found, err := unstructured.NestedMap(svc.Object, "spec", "template")
+	if err != nil || !found {
+		t.Fatalf("desired template missing: found=%v err=%v", found, err)
+	}
+
+	// Exactly the same tree handed back through a JSON round trip, which is
+	// what turns every integer into a float64 — on the desired side via
+	// toJSONValue (unstructured.go), on the live side via any client-side
+	// re-encode. Nothing in that comparison may read as drift.
+	live := roundTripThroughJSON(t, desired)
+	if got := templateDrift(desired, live); len(got) != 0 {
+		t.Fatalf("templateDrift() after JSON round trip = %v, want none", got)
+	}
+
+	liveFromServer := map[string]interface{}{}
+	if err := json.Unmarshal([]byte(`{"metadata":{"annotations":{"autoscaling.knative.dev/max-scale":"3"}},"spec":{"containers":[{"image":"registry.example/team/fn@sha256:abc","ports":[{"containerPort":8080}],"env":[{"name":"GREETING","value":"hi"}],"resources":{"limits":{"cpu":"500m"}},"readinessProbe":{"httpGet":{"path":"/healthz","port":8080},"initialDelaySeconds":3,"periodSeconds":10}}],"containerConcurrency":10,"timeoutSeconds":300}}`), &liveFromServer); err != nil {
+		t.Fatalf("unmarshal live template: %v", err)
+	}
+	if got := templateDrift(desired, liveFromServer); len(got) != 0 {
+		t.Fatalf("templateDrift() against API-shaped live template = %v, want none", got)
+	}
+}
+
+func roundTripThroughJSON(t *testing.T, value interface{}) map[string]interface{} {
+	t.Helper()
+	raw, err := json.Marshal(value)
+	if err != nil {
+		t.Fatalf("marshal template: %v", err)
+	}
+	out := map[string]interface{}{}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("unmarshal template: %v", err)
+	}
+	return out
 }

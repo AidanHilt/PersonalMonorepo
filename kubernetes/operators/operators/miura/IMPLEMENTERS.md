@@ -122,7 +122,7 @@ fold described at the top of this file:
   forever.
 - `build.go` — the build `Job`. See "Build Job design" below.
 - `serving.go` — the Knative `Service`. See "Why unstructured, not a
-  typed client" below.
+  typed client" and "Knative Service template drift guard" below.
 - `routing.go` — the Istio `VirtualService`, and the two small helpers
   (`httpHost`, `gatewayRef`) that decide a Function's hostname and which
   Gateway it routes through. See "VirtualService routing choice" below.
@@ -136,10 +136,13 @@ fold described at the top of this file:
   this round never sets it (see "Scope of this round" below) —
   including an condition type the reconciler never sets in that AND
   would wedge `Ready` at `False` forever.
-- `unstructured.go` — one helper, `toJSONValue`, that round-trips a
-  typed `corev1` value (e.g. `[]corev1.EnvVar`, `corev1.Probe`) through
-  JSON into a plain `map[string]interface{}`/`[]interface{}` tree, for
-  embedding into the unstructured Knative Service.
+- `unstructured.go` — `toJSONValue`, which round-trips a typed `corev1`
+  value (e.g. `[]corev1.EnvVar`, `corev1.Probe`) through JSON into a plain
+  `map[string]interface{}`/`[]interface{}` tree for embedding into the
+  unstructured Knative Service, and `templateDrift`, the recursive diff
+  that decides whether the Knative Service's `spec.template` is written at
+  all and names the paths that differ. See "Knative Service template drift
+  guard" below.
 
 ### Scope of this round
 
@@ -297,6 +300,47 @@ miura's side, a small, mostly-static shape of object.
 the only extra step is setting the GVK before `Get`/`Owns()`, since
 there's no registration in `runtime.Scheme` to infer it from.
 
+### Knative Service template drift guard
+
+`serving.go`'s `reconcileServing` does not write `spec.template` on every
+reconcile. It assembles the desired template the same way as ever — on a
+*copy* of the live object, via `populateKnativeService` — compares it with
+the live template (`templateDrift`, `unstructured.go`), and then either
+writes nothing to `spec.template` at all (identical: a steady-state
+reconcile leaves the object, including whatever a webhook defaulted into
+it, exactly as it was) or logs `ksvc template drift` with `function` and
+the changed paths and then replaces the template wholesale as before.
+
+Only the template is guarded. The Knative Service's own labels/annotations
+are still synced every reconcile: they live outside `spec.template` and
+create no Revisions.
+
+Why: `spec.template` is the only part of a Knative Service that creates
+Revisions, and every distinct template becomes a new Configuration
+generation. The motivating evidence was a live Function whose two
+Configurations were created one second apart with byte-identical Revision
+specs (containers, template labels and annotations all compared equal) —
+i.e. a template write that changed nothing, or changed only a field another
+writer puts back. `templateDrift` consequently compares numbers numerically:
+an `int64` read back from the API server is not a change against the
+`float64` `toJSONValue` (unstructured.go) produced, so representation alone
+can never read as drift and make the guard rewrite the template forever.
+
+Reading the log:
+
+- Drift at paths a Function's own spec explains (image, env, resources, the
+  min/max-scale annotations, ...) is ordinary desired-state movement: one
+  write, no churn.
+- The *same* paths on every reconcile mean miura is fighting another writer
+  of the template — it strips the field, the other writer puts it back, so
+  the next reconcile finds drift again. The usual suspects are Knative's
+  webhooks (net-istio logs a `securityContext`-defaulting warning at write
+  time) defaulting `spec.template` fields, or a second controller patching
+  the Knative Service. The named paths say which fields, so the fix is to
+  render that field in `populateKnativeService` (agreeing with the other
+  writer), or to teach `templateDrift` to ignore it — not to widen the
+  write.
+
 ### VirtualService routing choice
 
 The generated `VirtualService` does not address the Knative-generated
@@ -429,7 +473,13 @@ fake-client harness (its `test/` tree is hand-authored fixtures, not Go
 tests), and the interesting behavior here is pure data shaping. The gate
 test is the load-bearing one — it runs `reconcileExternalAccess` with a
 `nil` `Client`, so any API access on the `--ensure-function-gateway=false`
-path panics the test rather than silently reaching the cluster.
+path panics the test rather than silently reaching the cluster. The same
+file also holds the template drift tests (`TestTemplateDrift`,
+`TestTemplateDriftAfterJSONRoundTrip`) for the `spec.template` write guard
+described under "Knative Service template drift guard" above: they pin the
+added/removed/changed paths the helper reports, and — the reason the guard
+is safe to rely on — that a template read back through JSON (integers as
+float64 rather than int64) does not read as drift.
 
 ### Operator-wide flags (`internal/config`)
 

@@ -8,6 +8,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	miurav1alpha1 "miura/api/v1alpha1"
 )
@@ -49,12 +50,61 @@ func (r *FunctionReconciler) reconcileServing(ctx context.Context, fn *miurav1al
 		if err := controllerutil.SetControllerReference(fn, svc, r.Scheme); err != nil {
 			return err
 		}
-		return r.populateKnativeService(fn, svc)
+		return r.applyKnativeService(ctx, fn, svc)
 	})
 	if err != nil {
 		return fmt.Errorf("reconcile knative service: %w", err)
 	}
 	return nil
+}
+
+// applyKnativeService syncs svc (the live object, or an empty one on create)
+// with fn, but writes spec.template only when the desired template actually
+// differs from the live one. spec.template is what creates Revisions, so
+// rewriting a template that is already correct is revision churn — and when
+// the difference is a field some other writer injects (Knative's webhook
+// defaulting a field, say), rewriting it also strips that field so the other
+// writer has to put it back, on every reconcile. Labels live on the Knative
+// Service's own metadata, create no Revisions, and are cheap, so they are
+// always synced.
+func (r *FunctionReconciler) applyKnativeService(ctx context.Context, fn *miurav1alpha1.Function, svc *unstructured.Unstructured) error {
+	// The desired template is assembled on a copy of the live object so it
+	// can be compared with the live template before anything is written.
+	// populateKnativeService stays the single source of the template's shape,
+	// so whatever it grows, the diff below sees.
+	desired := svc.DeepCopy()
+	if err := r.populateKnativeService(fn, desired); err != nil {
+		return err
+	}
+	svc.SetLabels(desired.GetLabels())
+
+	desiredTemplate, _, err := unstructured.NestedMap(desired.Object, "spec", "template")
+	if err != nil {
+		return fmt.Errorf("read desired knative service template: %w", err)
+	}
+	liveTemplate, liveExists, err := unstructured.NestedMap(svc.Object, "spec", "template")
+	if err != nil {
+		return fmt.Errorf("read live knative service template: %w", err)
+	}
+
+	if liveExists {
+		changed := templateDrift(desiredTemplate, liveTemplate)
+		if len(changed) == 0 {
+			// Already exactly what we would write: leave the live template
+			// (including anything a webhook added to it) untouched.
+			return nil
+		}
+		// Name the delta that would produce a new Configuration generation and
+		// Revision, so one reconcile of a churning Function pinpoints it;
+		// identical paths repeating across reconciles mean another writer owns
+		// them (see templateDrift in unstructured.go).
+		log.FromContext(ctx).Info("ksvc template drift",
+			"function", fn.Namespace+"/"+fn.Name,
+			"knativeservice", svc.GetName(),
+			"changed", changed)
+	}
+
+	return unstructured.SetNestedMap(svc.Object, desiredTemplate, "spec", "template")
 }
 
 // populateKnativeService fills in svc's labels and spec.template from
