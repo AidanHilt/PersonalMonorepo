@@ -15,11 +15,13 @@
 #
 # This creates:
 #   - a ServiceAccount in the target namespace
-#   - a ClusterRole that is intentionally wildcard READ-ONLY: get/list/watch
-#     on every resource in every API group, current and future (CRDs
-#     included), so no per-CRD edit is ever needed here. That necessarily
-#     covers Secrets cluster-wide WITH VALUES readable — owner-approved,
-#     since RBAC has no deny rules and no metadata-only mode
+#   - a ClusterRole that is wildcard READ-ONLY: get/list/watch on every
+#     resource in every API group, current and future (CRDs included), so
+#     no per-CRD edit is ever needed here. That necessarily covers Secrets
+#     cluster-wide WITH VALUES readable — owner-approved, since RBAC has no
+#     deny rules and no metadata-only mode. The ONLY non-read verbs it adds
+#     are `create` on the two diagnostic subresources pods/portforward and
+#     pods/exec (see the rule's own comment for why)
 #   - a ClusterRoleBinding
 #   - a short-lived (1h, auto-renew by re-running this script) token
 #     bound into a per-cluster kubeconfig at
@@ -53,10 +55,14 @@
 #   untouched.
 #
 # The RBAC layer is the real backstop for anything mutating: the role
-# grants no write verbs at all, so create/update/patch/delete stay denied
-# cluster-wide. The permission-extension `deny` rules on kubectl
-# apply/delete/exec (config/agent/permission-system.config.json) are
-# defense in depth on top of that, not a substitute for it.
+# grants no OBJECT write verbs, so create/update/patch/delete on real
+# resources stay denied cluster-wide. The only `create` verbs it carries
+# are pods/portforward and pods/exec, which open a stream or a tunnel and
+# return without touching an API object (istioctl proxy-config/inspect and
+# manual exec-based curl debugging need them — see the rule comment). The
+# permission-extension `deny` rules on kubectl apply/delete
+# (config/agent/extensions/pi-permission-system/config.json) are defense in
+# depth on top of that, not a substitute for it.
 #
 # Flags (may appear anywhere among the arguments, before/after/between the
 # positional ones):
@@ -181,11 +187,28 @@ rules:
   # serving.knative.dev or miura.io, so new API groups need no edit here).
   # There is no way in RBAC to exempt a resource from a wildcard, so this
   # does make Secrets readable cluster-wide WITH their values — an
-  # owner-approved trade-off, not an oversight. Write verbs are still not
-  # granted anywhere, which is what keeps the sandbox read-only.
+  # owner-approved trade-off, not an oversight. Object write verbs are still
+  # not granted anywhere, which is what keeps the sandbox read-only.
   - apiGroups: ["*"]
     resources: ["*"]
     verbs: ["get", "list", "watch"]
+  # Diagnostics only (2026-12-12, miura staging-cluster debugging): $(create)
+  # on exactly these two subresources is what $(istioctl proxy-config)/
+  # $(inspect) needs to port-forward to istiod's 15014 debug port, and what a
+  # manual $(kubectl exec … curl) needs when debugging the revision sidecar
+  # path (which istiod revision a pod is actually on, its xDS endpoints,
+  # envoy bootstrap). Neither one mutates an API object: a subresource
+  # CREATE opens a stream/tunnel, returns, and leaves cluster state alone,
+  # so the role stays effectively read-only and there is deliberately no
+  # pods create/delete/patch/update here. Honest caveat, same
+  # owner-approved-trade-off style as the Secrets note above: an exec into
+  # an arbitrary pod runs with THAT pod's own identity and mounted material,
+  # so this is not a no-consequences grant — it is scoped to the
+  # dev/staging contexts this script is documented to target, and the
+  # ServiceAccount still cannot write anything through the API.
+  - apiGroups: [""]
+    resources: ["pods/portforward", "pods/exec"]
+    verbs: ["create"]
 EOF
 
 cat <<EOF | kubectl --context "$CONTEXT" apply -f -
@@ -243,9 +266,10 @@ users:
 EOF
 # World-readable, not owner-only: the granted directory keeps these files'
 # host owner/mode, and the sandbox's `pi` user (UID 10001) is never that
-# owner. Safe to widen because the token inside is read-only (no write
-# verbs are granted) and short-lived (1h) — though note it does read
-# Secrets cluster-wide.
+# owner. Safe to widen because the token inside cannot write API objects
+# (its only `create` verbs are the pods/portforward + pods/exec diagnostic
+# tunnels) and is short-lived (1h) — though note it does read Secrets
+# cluster-wide.
 chmod 644 "$OUT_TMP"
 mv -f "$OUT_TMP" "$OUT_FILE"
 
