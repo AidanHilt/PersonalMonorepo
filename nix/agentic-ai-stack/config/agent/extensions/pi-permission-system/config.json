@@ -41,6 +41,7 @@
     "notify_parent": "allow",
     "get_search_content": "allow",
     "source_check": "allow",
+    "web_search": "allow",
     "skill": {
       "*": "deny",
       "golang-design-patterns": "allow",
