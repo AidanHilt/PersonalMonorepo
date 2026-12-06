@@ -2,8 +2,10 @@
 
 > **Status:** this README describes miura's *target* API
 > (`miura.io/v1alpha1`, `Function` / `FunctionRepository`). The `Function`
-> Go types, CRD and reconciler are implemented for the minimal shape (HTTP
-> trigger, `auth.mode: None`); `FunctionRepository` is not. See
+> Go types, CRD and reconciler are implemented for the HTTP serving path in
+> both auth modes (`auth.mode: None` and `Jwt`, the latter as a generated
+> `RequestAuthentication` + `DENY` `AuthorizationPolicy`); event/schedule
+> delivery and `FunctionRepository` are not. See
 > [IMPLEMENTERS.md](IMPLEMENTERS.md) for the design, the decision log and the
 > exact boundary of what reconciles today.
 
@@ -149,6 +151,22 @@ spec:
             - billing-admins
 ```
 
+The issuer and JWKS URI come from the operator-wide
+`--default-jwt-issuer`/`--default-jwt-jwks-uri` unless the Function overrides
+them as a pair:
+
+```yaml
+        jwt:
+          audiences:
+            - billing-api
+          issuer: https://authentik.example.internal/application/o/billing/
+          jwksUri: https://authentik.example.internal/application/o/billing/jwks/
+```
+
+With neither the spec pair nor the operator flags in place the Function gets no
+auth objects and reports `AuthConfigured=False` with reason `IssuerMissing`
+(and therefore `Ready=False`) until one of them is set.
+
 ### Event/schedule-only function (no HTTP)
 
 ```yaml
@@ -189,13 +207,19 @@ time:
   `requiredGroups` / `requiredScopes` the function specifies.
 
 Miura only validates incoming JWTs against this configuration (via a
-generated `RequestAuthentication` + `AuthorizationPolicy`); it has no
-API integration with Authentik.
+generated `RequestAuthentication` + `DENY` `AuthorizationPolicy` in the edge
+gateway workloads' namespace, next to the host's `ALLOW` policy); it has no
+API integration with Authentik. The operator-wide pair
+`--default-jwt-issuer`/`--default-jwt-jwks-uri` (or the Function's own
+`jwt.issuer`/`jwt.jwksUri`) is what ties the two sides together: the issuer must
+be the one Terraform configured in Authentik, and the JWKS URI is where the edge
+fetches its signing keys.
 
 ## Reading status
 
 - `status.conditions` — check `Ready` for overall health; `PlatformReady`,
-  `SourceResolved`, `Built`, `Routed` and (when the Function asks for events or
+  `SourceResolved`, `Built`, `Routed`, `AuthConfigured` (only for
+  `auth.mode: Jwt`) and (when the Function asks for events or
   schedules) `EventingReady` narrow down which stage is failing.
   - `PlatformReady` is miura's view of the Knative Serving instance it owns.
     While it is `False`, no Knative Service is applied — but builds keep
@@ -204,6 +228,10 @@ API integration with Authentik.
   - `Routed` reports the `RoutesReady` condition of the Function's Knative
     Service (net-istio owns the route; see below), not anything miura
     generated itself.
+  - `AuthConfigured` reports the generated JWT objects: `Configured` when both
+    are reconciled, `IssuerMissing` when neither the spec nor the operator
+    flags supply an issuer/JWKS pair (nothing is written in that case), and
+    `Failed` if the write itself failed.
 - `status.source.resolvedCommit` / `status.source.lastPolledTime` — what
   commit is currently built, and when it was last checked.
 - `status.image` — the built image reference (with digest) currently
@@ -222,10 +250,12 @@ issuer, JWKS URI) — check the spec for that.
 Miura does not create an Istio `VirtualService` or `Gateway` for a Function.
 The route comes from net-istio, generated from the Knative Serving instance
 miura configures, bound to the edge workload and routed straight at the
-Function's revision. Miura's remaining edge object is one `ALLOW`
-`AuthorizationPolicy` per HTTP Function, in the edge workloads' namespace, so
-that the edge lets the Function's host through. Two consequences visible in the
-`Function` API:
+Function's revision. Miura's remaining edge objects are one `ALLOW`
+`AuthorizationPolicy` per HTTP Function in the edge workloads' namespace, so
+that the edge lets the Function's host through, plus — for `auth.mode: Jwt` —
+one `RequestAuthentication` and one host-scoped `DENY` `AuthorizationPolicy`
+there, which require and validate a token on that host. Two consequences visible
+in the `Function` API:
 
 - `triggers.http.pathPrefix` is no longer enforced: net-istio routes the whole
   host to the Function's Knative Service, and `status.url` therefore carries no

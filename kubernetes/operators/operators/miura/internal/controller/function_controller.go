@@ -6,7 +6,9 @@
 // picture. Reconciliation logic is split by concern: source.go (ref
 // resolution/polling), build.go (the build Job), serving.go (the Knative
 // Service), gateway.go (the per-Function edge ALLOW AuthorizationPolicy),
-// status.go (Routed/Ready from the Knative Service's own status) and
+// auth.go (the per-Function RequestAuthentication plus DENY
+// AuthorizationPolicy behind triggers.http.auth.mode: Jwt), status.go
+// (Routed/AuthConfigured/Ready from the generated objects' own status) and
 // platform.go (the Knative control plane miura owns). This file holds the
 // top-level Reconcile orchestration and manager wiring.
 package controller
@@ -58,6 +60,11 @@ type FunctionReconciler struct {
 // namespace, so this is a cluster-wide grant; the operator only ever writes it in
 // --default-gateway-namespace.
 // +kubebuilder:rbac:groups=security.istio.io,resources=authorizationpolicies,verbs=get;list;watch;create;update;patch;delete
+// RequestAuthentication is the JWT validation rule from auth.go, in the same
+// gateway namespace and gated on the same flag. Without this marker the generated
+// role silently lacks the grant and every Jwt Function's reconcile fails on the
+// first read of its own object.
+// +kubebuilder:rbac:groups=security.istio.io,resources=requestauthentications,verbs=get;list;watch;create;update;patch;delete
 
 func (r *FunctionReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
@@ -147,6 +154,23 @@ func (r *FunctionReconciler) doReconcile(ctx context.Context, fn *miurav1alpha1.
 		})
 		computeReady(fn)
 		return ctrl.Result{}, fmt.Errorf("reconcile ingress policies: %w", err)
+	}
+
+	if err := r.reconcileJWTAuth(ctx, fn); err != nil {
+		// Auth objects are part of the serving path (the DENY policy is what makes
+		// the Function's host require a token), so a failure is reported on
+		// AuthConfigured rather than left to Ready's view of the serving step alone.
+		// reconcileJWTAuth sets Configured/IssuerMissing itself for the two settled
+		// outcomes; this is the API-failure half.
+		meta.SetStatusCondition(&fn.Status.Conditions, metav1.Condition{
+			Type:               miurav1alpha1.ConditionAuthConfigured,
+			Status:             metav1.ConditionFalse,
+			Reason:             reasonAuthFailed,
+			Message:            fmt.Sprintf("jwt auth: %v", err),
+			ObservedGeneration: fn.Generation,
+		})
+		computeReady(fn)
+		return ctrl.Result{}, fmt.Errorf("reconcile jwt auth: %w", err)
 	}
 
 	computeReady(fn)

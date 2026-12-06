@@ -43,6 +43,16 @@ manager:
     # default-gateway-namespace at all). Miura no longer creates a Gateway object or
     # a VirtualService — routing is net-istio's, from the KnativeServing config above.
     - --ensure-function-gateway=true
+    # Operator-wide JWT defaults for triggers.http.auth.mode: Jwt. The issuer must
+    # match the OAuth2/OIDC provider Terraform owns in Authentik; the JWKS URI is
+    # where the edge fetches that provider's signing keys. A Function may override
+    # both per-instance (triggers.http.auth.jwt.issuer/jwksUri, which the API
+    # requires to be set as a pair). Empty means every Jwt Function has to supply
+    # its own pair: with neither in place the Function settles at
+    # AuthConfigured=False/IssuerMissing and no auth object is written. These are
+    # placeholders — a real install overrides them with --set-string/-f.
+    - --default-jwt-issuer=https://authentik.example.internal/application/o/miura/
+    - --default-jwt-jwks-uri=https://authentik.example.internal/application/o/miura/jwks/
     - --default-poll-interval=5m
     - --default-base-image=cgr.dev/chainguard/static:latest
     - --ko-image=ghcr.io/ko-build/ko:latest

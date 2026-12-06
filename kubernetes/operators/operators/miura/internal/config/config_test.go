@@ -95,6 +95,62 @@ func TestParseFlagsGatewayDefaults(t *testing.T) {
 	}
 }
 
+// TestParseFlagsJWTAuth pins the operator-wide JWT defaults: empty by default
+// (there is no portable correct issuer), settable by flag and by environment
+// fallback, with the explicit flag winning. Both halves feed the same
+// issuer/jwksUri pair auth.go resolves per Function, so a regression here would
+// either silently point every Jwt Function at the wrong provider or settle them
+// all at AuthConfigured=False/IssuerMissing.
+func TestParseFlagsJWTAuth(t *testing.T) {
+	for _, name := range []string{
+		"MIURA_DEFAULT_JWT_ISSUER",
+		"MIURA_DEFAULT_JWKS_URI",
+	} {
+		t.Setenv(name, "")
+	}
+
+	fs := flag.NewFlagSet("miura-test", flag.ContinueOnError)
+	cfg := ParseFlags(fs)
+	if err := fs.Parse(nil); err != nil {
+		t.Fatalf("parse flags: %v", err)
+	}
+	if cfg.DefaultJWTIssuer != "" || cfg.DefaultJWKSURI != "" {
+		t.Errorf("default JWT pair = %q/%q, want empty", cfg.DefaultJWTIssuer, cfg.DefaultJWKSURI)
+	}
+
+	if err := fs.Parse([]string{
+		"--default-jwt-issuer=https://authentik.example.internal/application/o/miura/",
+		"--default-jwt-jwks-uri=https://authentik.example.internal/application/o/miura/jwks/",
+	}); err != nil {
+		t.Fatalf("parse flags: %v", err)
+	}
+	if want := "https://authentik.example.internal/application/o/miura/"; cfg.DefaultJWTIssuer != want {
+		t.Errorf("DefaultJWTIssuer = %q, want %q", cfg.DefaultJWTIssuer, want)
+	}
+	if want := "https://authentik.example.internal/application/o/miura/jwks/"; cfg.DefaultJWKSURI != want {
+		t.Errorf("DefaultJWKSURI = %q, want %q", cfg.DefaultJWKSURI, want)
+	}
+}
+
+// TestParseFlagsJWTAuthEnv pins the environment fallbacks, which are how a chart
+// or a manager.env entry sets these without an args entry per flag.
+func TestParseFlagsJWTAuthEnv(t *testing.T) {
+	t.Setenv("MIURA_DEFAULT_JWT_ISSUER", "https://env-issuer.example.internal/")
+	t.Setenv("MIURA_DEFAULT_JWKS_URI", "https://env-issuer.example.internal/jwks/")
+
+	fs := flag.NewFlagSet("miura-test", flag.ContinueOnError)
+	cfg := ParseFlags(fs)
+	if err := fs.Parse(nil); err != nil {
+		t.Fatalf("parse flags: %v", err)
+	}
+	if want := "https://env-issuer.example.internal/"; cfg.DefaultJWTIssuer != want {
+		t.Errorf("from environment, DefaultJWTIssuer = %q, want %q", cfg.DefaultJWTIssuer, want)
+	}
+	if want := "https://env-issuer.example.internal/jwks/"; cfg.DefaultJWKSURI != want {
+		t.Errorf("from environment, DefaultJWKSURI = %q, want %q", cfg.DefaultJWKSURI, want)
+	}
+}
+
 // TestParseFlagsKnativePlatform covers the flags that describe the Knative
 // Serving instance miura owns (2026-12-12: miura is the only writer of Knative
 // configuration, so these are its own defaults rather than a chart's values).

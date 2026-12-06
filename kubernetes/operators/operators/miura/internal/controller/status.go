@@ -20,17 +20,27 @@ const (
 	reasonRoutedConfigured = "Configured"
 	reasonRoutedFailed     = "Failed"
 	reasonRoutedNotReady   = "NotReady"
+
+	// AuthConfigured's reasons. Configured and Failed are the reconciled / failed
+	// halves of the JWT objects auth.go writes; IssuerMissing is a settled outcome
+	// rather than an error — the Function asked for Jwt but neither its spec nor
+	// the operator-wide --default-jwt-issuer/--default-jwt-jwks-uri supplies a
+	// complete issuer/jwksUri pair, so there is nothing to validate against and no
+	// object was written.
+	reasonAuthConfigured    = "Configured"
+	reasonAuthFailed        = "Failed"
+	reasonAuthIssuerMissing = "IssuerMissing"
 )
 
 // presentConditionTypes returns the condition types expected for fn's
 // current spec. SourceResolved, Built and PlatformReady are always present
 // once reconciliation has run past the paused check (PlatformReady gates the
 // serving pipeline, see platform.go); Routed is only present when
-// triggers.http is set and EventingReady only when triggers has events or
-// schedules. AuthConfigured is deliberately excluded: JWT auth
-// (triggers.http.auth.mode: Jwt) is out of scope for this round's reconciler
-// (see IMPLEMENTERS.md) and is never set, so including it here would wedge
-// Ready at False forever for every Function, not just ones using it.
+// triggers.http is set, AuthConfigured only when
+// triggers.http.auth.mode is Jwt, and EventingReady only when triggers has
+// events or schedules. AuthConfigured is included for exactly the specs that
+// make auth.go set it: a mode it never reconciles for would wedge Ready at
+// False forever.
 func presentConditionTypes(fn *miurav1alpha1.Function) []string {
 	types := []string{
 		miurav1alpha1.ConditionSourceResolved,
@@ -39,6 +49,9 @@ func presentConditionTypes(fn *miurav1alpha1.Function) []string {
 	}
 	if fn.Spec.Triggers.HTTP != nil {
 		types = append(types, miurav1alpha1.ConditionRouted)
+		if fn.Spec.Triggers.HTTP.Auth.Mode == miurav1alpha1.AuthModeJwt {
+			types = append(types, miurav1alpha1.ConditionAuthConfigured)
+		}
 	}
 	if triggersNeedEventing(fn) {
 		types = append(types, miurav1alpha1.ConditionEventingReady)

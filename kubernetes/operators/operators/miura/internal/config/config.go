@@ -66,6 +66,23 @@ type Config struct {
 	// 2026-12-12, when routing moved to net-istio (see IMPLEMENTERS.md,
 	// "Knative platform ownership").
 	EnsureFunctionGateway bool
+	// DefaultJWTIssuer is the JWT issuer a Function's tokens are validated
+	// against when spec.triggers.http.auth.jwt.issuer is unset. Together
+	// with DefaultJWKSURI it is the "op default" pair docs/function.md
+	// refers to: a value a Function may override per-instance, but which has
+	// to be configured once at the operator level (the issuer must match the
+	// Authentik provider Terraform owns — miura does not create it). Both are
+	// empty by default because there is no portable correct value; a Jwt
+	// Function whose effective pair is incomplete settles at
+	// AuthConfigured=False/IssuerMissing instead of failing its reconcile,
+	// and auth.go writes no auth object for it.
+	DefaultJWTIssuer string
+	// DefaultJWKSURI is the JWKS endpoint the edge fetches the issuer's
+	// signing keys from when spec.triggers.http.auth.jwt.jwksUri is unset.
+	// It is resolved as a pair with DefaultJWTIssuer: one without the other
+	// cannot validate a token, so an incomplete pair is reported as
+	// IssuerMissing rather than half-applied.
+	DefaultJWKSURI string
 	// KnativeServingNamespace is the namespace miura creates and owns its
 	// KnativeServing instance in. Miura is the single writer of that
 	// instance's spec.config (see IMPLEMENTERS.md, "Knative platform
@@ -131,6 +148,8 @@ var defaults = Config{
 	DefaultGatewayNamespace: "",
 	DefaultGatewaySelector:  "app=istio-gateway",
 	EnsureFunctionGateway:   true,
+	DefaultJWTIssuer:        "",
+	DefaultJWKSURI:          "",
 	KnativeServingNamespace: "miura-serving",
 	KnativeServingName:      "miura-serving",
 	KnativeServingVersion:   "1.21.1",
@@ -270,6 +289,8 @@ func (v *int32Value) Set(s string) error {
 //	--default-gateway-namespace MIURA_DEFAULT_GATEWAY_NAMESPACE
 //	--default-gateway-selector  MIURA_DEFAULT_GATEWAY_SELECTOR
 //	--ensure-function-gateway   MIURA_ENSURE_FUNCTION_GATEWAY
+//	--default-jwt-issuer        MIURA_DEFAULT_JWT_ISSUER
+//	--default-jwt-jwks-uri      MIURA_DEFAULT_JWKS_URI
 //	--knative-serving-namespace MIURA_KNATIVE_SERVING_NAMESPACE
 //	--knative-serving-name      MIURA_KNATIVE_SERVING_NAME
 //	--knative-serving-version   MIURA_KNATIVE_SERVING_VERSION
@@ -308,6 +329,14 @@ func ParseFlags(fs *flag.FlagSet) *Config {
 		envBool("MIURA_ENSURE_FUNCTION_GATEWAY", defaults.EnsureFunctionGateway),
 		"Manage the external serving network: reconcile the configured Istio Gateway and one "+
 			"ALLOW AuthorizationPolicy per HTTP Function. Set to false to opt out entirely.")
+	fs.StringVar(&cfg.DefaultJWTIssuer, "default-jwt-issuer",
+		envString("MIURA_DEFAULT_JWT_ISSUER", defaults.DefaultJWTIssuer),
+		"Default JWT issuer for triggers.http.auth.mode: Jwt when spec.triggers.http.auth.jwt.issuer is "+
+			"unset; must be set together with --default-jwt-jwks-uri.")
+	fs.StringVar(&cfg.DefaultJWKSURI, "default-jwt-jwks-uri",
+		envString("MIURA_DEFAULT_JWKS_URI", defaults.DefaultJWKSURI),
+		"Default JWKS URI for triggers.http.auth.mode: Jwt when spec.triggers.http.auth.jwt.jwksUri is "+
+			"unset; must be set together with --default-jwt-issuer.")
 	fs.StringVar(&cfg.KnativeServingNamespace, "knative-serving-namespace",
 		envString("MIURA_KNATIVE_SERVING_NAMESPACE", defaults.KnativeServingNamespace),
 		"Namespace of the KnativeServing instance miura creates and owns.")

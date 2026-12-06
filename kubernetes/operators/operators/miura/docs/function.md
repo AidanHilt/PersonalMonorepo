@@ -49,14 +49,14 @@ configuration supplies the value when the field is unset.
 | `triggers.http` | object | no | — | see below | no |
 | `triggers.http.hostname` | string | no | `<name>.<op-domain>` | valid DNS name; max length 253 | no |
 | `triggers.http.pathPrefix` | string | no | `/` | must start with `/`; no longer enforced — net-istio routes the Function's whole host (see "Routing ownership" below); max length 256 | no |
-| `triggers.http.gateway.name` | string | no | op default | only decides whether miura writes the Function's edge allow rule (see "Routing ownership"); no longer affects routing | no |
+| `triggers.http.gateway.name` | string | no | op default | only decides whether miura writes the Function's edge objects (the `ALLOW` policy and, for `Jwt`, the auth pair); no longer affects routing | no |
 | `triggers.http.gateway.namespace` | string | no | op default | as above | no |
 | `triggers.http.auth.mode` | enum (`None`, `Jwt`) | yes, whenever `triggers.http` is set | — | required with no default when `http` is set | no |
 | `triggers.http.auth.jwt.audiences` | []string | required when `mode: Jwt` | — | min 1 item; max 32 items; each max length 253 | no |
 | `triggers.http.auth.jwt.requiredGroups` | []string | no | `[]` | token accepted if it carries at least one listed group (any-of), read from the `groups` claim; max 32 items; each max length 253 | no |
 | `triggers.http.auth.jwt.requiredScopes` | []string | no | `[]` | token accepted only if it carries every listed scope (all-of), read from the `scope` claim; max 32 items; each max length 253 | no |
-| `triggers.http.auth.jwt.issuer` | string | no | op default | CEL: both `issuer` and `jwksUri` set, or neither; max length 512 | no |
-| `triggers.http.auth.jwt.jwksUri` | string | no | op default | CEL: both `issuer` and `jwksUri` set, or neither; max length 512 | no |
+| `triggers.http.auth.jwt.issuer` | string | no | op default (`--default-jwt-issuer`) | CEL: both `issuer` and `jwksUri` set, or neither; max length 512 | no |
+| `triggers.http.auth.jwt.jwksUri` | string | no | op default (`--default-jwt-jwks-uri`) | CEL: both `issuer` and `jwksUri` set, or neither; max length 512 | no |
 | `triggers.events` | []object | no | `[]` | max 32 items | no |
 | `triggers.events[].broker` | string | yes (per entry) | — | name of a Knative Broker in the same namespace; max length 253 | no |
 | `triggers.events[].filter` | map[string]string | no | `{}` | CloudEvents attribute filter; every entry must match exactly (no wildcards); max 32 entries | no |
@@ -144,14 +144,12 @@ Notes:
   pattern: `<name>-trigger-<hash8>`.
 - `auth` lives under `http` (not at the `triggers` level) because
   Knative Eventing deliveries (from `events`/`schedules`) carry no JWT.
-  The generated `AuthorizationPolicy` must be scoped to the gateway,
-  host, and path used by `triggers.http`, not the whole workload —
-  otherwise eventing traffic to the same Knative Service would be
-  blocked by a policy meant only for HTTP ingress. (That is the future
-  JWT-auth `AuthorizationPolicy`; the host-scoped `ALLOW` policy
-  described under "Edge allow policies" below is a different
-  object, attached to the *gateway* workloads rather than to the
-  Function, and only concerns traffic that reaches the edge.)
+  The generated auth objects are scoped to the gateway workload and the
+  Function's whole host (see "JWT authentication" below), not to the
+  Function's Knative Service, so eventing traffic — which never reaches the
+  edge — is unaffected. The host-scoped `ALLOW` policy described under "Edge
+  allow policies" is a different object, attached to the *gateway* workloads
+  and only concerned with traffic that reaches the edge.
 - If `triggers.http` is absent, the generated Knative Service is
   cluster-local (`networking.knative.dev/visibility: cluster-local`) and no
   edge allow rule is written for it. Miura creates no route object either way:
@@ -229,7 +227,14 @@ Condition types (`metav1.Condition`):
 - `Routed` — only present when `triggers.http` is set. Mirrors the generated
   Knative Service's own `RoutesReady` condition; reasons: `Configured`,
   `Failed`, `NotReady`.
-- `AuthConfigured` — only present when `triggers.http.auth.mode: Jwt`
+- `AuthConfigured` — only present when `triggers.http.auth.mode: Jwt`.
+  Reasons: `Configured` (both generated objects reconciled), `Failed` (the
+  reconcile could not write them, or miura is not managing the edge at all
+  because `--ensure-function-gateway=false`), `IssuerMissing` (neither the
+  spec's
+  `jwt.issuer`/`jwt.jwksUri` pair nor the operator-wide
+  `--default-jwt-issuer`/`--default-jwt-jwks-uri` supplies a complete pair, so
+  nothing was written; a settled state, not an error that requeues).
 - `Ready` — reasons include `Paused` (set False while `spec.paused` is
   true); otherwise the logical AND of whichever of the above conditions
   are present for the current spec
@@ -245,7 +250,9 @@ children, created and garbage-collected automatically:
 - Build `Job` (runs `ko`)
 - Knative `Service`
 - `RequestAuthentication` + `AuthorizationPolicy` — only when
-  `triggers.http.auth.mode: Jwt`
+  `triggers.http.auth.mode: Jwt`. These are the one exception to the owner
+  reference: they have to live in the edge gateway workloads' namespace, so
+  they are cleaned up by a label sweep instead — see "JWT authentication".
 - Knative `Trigger` — one per `triggers.events[]` entry, named
   `<name>-trigger-<hash8>`
 - Knative `PingSource` — one per `triggers.schedules[]` entry, named
@@ -263,7 +270,10 @@ The operator also owns, cluster-level and with no owner reference:
 - the `KnativeServing` instance (and, on demand, `KnativeEventing`) it runs
   Functions on — see "Knative platform ownership" below;
 - one `ALLOW` `AuthorizationPolicy` per HTTP Function, in the edge gateway
-  workloads' namespace — see "Edge allow policies" below.
+  workloads' namespace — see "Edge allow policies" below;
+- one `RequestAuthentication` plus one `DENY` `AuthorizationPolicy` per
+  `auth.mode: Jwt` Function, in the same namespace — see "JWT authentication"
+  below.
 
 ## Knative platform ownership
 
@@ -433,19 +443,92 @@ edge (deny-by-default is the normal case), not an open one:
   namespace's policies behind. They all carry `miura.io/managed=true` and
   can be deleted by label.
 
+## JWT authentication
+
+`triggers.http.auth.mode: Jwt` asks miura to require a valid JWT on the
+Function's host. Per such Function miura writes two Istio objects, like the
+`ALLOW` policy above in the edge gateway workloads' namespace
+(`--default-gateway-namespace`), selected by `--default-gateway-selector`:
+
+| Object | Name | What it does |
+| --- | --- | --- |
+| `RequestAuthentication` (`security.istio.io/v1`) | `miura-jwt-<function-name>-<function-namespace>` | Validates a presented token: which issuer and JWKS URI sign it, and which audiences it must carry. It never *requires* a token. |
+| `AuthorizationPolicy` (`action: DENY`) | `miura-jwt-deny-<function-name>-<function-namespace>` | Requires a valid token on the Function's host, then applies `requiredGroups` (any-of) and `requiredScopes` (all-of). |
+
+Both carry `miura.io/managed=true`, `miura.io/function`,
+`miura.io/function-namespace` and `miura.io/host`, and are removed when the
+Function is gone, drops `triggers.http`, switches back to `mode: None`, or
+points at a different gateway — the same label-sweep contract (and the same
+"no finalizer" caveat) as the `ALLOW` policy above.
+
+How the requirements are enforced:
+
+- **Authentication** (issuer, JWKS URI, signature, `audiences`) is the
+  `RequestAuthentication`'s job. Istio accepts a token carrying any of the
+  listed audiences; a token with the wrong audience, issuer or signature is
+  simply not a valid token, and an invalid token is treated like no token at
+  all.
+- **Requiring a token** is the `DENY` policy's first rule: any request with no
+  authenticated principal is denied. That is why the pair is two objects — a
+  `RequestAuthentication` validates tokens but does not demand one.
+- **`requiredGroups`** is any-of: the token is accepted if its `groups` claim
+  carries at least one listed group, so the rule denies a token whose `groups`
+  claim carries none of them (including a token with no `groups` claim at all).
+- **`requiredScopes`** is all-of: every listed scope must be in the token's
+  `scope` claim. Istio treats that claim as space-delimited, so each scope is
+  matched individually; the policy carries one deny rule per scope.
+
+Enforcement is a separate `DENY` object and never folded into the `ALLOW`
+policy: Istio unions `ALLOW` policies, so a JWT requirement expressed there
+would be bypassed by any other `ALLOW` policy that matches the same host.
+`DENY` takes precedence over `ALLOW`, and the two layers compose — the `ALLOW`
+policy admits the host to the edge, the `DENY` policy says that host needs a
+token.
+
+### Issuer and JWKS URI defaults
+
+`triggers.http.auth.jwt.issuer`/`jwksUri` are both-or-neither in the spec. When
+the Function leaves them unset, the operator-wide pair applies:
+
+| Flag | Environment | Meaning |
+| --- | --- | --- |
+| `--default-jwt-issuer` | `MIURA_DEFAULT_JWT_ISSUER` | JWT issuer every `Jwt` Function is validated against unless it overrides it — must match the Authentik provider Terraform owns |
+| `--default-jwt-jwks-uri` | `MIURA_DEFAULT_JWKS_URI` | JWKS endpoint for that issuer's signing keys |
+
+Both default to empty, because no value is correct across environments. A
+`Jwt` Function whose effective pair is incomplete gets **no** auth objects,
+`AuthConfigured=False` with reason `IssuerMissing`, and therefore `Ready=False`
+— a settled state, fixed by setting the spec fields or reinstalling the
+operator with the flags; the reconciler does not retry it as an error.
+
+### Opting out
+
+Like the `ALLOW` policy, these objects are part of
+`--ensure-function-gateway=false`: one flag owns everything miura writes into
+the gateway namespace, so an installation that reconciles its own JWT policies
+sets it to `false` and miura touches nothing there at all. A `Jwt` Function in
+such a deployment is not reported healthy: `AuthConfigured` stays `False` with
+reason `Failed` and a message naming the flag, so `Ready` reads `False` until
+the Function's auth is actually enforced by whatever owns the edge there. That
+is deliberate — miura cannot verify somebody else's policy, and `Ready=True`
+would claim an unauthenticated Function is fine.
+
 ## Lifecycle and finalizers
 
 No finalizer is used. All generated cluster objects inside the Function's
 namespace carry an owner reference back to the `Function` and are
 garbage-collected by Kubernetes when it is deleted. Built images already
 pushed to the registry are not deleted and remain in the registry. The
-per-Function `ALLOW` policy in the gateway namespace cannot be
-owner-referenced and is cleaned up by the label sweep described above instead.
+per-Function edge objects in the gateway namespace (`ALLOW` policy, and the
+`RequestAuthentication`/`DENY` pair for `auth.mode: Jwt`) cannot be
+owner-referenced and are cleaned up by the label sweeps described above
+instead.
 The `KnativeServing`/`KnativeEventing` instances are cluster-level and survive
 Function deletion by design — they are the platform Functions run on.
 
 A finalizer on `Function` — holding deletion open until the operator has
-removed the Function's `ALLOW` policy, so cleanup is guaranteed even if the
+removed the Function's edge objects (`ALLOW` policy, and the
+`RequestAuthentication`/`DENY` pair), so cleanup is guaranteed even if the
 operator was down when the Function was deleted — is a known **future
 nice-to-have** and deliberately not used today. The operator's own
 lifecycle in development churns (it is restarted, rebuilt and reinstalled

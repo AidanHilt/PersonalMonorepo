@@ -188,10 +188,14 @@ already described. Nothing referenced the old path.
   (client credentials, device code, browser PKCE), or just consume a token
   pasted into `authToken`, is a question for a later discussion. Until it is
   answered, `http-jwt.bru` supports only an already-issued token.
-- **JWT enforcement is not reconciled yet.** The `Function` API accepts
-  `triggers.http.auth.mode: Jwt`, but this implementation round does not
-  generate the `RequestAuthentication`/`AuthorizationPolicy` for it (see
-  `../../IMPLEMENTERS.md`, "Scope of this round"). Today the `http-jwt`
-  function therefore answers `200` even with an empty `authToken`, so that
-  request fails until the auth half of the reconciler lands. The assertion
-  encodes the intended behavior, not today's.
+- **JWT enforcement is reconciled.** `triggers.http.auth.mode: Jwt` now
+  generates the `RequestAuthentication` and `DENY` `AuthorizationPolicy` for
+  the Function's host (see `../../IMPLEMENTERS.md`, "JWT authentication"), so
+  the `http-jwt` function really answers `401` with an empty `authToken` and
+  `200` with a token that satisfies its `audiences`/`requiredGroups`/
+  `requiredScopes`. That behavior depends on the operator having an effective
+  issuer/JWKS pair — the Function's own `jwt.issuer`/`jwksUri`, or the
+  operator-wide `--default-jwt-issuer`/`--default-jwt-jwks-uri`. Without one,
+  the Function reports `AuthConfigured=False`/`IssuerMissing` and *no* auth
+  object exists, so it would answer `200` unauthenticated: check that condition
+  before reading a `200` as a passing JWT test.

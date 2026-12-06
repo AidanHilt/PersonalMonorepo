@@ -401,9 +401,11 @@ func TestTriggersNeedEventing(t *testing.T) {
 }
 
 // TestPresentConditionTypes pins which conditions participate in Ready. Including
-// a condition the reconciler never sets would wedge Ready at False forever (the
-// reason AuthConfigured is excluded), so the always-present set is deliberately
-// the conditions a reconcile past the paused check always writes.
+// a condition the reconciler never sets would wedge Ready at False forever, so the
+// always-present set is deliberately the conditions a reconcile past the paused
+// check always writes, and the spec-dependent ones are only added for the specs
+// that make their reconciler set them (AuthConfigured for triggers.http.auth.mode:
+// Jwt, see auth.go).
 func TestPresentConditionTypes(t *testing.T) {
 	cases := []struct {
 		name string
@@ -418,6 +420,19 @@ func TestPresentConditionTypes(t *testing.T) {
 				miurav1alpha1.ConditionBuilt,
 				miurav1alpha1.ConditionPlatformReady,
 				miurav1alpha1.ConditionRouted,
+			},
+		},
+		{
+			name: "jwt mode adds AuthConfigured",
+			spec: miurav1alpha1.TriggersSpec{HTTP: &miurav1alpha1.HTTPTrigger{
+				Auth: miurav1alpha1.AuthSpec{Mode: miurav1alpha1.AuthModeJwt, JWT: &miurav1alpha1.JWTAuthSpec{Audiences: []string{"aud"}}},
+			}},
+			want: []string{
+				miurav1alpha1.ConditionSourceResolved,
+				miurav1alpha1.ConditionBuilt,
+				miurav1alpha1.ConditionPlatformReady,
+				miurav1alpha1.ConditionRouted,
+				miurav1alpha1.ConditionAuthConfigured,
 			},
 		},
 		{

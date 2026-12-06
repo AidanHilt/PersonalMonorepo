@@ -50,17 +50,21 @@ which is what reaches a cluster whose node lives on another host). See
 `operators/miura/` is the one operator present today. Its Go module path
 is `miura`, its CRD kind is `Function` (group `miura.io`, short name
 `fn`), and its reconciler is `FunctionReconciler`. The `Function` fold is
-implemented end-to-end for the minimal shape (HTTP trigger, `auth.mode:
-None`) — source resolution, build `Job`, the Knative Serving instance the
+implemented end-to-end for the HTTP serving path in both auth modes
+(`auth.mode: None` and `Jwt`) — source resolution, build `Job`, the Knative
+Serving instance the
 operator owns (`KnativeServing`, plus a lazily-installed `KnativeEventing`),
-the Knative `Service`, and one host-scoped `ALLOW` `AuthorizationPolicy` per
-HTTP `Function`, written in the edge gateway workloads' namespace and cleaned
+the Knative `Service`, one host-scoped `ALLOW` `AuthorizationPolicy` per
+HTTP `Function`, and for `Jwt` a `RequestAuthentication` plus a host-scoped
+`DENY` `AuthorizationPolicy` — the last three written in the edge gateway
+workloads' namespace and cleaned
 up by a label sweep rather than owner references. Miura publishes no Istio
 `VirtualService` or `Gateway`: routing is net-istio's, generated from the
-Knative Serving instance miura configures (retired 2026-12-12). JWT auth,
-event/schedule delivery and `FunctionRepository` are not reconciled yet; see
+Knative Serving instance miura configures (retired 2026-12-12). Event/schedule
+delivery and `FunctionRepository` are not reconciled yet; see
 `operators/miura/IMPLEMENTERS.md` for the design ("Knative platform ownership"
-covers the control plane, "Edge allow policies" the policy layer), and its
+covers the control plane, "Edge allow policies" and "JWT authentication" the
+policy layers), and its
 "Scope of this round" for the exact boundary.
 
 ## Directory layout
@@ -519,9 +523,8 @@ applied as YAML and break the loop.
   scheme, plus actual image/chart publishing, is a separate, later piece
   of work; this flake does not push or publish anything today.
 - **Much of the `Function` spec is accepted by the API but not
-  reconciled.** Only the minimal shape is implemented (see "Overview"
-  above): `triggers.http.auth.mode: Jwt` is validated but no
-  `RequestAuthentication`/`AuthorizationPolicy` is generated,
+  reconciled.** The HTTP serving path is implemented in both auth modes
+  (see "Overview" above);
   `triggers.events`/`triggers.schedules` generate no `Trigger`/
   `PingSource`, `source.secretRef` (private repos) is ignored, and the
   `FunctionRepository` kind exists only in `docs/funcrepo.md`. Worth
