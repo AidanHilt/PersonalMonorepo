@@ -17,6 +17,12 @@
 # (which drags in npm + corepack) -- npmExtensions repoints node_modules
 # scripts at nodejs-slim after the npm-requiring build step, and
 # disallowedReferences makes any regression a build failure.
+#
+# Source patches: an npm-published extension's shipped TypeScript can need a
+# small build-time fix, applied to the resolved package in npmExtensions'
+# installPhase ("Source patches" there). Each patch runs post-cache -- no
+# npmDepsHash/lockfile impact -- and carries a grep assertion so an extension
+# version bump fails the build loudly rather than silently dropping it.
 
 {
   pkgs,
@@ -167,6 +173,50 @@ let
       runHook preInstall
       mkdir -p "$out"
       cp -r node_modules "$out/node_modules"
+
+      # ---- Source patches -------------------------------------------------
+      # Applied to the RESOLVED package, after the copy above: entirely
+      # post-cache, so npmDepsHash and package-lock.json are untouched (only a
+      # dependency change moves them). Each patch is followed by a grep
+      # assertion on the patched text, so an extension version bump that
+      # changes the source fails this build rather than silently no-op-ing.
+
+      # @gotgenes/pi-subagents-worktrees: cleanupWorktree() commits a subagent
+      # worktree with `git add -A`, which respects .gitignore. This repo
+      # gitignores .agent/ (agent-validate's bookkeeping), so the validation
+      # artifact .agent/validated.json never made it into the branch commit --
+      # and agent-stage reads that artifact FROM the branch, so its own checks
+      # could never pass. Force-add it directly after stageAll(), before the
+      # commit. runGit throws on a non-zero git exit, hence the try/catch:
+      # absent is fine (a no-changes worktree is removed without committing).
+      # The needle appears exactly once at v0.3.3 -- commitStaged's hook-retry
+      # path uses stageAll(worktreePath), a different parameter name.
+      #
+      # NOTE: the insertion below sits 2 spaces deeper than the file it lands
+      # in. Nix strips this phase's own indentation from every line, so the
+      # source's 10/12 spaces become the 4-space `try` / 6-space body the
+      # surrounding TypeScript uses. Keep that offset when editing it.
+      worktreeTs="$out/node_modules/@gotgenes/pi-subagents-worktrees/src/worktree.ts"
+      substituteInPlace "$worktreeTs" \
+        --replace 'stageAll(worktree.path);' 'stageAll(worktree.path);
+          try {
+            // stageAll respects .gitignore, and repos commonly gitignore .agent/
+            // (agent-validate bookkeeping). agent-stage reads the validation
+            // artifact from the branch commit, not the (now-removed) worktree, so
+            // the artifact must ride along in the commit: force-add it.
+            runGit(worktree.path, ["add", "-f", "--", ".agent/validated.json"]);
+          } catch (err) {
+            debugLog("force-add .agent/validated.json (absent is fine)", err);
+          }'
+
+      # Fail loudly if the patch above stopped applying (substituteInPlace is
+      # a no-op when its needle is gone).
+      grep -Fq '"add", "-f", "--", ".agent/validated.json"' "$worktreeTs" || {
+        echo "ERROR: extra-extensions.nix: the @gotgenes/pi-subagents-worktrees patch did not apply." >&2
+        echo "       The extension source changed (version bump?); re-verify the substituteInPlace needle/replacement." >&2
+        exit 1
+      }
+
       runHook postInstall
     '';
 
@@ -416,45 +466,45 @@ let
         # copies read-only, so chmod just the selected dirs before patchelf runs.
         # An unsatisfied library fails the build loudly; see nativeRuntimeLibs.
         ${lib.optionalString isLinux ''
-        patchDirs=()
-        seenPkgs=" "
-        walkDeps() {
-          local pkg="$1" pj dep
-          case "$seenPkgs" in *" $pkg "*) return 0;; esac
-          seenPkgs="$seenPkgs$pkg "
-          pj="$out/node_modules/$pkg/package.json"
-          [ -f "$pj" ] || return 0
-          patchDirs+=("$out/node_modules/$pkg")
-          for dep in $(jq -r '((.dependencies // {}) + (.optionalDependencies // {})) | keys[]' "$pj"); do
-            walkDeps "$dep"
-          done
-        }
-        ${lib.concatStringsSep "\n" (
-          lib.zipListsWith (name: dir: ''
-            patchDirs+=("$out/${dir}")
-            walkDeps "${name}"
-          '') patchTargets patchTargetDirs
-        )}
+          patchDirs=()
+          seenPkgs=" "
+          walkDeps() {
+            local pkg="$1" pj dep
+            case "$seenPkgs" in *" $pkg "*) return 0;; esac
+            seenPkgs="$seenPkgs$pkg "
+            pj="$out/node_modules/$pkg/package.json"
+            [ -f "$pj" ] || return 0
+            patchDirs+=("$out/node_modules/$pkg")
+            for dep in $(jq -r '((.dependencies // {}) + (.optionalDependencies // {})) | keys[]' "$pj"); do
+              walkDeps "$dep"
+            done
+          }
+          ${lib.concatStringsSep "\n" (
+            lib.zipListsWith (name: dir: ''
+              patchDirs+=("$out/${dir}")
+              walkDeps "${name}"
+            '') patchTargets patchTargetDirs
+          )}
 
-        if [ "''${#patchDirs[@]}" -gt 0 ]; then
-          chmod -R u+w "''${patchDirs[@]}"
+          if [ "''${#patchDirs[@]}" -gt 0 ]; then
+            chmod -R u+w "''${patchDirs[@]}"
 
-          # Strip prebuilt ELF binaries/addons (they usually ship unstripped,
-          # often tens of MB of symbols). Must happen BEFORE autoPatchelf so
-          # patchelf's edits are not undone. runCommand has no fixup phase, so
-          # nothing strips for us. Only real ELF files are touched (magic-byte
-          # check), so scripts and data files are left alone.
-          elfmagic="$(printf '\177ELF')"
-          while IFS= read -r -d "" f; do
-            if [ "$(head -c4 "$f" 2>/dev/null)" = "$elfmagic" ]; then
-              strip --strip-unneeded "$f" 2>/dev/null || true
-            fi
-          done < <(find "''${patchDirs[@]}" -type f \
-                     \( -name '*.node' -o -name '*.so' -o -name '*.so.*' -o -perm -u+x \) \
-                     -print0)
+            # Strip prebuilt ELF binaries/addons (they usually ship unstripped,
+            # often tens of MB of symbols). Must happen BEFORE autoPatchelf so
+            # patchelf's edits are not undone. runCommand has no fixup phase, so
+            # nothing strips for us. Only real ELF files are touched (magic-byte
+            # check), so scripts and data files are left alone.
+            elfmagic="$(printf '\177ELF')"
+            while IFS= read -r -d "" f; do
+              if [ "$(head -c4 "$f" 2>/dev/null)" = "$elfmagic" ]; then
+                strip --strip-unneeded "$f" 2>/dev/null || true
+              fi
+            done < <(find "''${patchDirs[@]}" -type f \
+                       \( -name '*.node' -o -name '*.so' -o -name '*.so.*' -o -perm -u+x \) \
+                       -print0)
 
-          autoPatchelf "''${patchDirs[@]}"
-        fi
+            autoPatchelf "''${patchDirs[@]}"
+          fi
         ''}
       '';
 

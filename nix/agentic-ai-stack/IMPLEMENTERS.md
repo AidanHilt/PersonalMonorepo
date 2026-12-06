@@ -792,6 +792,42 @@ pattern-based allow/ask/deny rules for `edit`/`write`/`read`/`bash`. This
 is a guardrail on top of the real boundary described above, not a
 substitute for it — see "Threat model" above.
 
+## Extensions build (`extra-extensions.nix`)
+
+`extra-extensions.nix` builds `pi-extra-extensions` from
+`extensions/package.json` + `package-lock.json` (npm, resolved through
+`buildNpmPackage`'s fixed-output npm cache) and
+`extensions/git-extensions.nix` (pinned `fetchFromGitHub`); see
+[extensions/README.md](extensions/README.md) for the add-an-extension
+workflow. Two post-processing steps happen at BUILD time and are easy to
+miss:
+
+- **Native binaries** — opt-in `autoPatchelf` per extension
+  (`autoPatchExtensions`), Linux only; see the file's own header.
+- **Source patches** — an npm-published extension's shipped TypeScript runs
+  untranspiled (`package.json`'s `files` ships `src/` and nothing is built),
+  so a small behavioural fix can only be applied by patching the RESOLVED
+  package. Those patches live in `npmExtensions`' `installPhase`, AFTER
+  `node_modules` is copied into `$out` — i.e. entirely post-cache, so neither
+  `npmDepsHash` nor the lockfile changes when a patch is added or edited
+  (only a real dependency change moves them). Each patch is paired with a
+  `grep -Fq` assertion against the patched text in the same phase, so an
+  extension version bump that rewrites the patched file fails the build
+  loudly instead of silently dropping the patch — when bumping a patched
+  extension, re-verify the `substituteInPlace` needle against the new
+  source. Note the inserted TypeScript block in `installPhase` is indented
+  two spaces deeper than its final position, because Nix strips the phase's
+  own indentation from every line of the string.
+
+Current patch: `@gotgenes/pi-subagents-worktrees`. Its `cleanupWorktree()`
+stages a subagent worktree with `git add -A`, which respects `.gitignore`;
+this repo gitignores `.agent/` (agent-validate's bookkeeping), so
+`.agent/validated.json` never reached the committed branch — and
+`agent-stage` reads that artifact FROM the branch, so its checks could never
+pass. The patch force-adds `.agent/validated.json` right after `stageAll()`,
+tolerating its absence (a no-changes worktree is removed without
+committing, so it has no branch at all).
+
 ## Making changes
 
 - **Changing the work profile**: edit `profiles/work.base.json`
@@ -808,6 +844,10 @@ substitute for it — see "Threat model" above.
   (`scripts/update-pi-extensions.sh`) regenerates
   `extensions/package-lock.json`/`git-extensions.nix`; see
   [extensions/README.md](extensions/README.md).
+- **Patching an extension's source**: add the `substituteInPlace` +
+  `grep -Fq` assertion pair to `extra-extensions.nix`'s `npmExtensions`
+  `installPhase` (see "Extensions build" above). No `npmDepsHash` or
+  lockfile regeneration is involved.
 - **Updating pinned skills**: edit `extra-skills.nix` (sources/`enable`
   list) — see README.md's "Agent skills" section.
 - **The `IMPLEMENT` agent definition and worktrees**: `config/agent/
