@@ -456,22 +456,26 @@ applied as YAML and break the loop.
   it and none is in scope here.
 - **Parameterization contract.** No request file carries a host, path or
   credential: every value is a variable, and every environment file under
-  `api/environments/` declares exactly the same variable set (`baseUrl`,
-  `authToken`, plus a `hostHeader<Fixture>`/`functionPath<Fixture>` pair per
-  request). Adding an environment means copying an env file and changing
-  *values only*; request files are never edited to retarget. Committed env
-  files hold empty placeholders — real values go in an ignored
-  `*-private.bru` or the GUI's own environment.
+  `api/environments/` declares exactly the same variable set — `baseUrl`, the
+  four tokens, plus a `hostHeader<Fixture>`/`functionPath<Fixture>` pair per
+  request. The tokens are one per `http-jwt` claim variant (`authToken`,
+  `authTokenNoScope`, `authTokenNoGroups`, `authTokenWrongAudience`), so the
+  whole collection passes in a single run. Adding an environment means copying
+  an env file and changing *values only*; request files are never edited to
+  retarget. Committed env files hold empty placeholders — real values go in an
+  ignored `*-private.bru` or the GUI's own environment.
 - **Fixture move.** The former `test/fixtures/valid-but-heavy/` directory
   (the four heavier valid fixtures: `events`, `events-and-schedule`,
   `http-jwt`, `schedule`) is gone; those files now sit beside
   `minimal.yaml` in `test/fixtures/valid/`, so all five valid fixtures are
   reconciled. Nothing referenced the old path.
-- **Open question: `authToken` source.** How a caller obtains the JWT the
-  `http-jwt` fixture expects is undecided and deliberately not invented in
-  the collection; until it is settled, that request only consumes an
-  already-issued token and asserts `401` without one. See
-  `operators/miura/IMPLEMENTERS.md`.
+- **Token minting.** `authentik-test-token` (`nix/scripts`) mints a fixture
+  token from the OAuth2 client credentials the `miura-auth` Terraform module
+  writes to the `miura-auth` Vault mount (one KV entry per fixture audience,
+  read by `--entry`), so the collection itself stays credential-free. Which
+  scopes each of the four tokens needs is in
+  `operators/miura/test/api/README.md`, which is the authoritative contract;
+  `operators/miura/IMPLEMENTERS.md` covers how the fixtures are routed.
 
 ## Gotchas
 
