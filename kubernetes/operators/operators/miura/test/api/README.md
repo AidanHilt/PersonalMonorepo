@@ -69,7 +69,7 @@ are never edited to point somewhere else).
 | `authTokenNoScope` | Bearer token for the `http-jwt-no-scope` request: audience and `groups` correct, but without the function's required `fixture:read` scope. Empty skips that request. |
 | `authTokenNoGroups` | Bearer token for the `http-jwt-no-groups` request: the required `fixture:read` scope present, but minted without the `profile` scope, so it carries no `groups` claim at all. Empty skips that request. |
 | `authTokenWrongAudience` | Bearer token for the `http-jwt-wrong-audience` request: a real Authentik token issued by a different provider, so its `aud` is not accepted. Empty skips that request. |
-| `hostHeader<Fixture>` | Value sent as the `Host` header for that fixture's request. The edge gateway routes on the `Host` header (see `../../IMPLEMENTERS.md`, "Routing: why miura publishes none"), so this is the function's own hostname, e.g. `minimal.example.internal`, not the gateway's. |
+| `hostHeader<Fixture>` | Value sent as the `Host` header for that fixture's request. The edge gateway routes on the `Host` header (see `../../IMPLEMENTERS.md`, "Routing: why miura publishes none"), so this is the function's own hostname — `<name>.<domain>`, where `<domain>` is the installation's `--default-domain` (`minimal.api.staging-cluster-lb.lan` on staging) — not the gateway's. |
 | `functionPath<Fixture>` | Path appended to `baseUrl` for that fixture's request. |
 
 `<Fixture>` is one of `Minimal`, `Schedule`, `Events`, `EventsAndSchedule`,
@@ -85,27 +85,29 @@ own URL, and (for the two with `triggers.http`) its own `VirtualService`
 host: one environment can address all five functions at once.
 
 The committed environments carry the non-secret routing values for the
-environment they name — `staging.bru` points at the staging cluster's Istio
-gateway and at the function hosts miura routes there — so a fresh clone can
-run against that cluster without editing anything. An environment for
+environment they name — `staging.bru` points `baseUrl` at the staging cluster's
+dedicated miura gateway (master-stack's `miura-gateway`, on its own
+load-balancer address) and the `hostHeader<Fixture>` values at the function
+hosts under `api.staging-cluster-lb.lan` that miura routes there — so a fresh
+clone can run against that cluster without editing anything. An environment for
 somewhere else (a different cluster, a port-forward, the cluster-local
 Knative gateway) is a copy with different values; what one looks like (values
 are illustrative — the hosts and the gateway address are placeholders):
 
 ```
 vars {
-  baseUrl: https://miura.example.internal
+  baseUrl: https://gateway.example.internal
   authToken:
   authTokenNoScope:
   authTokenNoGroups:
   authTokenWrongAudience:
   hostHeaderMinimal: minimal.example.internal
   functionPathMinimal:
-  hostHeaderSchedule: schedule.apps.example.internal
+  hostHeaderSchedule: schedule.example.internal
   functionPathSchedule:
-  hostHeaderEvents: events.apps.example.internal
+  hostHeaderEvents: events.example.internal
   functionPathEvents:
-  hostHeaderEventsAndSchedule: events-and-schedule.apps.example.internal
+  hostHeaderEventsAndSchedule: events-and-schedule.example.internal
   functionPathEventsAndSchedule:
   hostHeaderHttpJwt: http-jwt.example.internal
   functionPathHttpJwt:

@@ -50,6 +50,13 @@ istio:
     # point the function hosts at this gateway's IP, not at the shared edge's.
     miura-gateway:
       enabled: true
+      # Attach this cluster's per-env values file,
+      # configuration-data/staging-cluster/miura-gateway.yaml, which pins the
+      # gateway's LoadBalancer address. master-stack only emits `valueFiles` for
+      # a dependentApp under `configuration.enabled` (see
+      # kubernetes/helm-charts/k8s-resources/master-stack/templates/main.yaml).
+      configuration:
+        enabled: true
 kyverno:
   enabled: true
   configuration:

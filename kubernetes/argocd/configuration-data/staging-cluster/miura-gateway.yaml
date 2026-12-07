@@ -1,0 +1,15 @@
+# Per-environment values for the `miura-gateway` dependentApp: master-stack's
+# second installation of the upstream istio `gateway` chart, the proxy that
+# fronts miura's function hosts and nothing else. master-stack attaches this
+# file because configuration-data/staging-cluster/master-stack.yaml sets
+# `istio.dependentApps.miura-gateway.configuration.enabled: true`.
+#
+# Pin the Service's load-balancer address instead of letting MetalLB hand out
+# the next free address of the staging pool (metallb-config.yaml). The DNS
+# records for `api.staging-cluster-lb.lan` and `*.api.staging-cluster-lb.lan`
+# are static (`nix/mono-flake/modules/roles/universal/_hosts.nix`), so the
+# address this gateway claims has to be the one those names point at. .201 is
+# the shared edge's and stays put; .202 is the first free address of the pool.
+service:
+  annotations:
+    metallb.universe.tf/loadBalancerIPs: "192.168.86.202"

@@ -17,7 +17,7 @@ manager:
     # and therefore the suffix of every Function's public host,
     # <name>.<domain>. Empty here means "no domain configured", which leaves every
     # Function ingress cluster-local — a real install must set it.
-    - --default-domain=apps.example.internal
+    - --default-domain=api.staging-cluster-lb.lan
     # miura owns its Knative Serving instance (2026-12-12): these name it, the
     # release the knative-operator installs, and the edge Service net-istio sends
     # a Function's public host to. The edge Service is the DEDICATED miura gateway
@@ -57,10 +57,15 @@ manager:
     # both per-instance (triggers.http.auth.jwt.issuer/jwksUri, which the API
     # requires to be set as a pair). Empty means every Jwt Function has to supply
     # its own pair: with neither in place the Function settles at
-    # AuthConfigured=False/IssuerMissing and no auth object is written. These are
-    # placeholders — a real install overrides them with --set-string/-f.
-    - --default-jwt-issuer=https://authentik.example.internal/application/o/miura/
-    - --default-jwt-jwks-uri=https://authentik.example.internal/application/o/miura/jwks/
+    # AuthConfigured=False/IssuerMissing and no auth object is written. These name
+    # the staging cluster's provider — the `miura-auth` Terraform module's
+    # `http-jwt-fixture` application (so an accepted token's `aud` is that
+    # application's client id), served by the cluster's Authentik at the shared
+    # edge — so a Function that sets no pair of its own gets working auth out of
+    # the box. An install in another environment overrides them with
+    # --set-string/-f.
+    - --default-jwt-issuer=https://iam.staging-cluster-lb.lan/application/o/http-jwt-fixture/
+    - --default-jwt-jwks-uri=https://iam.staging-cluster-lb.lan/application/o/http-jwt-fixture/jwks/
     - --default-poll-interval=5m
     - --default-base-image=cgr.dev/chainguard/static:latest
     - --ko-image=ghcr.io/ko-build/ko:latest
