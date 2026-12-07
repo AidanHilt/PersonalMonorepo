@@ -238,6 +238,33 @@ func TestPopulateJWTDenyPolicy(t *testing.T) {
 				t.Fatalf("spec.rules has %d entries, want %d", len(rules), 1+len(tc.wantWhen))
 			}
 
+			// Every rule carries the same host scope, the unauthenticated rule
+			// included. This is load-bearing: the policy selects onto the shared edge
+			// gateway pods, so a rule without to matches (and with action: DENY, denies)
+			// every host those pods serve, not just this Function's. That was the
+			// regression that took out the neighbouring hosts on the edge.
+			for i, rule := range rules {
+				to, found, err := unstructured.NestedSlice(rule, "to")
+				if err != nil || !found || len(to) != 1 {
+					t.Fatalf("read spec.rules[%d].to: to=%v found=%v err=%v", i, to, found, err)
+				}
+				toEntry, ok := to[0].(map[string]interface{})
+				if !ok {
+					t.Fatalf("spec.rules[%d].to[0] is %T, want map[string]interface{}", i, to[0])
+				}
+				operation, ok := toEntry["operation"].(map[string]interface{})
+				if !ok {
+					t.Fatalf("spec.rules[%d].to[0].operation is %T, want map[string]interface{}", i, toEntry["operation"])
+				}
+				hosts, found, err := unstructured.NestedStringSlice(operation, "hosts")
+				if err != nil || !found {
+					t.Fatalf("read spec.rules[%d].to[0].operation.hosts: found=%v err=%v", i, found, err)
+				}
+				if want := []string{"hello.apps.example.internal"}; !reflect.DeepEqual(hosts, want) {
+					t.Errorf("spec.rules[%d].to[0].operation.hosts = %v, want %v", i, hosts, want)
+				}
+			}
+
 			// Rule 1 is always the require-a-token rule: deny anything without a valid
 			// principal. Without it the RequestAuthentication above would validate tokens
 			// but never require one.

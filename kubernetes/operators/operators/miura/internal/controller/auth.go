@@ -311,6 +311,14 @@ func (r *FunctionReconciler) ensureJWTDenyPolicy(ctx context.Context, fn *miurav
 // Path prefix plays no part: net-istio routes a Function's whole host to its
 // Knative Service (see IMPLEMENTERS.md "Routing: why miura publishes none"), so a
 // host-scoped rule covers every path the Function can answer on.
+//
+// Host scoping is per-rule and load-bearing, not policy-level: every rule below
+// carries to[].operation.hosts = [host]. These policies attach to the shared edge
+// gateway pods, which serve every host on the edge, and an Istio rule with no to
+// matches all of that traffic — so a hostless DENY would deny the Function's
+// neighbours too (observed live: vault and the IdP on staging), not just this
+// Function's host. The ALLOW policy in gateway.go has always carried the same
+// clause for the same reason.
 func populateJWTDenyPolicy(ap *unstructured.Unstructured, fn *miurav1alpha1.Function, host string, selector map[string]string) error {
 	setManagedLabels(ap, map[string]string{
 		labelFunction:          fn.Name,
@@ -322,12 +330,14 @@ func populateJWTDenyPolicy(ap *unstructured.Unstructured, fn *miurav1alpha1.Func
 		"selector": map[string]interface{}{
 			"matchLabels": matchLabelsValue(selector),
 		},
-		"rules": jwtDenyRules(fn),
+		"rules": jwtDenyRules(fn, host),
 	}, "spec")
 }
 
-// jwtDenyRules builds the DENY rule list described above.
-func jwtDenyRules(fn *miurav1alpha1.Function) []interface{} {
+// jwtDenyRules builds the DENY rule list described above. Every rule it returns is
+// host-scoped: rules without a to clause match every host the edge gateway pods
+// serve, which is the whole edge, not this Function's host.
+func jwtDenyRules(fn *miurav1alpha1.Function, host string) []interface{} {
 	rules := []interface{}{
 		map[string]interface{}{
 			"from": []interface{}{
@@ -337,6 +347,7 @@ func jwtDenyRules(fn *miurav1alpha1.Function) []interface{} {
 					},
 				},
 			},
+			"to": jwtHostScope(host),
 		},
 	}
 
@@ -345,22 +356,37 @@ func jwtDenyRules(fn *miurav1alpha1.Function) []interface{} {
 		return rules
 	}
 	if groups := http.Auth.JWT.RequiredGroups; len(groups) > 0 {
-		rules = append(rules, jwtClaimDenyRule(jwtGroupsClaim, groups))
+		rules = append(rules, jwtClaimDenyRule(jwtGroupsClaim, groups, host))
 	}
 	for _, scope := range http.Auth.JWT.RequiredScopes {
-		rules = append(rules, jwtClaimDenyRule(jwtScopeClaim, []string{scope}))
+		rules = append(rules, jwtClaimDenyRule(jwtScopeClaim, []string{scope}, host))
 	}
 	return rules
 }
 
 // jwtClaimDenyRule is one DENY rule that matches when the token's claim does not
-// carry any of values.
-func jwtClaimDenyRule(claim string, values []string) map[string]interface{} {
+// carry any of values, scoped to host for the reason jwtDenyRules records.
+func jwtClaimDenyRule(claim string, values []string, host string) map[string]interface{} {
 	return map[string]interface{}{
 		"when": []interface{}{
 			map[string]interface{}{
 				"key":       claim,
 				"notValues": stringValues(values),
+			},
+		},
+		"to": jwtHostScope(host),
+	}
+}
+
+// jwtHostScope is the to clause every DENY rule carries: the Function's single
+// external host, in the same shape populateAuthorizationPolicy uses for its ALLOW
+// rule. It exists as one function so "a rule must be host-scoped" has exactly one
+// expression to keep true.
+func jwtHostScope(host string) []interface{} {
+	return []interface{}{
+		map[string]interface{}{
+			"operation": map[string]interface{}{
+				"hosts": []interface{}{host},
 			},
 		},
 	}
