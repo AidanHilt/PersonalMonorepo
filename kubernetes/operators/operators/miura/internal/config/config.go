@@ -36,27 +36,32 @@ type Config struct {
 	DefaultGatewayName string
 	// DefaultGatewayNamespace is the Istio Gateway namespace used when
 	// spec.triggers.http.gateway.namespace is unset. It is also the
-	// namespace the operator puts its generated AuthorizationPolicies in:
-	// an AuthorizationPolicy attaches to workloads in its own namespace,
-	// and the edge gateway workloads live in the gateway's namespace.
+	// namespace the operator puts its generated AuthorizationPolicies and
+	// RequestAuthentications in: an Istio security object attaches to
+	// workloads in its own namespace, and since 2026-12-07 the workloads
+	// that terminate Functions' requests are the dedicated miura gateway
+	// (master-stack's `miura-gateway` dependentApp), not the shared edge.
 	DefaultGatewayNamespace string
 	// DefaultGatewaySelector identifies the gateway workload(s) that
 	// implement the edge gateway, as a comma-separated list of key=value
-	// label pairs (e.g. "app=istio-gateway"). It is rendered into every
-	// generated AuthorizationPolicy's spec.selector.matchLabels, so the
-	// operator's policies attach to exactly the pods that serve the
-	// gateway. It is deliberately not an input to the owned KnativeServing's
-	// config-istio any more: net-istio rejects a selector on an
-	// external-gateways entry and derives its ingress Gateway's selector
-	// from the backing Service (see platform.go and IMPLEMENTERS.md,
-	// "Knative platform ownership"). It never changes which workloads get
-	// deployed — the operator reuses whatever already runs there (see
-	// IMPLEMENTERS.md).
-	// The default selects on `app` rather than the `istio` label key
-	// because that key is single-valued: this install sets it to
-	// `ingressgateway` (Knative's standard, hardcoded by net-istio's
-	// knative-local-gateway Service and Gateways), while the same pods
-	// also carry `app: istio-gateway`.
+	// label pairs (e.g. "app=miura-gateway"). It is rendered into every
+	// generated AuthorizationPolicy's spec.selector.matchLabels and
+	// RequestAuthentication's spec.selector, so the operator's objects
+	// attach to exactly the pods that serve the Functions. It is
+	// deliberately not an input to the owned KnativeServing's config-istio
+	// any more: net-istio rejects a selector on an external-gateways entry
+	// and derives its ingress Gateway's selector from the backing Service
+	// (see platform.go and IMPLEMENTERS.md, "Knative platform ownership").
+	// It never changes which workloads get deployed — the operator selects
+	// whatever the stack runs there (see IMPLEMENTERS.md).
+	// The default names the *dedicated* gateway rather than the shared edge
+	// because istio can only scope a RequestAuthentication to a workload:
+	// attached to the shared edge pods it would parse (and reject) every
+	// other host's standard Authorization header too. The default selects
+	// on `app` rather than the `istio` label key because that key is
+	// single-valued and the shared edge pins it to `ingressgateway`;
+	// `app` is what the upstream gateway chart derives from its release
+	// name, which is the miura gateway's release name here.
 	DefaultGatewaySelector string
 	// EnsureFunctionGateway enables the operator's management of the edge
 	// allow rules: one ALLOW AuthorizationPolicy per HTTP Function. When
@@ -109,6 +114,11 @@ type Config struct {
 	// VirtualService of its own (2026-12-12), so the serviceName here is the
 	// only thing that connects net-istio's generated ingress route to the
 	// workload that terminates external connections.
+	// It defaults to the dedicated miura gateway's Service, in its own
+	// namespace, so function hosts are served by the proxy miura's JWT
+	// objects attach to and by nothing else (see
+	// DefaultGatewaySelector) — and so that gateway's LoadBalancer address
+	// is the one function-host DNS points at.
 	EdgeGatewayService string
 	// PlatformReadyTimeout bounds how long startup waits, after writing the
 	// KnativeServing CR, for the knative-operator to install the Knative
@@ -145,15 +155,15 @@ var defaults = Config{
 	DefaultPushSecret:       "",
 	DefaultDomain:           "",
 	DefaultGatewayName:      "",
-	DefaultGatewayNamespace: "",
-	DefaultGatewaySelector:  "app=istio-gateway",
+	DefaultGatewayNamespace: "miura-gateway",
+	DefaultGatewaySelector:  "app=miura-gateway",
 	EnsureFunctionGateway:   true,
 	DefaultJWTIssuer:        "",
 	DefaultJWKSURI:          "",
 	KnativeServingNamespace: "miura-serving",
 	KnativeServingName:      "miura-serving",
 	KnativeServingVersion:   "1.21.1",
-	EdgeGatewayService:      "istio-gateway.istio-system.svc.cluster.local",
+	EdgeGatewayService:      "miura-gateway.miura-gateway.svc.cluster.local",
 	PlatformReadyTimeout:    5 * time.Minute,
 	DefaultPollInterval:     5 * time.Minute,
 	DefaultBaseImage:        "cgr.dev/chainguard/static:latest",
@@ -229,11 +239,11 @@ func envInt(name string, def int) int {
 }
 
 // GatewaySelectorLabels splits DefaultGatewaySelector into the label map
-// rendered into the managed Gateway's spec.selector and the generated
-// AuthorizationPolicies' spec.selector.matchLabels. An entry that is not
+// rendered into the generated AuthorizationPolicies' spec.selector.matchLabels
+// and the RequestAuthentications' spec.selector. An entry that is not
 // a non-empty key=value pair, or an entirely empty selector, is an error:
-// silently falling back to an empty selector would produce a Gateway that
-// selects every pod in the namespace.
+// silently falling back to an empty selector would attach the generated
+// policies to every pod in the namespace.
 func (c *Config) GatewaySelectorLabels() (map[string]string, error) {
 	labels := map[string]string{}
 	for _, pair := range strings.Split(c.DefaultGatewaySelector, ",") {
@@ -324,11 +334,12 @@ func ParseFlags(fs *flag.FlagSet) *Config {
 	fs.StringVar(&cfg.DefaultGatewaySelector, "default-gateway-selector",
 		envString("MIURA_DEFAULT_GATEWAY_SELECTOR", defaults.DefaultGatewaySelector),
 		"Comma-separated key=value label pairs selecting the gateway workload(s) the managed "+
-			"Gateway and the generated AuthorizationPolicies attach to (e.g. app=istio-gateway).")
+			"Gateway and the generated AuthorizationPolicies attach to (e.g. app=miura-gateway).")
 	fs.BoolVar(&cfg.EnsureFunctionGateway, "ensure-function-gateway",
 		envBool("MIURA_ENSURE_FUNCTION_GATEWAY", defaults.EnsureFunctionGateway),
-		"Manage the external serving network: reconcile the configured Istio Gateway and one "+
-			"ALLOW AuthorizationPolicy per HTTP Function. Set to false to opt out entirely.")
+		"Manage the external serving network: reconcile one ALLOW AuthorizationPolicy per HTTP "+
+			"Function, plus the RequestAuthentication/DENY pair of a Jwt trigger. "+
+			"Set to false to opt out entirely.")
 	fs.StringVar(&cfg.DefaultJWTIssuer, "default-jwt-issuer",
 		envString("MIURA_DEFAULT_JWT_ISSUER", defaults.DefaultJWTIssuer),
 		"Default JWT issuer for triggers.http.auth.mode: Jwt when spec.triggers.http.auth.jwt.issuer is "+

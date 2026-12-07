@@ -26,13 +26,15 @@ import (
 
 // jwtTestConfig is the operator configuration the auth builders read: the
 // gateway namespace they write into, the selector they attach to, and the
-// operator-wide issuer pair.
+// operator-wide issuer pair. The namespace/selector are the dedicated miura
+// gateway's defaults, not the shared edge's (see IMPLEMENTERS.md, "Dedicated
+// function gateway").
 func jwtTestConfig() *config.Config {
 	return &config.Config{
 		EnsureFunctionGateway:   true,
 		DefaultGatewayName:      "knative-ingress-gateway",
-		DefaultGatewayNamespace: "istio-system",
-		DefaultGatewaySelector:  "app=istio-gateway",
+		DefaultGatewayNamespace: "miura-gateway",
+		DefaultGatewaySelector:  "app=miura-gateway",
 		DefaultDomain:           "apps.example.internal",
 		DefaultJWTIssuer:        "https://authentik.example.internal/application/o/miura/",
 		DefaultJWKSURI:          "https://authentik.example.internal/application/o/miura/jwks/",
@@ -152,6 +154,19 @@ func TestPopulateRequestAuthentication(t *testing.T) {
 	if want := []string{"http-jwt-fixture", "second-audience"}; !reflect.DeepEqual(audiences, want) {
 		t.Errorf("jwtRules[0].audiences = %v, want %v", audiences, want)
 	}
+
+	// No token-location override: the rule leaves the token in Istio's default
+	// location, the standard `Authorization: Bearer <token>` header. A fromHeaders/
+	// fromParams key here would mean the custom-header client contract came back —
+	// that workaround only existed while these objects attached to the shared edge,
+	// and the dedicated miura gateway (which is why they can be workload-scoped)
+	// removed the reason for it.
+	for _, key := range []string{"fromHeaders", "fromParams"} {
+		if _, found, err := unstructured.NestedFieldNoCopy(rule, key); err != nil || found {
+			t.Errorf("jwtRules[0].%s = %v (found=%v err=%v), want it omitted: the rule must use Istio's "+
+				"default Authorization bearer header", key, rule[key], found, err)
+		}
+	}
 }
 
 func TestPopulateJWTDenyPolicy(t *testing.T) {
@@ -239,10 +254,12 @@ func TestPopulateJWTDenyPolicy(t *testing.T) {
 			}
 
 			// Every rule carries the same host scope, the unauthenticated rule
-			// included. This is load-bearing: the policy selects onto the shared edge
-			// gateway pods, so a rule without to matches (and with action: DENY, denies)
-			// every host those pods serve, not just this Function's. That was the
-			// regression that took out the neighbouring hosts on the edge.
+			// included. The policy selects onto the dedicated miura gateway, which serves
+			// only function hosts — but a rule without to matches (and with action: DENY,
+			// denies) every host on whatever workload the selector lands on, so the clause
+			// is what keeps this correct if the flags are ever pointed at a shared edge.
+			// That was the regression that took out the neighbouring hosts on the edge
+			// (2026-12-06).
 			for i, rule := range rules {
 				to, found, err := unstructured.NestedSlice(rule, "to")
 				if err != nil || !found || len(to) != 1 {

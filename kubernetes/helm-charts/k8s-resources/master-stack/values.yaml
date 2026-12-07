@@ -120,9 +120,11 @@ istio:
     istio-gateway:
       chart: gateway
       syncWave: "5"
-      # This workload is the cluster's only ingress proxy, and `istio` is a
-      # single-valued label key — so every selector that has to find it must
-      # agree on ONE value. This install uses Knative's standard
+      # This workload is the cluster's ingress proxy for everything except
+      # miura's function hosts (which the `miura-gateway` sibling below serves
+      # through a second, dedicated installation of this same chart), and
+      # `istio` is a single-valued label key — so every selector that has to
+      # find it must agree on ONE value. This install uses Knative's standard
       # `istio: ingressgateway` (the upstream chart's default pod label), because
       # Knative's own local-gateway objects hardcode it: the ingress-service
       # default makes each public Knative Service's cluster-local Service an
@@ -137,16 +139,47 @@ istio:
       # Consequence, unified on 2026-12-06: repo-owned selectors that used to say
       # `istio: gateway` now say `app: istio-gateway` (a label these pods also
       # carry), so they keep working independently of the `istio` value — see
-      # `istio-ingress-config`'s Gateway objects and miura's
-      # `--default-gateway-selector`. ArgoCD must recreate this Deployment once:
-      # the `istio` label is part of its immutable selector, so the value change
-      # cannot be applied in place.
+      # `istio-ingress-config`'s Gateway objects. (Miura's own selectors moved off
+      # this workload onto the dedicated `miura-gateway` below on 2026-12-07.)
+      # ArgoCD must recreate this Deployment once: the `istio` label is part of
+      # its immutable selector, so the value change cannot be applied in place.
       #
       # Set on the *pod template* only (podLabels, not the top-level labels block),
       # so the Deployment's metadata labels are untouched.
       defaultValues: |
         labels:
           istio: ingressgateway
+    # A SECOND installation of the same upstream istio `gateway` chart (repo and
+    # version inherited from the `istio` app above, exactly like `istio-gateway`),
+    # serving only miura's function hosts. It exists because istio can scope a
+    # `RequestAuthentication`/`AuthorizationPolicy` to a *workload* and to nothing
+    # else: there is no host or listener scoping, and the Gateway API `targetRef`
+    # variant needs the Gateway API CRDs this cluster does not install. Attached
+    # to the shared edge instead, miura's token rule parse-rejects every other
+    # host's `Authorization: Bearer` the same proxy terminates — on 2026-12-06 that
+    # took out vault and the IdP on staging. So miura's JWT objects get a proxy of
+    # their own, and istiod programs that envoy only with the servers of Gateways
+    # selecting its labels, which makes the blast radius exactly the function
+    # hosts.
+    #
+    # Off by default: a miura-enabled environment turns it on in its
+    # configuration-data (`kubernetes/argocd/configuration-data/<cluster>/`), and
+    # nothing else pays for a second proxy.
+    #
+    # No pod labels are pinned here on purpose: the chart labels the pods
+    # `app: <release name>`, so the release name `miura-gateway` is already the
+    # `app: miura-gateway` label every miura selector uses
+    # (`--default-gateway-selector`/`--edge-gateway-service`). Adding a
+    # `defaultValues` block here would only be a second place to keep in sync.
+    #
+    # Leave the Service's type at the chart default (LoadBalancer): this gateway
+    # needs its own MetalLB address, because the DNS records for function hosts
+    # point at that IP and not at the shared edge's.
+    miura-gateway:
+      chart: gateway
+      enabled: false
+      syncWave: "4"
+      destinationNamespace: miura-gateway
     kiali:
       repo: https://kiali.org/helm-charts
       chart: kiali-operator

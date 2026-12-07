@@ -64,12 +64,12 @@ are never edited to point somewhere else).
 
 | Variable | Meaning |
 | --- | --- |
-| `baseUrl` | `scheme://host[:port]` of the endpoint fronting the functions, with no trailing slash — e.g. the Istio `Gateway` miura routes through, a port-forward, or the cluster-local Knative gateway. It carries the scheme and the port, so there is no separate scheme/port variable. |
+| `baseUrl` | `scheme://host[:port]` of the endpoint fronting the functions, with no trailing slash — e.g. the dedicated miura gateway that fronts the function hosts (master-stack's `miura-gateway`, which an environment enables explicitly; its own load-balancer address), a port-forward, or the cluster-local Knative gateway. It carries the scheme and the port, so there is no separate scheme/port variable. |
 | `authToken` | Bearer token for the `http-jwt` request: audience, `groups` and the required `fixture:read` scope all correct. Empty means "send the request unauthenticated". |
 | `authTokenNoScope` | Bearer token for the `http-jwt-no-scope` request: audience and `groups` correct, but without the function's required `fixture:read` scope. Empty skips that request. |
 | `authTokenNoGroups` | Bearer token for the `http-jwt-no-groups` request: the required `fixture:read` scope present, but minted without the `profile` scope, so it carries no `groups` claim at all. Empty skips that request. |
 | `authTokenWrongAudience` | Bearer token for the `http-jwt-wrong-audience` request: a real Authentik token issued by a different provider, so its `aud` is not accepted. Empty skips that request. |
-| `hostHeader<Fixture>` | Value sent as the `Host` header for that fixture's request. miura's `VirtualService` routes on the `Host` header (see `../../IMPLEMENTERS.md`, "VirtualService routing choice"), so this is the function's own hostname, e.g. `minimal.example.internal`, not the gateway's. |
+| `hostHeader<Fixture>` | Value sent as the `Host` header for that fixture's request. The edge gateway routes on the `Host` header (see `../../IMPLEMENTERS.md`, "Routing: why miura publishes none"), so this is the function's own hostname, e.g. `minimal.example.internal`, not the gateway's. |
 | `functionPath<Fixture>` | Path appended to `baseUrl` for that fixture's request. |
 
 `<Fixture>` is one of `Minimal`, `Schedule`, `Events`, `EventsAndSchedule`,
@@ -187,6 +187,12 @@ independently deniable layers and a single `200` proves none of them (see
   scope has no `groups` claim at all, so this request is what pins the
   fail-closed reading.
 
+Each token goes out the standard way, as an `Authorization: Bearer <token>`
+header, set by the request's pre-request script: the objects that validate it
+attach to the dedicated miura gateway, which serves function hosts and nothing
+else, so there is no custom token header to know about (see
+`../../IMPLEMENTERS.md`, the decision log's "Dedicated function gateway").
+
 Each of the four tokens has its own variable even though all four requests
 address the same function through the same host and path: the difference
 between them is the token's claim set, not the request, and one variable per
@@ -202,12 +208,12 @@ handed), so a bare `GET` at their URL is what proves the function is served
 and reachable.
 
 `schedule`, `events` and `events-and-schedule` have no `triggers.http`, so
-their Knative `Service` is cluster-local and miura generates no
+their Knative `Service` is cluster-local and net-istio generates no external
 `VirtualService` for them: point `baseUrl` at something that reaches the
 cluster's internal network (a port-forward to the cluster-local Knative
 gateway is the easy one) and set `hostHeader<Fixture>` for those requests to
-the service's cluster-local hostname, `<name>.<namespace>.svc.cluster.local` — the same hostname miura
-itself rewrites `Host` to.
+the service's cluster-local hostname, `<name>.<namespace>.svc.cluster.local` —
+the host Knative serves them under.
 
 ## Relationship to `test/fixtures/`
 

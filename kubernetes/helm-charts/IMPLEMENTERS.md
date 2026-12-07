@@ -150,6 +150,15 @@ slated for deletion.
   rationale it documented (kube-apiserver-dialed admission webhooks break TLS
   behind a sidecar) still applies and is recorded in miura's
   [`IMPLEMENTERS.md`](../operators/operators/miura/IMPLEMENTERS.md).
+  The exception in the other direction is `miura-gateway`: the namespace
+  `master-stack` gives its `miura-gateway` dependentApp — the second
+  installation of the istio `gateway` chart that fronts miura's function hosts
+  — is deliberately **not** in that exclude list. That gateway exists to carry
+  miura's workload-scoped `RequestAuthentication`/`AuthorizationPolicy`
+  objects, which only mean anything on an injected proxy, and its chart already
+  pins injection for its own pods (`sidecar.istio.io/inject`). Everything
+  excluded above is a control plane whose webhooks kube-apiserver dials; a
+  gateway is data plane and wants the sidecar.
 
 - **`randAlphaNum` defaults re-render under ArgoCD.** Several charts
   (`jellyfin`, `jellyseerr`, `lidarr`, `prowlarr`, `radarr`, `sonarr`,

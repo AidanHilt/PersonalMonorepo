@@ -331,10 +331,13 @@ func knativeServingConfig(cfg *config.Config) (map[string]interface{}, error) {
 			//
 			// local-gateways is deliberately absent. net-istio's default local
 			// gateway (miura-serving/knative-local-gateway ->
-			// knative-local-gateway.istio-system.svc.cluster.local) already
-			// resolves onto the same edge workload, whose pod template carries
+			// knative-local-gateway.istio-system.svc.cluster.local) resolves onto
+			// the shared edge workload, whose pod template carries
 			// istio=ingressgateway for precisely that purpose, so the
-			// cluster-local path needs no custom entry.
+			// cluster-local path needs no custom entry. Since 2026-12-07 the
+			// external gateway above is a different workload — the dedicated
+			// miura gateway — which is what keeps miura's JWT objects off the
+			// edge that serves everything else.
 			"external-gateways": externalGateways,
 		},
 	}
@@ -365,8 +368,11 @@ func knativeServingConfig(cfg *config.Config) (map[string]interface{}, error) {
 // Service's spec.selector. Observed live even while the config above was being
 // rejected: net-istio had already created miura-serving/knative-ingress-gateway
 // and miura-serving/knative-local-gateway, both selecting {istio: ingressgateway}
-// — straight from the istio-gateway Service's {app: istio-gateway,
-// istio: ingressgateway}. The label set miura's own ALLOW AuthorizationPolicies
+// — straight from the shared edge `istio-gateway` Service's {app: istio-gateway,
+// istio: ingressgateway}. The entry above now names the dedicated miura
+// gateway's Service instead (2026-12-07), whose pods carry {app: miura-gateway}
+// from the chart's release name, so the derived selector follows it there. The
+// label set miura's own ALLOW AuthorizationPolicies and RequestAuthentications
 // select on is still --default-gateway-selector, and is deliberately not
 // restated here: the two derivations are independent by construction.
 type istioGatewayConfig struct {

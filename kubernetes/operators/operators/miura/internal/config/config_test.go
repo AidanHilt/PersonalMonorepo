@@ -15,8 +15,8 @@ func TestGatewaySelectorLabels(t *testing.T) {
 	}{
 		{
 			name:     "single pair, the default",
-			selector: "app=istio-gateway",
-			want:     map[string]string{"app": "istio-gateway"},
+			selector: "app=miura-gateway",
+			want:     map[string]string{"app": "miura-gateway"},
 		},
 		{
 			name:     "multiple pairs with surrounding spaces",
@@ -63,6 +63,7 @@ func TestParseFlagsGatewayDefaults(t *testing.T) {
 	// Keep the test hermetic: an environment variable in the build
 	// environment would otherwise change the expected defaults below.
 	t.Setenv("MIURA_ENSURE_FUNCTION_GATEWAY", "")
+	t.Setenv("MIURA_DEFAULT_GATEWAY_NAMESPACE", "")
 	t.Setenv("MIURA_DEFAULT_GATEWAY_SELECTOR", "")
 	t.Setenv("MIURA_KNATIVE_SERVING_NAMESPACE", "")
 	t.Setenv("MIURA_KNATIVE_SERVING_NAME", "")
@@ -80,18 +81,41 @@ func TestParseFlagsGatewayDefaults(t *testing.T) {
 	if !cfg.EnsureFunctionGateway {
 		t.Error("EnsureFunctionGateway = false by default, want true")
 	}
-	if want := "app=istio-gateway"; cfg.DefaultGatewaySelector != want {
+	// The defaults name the DEDICATED miura gateway (master-stack's
+	// `miura-gateway` dependentApp), not the shared edge: istio can only scope a
+	// RequestAuthentication to a workload, so attaching one to the shared edge
+	// pods would parse-reject every other host's Authorization header too (the
+	// 2026-12-06 staging incident). Pinned here because all three defaults moving
+	// back to the shared edge would silently reintroduce that.
+	if want := "miura-gateway"; cfg.DefaultGatewayNamespace != want {
+		t.Errorf("DefaultGatewayNamespace = %q, want %q", cfg.DefaultGatewayNamespace, want)
+	}
+	if want := "app=miura-gateway"; cfg.DefaultGatewaySelector != want {
 		t.Errorf("DefaultGatewaySelector = %q, want %q", cfg.DefaultGatewaySelector, want)
 	}
+	if want := "miura-gateway.miura-gateway.svc.cluster.local"; cfg.EdgeGatewayService != want {
+		t.Errorf("EdgeGatewayService = %q, want %q", cfg.EdgeGatewayService, want)
+	}
 
-	if err := fs.Parse([]string{"--ensure-function-gateway=false", "--default-gateway-selector=istio=ingressgateway"}); err != nil {
+	if err := fs.Parse([]string{
+		"--ensure-function-gateway=false",
+		"--default-gateway-namespace=istio-system",
+		"--default-gateway-selector=istio=ingressgateway",
+		"--edge-gateway-service=istio-gateway.istio-system.svc.cluster.local",
+	}); err != nil {
 		t.Fatalf("parse flags: %v", err)
 	}
 	if cfg.EnsureFunctionGateway {
 		t.Error("EnsureFunctionGateway = true after --ensure-function-gateway=false")
 	}
+	if want := "istio-system"; cfg.DefaultGatewayNamespace != want {
+		t.Errorf("DefaultGatewayNamespace = %q, want %q", cfg.DefaultGatewayNamespace, want)
+	}
 	if want := "istio=ingressgateway"; cfg.DefaultGatewaySelector != want {
 		t.Errorf("DefaultGatewaySelector = %q, want %q", cfg.DefaultGatewaySelector, want)
+	}
+	if want := "istio-gateway.istio-system.svc.cluster.local"; cfg.EdgeGatewayService != want {
+		t.Errorf("EdgeGatewayService = %q, want %q", cfg.EdgeGatewayService, want)
 	}
 }
 
@@ -180,7 +204,7 @@ func TestParseFlagsKnativePlatform(t *testing.T) {
 		{"KnativeServingNamespace", cfg.KnativeServingNamespace, "miura-serving"},
 		{"KnativeServingName", cfg.KnativeServingName, "miura-serving"},
 		{"KnativeServingVersion", cfg.KnativeServingVersion, "1.21.1"},
-		{"EdgeGatewayService", cfg.EdgeGatewayService, "istio-gateway.istio-system.svc.cluster.local"},
+		{"EdgeGatewayService", cfg.EdgeGatewayService, "miura-gateway.miura-gateway.svc.cluster.local"},
 	}
 	for _, tc := range wantDefaults {
 		if tc.got != tc.want {

@@ -28,11 +28,24 @@ That leaves exactly three things miura requires from its environment
 
 1. **The Knative operator** (`operator.knative.dev`) is installed and
    healthy. Miura *consumes* it — it never installs it.
-2. **An LB-exposed Istio edge gateway workload exists** and is selected by
-   `--default-gateway-selector` (default `app=istio-gateway`), with its
-   Service named by `--edge-gateway-service` (default
-   `istio-gateway.istio-system.svc.cluster.local`). Miura selects that
-   workload, never deploys or configures it.
+2. **A dedicated, LB-exposed Istio edge gateway for Functions.** Miura
+   writes one `ALLOW` `AuthorizationPolicy` (and, for `Jwt`, one
+   `RequestAuthentication` plus one `DENY` `AuthorizationPolicy`) per Function,
+   into the namespace of a gateway workload whose pods are selected by
+   `--default-gateway-selector` (default `app=miura-gateway`), with its Service
+   named by `--edge-gateway-service` (default
+   `miura-gateway.miura-gateway.svc.cluster.local`, which is also what net-istio
+   points a Function's public host at). Miura selects that workload, never
+   deploys or configures it: in this repository the `kubernetes/helm-charts`
+   master-stack provides it as the `miura-gateway` dependentApp (the upstream
+   istio `gateway` chart, in namespace `miura-gateway`, off unless an
+   environment enables it — staging does). Point the DNS records for function
+   hosts at that gateway's own load-balancer address, not at the shared edge's.
+   Why a second, function-only gateway exists: istio can only scope JWT
+   validation to a workload, so on the shared edge miura's
+   `RequestAuthentication` would also parse and reject other hosts' bearer
+   tokens — see [IMPLEMENTERS.md](IMPLEMENTERS.md), "Dedicated function
+   gateway".
 3. **A container registry reachable from the cluster**, configured
    operator-wide (`build.registry`'s default). Miura ships no in-chart
    registry; the effective push secret (`build.pushSecretRef`, else the
@@ -67,8 +80,8 @@ After a fresh cluster sync expect: namespace `miura-serving` and the
 `--default-domain`; Function Knative Service URLs of the form
 `http://<name>.<domain>`; and net-istio-generated external VirtualServices for
 those hosts, bound to the `miura-serving/knative-ingress-gateway` Gateway the
-edge workload implements. `Function.status.url` mirrors the Knative Service's
-own URL.
+dedicated function gateway workload implements. `Function.status.url` mirrors the
+Knative Service's own URL.
 
 ## Function contract
 
@@ -207,9 +220,12 @@ time:
   `requiredGroups` / `requiredScopes` the function specifies.
 
 Miura only validates incoming JWTs against this configuration (via a
-generated `RequestAuthentication` + `DENY` `AuthorizationPolicy` in the edge
-gateway workloads' namespace, next to the host's `ALLOW` policy); it has no
-API integration with Authentik. The operator-wide pair
+generated `RequestAuthentication` + `DENY` `AuthorizationPolicy` in the
+dedicated function gateway's namespace, next to the host's `ALLOW` policy); it
+has no API integration with Authentik. Clients present the token the standard
+way, in the `Authorization: Bearer <token>` header: the gateway those objects
+attach to serves Function hosts only, so nothing there has to move the token to
+a custom header. The operator-wide pair
 `--default-jwt-issuer`/`--default-jwt-jwks-uri` (or the Function's own
 `jwt.issuer`/`jwt.jwksUri`) is what ties the two sides together: the issuer must
 be the one Terraform configured in Authentik, and the JWKS URI is where the edge
@@ -249,9 +265,9 @@ issuer, JWKS URI) — check the spec for that.
 
 Miura does not create an Istio `VirtualService` or `Gateway` for a Function.
 The route comes from net-istio, generated from the Knative Serving instance
-miura configures, bound to the edge workload and routed straight at the
-Function's revision. Miura's remaining edge objects are one `ALLOW`
-`AuthorizationPolicy` per HTTP Function in the edge workloads' namespace, so
+miura configures, bound to the dedicated function gateway workload and routed
+straight at the Function's revision. Miura's remaining edge objects are one
+`ALLOW` `AuthorizationPolicy` per HTTP Function in that gateway's namespace, so
 that the edge lets the Function's host through, plus — for `auth.mode: Jwt` —
 one `RequestAuthentication` and one host-scoped `DENY` `AuthorizationPolicy`
 there, which require and validate a token on that host. Two consequences visible

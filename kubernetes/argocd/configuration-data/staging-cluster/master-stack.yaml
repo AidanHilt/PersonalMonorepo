@@ -44,6 +44,12 @@ istio:
   dependentApps:
     kiali:
       enabled: false
+    # The dedicated gateway miura's function hosts are served through (it is
+    # `enabled: false` in the master-stack defaults: only an environment running
+    # miura Functions needs it). Its own LB Service therefore needs its own DNS:
+    # point the function hosts at this gateway's IP, not at the shared edge's.
+    miura-gateway:
+      enabled: true
 kyverno:
   enabled: true
   configuration:

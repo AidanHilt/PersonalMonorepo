@@ -15,8 +15,9 @@ import (
 )
 
 // The operator owns the edge *allow rule* for its Functions: one ALLOW
-// AuthorizationPolicy per HTTP Function, in the edge gateway workloads'
-// namespace. It owns no Gateway object and no VirtualService (both retired
+// AuthorizationPolicy per HTTP Function, in the dedicated function gateway's
+// namespace (--default-gateway-namespace). It owns no Gateway object and no
+// VirtualService (both retired
 // 2026-12-12): the ingress route is net-istio's, generated from the
 // KnativeServing instance miura configures in platform.go, and it is bound to
 // the gateway the edge workload implements. Miura therefore only has to say
@@ -24,12 +25,14 @@ import (
 // service".
 //
 // It also does not own the gateway *workload* — the Deployment/Service that
-// terminates connections. Those already exist in a real environment (the
-// upstream istio `gateway` chart, selected by the `app: istio-gateway` label the
-// repo's istio-ingress-config chart also uses), and reusing them is what lets
-// miura's policies coexist with everything else already served there. See
-// IMPLEMENTERS.md "Edge allow policies" for the full rationale, and
-// docs/function.md for the user-facing description.
+// terminates connections. A real environment already runs one: since 2026-12-07
+// the stack installs the upstream istio `gateway` chart a second time as a
+// dedicated `miura-gateway` workload (master-stack's `miura-gateway`
+// dependentApp) next to the shared edge, and miura selects it, never deploys or
+// configures it. That dedication is what lets miura's policies coexist with
+// everything else on the shared edge instead of attaching to it. See
+// IMPLEMENTERS.md "Dedicated function gateway" and "Edge allow policies" for
+// the full rationale, and docs/function.md for the user-facing description.
 var (
 	// istioAuthorizationPolicyGVK is managed as unstructured.Unstructured for the
 	// same reason the VirtualService used to be (see IMPLEMENTERS.md's style

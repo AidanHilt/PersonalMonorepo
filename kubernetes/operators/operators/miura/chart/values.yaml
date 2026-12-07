@@ -20,24 +20,32 @@ manager:
     - --default-domain=apps.example.internal
     # miura owns its Knative Serving instance (2026-12-12): these name it, the
     # release the knative-operator installs, and the edge Service net-istio sends
-    # a Function's public host to.
+    # a Function's public host to. The edge Service is the DEDICATED miura gateway
+    # (master-stack's `miura-gateway` dependentApp), not the shared edge: only a
+    # workload-scoped istio security object can require a JWT without
+    # parse-rejecting every other host's Authorization header on the same proxy,
+    # so the stack installs a second gateway for the function hosts
+    # (kubernetes/operators/operators/miura/IMPLEMENTERS.md, "Dedicated function
+    # gateway").
     - --knative-serving-namespace=miura-serving
     - --knative-serving-name=miura-serving
     - --knative-serving-version=1.21.1
-    - --edge-gateway-service=istio-gateway.istio-system.svc.cluster.local
+    - --edge-gateway-service=miura-gateway.miura-gateway.svc.cluster.local
     # The gateway a Function is reached through, and the label selector of the
-    # workload(s) implementing it. The selector is rendered into the
-    # KnativeServing's config-istio gatewaySelector and into every per-Function
-    # ALLOW AuthorizationPolicy, so routing and the allow rule always land on the
-    # same pods. `app: istio-gateway` is a label the upstream istio `gateway`
-    # chart's pods carry and the one the repo's istio-ingress-config objects select
-    # by. It is deliberately not `istio: <x>`: that key is single-valued and this
-    # install sets it to `ingressgateway` (Knative's standard, hardcoded by
-    # net-istio's knative-local-gateway Service/Gateway), so selecting on `app`
-    # keeps the operator attached to the same pods regardless of the `istio` value.
+    # workload(s) implementing it. The selector is rendered into every generated
+    # AuthorizationPolicy/RequestAuthentication, so miura's objects land on the
+    # pods that serve the function hosts and no others. `app: miura-gateway` is
+    # what the upstream istio `gateway` chart derives from the release name of
+    # that dependentApp; the shared edge's `app: istio-gateway` is deliberately
+    # not selected any more (a RequestAuthentication there is workload-scoped and
+    # would reject other hosts' bearer tokens — the 2026-12-06 staging incident).
+    # Selecting on `app` rather than `istio` keeps working regardless of the
+    # `istio` label, which is single-valued and pinned to `ingressgateway` on the
+    # shared edge (Knative's standard, hardcoded by net-istio's
+    # knative-local-gateway Service/Gateway).
     - --default-gateway-name=knative-ingress-gateway
-    - --default-gateway-namespace=istio-system
-    - --default-gateway-selector=app=istio-gateway
+    - --default-gateway-namespace=miura-gateway
+    - --default-gateway-selector=app=miura-gateway
     # Manage the edge allow rules: one ALLOW AuthorizationPolicy per HTTP Function.
     # Set to false to leave them to whatever already provides them (no writes in
     # default-gateway-namespace at all). Miura no longer creates a Gateway object or

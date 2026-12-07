@@ -86,6 +86,47 @@ pair cannot validate anything, and requeueing would only repeat the same
 answer until the spec is edited or the operator is reinstalled with the
 flags set.
 
+**Dedicated function gateway (2026-12-07).** Since this entry the auth objects
+attach to a gateway workload the *stack* runs for Functions alone: master-stack's
+`miura-gateway` dependentApp, the upstream istio `gateway` chart installed a
+second time (release and namespace `miura-gateway`, its own load-balancing Service
+and therefore its own address from the MetalLB pool; `enabled: false` in the
+chart's defaults, turned on by the staging cluster's configuration-data). That is
+an amendment of the ownership model below, not a reversal of it: the *operator*
+still deploys no workload and writes nothing but its own policy objects, but the
+environment now runs a second proxy for it to select. All three gateway defaults
+moved with it — `--default-gateway-namespace miura-gateway`,
+`--default-gateway-selector app=miura-gateway`,
+`--edge-gateway-service miura-gateway.miura-gateway.svc.cluster.local` — and
+net-istio needs nothing else, because it derives its generated
+`knative-ingress-gateway` selector from the backing Service's own selector.
+
+Why a second proxy at all: istio scopes a `RequestAuthentication` to *workloads*
+and to nothing else. There is no host and no listener scoping (istio/istio#53790),
+and the `targetRef` variant (istio/istio#46915) scopes to Gateway API objects whose
+CRDs this cluster does not install (checked with `kubectl`). Attached to the shared
+edge — release `istio-gateway`, `app: istio-gateway`, serving `iam.`/`vault.`/`bento.`
+as well — a `RequestAuthentication` parses the standard `Authorization` header of
+every request that proxy terminates, and a token it cannot validate is a parse
+failure rather than a pass-through. On 2026-12-06 that made vault and the IdP on
+staging unreachable. The host-scoping batch of the same day fixed the *other* half
+of that incident (an unhosted `DENY` rule); this half cannot be expressed in the
+object at all.
+
+What the fix is *not*: an interim build moved the token to a custom
+`X-Miura-Token` header (`jwtRules[].fromHeaders`), which does hide miura's edge
+objects from other hosts' `Authorization` headers. It was rejected the same day
+and reverted, because it traded an operator-side workaround for a client contract
+nobody else in the cluster — or in Bruno, or in the fixtures — uses. The workload
+boundary is the isolation istio actually models: istiod programs a gateway envoy
+with the servers of the `Gateway` objects that select *its* labels, so a proxy whose
+only Gateways are the function ingress gateways can carry any authentication object
+without touching other ingress. Two consequences are the visible ones: the client
+contract is the standard `Authorization: Bearer <token>` header again (`auth.go`
+sets no token location, i.e. Istio's default; `auth_test.go` pins the absence of
+`fromHeaders`/`fromParams`), and `X-Miura-Token` is fully retired — no code, test,
+fixture or doc names it any more.
+
 **JWT-only in v1alpha1.** `triggers.http.auth.mode` supports only `None`
 and `Jwt`. A browser-based frontend that needs full authorization-code
 flow can use PKCE directly against Authentik, or sit behind its own
@@ -114,7 +155,7 @@ the istio ingress gateway it asks net-istio to generate for, from
 `--edge-gateway-service`. The rendered shape, for the defaults
 (`--knative-serving-namespace miura-serving`,
 `--default-domain apps.example.internal`,
-`--edge-gateway-service istio-gateway.istio-system.svc.cluster.local`), is:
+`--edge-gateway-service miura-gateway.miura-gateway.svc.cluster.local`), is:
 
 ```yaml
 spec:
@@ -126,7 +167,7 @@ spec:
       domainTemplate: "{{ .Name }}.{{ .Domain }}"
     istio:
       # one line on purpose: a ConfigMap value, not YAML for the operator
-      external-gateways: '[{"name":"knative-ingress-gateway","namespace":"miura-serving","service":"istio-gateway.istio-system.svc.cluster.local"}]'
+      external-gateways: '[{"name":"knative-ingress-gateway","namespace":"miura-serving","service":"miura-gateway.miura-gateway.svc.cluster.local"}]'
 ```
 
 Three things about that shape are load-bearing:
@@ -152,15 +193,22 @@ Three things about that shape are load-bearing:
   is net-istio's to derive from the backing `Service`'s `spec.selector`: with
   that failing config it had already created
   `miura-serving/knative-ingress-gateway` and `miura-serving/knative-local-gateway`,
-  both selecting `{istio: ingressgateway}`, straight from the `istio-gateway`
-  `Service`'s `{app: istio-gateway, istio: ingressgateway}`. Miura never
-  pre-creates or owns those objects, and its own `AuthorizationPolicy` selector
-  stays `--default-gateway-selector`, independent of this entry.
+  both selecting `{istio: ingressgateway}`, straight from the shared edge
+  `istio-gateway` `Service`'s `{app: istio-gateway, istio: ingressgateway}`. The
+  entry above names the dedicated miura gateway's `Service` instead
+  (2026-12-07), whose pods carry `{app: miura-gateway}` from the chart's release
+  name, so the derived selector simply follows it. Miura never
+  pre-creates or owns those objects, and its own `AuthorizationPolicy` and
+  `RequestAuthentication` selectors stay `--default-gateway-selector`,
+  independent of this entry.
 - **`local-gateways` is deliberately omitted.** net-istio's default local
   gateway (`miura-serving/knative-local-gateway` ->
   `knative-local-gateway.istio-system.svc.cluster.local`) already lands on the
-  edge workload, whose pod template carries `istio: ingressgateway` for exactly
-  that purpose, so the cluster-local path needs no custom entry.
+  *shared* edge workload, whose pod template carries `istio: ingressgateway` for
+  exactly that purpose, so the cluster-local path needs no custom entry — and it
+  deliberately does not follow the external gateway onto the dedicated one:
+  cluster-local traffic needs no JWT enforcement and must not depend on that
+  second proxy staying up.
 
 What this replaced, and why:
 
@@ -190,7 +238,10 @@ What this replaced, and why:
   that failure out of the serving path entirely.
 - **Contract.** (1) the knative-operator is installed and healthy — miura
   consumes it, never installs it; (2) an LB-exposed Istio edge gateway workload
-  exists and is selected by `--default-gateway-selector`; (3) miura owns the
+  exists and is selected by `--default-gateway-selector` — since 2026-12-07 the
+  stack provides a dedicated one for Functions (master-stack's `miura-gateway`
+  dependentApp, off unless the environment enables it; see "Dedicated function
+  gateway" in the decision log); (3) miura owns the
   `KnativeServing`/`KnativeEventing` lifecycle and is the designated cluster
   owner of Knative configuration.
 - **Shared-`istio-system`-names caveat.** net-istio generates fixed-name
@@ -360,9 +411,10 @@ auth modes: `test/fixtures/valid/minimal.yaml` (`auth.mode: None`) and
 `test/fixtures/valid/http-jwt.yaml` (`auth.mode: Jwt`, exercises audiences,
 required groups and required scopes together). JWT auth is implemented by
 `auth.go` — a `RequestAuthentication` plus a host-scoped `DENY`
-`AuthorizationPolicy` in the *edge gateway* namespace, and the
+`AuthorizationPolicy` in the dedicated function gateway's namespace, and the
 `AuthConfigured` condition — see "JWT authentication" below and the decision
-log's "JWT auth objects" entry. That is deliberately separate from the
+log's "JWT auth objects" and "Dedicated function gateway" entries. That is
+deliberately separate from the
 host-scoped `ALLOW` `AuthorizationPolicy` `gateway.go` attaches to the same
 workloads ("Edge allow policies" below): the ALLOW policy decides which hosts
 the edge admits, the DENY policy decides that one of them requires a token.
@@ -656,14 +708,14 @@ User-facing description: [docs/function.md](docs/function.md),
 **Option A: select the gateway workload, never deploy one.** Miura
 reconciles an `ALLOW` `AuthorizationPolicy`, not the `Deployment`/`Service`
 that terminates connections. A real environment already runs the
-upstream istio `gateway` chart's workload (the same one this repo's
-`istio-ingress-config` chart attaches to), and reusing it is what lets a
-Function's route and its allow rule coexist with everything else served
-there — one fewer workload to feed, patch, expose and certificate. The
-consequence to remember: the operator must be told how to *find* that
-workload, hence `--default-gateway-selector` (`app=istio-gateway` by
+upstream istio `gateway` chart's workload, and selecting it is what lets a
+Function's route and its allow rule coexist with whatever else that workload
+serves — one fewer workload for miura to feed, patch, expose and certificate.
+The consequence to remember: the operator must be told how to *find* that
+workload, hence `--default-gateway-selector` (`app=miura-gateway` by
 default), which is rendered into every generated `AuthorizationPolicy`'s
-`spec.selector.matchLabels`. It is deliberately *not* an input to the owned
+`spec.selector.matchLabels` and every `RequestAuthentication`'s `spec.selector`.
+It is deliberately *not* an input to the owned
 `KnativeServing`'s `config-istio` `external-gateways` entry any more: net-istio
 rejects a selector there and derives its ingress `Gateway`'s selector from the
 backing `Service` (see "Knative platform ownership"). Getting the flag wrong
@@ -671,22 +723,28 @@ means the operator's objects attach to nothing; `GatewaySelectorLabels` rejects
 an empty or malformed selector instead of falling back to `{}`, which would
 select every pod in the namespace.
 
-**Why the default selector names `app` and not `istio`.** `istio` is a
-single-valued label key, so a pod cannot satisfy both of the values that
-matter here: Knative's `knative-local-gateway` `Service` and `Gateway`
-hardcode `istio=ingressgateway` (the ingress-service default), while this
-repo's own `Gateway` objects and policies used to select
-`istio=gateway`. Since the workload can only carry one of them, the
-repo unified on Knative's standard on 2026-12-06: the edge gateway's pod
-template is labelled `istio: ingressgateway` (master-stack's
-`istio-gateway` dependentApp), and every repo-owned selector moved to
-`app: istio-gateway` — a label those pods carry too, and one this
-operator therefore selects by default. That keeps miura's policies
-attached to the pods regardless of the `istio` value, and makes
-Knative's local-gateway hop resolve to them instead of standing up a
-second proxy for it. The flip is a one-time `Deployment` recreate: the
-`istio` label is part of the chart's immutable selector, so ArgoCD
-cannot patch it in place.
+**The workload selected is a dedicated one (2026-12-07).** The `gateway` chart
+is installed a *second* time as master-stack's `miura-gateway` dependentApp, in
+its own namespace, with its own load-balancing Service, so the pods this
+operator writes into serve function hosts only. The reason is not tidiness but
+istio's scoping model: a `RequestAuthentication` attaches to a workload and
+cannot be narrowed to a host or a listener, so on the shared edge it would read
+(and reject) the standard `Authorization` bearer token of every other host that
+proxy serves — the 2026-12-06 staging outage. The operator side of the bargain
+is unchanged: it deploys and configures no workload, it selects the one the
+stack provides. See the decision log's "Dedicated function gateway".
+
+**Why the default selector names `app`, and `miura-gateway` rather than
+`istio-gateway`.** `app` because `istio` is a single-valued label key: a pod
+cannot satisfy both of the values that matter elsewhere in this repo — Knative's
+`knative-local-gateway` `Service` and `Gateway` hardcode `istio=ingressgateway`
+(the ingress-service default), while repo-owned Gateway objects used to select
+`istio=gateway`. The repo unified on Knative's standard on 2026-12-06 (the
+shared edge's pod template in master-stack carries `istio: ingressgateway`), and
+the upstream `gateway` chart derives `app: <release name>`, which is why the
+dedicated gateway's release name alone gives it the `app: miura-gateway` label
+this operator selects by. The shared edge keeps `app: istio-gateway` for
+`istio-ingress-config`'s objects; miura's own objects no longer select it.
 
 The per-Function policy is named/placed by the existing
 `--default-gateway-name`/`--default-gateway-namespace` (as
@@ -751,6 +809,12 @@ write that just happened. Policies without the function labels are left
 alone — a version of miura that did not attribute them must not be
 blamed for them.
 
+Because the namespace miura writes into is the dedicated function gateway's,
+repointing `--default-gateway-namespace` (back at the shared edge, or at a
+previous dedicated gateway) leaves the policies in the old namespace: the sweep
+is single-namespace by design, so they are left behind on purpose rather than
+hunted down across the cluster — they are findable by `miura.io/managed=true`.
+
 A `finalizer` on `Function` would make cleanup guaranteed rather than
 eventual: deletion would block until the operator removed the policy, so
 a Function deleted while the operator was down would not leave a stale
@@ -808,7 +872,9 @@ lives in `gateway_test.go` (`TestHTTPHost`) and its status coverage in
 `serving_test.go` (`TestApplyServingStatus`). `serving_test.go` also pins that
 `status.url`/`Routed` mirror the Knative `Service` rather than anything miura
 derives. `auth_test.go` covers the JWT half (see "JWT authentication" below):
-the two builders, the deterministic names and their 40/63-character name bound,
+the two builders (including that a `jwtRule` carries no `fromHeaders`/`fromParams`,
+i.e. the standard `Authorization` bearer header stays the client contract), the
+deterministic names and their 40/63-character name bound,
 the issuer/JWKS precedence (including the both-empty case and half a pair), the
 DENY rule composition for groups-only, scopes-only, both and neither, the sweep's
 `jwtAuthDesired`/attribution predicates, and — like the gateway gate test —
@@ -818,8 +884,9 @@ which panics if the opted-out path touches the API at all.
 ### JWT authentication (RequestAuthentication + DENY AuthorizationPolicy)
 
 `auth.go` owns JWT enforcement for `triggers.http.auth.mode: Jwt`. It writes two
-objects per such Function, both in the edge gateway workloads' namespace
-(`--default-gateway-namespace`), selected by `--default-gateway-selector`, with
+objects per such Function, both in the dedicated function gateway's namespace
+(`--default-gateway-namespace`, `miura-gateway` by default), selected by
+`--default-gateway-selector`, with
 the same `miura.io/managed`/`miura.io/function`/`miura.io/function-namespace`/
 `miura.io/host` labels as `gateway.go`'s ALLOW policy:
 
@@ -845,6 +912,18 @@ independent rule that can deny on its own:
 3. `requiredScopes` (all-of) — one rule *per scope*, because clauses within a rule
    are ANDed while rules union: one rule with every scope as a `notValues` clause
    would only deny a token missing all of them.
+
+**Token location: the standard `Authorization` header.** The `jwtRule` sets no
+`fromHeaders`/`fromParams`, so istio reads and validates the ordinary
+`Authorization: Bearer <token>` header — the same contract every other client of
+this cluster uses, and what the Bruno collection sends. That is only sound
+because these objects attach to the dedicated gateway: a `RequestAuthentication`
+is workload-scoped, so on the shared edge it was parsing (and rejecting) the
+bearer tokens of hosts it knows nothing about, which is the 2026-12-06 staging
+outage that produced the second gateway. The custom `X-Miura-Token` header that
+shipped as an interim workaround while the RA sat on the shared pods was reverted
+with it — see the decision log's "Dedicated function gateway". `auth_test.go`
+pins the absence of both keys so the contract cannot drift back silently.
 
 **Audiences live in the `jwtRule`, not in the DENY policy.** Istio enforces
 `jwtRules[].audiences` during authentication (“a JWT containing any of these
@@ -923,9 +1002,17 @@ environments.
 The edge and platform flags are the exception in the other
 direction: `--ensure-function-gateway` defaults to `true` (the feature is
 on unless opted out — a production-shaped edge needs an explicit allow
-rule for every host), `--default-gateway-selector` defaults to
-`app=istio-gateway` (see "Edge allow policies" for why the selector
-names `app` and not the single-valued `istio` key), and the five flags that
+rule for every host), and the three gateway flags default to the dedicated
+function gateway rather than the shared edge:
+`--default-gateway-namespace miura-gateway`,
+`--default-gateway-selector app=miura-gateway` (see "Edge allow policies" for
+why the selector names `app` and not the single-valued `istio` key, and why it
+is the miura gateway and not `istio-gateway`), and
+`--edge-gateway-service miura-gateway.miura-gateway.svc.cluster.local` (what
+net-istio turns into the ingress `Gateway`'s selector — see "Knative platform
+ownership"). An environment that does not run the `miura-gateway` dependentApp
+must override all three, or the operator's objects attach to nothing. The five
+flags that
 describe miura's own Knative control plane are
 `--knative-serving-namespace`/`-name`/`-version`,
 `--edge-gateway-service` and `--platform-ready-timeout` (the last one how

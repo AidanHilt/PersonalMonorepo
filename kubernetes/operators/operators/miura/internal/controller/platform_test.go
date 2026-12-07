@@ -32,8 +32,8 @@ func platformTestConfig() *config.Config {
 		KnativeServingNamespace: "miura-serving",
 		KnativeServingName:      "miura-serving",
 		KnativeServingVersion:   "1.21.1",
-		EdgeGatewayService:      "istio-gateway.istio-system.svc.cluster.local",
-		DefaultGatewaySelector:  "app=istio-gateway",
+		EdgeGatewayService:      "miura-gateway.miura-gateway.svc.cluster.local",
+		DefaultGatewaySelector:  "app=miura-gateway",
 		DefaultDomain:           "apps.example.internal",
 	}
 }
@@ -109,7 +109,7 @@ func TestDesiredKnativeServing(t *testing.T) {
 		t.Errorf("external-gateways[0].namespace = %q, want %q (the instance's own namespace, not knative-serving)",
 			gateway.Namespace, want)
 	}
-	if want := "istio-gateway.istio-system.svc.cluster.local"; gateway.Service != want {
+	if want := "miura-gateway.miura-gateway.svc.cluster.local"; gateway.Service != want {
 		t.Errorf("external-gateways[0].service = %q, want %q", gateway.Service, want)
 	}
 	// Asserted on the rendered text, not just through the struct above: an extra
@@ -122,9 +122,11 @@ func TestDesiredKnativeServing(t *testing.T) {
 	}
 
 	// local-gateways is deliberately not written: net-istio's default local
-	// gateway already lands on the same edge workload (whose pod template
+	// gateway already lands on the shared edge workload (whose pod template
 	// carries istio=ingressgateway), so a custom entry would only be a second
-	// thing to keep in sync.
+	// thing to keep in sync. The external gateway above is a different workload
+	// since 2026-12-07 — the dedicated miura gateway — which is what keeps
+	// miura's JWT objects off the edge that serves everything else.
 	if localGateways, found, err := unstructured.NestedString(cr.Object, "spec", "config", "istio", "local-gateways"); err != nil || found {
 		t.Errorf("spec.config.istio.local-gateways = %q (found=%v err=%v), want it omitted",
 			localGateways, found, err)

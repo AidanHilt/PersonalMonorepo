@@ -21,7 +21,11 @@ import (
 // RequestAuthentication (the validation rule) and one DENY AuthorizationPolicy
 // (the enforcement rule) per `auth.mode: Jwt` Function, both in the edge gateway
 // workloads' namespace next to the always-present miura-allow-* ALLOW policy from
-// gateway.go.
+// gateway.go. That namespace is the DEDICATED miura gateway's
+// (--default-gateway-namespace, `miura-gateway` by default), not the shared edge
+// the rest of the cluster ingresses through — see IMPLEMENTERS.md, "Dedicated
+// function gateway", for why a workload-scoped RequestAuthentication forces a
+// proxy of its own.
 //
 // They live in the gateway namespace, not the Function's, for the same reason the
 // allow policy does: an Istio security object only attaches to workloads in its
@@ -227,7 +231,20 @@ func (r *FunctionReconciler) ensureRequestAuthentication(ctx context.Context, fn
 
 // populateRequestAuthentication fills ra with a RequestAuthentication whose single
 // jwtRule validates tokens for fn: the resolved issuer and JWKS URI, plus the
-// Function's audiences.
+// Function's audiences. The rule deliberately leaves the token location at Istio's
+// default, the standard `Authorization: Bearer <token>` header, so the client
+// contract is the ordinary one.
+//
+// That is only safe because this object attaches to the DEDICATED miura gateway
+// (--default-gateway-selector/-namespace), whose envoy serves nothing but function
+// hosts: a RequestAuthentication is workload-scoped — istio has no host or
+// listener scoping for it, and the Gateway API targetRef variant needs CRDs this
+// cluster does not install — so on shared pods it would parse every request's
+// standard header, and reject the bearer tokens of the hosts it knows nothing
+// about. That is exactly what happened on staging on 2026-12-06 (vault and the IdP
+// became unreachable), and it is why the stack installs a second gateway instead of
+// moving the token to a custom header: see IMPLEMENTERS.md, "Dedicated function
+// gateway".
 //
 // Audiences belong in the jwtRule rather than in a DENY clause because Istio
 // enforces them during authentication ("a JWT containing any of these audiences
@@ -313,12 +330,16 @@ func (r *FunctionReconciler) ensureJWTDenyPolicy(ctx context.Context, fn *miurav
 // host-scoped rule covers every path the Function can answer on.
 //
 // Host scoping is per-rule and load-bearing, not policy-level: every rule below
-// carries to[].operation.hosts = [host]. These policies attach to the shared edge
-// gateway pods, which serve every host on the edge, and an Istio rule with no to
-// matches all of that traffic — so a hostless DENY would deny the Function's
-// neighbours too (observed live: vault and the IdP on staging), not just this
-// Function's host. The ALLOW policy in gateway.go has always carried the same
-// clause for the same reason.
+// carries to[].operation.hosts = [host]. These policies attach to the dedicated
+// miura gateway's pods (--default-gateway-selector), which serve function hosts
+// only — but the host clause is what keeps the rule correct rather than merely
+// convenient: any Istio rule without to matches all of that proxy's traffic, and a
+// hostless DENY would deny the Function's neighbours (observed live on the shared
+// edge on 2026-12-06: vault and the IdP on staging), not just this Function's host.
+// Pointing the flags back at a shared edge makes that difference the difference
+// between working and not, which is why the clause survives the dedicated gateway.
+// The ALLOW policy in gateway.go has always carried the same clause for the same
+// reason.
 func populateJWTDenyPolicy(ap *unstructured.Unstructured, fn *miurav1alpha1.Function, host string, selector map[string]string) error {
 	setManagedLabels(ap, map[string]string{
 		labelFunction:          fn.Name,
