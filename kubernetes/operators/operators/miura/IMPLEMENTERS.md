@@ -98,8 +98,11 @@ environment now runs a second proxy for it to select. All three gateway defaults
 moved with it — `--default-gateway-namespace miura-gateway`,
 `--default-gateway-selector app=miura-gateway`,
 `--edge-gateway-service miura-gateway.miura-gateway.svc.cluster.local` — and
-net-istio needs nothing else, because it derives its generated
-`knative-ingress-gateway` selector from the backing Service's own selector.
+net-istio needs nothing else from miura: the static Gateway objects the
+knative-operator writes for it select `istio: ingressgateway`, which that
+gateway's pods pin in master-stack alongside their release-derived `app` label
+(2026-12-07; see "Knative platform ownership" below for why the pin is
+load-bearing).
 
 Why a second proxy at all: istio scopes a `RequestAuthentication` to *workloads*
 and to nothing else. There is no host and no listener scoping (istio/istio#53790),
@@ -190,14 +193,22 @@ Three things about that shape are load-bearing:
   outright (`InstallSucceeded=False`, "failed to parse configmap: exactly one
   external gateway with no selector can be defined, here: []" — the first
   bootstrap failure on the recreated staging cluster, 2026-12-06). The selector
-  is net-istio's to derive from the backing `Service`'s `spec.selector`: with
-  that failing config it had already created
+  belongs to the objects the knative-operator writes out of net-istio's static
+  manifests, and in release-1.21 it is hardcoded: with that failing config it had
+  already created
   `miura-serving/knative-ingress-gateway` and `miura-serving/knative-local-gateway`,
-  both selecting `{istio: ingressgateway}`, straight from the shared edge
-  `istio-gateway` `Service`'s `{app: istio-gateway, istio: ingressgateway}`. The
-  entry above names the dedicated miura gateway's `Service` instead
-  (2026-12-07), whose pods carry `{app: miura-gateway}` from the chart's release
-  name, so the derived selector simply follows it. Miura never
+  both selecting `{istio: ingressgateway}` — the value the shared edge
+  `istio-gateway` `Service` carries too (`{app: istio-gateway, istio: ingressgateway}`),
+  which is why 2026-12-06 read as derivation until the `last-applied`
+  annotations showed the static manifests' own `selector` (live diagnosis
+  2026-12-07). The entry above names the dedicated miura gateway's `Service`
+  instead (2026-12-07), whose pods carry `{app: miura-gateway}` from the chart's
+  release name *and* that same pinned `istio: ingressgateway` (master-stack sets
+  it in the dependentApp's `defaultValues`): a pod carrying only the
+  release-derived `app` label is selected by neither object, so istiod programs
+  this envoy with no Gateway at all and it never opens a listener — every
+  function host answering ECONNREFUSED at the MetalLB address while the
+  Deployment looks healthy (2026-12-07 live diagnosis). Miura never
   pre-creates or owns those objects, and its own `AuthorizationPolicy` and
   `RequestAuthentication` selectors stay `--default-gateway-selector`,
   independent of this entry.
@@ -205,10 +216,12 @@ Three things about that shape are load-bearing:
   gateway (`miura-serving/knative-local-gateway` ->
   `knative-local-gateway.istio-system.svc.cluster.local`) already lands on the
   *shared* edge workload, whose pod template carries `istio: ingressgateway` for
-  exactly that purpose, so the cluster-local path needs no custom entry — and it
-  deliberately does not follow the external gateway onto the dedicated one:
-  cluster-local traffic needs no JWT enforcement and must not depend on that
-  second proxy staying up.
+  exactly that purpose, so the cluster-local path needs no custom entry. Since
+  2026-12-07 the dedicated gateway's pods pin that same `istio: ingressgateway`
+  value, so its endpoints include them too: cluster-local traffic needs no JWT
+  enforcement, so the hop does not *depend* on the second proxy, but it does
+  share the label value with it — the unified model recorded in the 2026-12-06
+  entry above.
 
 What this replaced, and why:
 

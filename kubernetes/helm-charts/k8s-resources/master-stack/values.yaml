@@ -166,11 +166,44 @@ istio:
     # configuration-data (`kubernetes/argocd/configuration-data/<cluster>/`), and
     # nothing else pays for a second proxy.
     #
-    # No pod labels are pinned here on purpose: the chart labels the pods
-    # `app: <release name>`, so the release name `miura-gateway` is already the
-    # `app: miura-gateway` label every miura selector uses
-    # (`--default-gateway-selector`/`--edge-gateway-service`). Adding a
-    # `defaultValues` block here would only be a second place to keep in sync.
+    # Pod labels: `app` stays release-derived (`miura-gateway`) — that is the
+    # label every miura selector uses (`--default-gateway-selector
+    # app=miura-gateway`) — while `istio` is pinned to Knative's standard
+    # `ingressgateway` exactly as in the sibling block above, because `istio` is
+    # a single-valued key: the two gateways cannot both own it, and `app` is what
+    # tells them apart.
+    #
+    # The pin is load-bearing, not cosmetic. net-istio's static install manifests
+    # hardcode `selector: {istio: ingressgateway}` on
+    # `miura-serving/knative-ingress-gateway` and on the `knative-local-gateway`
+    # Service hop (both visible in their `last-applied` annotations; live
+    # diagnosis 2026-12-07), while the chart derives this value from the *release
+    # name* (`istio: miura-gateway`). Without the pin neither selector matches
+    # anything: istiod programs this envoy with the servers of the Gateways that
+    # select it, and there are none, so the pod runs healthy with no `*:80`
+    # listener and every function host answers ECONNREFUSED at the MetalLB
+    # address. For plain-HTTP Knative Services net-istio generates no
+    # per-Ingress Gateway of its own (that path exists only for TLS ingresses),
+    # so those static Gateways are the entire external routing path — this label
+    # is what connects them to the workload.
+    #
+    # The cluster-local hop resolves the same selector, so
+    # `knative-local-gateway` will now also have these pods in its endpoints.
+    # Intended: the unified model miura's IMPLEMENTERS.md records under "Knative
+    # platform ownership" (2026-12-06, amended 2026-12-07) — the local hop needs
+    # no JWT enforcement and so does not *depend* on this proxy, it just shares
+    # the label value.
+    #
+    # ArgoCD must recreate this Deployment once, on the sync that adds the pin:
+    # the chart derives the Deployment's `spec.selector` from these labels and a
+    # selector is immutable, so the value cannot be applied in place (ArgoCD
+    # reports the sync error). Delete the Deployment once — `kubectl delete deploy
+    # miura-gateway -n miura-gateway` — and let ArgoCD recreate it with the
+    # correct labels. Same one-time recreate the shared edge needed on
+    # 2026-12-06.
+    #
+    # Same value key and shape as the sibling block above (`labels`, not
+    # `podLabels`).
     #
     # Leave the Service's type at the chart default (LoadBalancer): this gateway
     # needs its own MetalLB address, because the DNS records for function hosts
@@ -180,6 +213,9 @@ istio:
       enabled: false
       syncWave: "4"
       destinationNamespace: miura-gateway
+      defaultValues: |
+        labels:
+          istio: ingressgateway
     kiali:
       repo: https://kiali.org/helm-charts
       chart: kiali-operator
