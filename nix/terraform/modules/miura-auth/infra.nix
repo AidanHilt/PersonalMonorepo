@@ -23,13 +23,23 @@ let
   # terragrunt invocation with no push required. It is a hand-maintained
   # stopgap for a generator that will derive entries from the repo structure.
   #
+  # The parse mirrors lib/helm-value-loader.nix: one import-from-derivation step
+  # converts the YAML to JSON with yq-go, which is read back with
+  # builtins.fromJSON (builtins has no fromYAML).
+  #
   # Key = audience = Authentik client_id = application name/slug = provider
   # name, one string everywhere. `enabled` is evaluated here, so a disabled
   # entry emits no Terraform at all; deleting an entry destroys its resources
   # on the next apply (normal Terraform semantics, called out because these
   # entries are test fixtures).
   entries = lib.filterAttrs (_: entry: (entry.enabled or false) == true) (
-    builtins.fromYAML (builtins.readFile ./data.yaml)
+    builtins.fromJSON (
+      builtins.readFile (
+        pkgs.runCommand "miura-auth-data.json" { } ''
+          ${pkgs.yq-go}/bin/yq -o=json ${./data.yaml} > $out
+        ''
+      )
+    )
   );
 
   # Scope names (e.g. fixture:read) arrive in the token's `scope` claim, but

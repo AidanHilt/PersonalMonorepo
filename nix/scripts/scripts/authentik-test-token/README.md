@@ -9,10 +9,10 @@ TOKEN="$(authentik-test-token --entry http-jwt-fixture --authentik-url https://i
   --scopes "openid profile fixture:read")"
 ```
 
-That token is what the miura Bruno collection's `authToken` variables want;
+That token is what the miura Bruno collection's `authToken` variable wants;
 see
 [test/api/README.md](../../../../kubernetes/operators/operators/miura/test/api/README.md)
-for where each of the three token variables goes and what status each request
+for where each of the four token variables goes and what status each request
 asserts with it. This script does not talk to the cluster, does not write to
 Vault, and is not run by any Nix check — it exists so minting a fixture token
 is a command instead of a set of UI steps.
@@ -86,8 +86,14 @@ authentik-test-token --entry http-jwt-fixture --authentik-url https://iam.exampl
 authentik-test-token --entry some-other-audience --authentik-url https://iam.example.internal
 ```
 
-Those four mints cover the collection's three token variables plus the second
-`authToken` value `http-jwt-no-groups` needs; see
+Those four mints map one-to-one onto the collection's four token variables:
+`authToken` is the main mint (`--entry http-jwt-fixture --scopes "openid profile
+fixture:read"`), `authTokenNoScope` the default mint (`--entry
+http-jwt-fixture`, scopes from the entry's `default_scopes` in Vault),
+`authTokenNoGroups` the scope-only mint (`--entry http-jwt-fixture --scopes
+fixture:read`) and `authTokenWrongAudience` the mint from the other fixture's
+provider (`--entry http-jwt-wrong`). Each variable feeds exactly one request;
+see
 [test/api/README.md](../../../../kubernetes/operators/operators/miura/test/api/README.md),
 "What each request asserts".
 
