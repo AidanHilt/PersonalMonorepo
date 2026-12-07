@@ -28,7 +28,7 @@ selectively applied per cluster with `-var <env>=true`.
 - `flake.nix` — discovers and builds one Terraform package per directory
   under `modules/` that has an `infra.nix`.
 - `modules/<name>/infra.nix` — per-module Terraform generation. Current
-  modules: `authentik`, `seaweedfs`, `vault`, `vault-pki`.
+  modules: `authentik`, `miura-auth`, `seaweedfs`, `vault`, `vault-pki`.
 - `lib/` — shared helper code, merged into `libFunctions`:
   - `helm-value-loader.nix` — `loadMergedValues "<chart>"`: reads a Helm
     chart's base `values.yaml` and merges every cluster's
@@ -85,6 +85,17 @@ selectively applied per cluster with `-var <env>=true`.
   the generator that creates it declares `variable.<env> = { type = "bool"; default = false; ...}`.
   Terragrunt (out of scope here) is what actually sets `<env> = true`, by
   setting the input named after its own cluster directory.
+- **One module is not helm-linked**: `miura-auth` reads its entries from its
+  own committed `modules/miura-auth/data.yaml` with
+  `builtins.readFile`/`builtins.fromYAML` at evaluation time instead of
+  `loadMergedValues`, so it never touches the pinned `personalMonorepo` input
+  (no push, no `nix flake update`). Entries are filtered at evaluation time on
+  `enabled: true`, i.e. the enabled set is baked into the generated JSON on
+  every `terragrunt` invocation; the environments are a plain hardcoded Nix
+  list in that `infra.nix` (`qa-cluster`, `staging-cluster`, `prod-cluster`)
+  rather than derived from `configuration-data/`. `data.yaml` still has to be
+  tracked/staged (see "New files" below) because the flake source is
+  git-filtered.
 - **`original` is not uniformly filtered**. `vault-secret-generator.nix`'s
   `mkVaultSecrets` explicitly filters out the `original` key
   (`lib.filterAttrs (key: _: key != "original")`) before iterating, and the
@@ -121,9 +132,15 @@ selectively applied per cluster with `-var <env>=true`.
   chart's `values.yaml`/`master-stack.yaml` in this repo, **push the
   change**, then run `nix flake update personalMonorepo` here so the pinned
   input picks it up (see "Gotchas" — nothing here reads your working tree).
+  The exception is `miura-auth`: edit `modules/miura-auth/data.yaml` directly,
+  no push and no `nix flake update`. Keep its contract intact — key =
+  audience = Authentik `client_id` = application name/slug = provider name,
+  with credentials in Vault at mount `miura-auth`, path `<key>`, keys
+  `client_id`, `client_secret`, and optional space-separated
+  `default_scopes`.
 - **New files**: `git add` them. Nix flakes only see files tracked (or at
-  least staged) by git; an untracked new `lib/*.nix` or `modules/*/infra.nix`
-  silently won't be picked up.
+  least staged) by git; an untracked new `lib/*.nix`, `modules/*/infra.nix` or
+  `modules/miura-auth/data.yaml` silently won't be picked up.
 - **Formatting/linting**: `nixfmt` (formatting) still runs in
   `agent-validate`'s FORMAT phase, and `statix` (lint) now runs as a flake
   check -- it is one of the fixtures in the `checks.<system>.agent-validate`

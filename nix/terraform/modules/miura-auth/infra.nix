@@ -1,0 +1,259 @@
+{
+  libFunctions,
+  lib,
+  inputs,
+  pkgs,
+  ...
+}:
+
+let
+  standalone = false;
+
+  # The environment bools terragrunt sets: one bool variable per cluster
+  # directory, hardcoded until a generator for these entries exists.
+  environments = [
+    "qa-cluster"
+    "staging-cluster"
+    "prod-cluster"
+  ];
+
+  # Entries come from a plain committed YAML file inside this module, not from
+  # Helm values: this module deliberately does not go through the pinned
+  # personalMonorepo input, so editing data.yaml takes effect on the next
+  # terragrunt invocation with no push required. It is a hand-maintained
+  # stopgap for a generator that will derive entries from the repo structure.
+  #
+  # Key = audience = Authentik client_id = application name/slug = provider
+  # name, one string everywhere. `enabled` is evaluated here, so a disabled
+  # entry emits no Terraform at all; deleting an entry destroys its resources
+  # on the next apply (normal Terraform semantics, called out because these
+  # entries are test fixtures).
+  entries = lib.filterAttrs (_: entry: (entry.enabled or false) == true) (
+    builtins.fromYAML (builtins.readFile ./data.yaml)
+  );
+
+  # Scope names (e.g. fixture:read) arrive in the token's `scope` claim, but
+  # they are not valid in a Terraform resource label, so flatten them.
+  safeName = name: builtins.replaceStrings [ ":" "/" "." ] [ "-" "-" "-" ] name;
+
+  static = {
+    variable = {
+      authentik_access_url = {
+        type = "string";
+        description = "The URL to connect to Authentik, which may be different from the URL users connect with";
+      };
+
+      authentik_token = {
+        type = "string";
+        description = "The token to authenticate to Authentik";
+      };
+
+      authentik_insecure = {
+        type = "bool";
+        description = "Whether or not to force an https connection";
+        default = true;
+      };
+      authentik_subdomain = {
+        type = "string";
+        description = "The subdomain authentik is served from for the user";
+        default = "iam";
+      };
+      secure = {
+        type = "bool";
+        description = "Use https:// for user-accessible URL if true, http:// otherwise";
+        default = true;
+      };
+    };
+
+    terraform.required_providers.authentik = {
+      source = "goauthentik/authentik";
+      version = "2026.2.0";
+    };
+
+    provider = {
+      authentik = {
+        url = "\${var.authentik_access_url}";
+        token = "\${var.authentik_token}";
+        insecure = "\${var.authentik_insecure}";
+      };
+    };
+
+    data = {
+      authentik_flow = {
+        default-authorization-flow = {
+          slug = "default-provider-authorization-implicit-consent";
+        };
+        default-invalidation-flow = {
+          slug = "default-invalidation-flow";
+        };
+      };
+      # The default openid and profile scope mappings: openid is the base OIDC
+      # scope, profile is what puts the service account's groups into the
+      # groups claim of machine (client_credentials) tokens. The data source
+      # filters on the mapping's exact `name` (its `scope_name` is what ends up
+      # in the token), and Authentik names its bootstrap mappings after the
+      # scope they provide.
+      authentik_property_mapping_provider_scope = {
+        openid = {
+          name = "authentik default OAuth Mapping: OpenID 'openid'";
+        };
+        profile = {
+          name = "authentik default OAuth Mapping: OpenID 'profile'";
+        };
+      };
+    };
+  };
+
+  vaultProvider = import ../../lib/vault-provider.nix {
+    inherit lib;
+    inherit standalone;
+  };
+
+  mkEntryResources =
+    key: entry: environment:
+    let
+      requiredGroups = entry.requiredGroups or [ ];
+      requiredScopes = entry.requiredScopes or [ ];
+
+      providerResource = "${key}-${environment}";
+
+      # One scope mapping per required scope. The expression deliberately
+      # injects nothing: enforcement is miura checking the scope name that
+      # arrives in the token's `scope` claim, not anything Authentik computes.
+      scopeMappings = builtins.listToAttrs (
+        map (scope: {
+          name = "${key}-${safeName scope}-${environment}";
+          value = {
+            count = "\${var.${environment} ? 1 : 0}";
+            name = "miura-${key}-scope-${safeName scope}";
+            scope_name = scope;
+            expression = "return {}";
+            description = "Scope ${scope} consumed by miura Function audiences ${key}";
+          };
+        }) requiredScopes
+      );
+
+      scopeMappingIds = map (
+        scope: "\${authentik_property_mapping_provider_scope.${key}-${safeName scope}-${environment}[0].id}"
+      ) requiredScopes;
+
+      # Membership is managed from the user side (authentik_user.groups), never
+      # from the group side: authentik_group.users is generated/read-only, and
+      # managing it would clobber human members added by hand.
+      groupResources = builtins.listToAttrs (
+        map (group: {
+          name = "${key}-${group}-${environment}";
+          value = {
+            count = "\${var.${environment} ? 1 : 0}";
+            name = group;
+          };
+        }) requiredGroups
+      );
+
+      groupIds = map (group: "\${authentik_group.${key}-${group}-${environment}[0].id}") requiredGroups;
+    in
+    {
+      variable."${environment}" = {
+        type = "bool";
+        description = "Create resources based on configuration of environment ${environment}";
+        default = false;
+      };
+
+      resource = {
+        authentik_property_mapping_provider_scope = scopeMappings;
+
+        authentik_group = groupResources;
+
+        # The audience is an Authentik application whose client_credentials
+        # grant mints tokens with aud = client_id (and client_id is set to the
+        # entry key below), so a Function declaring audiences [<key>] is
+        # validated for real.
+        #
+        # The username mirrors the service account Authentik auto-creates for
+        # an M2M provider, ak-<provider name>-client_credentials, so issuance
+        # reuses this Terraform-managed account and its group membership.
+        # UNVERIFIED at authentik 2026.2.0: if the first mint instead creates a
+        # second, auto-named account, the fallback is minting through an
+        # authentik_token resource (documented, not implemented this round).
+        authentik_user."${key}-${environment}" = {
+          count = "\${var.${environment} ? 1 : 0}";
+          username = "ak-${key}-client_credentials";
+          name = "${key} miura service account";
+          type = "service_account";
+          groups = groupIds;
+        };
+
+        authentik_provider_oauth2."${providerResource}" = {
+          count = "\${var.${environment} ? 1 : 0}";
+          name = key;
+          # client_id IS the audience. The provider would generate one, so set
+          # it explicitly to make aud deterministic and equal to the entry key
+          # (and to the Vault secret's client_id). client_secret stays
+          # generated/read-only and is read back into Vault below.
+          client_id = key;
+          client_type = "confidential";
+          authorization_flow = "\${data.authentik_flow.default-authorization-flow.id}";
+          invalidation_flow = "\${data.authentik_flow.default-invalidation-flow.id}";
+          # openid + profile (the groups claim) + this entry's own scopes.
+          property_mappings = [
+            "\${data.authentik_property_mapping_provider_scope.openid.id}"
+            "\${data.authentik_property_mapping_provider_scope.profile.id}"
+          ]
+          ++ scopeMappingIds;
+        };
+
+        authentik_application."${providerResource}" = {
+          count = "\${var.${environment} ? 1 : 0}";
+          name = key;
+          slug = key;
+          protocol_provider = "\${authentik_provider_oauth2.${providerResource}[0].id}";
+        };
+      };
+    };
+
+  entryResults = builtins.concatMap (
+    environment:
+    builtins.attrValues (builtins.mapAttrs (key: entry: mkEntryResources key entry environment) entries)
+  ) environments;
+
+  # One Vault KV-v2 secret per entry at mount miura-auth, path <entry>, holding
+  # exactly the keys the token script reads: client_id, client_secret (the
+  # provider's generated secret, passed through as a Terraform interpolation)
+  # and default_scopes (space-separated, so a default mint already carries this
+  # entry's custom scopes). Folded into one attrset so the per-entry
+  # vault_mount/variable definitions collapse instead of being declared twice.
+  vaultSecrets = builtins.foldl' lib.recursiveUpdate { } (
+    builtins.concatMap (
+      environment:
+      builtins.attrValues (
+        builtins.mapAttrs (
+          key: entry:
+          libFunctions.mkVaultSecret key {
+            mount = "miura-auth";
+            path = key;
+            data = {
+              client_id = key;
+              client_secret = "\${authentik_provider_oauth2.${key}-${environment}[0].client_secret}";
+              default_scopes = lib.concatStringsSep " " (
+                [
+                  "openid"
+                  "profile"
+                ]
+                ++ (entry.requiredScopes or [ ])
+              );
+            };
+          } environment { inherit standalone; }
+        ) entries
+      )
+    ) environments
+  );
+in
+
+lib.mkMerge (
+  [
+    vaultProvider
+    static
+    vaultSecrets
+  ]
+  ++ entryResults
+)

@@ -1,0 +1,13 @@
+# Hand-maintained stopgap: the planned generator will produce this file from
+# the repo structure (miura Function auth specs) instead.
+# Contract: key = audience = Authentik client_id = application name/slug =
+# provider name (one string everywhere), and its credentials live in Vault at
+# mount miura-auth, path <key>.
+http-jwt-fixture:
+  enabled: true
+  requiredGroups:
+    - fixture-admins
+  requiredScopes:
+    - fixture:read
+http-jwt-wrong:
+  enabled: true
