@@ -66,13 +66,14 @@ AUTHENTIK_URL="${AUTHENTIK_URL%/}"
 
 # The token endpoint is GLOBAL, with no provider slug in the path: the client
 # credentials identify the provider (Authentik's machine-to-machine docs specify
-# POST <host>/application/o/token/, grant_type=client_credentials, client_id/
-# client_secret as Basic auth). The per-slug /application/o/<entry>/token/ form
-# answers HTTP 405 with an empty body for a POST on the Authentik build deployed
-# on staging (2026-12-08 live run), so it is not used here. ENTRY still selects
-# the Vault payload and the credentials inside it. The per-slug prefix remains
-# correct for the issuer/jwks/authorize/.well-known surfaces -- those are
-# separate URLs, and miura's operator flags and the RA still use them.
+# POST <host>/application/o/token/, grant_type=client_credentials, with
+# client_id/client_secret as form parameters). The per-slug
+# /application/o/<entry>/token/ form answers HTTP 405 with an empty body for a
+# POST on the Authentik build deployed on staging (2026-12-08 live run), so it
+# is not used here. ENTRY still selects the Vault payload and the credentials
+# inside it. The per-slug prefix remains correct for the
+# issuer/jwks/authorize/.well-known surfaces -- those are separate URLs, and
+# miura's operator flags and the RA still use them.
 readonly TOKEN_URL="${AUTHENTIK_URL}/application/o/token/"
 
 # Reads one key out of the KV payload, KV v2 shape first, KV v1 shape second.
@@ -117,14 +118,25 @@ done
 print_debug "scopes: ${SCOPES}" >&2
 print_status "token request: POST ${TOKEN_URL} (grant_type=client_credentials)" >&2
 
+# Authentik machine-to-machine clients authenticate with FORM parameters, not a
+# Basic header. A Basic header is read as username:app-password, no app-password
+# exists for that username, and the grant comes back 400 invalid_grant (live
+# staging run, 2026-12-08 -- the second stage of the first real mint, after the
+# token URL shape was fixed). The shape used here is the provider-secret form:
+# grant_type, client_id and client_secret as form fields against the provider's
+# auto-issued service account, which is what the miura-auth module pre-creates
+# (service-account names ak-<entry>-client_credentials). The client secret is
+# therefore in curl's argv as a form value -- harmless, since nothing here
+# prints argv: only %{http_code} and the body are captured, and every print_*
+# call goes to stderr, so the secret is never echoed.
 # --silent keeps the response body alone on stdout (the write-out code is
 # appended after a newline); --show-error keeps curl's own diagnostics, without
-# which a DNS/TLS failure would look like an empty body. The client secret is
-# only ever passed to curl, never echoed.
+# which a DNS/TLS failure would look like an empty body.
 if ! response="$(curl --silent --show-error \
-  --user "${client_id}:${client_secret}" \
   --header "Content-Type: application/x-www-form-urlencoded" \
   --data-urlencode "grant_type=client_credentials" \
+  --data-urlencode "client_id=${client_id}" \
+  --data-urlencode "client_secret=${client_secret}" \
   --data-urlencode "scope=${SCOPES}" \
   --write-out $'\n%{http_code}' \
   "$TOKEN_URL")"; then

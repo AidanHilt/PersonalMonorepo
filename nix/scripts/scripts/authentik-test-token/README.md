@@ -44,12 +44,13 @@ create the objects itself.
 
 The endpoint this script POSTs to is the **global** one,
 `<authentik-url>/application/o/token/`, and it carries no provider slug: the
-client ID and secret passed as Basic auth are what identify the provider. That
-is what Authentik's machine-to-machine documentation specifies
-(`grant_type=client_credentials`, no slug in the token path). The per-slug form
-`/application/o/<entry>/token/` is **not** used — on the Authentik build
-deployed on staging it answers `405` with an empty body for a POST (live run,
-2026-12-08), even though the route resolves.
+`client_id`/`client_secret` sent in the request body are what identify the
+provider. That is what Authentik's machine-to-machine documentation specifies
+(`grant_type=client_credentials`, the credentials as form parameters, no slug
+in the token path). The per-slug form `/application/o/<entry>/token/` is
+**not** used — on the Authentik build deployed on staging it answers `405`
+with an empty body for a POST (live run, 2026-12-08), even though the route
+resolves.
 
 The per-slug prefix *is* correct for the other OAuth2 discovery surfaces
 (`/application/o/<slug>/` issuer, `.../jwks/`, `.../authorize/`,
@@ -58,6 +59,23 @@ miura operator's issuer/JWKS flags and the cluster's
 `RequestAuthentication` still use the per-slug form. `--entry` therefore still
 names the provider — it selects the Vault entry (and so the credentials), it
 just does not appear in the token URL.
+
+## The credentials go in the form body, not a Basic header
+
+The POST carries `grant_type=client_credentials`, `client_id`, `client_secret`
+and `scope`, all urlencoded form fields in the body — the **provider-secret**
+shape in Authentik's machine-to-machine docs, which is the one that matches the
+`miura-auth` module: a confidential provider with an auto-issued service
+account named `ak-<entry>-client_credentials`, whose
+`client_id`/`client_secret` Vault holds. There is deliberately **no**
+`--user`/Basic auth header: Authentik
+reads a Basic header in this flow as `username:app-password`, finds no
+app-password for that username, and answers `400 invalid_grant` (live staging
+run, 2026-12-08 — the second stage of the first real mint, after the token URL
+shape above). Authentik also supports `username:app-password` (and a
+`client_assertion` JWT) as alternative M2M shapes, but the Vault entry carries
+the provider's `client_id`/`client_secret` rather than app-password tokens, so
+this script uses the provider-secret form.
 
 ## Usage
 
