@@ -43,8 +43,8 @@ readonly TOKEN_VARIABLES=(authToken authTokenNoScope authTokenNoGroups authToken
 # The three cluster-local fixtures can never answer through an external load balancer:
 # their Knative Service is `Visibility: ClusterLocal`, so net-istio publishes no
 # external VirtualService for it by design. The internal entry point is the
-# knative-local-gateway Service in istio-system (port 8081; its Gateway listens on
-# 8081 with `hosts: *` and selects the shared edge pods), so the forward below IS
+# knative-local-gateway Service in istio-system (ports 80 and 443; its Gateway listens
+# on 8081 with `hosts: *` and selects the shared edge pods), so the forward below IS
 # the "internal network" as far as a laptop is concerned -- and this script owns its
 # lifecycle: an empty internalUrl in the environment file means "provision it",
 # which is start the forward, wait for the port, inject the loopback URL into the
@@ -54,6 +54,13 @@ readonly TOKEN_VARIABLES=(authToken authTokenNoScope authTokenNoGroups authToken
 readonly LOCAL_GATEWAY_SERVICE="knative-local-gateway"
 readonly LOCAL_GATEWAY_NAMESPACE="istio-system"
 readonly LOCAL_GATEWAY_PORT="8081"
+# 2026-12-08 live run: the forward's REMOTE side is the Service port, and that Service
+# declares only 80/TCP and 443/TCP (`kubectl get svc -n istio-system
+# knative-local-gateway`). The earlier `8081:8081` spec answered `error: Service
+# knative-local-gateway does not have a service port 8081`, because 8081 is the envoy
+# LISTENER port the Gateway binds, not a Service port. The local side stays 8081 so
+# internalUrl (and the probe, trap and injection below) are unchanged.
+readonly LOCAL_GATEWAY_SERVICE_PORT="80"
 readonly LOCAL_GATEWAY_URL="http://127.0.0.1:${LOCAL_GATEWAY_PORT}"
 readonly CLUSTER_LOCAL_FIXTURES="schedule, events and events-and-schedule"
 
@@ -148,9 +155,9 @@ start_local_gateway_forward() {
   local line
 
   forward_log="$(mktemp "${TMPDIR:-/tmp}/bruno-matrix-forward.XXXXXX")"
-  print_status "starting the cluster-local gateway forward: svc/${LOCAL_GATEWAY_SERVICE} -n ${LOCAL_GATEWAY_NAMESPACE} ${LOCAL_GATEWAY_PORT}:${LOCAL_GATEWAY_PORT}"
+  print_status "starting the cluster-local gateway forward: svc/${LOCAL_GATEWAY_SERVICE} -n ${LOCAL_GATEWAY_NAMESPACE} ${LOCAL_GATEWAY_PORT}:${LOCAL_GATEWAY_SERVICE_PORT}"
   kubectl port-forward --namespace "$LOCAL_GATEWAY_NAMESPACE" "svc/${LOCAL_GATEWAY_SERVICE}" \
-    "${LOCAL_GATEWAY_PORT}:${LOCAL_GATEWAY_PORT}" >"$forward_log" 2>&1 &
+    "${LOCAL_GATEWAY_PORT}:${LOCAL_GATEWAY_SERVICE_PORT}" >"$forward_log" 2>&1 &
   forward_pid=$!
 
   # One pause before the first probe. kubectl needs a moment to bind, and a listener

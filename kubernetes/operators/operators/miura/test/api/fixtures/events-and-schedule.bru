@@ -4,15 +4,6 @@ meta {
   seq: 4
 }
 
-# Cluster-local, so it is addressed through {{internalUrl}}, not {{baseUrl}}: this
-# Knative Service has no HTTP trigger, so net-istio publishes no external
-# VirtualService for it and no load balancer can reach it. internalUrl is the
-# internal entry point (bruno-matrix forwards svc/knative-local-gateway in
-# istio-system unless the environment sets one itself), and the Host header below
-# is the Service's cluster-local hostname, which is the host the mesh-mode
-# VirtualService net-istio generates for it matches. No token is sent: the event
-# and schedule deliveries do not authenticate (README.md, "What each request
-# asserts").
 get {
   url: {{internalUrl}}/
   body: none

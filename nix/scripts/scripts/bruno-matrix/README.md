@@ -67,16 +67,18 @@ They are addressed through the collection's `internalUrl` variable instead, with
 (`<name>.miura-dev.svc.cluster.local` for the committed values).
 
 The internal entry point is the `knative-local-gateway` `Service` in
-`istio-system` (port 8081; its `Gateway` listens on 8081 with `hosts: *` and
+`istio-system` (ports 80 and 443; its `Gateway` listens on 8081 with `hosts: *` and
 selects the shared edge pods), and this script owns that hop:
 
 - **`internalUrl` empty** — how both committed environments leave it, so it is
   the default: the script starts
-  `kubectl port-forward svc/knative-local-gateway -n istio-system 8081:8081` in the
-  background, waits until `127.0.0.1:8081` accepts (a bash `/dev/tcp` probe, ~15s
-  budget), passes `internalUrl=http://127.0.0.1:8081` to `bru run`, and kills the
-  forward on exit. The kill is an `EXIT` trap, so the normal path, a failing
-  assertion, `errexit` and Ctrl-C all clean up identically — no orphaned `kubectl`.
+  `kubectl port-forward svc/knative-local-gateway -n istio-system 8081:80` in the
+  background (local 8081 onto the Service's `80`, its only HTTP port — the Gateway's
+  8081 is an envoy listener, not a Service port), waits until `127.0.0.1:8081`
+  accepts (a bash `/dev/tcp` probe, ~15s budget), passes
+  `internalUrl=http://127.0.0.1:8081` to `bru run`, and kills the forward on exit.
+  The kill is an `EXIT` trap, so the normal path, a failing assertion, `errexit`
+  and Ctrl-C all clean up identically — no orphaned `kubectl`.
 - **`internalUrl` set** — used as-is and nothing is forwarded. That is the
   user-managed case: your own `kubectl port-forward`, an address reachable from
   inside the cluster, whatever you have.
@@ -183,7 +185,7 @@ bru run --env staging --reporter-junit results.xml \
 
 A direct `bru run` has no forward behind it, so add
 `--env-var internalUrl=http://127.0.0.1:8081` (with a
-`kubectl port-forward svc/knative-local-gateway -n istio-system 8081:8081` of your
+`kubectl port-forward svc/knative-local-gateway -n istio-system 8081:80` of your
 own running) if you also want the three cluster-local requests to assert —
 otherwise they fail at the transport layer, which is the same trade the empty
 `internalUrl` convention describes above.
