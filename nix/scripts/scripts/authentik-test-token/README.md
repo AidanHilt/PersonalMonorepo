@@ -23,7 +23,7 @@ Three names, one string:
 
 | Name | Role |
 | --- | --- |
-| `--entry <audience>` | The Vault KV path, the Authentik application slug in the token URL, and the audience the fixture's `triggers.http.auth.jwt.audiences` expects. |
+| `--entry <audience>` | The Vault KV path, the Authentik application/provider slug whose credentials it holds, and the audience the fixture's `triggers.http.auth.jwt.audiences` expects. All the same string. |
 
 The Vault side is a single KV entry per audience on mount `miura-auth`,
 path `<entry>`, with these keys:
@@ -39,6 +39,25 @@ module (an Authentik provider + service account + scope mappings per fixture,
 with the credentials written to Vault). If the mount does not exist yet, this
 script fails with a `vault read` error saying so, on purpose: it does not
 create the objects itself.
+
+## The token URL has no slug in it
+
+The endpoint this script POSTs to is the **global** one,
+`<authentik-url>/application/o/token/`, and it carries no provider slug: the
+client ID and secret passed as Basic auth are what identify the provider. That
+is what Authentik's machine-to-machine documentation specifies
+(`grant_type=client_credentials`, no slug in the token path). The per-slug form
+`/application/o/<entry>/token/` is **not** used — on the Authentik build
+deployed on staging it answers `405` with an empty body for a POST (live run,
+2026-12-08), even though the route resolves.
+
+The per-slug prefix *is* correct for the other OAuth2 discovery surfaces
+(`/application/o/<slug>/` issuer, `.../jwks/`, `.../authorize/`,
+`.../.well-known/...`). Those are separate URLs, they are unchanged, and the
+miura operator's issuer/JWKS flags and the cluster's
+`RequestAuthentication` still use the per-slug form. `--entry` therefore still
+names the provider — it selects the Vault entry (and so the credentials), it
+just does not appear in the token URL.
 
 ## Usage
 
@@ -101,8 +120,10 @@ see
 
 Every status/diagnostic line goes to stderr, so `TOKEN="$(...)"` cannot pick
 up anything but the token, and a failure cannot be mistaken for success. The
-last stderr line of a successful run is an `[INFO]` line naming the token URL,
-which makes the issuing provider part of the record.
+last stderr line of a successful run is an `[INFO]` line naming the entry the
+token was minted for and the token URL it came from, which makes the issuing
+provider part of the record — the entry, since the URL itself is provider-
+agnostic.
 
 ## Failure modes
 

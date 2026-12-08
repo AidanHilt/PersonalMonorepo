@@ -64,7 +64,16 @@ fi
 # A trailing slash in the base URL would double up in the token URL path.
 AUTHENTIK_URL="${AUTHENTIK_URL%/}"
 
-readonly TOKEN_URL="${AUTHENTIK_URL}/application/o/${ENTRY}/token/"
+# The token endpoint is GLOBAL, with no provider slug in the path: the client
+# credentials identify the provider (Authentik's machine-to-machine docs specify
+# POST <host>/application/o/token/, grant_type=client_credentials, client_id/
+# client_secret as Basic auth). The per-slug /application/o/<entry>/token/ form
+# answers HTTP 405 with an empty body for a POST on the Authentik build deployed
+# on staging (2026-12-08 live run), so it is not used here. ENTRY still selects
+# the Vault payload and the credentials inside it. The per-slug prefix remains
+# correct for the issuer/jwks/authorize/.well-known surfaces -- those are
+# separate URLs, and miura's operator flags and the RA still use them.
+readonly TOKEN_URL="${AUTHENTIK_URL}/application/o/token/"
 
 # Reads one key out of the KV payload, KV v2 shape first, KV v1 shape second.
 vault_field() {
