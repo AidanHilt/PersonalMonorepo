@@ -464,13 +464,15 @@ applied as YAML and break the loop.
   cluster-local requests (`schedule`, `events`, `events-and-schedule`, whose
   Knative `Service`s are `Visibility: ClusterLocal` and have no external
   `VirtualService`); empty means `bruno-matrix` provisions it with a
-  `knative-local-gateway` port-forward it starts, injects and trap-kills, and a set
-  value means the user manages that hop themselves. The tokens are one per
-  `http-jwt` claim variant (`authToken`, `authTokenNoScope`, `authTokenNoGroups`,
-  `authTokenWrongAudience`), so the whole collection passes in a single run. Adding
-  an environment means copying an env file and changing *values only*; request
-  files are never edited to retarget. Committed env files hold empty placeholders —
-  real values go in an ignored `*-private.bru` or the GUI's own environment.
+  `socat` + `kubectl exec` forward to the `knative-local-gateway`'s pod endpoint,
+  which it starts, injects and trap-kills (mechanism: that script's README, "The
+  cluster-local fixtures"), and a set value means the user manages that hop
+  themselves. The tokens are one per `http-jwt` claim variant (`authToken`,
+  `authTokenNoScope`, `authTokenNoGroups`, `authTokenWrongAudience`), so the whole
+  collection passes in a single run. Adding an environment means copying an env
+  file and changing *values only*; request files are never edited to retarget.
+  Committed env files hold empty placeholders — real values go in an ignored
+  `*-private.bru` or the GUI's own environment.
 - **Fixture move.** The former `test/fixtures/valid-but-heavy/` directory
   (the four heavier valid fixtures: `events`, `events-and-schedule`,
   `http-jwt`, `schedule`) is gone; those files now sit beside

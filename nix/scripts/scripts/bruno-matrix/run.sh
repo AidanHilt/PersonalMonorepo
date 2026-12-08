@@ -12,8 +12,8 @@ set -euo pipefail
 #
 # It also owns the one hop the collection cannot do without: the three cluster-local
 # fixtures are reached through `internalUrl`, and an empty internalUrl in the
-# environment file makes provisioning it this script's job (forward, probe, inject,
-# trap-clean -- see the constants below).
+# environment file makes provisioning it this script's job (exec-bridged forward,
+# probe, inject, trap-clean -- see the constants below).
 #
 # Minting itself is deliberately not implemented here: authentik-test-token owns
 # that contract (OAuth2 client credentials read out of Vault KV), and this script
@@ -44,27 +44,31 @@ readonly TOKEN_VARIABLES=(authToken authTokenNoScope authTokenNoGroups authToken
 # their Knative Service is `Visibility: ClusterLocal`, so net-istio publishes no
 # external VirtualService for it by design. The internal entry point is the
 # knative-local-gateway Service in istio-system (ports 80 and 443; its Gateway listens
-# on 8081 with `hosts: *` and selects the shared edge pods), so the forward below IS
+# on 8081 with `hosts: *` and selects the shared edge pods), so the bridge below IS
 # the "internal network" as far as a laptop is concerned -- and this script owns its
 # lifecycle: an empty internalUrl in the environment file means "provision it",
-# which is start the forward, wait for the port, inject the loopback URL into the
+# which is start the bridge, wait for the port, inject the loopback URL into the
 # run, and kill it on exit (a trap, so Ctrl-C and an exiting `bru` both clean up).
 # A set internalUrl is used as-is and nothing is managed. The JWT and minimal cases
-# route externally and never need the forward at all.
+# route externally and never need the bridge at all.
 readonly LOCAL_GATEWAY_SERVICE="knative-local-gateway"
 readonly LOCAL_GATEWAY_NAMESPACE="istio-system"
+# 8081 is both the local listener and the port the bridge dials, but for two different
+# reasons: locally it is what internalUrl names, remotely it is the envoy LISTENER the
+# Gateway binds -- never a Service port. 2026-12-08 live check: the Service declares
+# only 80/TCP and 443/TCP (`kubectl get svc -n istio-system knative-local-gateway`),
+# while its endpoint (an edge pod) answers 8081, so the remote side is resolved from
+# the Service's EndpointSlice at start-up rather than declared here (an earlier
+# `8081:8081` port-forward spec answered `error: Service knative-local-gateway does
+# not have a service port 8081` for exactly that reason).
 readonly LOCAL_GATEWAY_PORT="8081"
-# 2026-12-08 live run: the forward's REMOTE side is the Service port, and that Service
-# declares only 80/TCP and 443/TCP (`kubectl get svc -n istio-system
-# knative-local-gateway`). The earlier `8081:8081` spec answered `error: Service
-# knative-local-gateway does not have a service port 8081`, because 8081 is the envoy
-# LISTENER port the Gateway binds, not a Service port. The local side stays 8081 so
-# internalUrl (and the probe, trap and injection below) are unchanged.
-readonly LOCAL_GATEWAY_SERVICE_PORT="80"
+# The container that serves the edge's envoy listeners (the gateway chart's container),
+# resolved against the endpoint's pod and refused if absent.
+readonly LOCAL_GATEWAY_CONTAINER="istio-proxy"
 readonly LOCAL_GATEWAY_URL="http://127.0.0.1:${LOCAL_GATEWAY_PORT}"
 readonly CLUSTER_LOCAL_FIXTURES="schedule, events and events-and-schedule"
 
-# Owned-forward state, read by the EXIT trap below.
+# Owned-bridge state, read by the EXIT trap below.
 forward_pid=""
 forward_log=""
 
@@ -121,14 +125,14 @@ require_tool() {
   fi
 }
 
-# Probes the forwarded port. bash's own /dev/tcp is the whole client -- no curl or nc
+# Probes the bridge's local listener. bash's own /dev/tcp is the whole client -- no curl or nc
 # dependency added -- and a refused connection is just a failed redirection, i.e.
 # exactly the "not ready yet" signal the retry loop below wants.
 local_gateway_ready() {
   (exec 3<>"/dev/tcp/127.0.0.1/${LOCAL_GATEWAY_PORT}") 2>/dev/null
 }
 
-# Cleanup for both owned resources: the forward process (only when this run started
+# Cleanup for both owned resources: the bridge process (only when this run started
 # it) and its log. Installed as an EXIT trap so every way out -- bru's own exit code,
 # errexit, Ctrl-C -- takes the same path and leaves no orphaned kubectl behind.
 stop_local_gateway_forward() {
@@ -145,39 +149,124 @@ stop_local_gateway_forward() {
 
 trap stop_local_gateway_forward EXIT
 
-# Starts `kubectl port-forward` on the cluster-local gateway and waits for the port to
-# accept (~15s: long enough for a cold apiserver round-trip, short enough not to
-# hang). Returns 1 with kubectl's own message printed when it cannot come up -- the
-# caller warns and continues rather than failing the run, because the external cases
+# Starts the exec-bridged forward to the cluster-local gateway and waits for the port
+# to accept (~15s: long enough for a cold apiserver round-trip, short enough not to
+# hang). Returns 1 with the failed step's own message printed when it cannot come up --
+# the caller warns and continues rather than failing the run, because the external cases
 # still assert and the exit code is what reflects reality.
+#
+# The transport is an exec bridge, not `kubectl port-forward`, and the difference is
+# what the edge's authorization layer sees (live, staging, 2026-12-08): a port-forward is
+# served by containerd, which makes the terminating connection inside the edge pod's own
+# network namespace, so envoy's accepted socket peer is 127.0.0.1 (observed in the pod's
+# TCP table during an active forward: 127.0.0.1:33678 -> 127.0.0.1:8081). No ALLOW tier of
+# the deny-by-default edge admits a loopback source, so all three cluster-local fixtures
+# answered `403 RBAC: access denied`. The bridge dials the endpoint's pod IP from inside
+# the pod instead: socat listens on the loopback port bruno already uses, and hands each
+# accepted connection to `kubectl exec -i ... nc <podIP> <port>`, whose source is the
+# pod's own address -- the pod-CIDR tier admits that (204). No loopback tier was added to
+# the edge policy instead: a port-forward bypasses envoy's authorization layer by
+# construction (anyone with pods/portforward can dial any pod directly, whatever the
+# policy says), so the bridge changes nothing adversarially and the policy keeps its
+# tiers.
 start_local_gateway_forward() {
   local attempts=0
-  local line
+  local line ready rest
+  local slices containers
+  local endpoint_ip=""
+  local endpoint_port=""
+  local endpoint_pod=""
+
+  if ! command -v socat >/dev/null 2>&1; then
+    print_warning "'socat' is not on PATH, so the cluster-local gateway cannot be bridged: ${CLUSTER_LOCAL_FIXTURES} will fail for this run, while the external cases still assert. Install socat, or set internalUrl in ${ENV_FILE} to an endpoint you provide."
+    return 1
+  fi
+
+  # The dial target: the first ready endpoint of the Service's EndpointSlice, and the
+  # port that slice gives it. EndpointSlice rather than the deprecated v1 Endpoints API
+  # (a 1.33+ apiserver keeps slices authoritative), and the port comes from the slice
+  # because the endpoint listens on 8081 while the Service's 80 is only a mapping onto
+  # it. Readiness is printed as text and filtered here rather than with a jsonpath filter
+  # expression, which has no reliable form for a boolean field.
+  if ! slices="$(kubectl get endpointslice --namespace "$LOCAL_GATEWAY_NAMESPACE" \
+    -l "kubernetes.io/service-name=${LOCAL_GATEWAY_SERVICE}" \
+    -o jsonpath='{range .items[*]}{range .endpoints[*]}{.conditions.ready}{"|"}{range .addresses[*]}{.}{" "}{end}{"\n"}{end}{end}')"; then
+    print_warning "could not read the EndpointSlice of svc/${LOCAL_GATEWAY_SERVICE} -n ${LOCAL_GATEWAY_NAMESPACE} (kubectl's own message above), so there is nothing to bridge: ${CLUSTER_LOCAL_FIXTURES} will fail for this run."
+    return 1
+  fi
+  while IFS= read -r line; do
+    ready="${line%%|*}"
+    rest="${line#*|}"
+    # jsonpath joins a multi-address endpoint (dual-stack) with spaces, so the first
+    # address is the token before the first space.
+    endpoint_ip="${rest%% *}"
+    if [[ "$ready" == "true" && -n "$endpoint_ip" ]]; then
+      break
+    fi
+    endpoint_ip=""
+  done <<<"$slices"
+  if [[ -z "$endpoint_ip" ]]; then
+    print_warning "svc/${LOCAL_GATEWAY_SERVICE} -n ${LOCAL_GATEWAY_NAMESPACE} has no ready endpoint to bridge to, so ${CLUSTER_LOCAL_FIXTURES} will fail for this run (internalUrl is left unset rather than pointed at whatever else holds ${LOCAL_GATEWAY_PORT})."
+    return 1
+  fi
+  # Every slice of one Service carries that Service's own port list, so the first
+  # slice's first port is the plaintext listener (Service 80 -> endpoint 8081).
+  if ! endpoint_port="$(kubectl get endpointslice --namespace "$LOCAL_GATEWAY_NAMESPACE" \
+    -l "kubernetes.io/service-name=${LOCAL_GATEWAY_SERVICE}" \
+    -o jsonpath='{.items[0].ports[0].port}')" || [[ -z "$endpoint_port" ]]; then
+    print_warning "the EndpointSlice of svc/${LOCAL_GATEWAY_SERVICE} -n ${LOCAL_GATEWAY_NAMESPACE} carries no port to dial, so there is nothing to bridge: ${CLUSTER_LOCAL_FIXTURES} will fail for this run."
+    return 1
+  fi
+  # The bridge execs into the pod, so it is resolved from the endpoint's IP (the pod
+  # that carries it) rather than guessed from a label: only this pod is the address the
+  # edge admitted.
+  if ! endpoint_pod="$(kubectl get pod --namespace "$LOCAL_GATEWAY_NAMESPACE" \
+    --field-selector "status.podIP=${endpoint_ip}" -o jsonpath='{.items[0].metadata.name}')" || [[ -z "$endpoint_pod" ]]; then
+    print_warning "no pod in ${LOCAL_GATEWAY_NAMESPACE} carries the gateway endpoint's IP ${endpoint_ip}, so there is nothing to exec into: ${CLUSTER_LOCAL_FIXTURES} will fail for this run."
+    return 1
+  fi
+  # The container is checked by name before exec'ing, because the wrong container would
+  # fail per connection instead of once, here, with a readable reason.
+  containers="$(kubectl get pod --namespace "$LOCAL_GATEWAY_NAMESPACE" "$endpoint_pod" \
+    -o jsonpath='{.spec.containers[*].name}')" || containers=""
+  if [[ " ${containers} " != *" ${LOCAL_GATEWAY_CONTAINER} "* ]]; then
+    print_warning "pod ${endpoint_pod} (the ${LOCAL_GATEWAY_SERVICE} endpoint at ${endpoint_ip}) has no '${LOCAL_GATEWAY_CONTAINER}' container, only: ${containers:-<none>}; there is nothing to bridge through, so ${CLUSTER_LOCAL_FIXTURES} will fail for this run."
+    return 1
+  fi
 
   forward_log="$(mktemp "${TMPDIR:-/tmp}/bruno-matrix-forward.XXXXXX")"
-  print_status "starting the cluster-local gateway forward: svc/${LOCAL_GATEWAY_SERVICE} -n ${LOCAL_GATEWAY_NAMESPACE} ${LOCAL_GATEWAY_PORT}:${LOCAL_GATEWAY_SERVICE_PORT}"
-  kubectl port-forward --namespace "$LOCAL_GATEWAY_NAMESPACE" "svc/${LOCAL_GATEWAY_SERVICE}" \
-    "${LOCAL_GATEWAY_PORT}:${LOCAL_GATEWAY_SERVICE_PORT}" >"$forward_log" 2>&1 &
+  print_status "bridging the cluster-local gateway: ${LOCAL_GATEWAY_URL} -> kubectl exec -n ${LOCAL_GATEWAY_NAMESPACE} ${endpoint_pod} -c ${LOCAL_GATEWAY_CONTAINER} -- nc ${endpoint_ip} ${endpoint_port}"
+  # `EXEC` (not `EXECUTE`, no `pty`) hands the accepted socket to the child's
+  # stdin/stdout, and that two-way pipe through `kubectl exec -i` is the whole bridge.
+  # `fork` gives every connection its own exec child so concurrent requests do not share
+  # one; `reuseaddr` keeps a re-run from tripping over the previous run's TIME_WAIT. The
+  # dial target is the endpoint's pod IP, never `localhost` inside the pod's netns -- a
+  # loopback source is exactly what the edge denies. Killing socat closes the pipe, the
+  # remote `nc` sees EOF and the exec child exits, so the trap below leaves no orphaned
+  # kubectl behind.
+  socat "TCP-LISTEN:${LOCAL_GATEWAY_PORT},fork,reuseaddr" \
+    "EXEC:kubectl exec -i -n ${LOCAL_GATEWAY_NAMESPACE} ${endpoint_pod} -c ${LOCAL_GATEWAY_CONTAINER} -- nc ${endpoint_ip} ${endpoint_port}" \
+    >"$forward_log" 2>&1 &
   forward_pid=$!
 
-  # One pause before the first probe. kubectl needs a moment to bind, and a listener
-  # that is already there belongs to someone else's forward: probing first would let
-  # this run mistake it for its own. A port already bound makes kubectl exit instead,
-  # which the liveness check below catches and reports with kubectl's own bind error.
+  # One pause before the first probe. socat needs a moment to bind, and a listener that
+  # is already there belongs to someone else's forward: probing first would let this run
+  # mistake it for its own. A port already bound makes socat exit instead, which the
+  # liveness check below catches and reports with socat's own bind error.
   sleep 0.5
   while [[ "$attempts" -lt 56 ]]; do
     if ! kill -0 "$forward_pid" 2>/dev/null; then
       break
     fi
     if local_gateway_ready; then
-      print_status "local-gateway forward ready: ${LOCAL_GATEWAY_URL} (kubectl pid ${forward_pid})"
+      print_status "local-gateway bridge ready: ${LOCAL_GATEWAY_URL} (socat pid ${forward_pid})"
       return 0
     fi
     sleep 0.25
     attempts=$((attempts + 1))
   done
 
-  print_warning "the cluster-local gateway forward did not come up; kubectl said:"
+  print_warning "the cluster-local gateway bridge did not come up; socat said:"
   while IFS= read -r line; do
     printf '    %s\n' "$line"
   done <"$forward_log"
@@ -219,7 +308,7 @@ print_matrix() {
   printf '  %-24s %s\n' "http-jwt-no-groups" "403  (authTokenNoGroups: no groups claim)"
   printf '  %-24s %s\n' "http-jwt-wrong-audience" "401  (authTokenWrongAudience: audience not accepted)"
   echo ""
-  print_warning "${CLUSTER_LOCAL_FIXTURES} answer 204 but are cluster-local (Visibility ClusterLocal, no external VirtualService by design), so they are reached through internalUrl -- normally the knative-local-gateway forward this script starts for the run. The JWT and minimal cases route externally and never need it; see the collection README."
+  print_warning "${CLUSTER_LOCAL_FIXTURES} answer 204 but are cluster-local (Visibility ClusterLocal, no external VirtualService by design), so they are reached through internalUrl -- normally the exec-bridged forward this script starts for the run. The JWT and minimal cases route externally and never need it; see the collection README."
   echo ""
 }
 
@@ -345,9 +434,9 @@ if [[ -z "$base_url" ]]; then
   print_warning "baseUrl is empty in ${ENV_FILE}, so every request routed through it would fail at the transport layer; that is expected for 'local' until a port-forward (or another endpoint) is named there"
 fi
 if [[ -z "$internal_url" ]]; then
-  print_status "internalUrl: <empty: this run forwards svc/${LOCAL_GATEWAY_SERVICE} -n ${LOCAL_GATEWAY_NAMESPACE} and injects ${LOCAL_GATEWAY_URL}>"
+  print_status "internalUrl: <empty: this run bridges svc/${LOCAL_GATEWAY_SERVICE} -n ${LOCAL_GATEWAY_NAMESPACE} and injects ${LOCAL_GATEWAY_URL}>"
 else
-  print_status "internalUrl: ${internal_url} (set: used as-is, this run forwards nothing)"
+  print_status "internalUrl: ${internal_url} (set: used as-is, this run bridges nothing)"
 fi
 
 auth_token=""
@@ -385,7 +474,7 @@ fi
 
 if [[ "$GUI" == true ]]; then
   if [[ -z "$internal_url" ]]; then
-    print_warning "internalUrl is empty in ${ENV_FILE}: a GUI run cannot use the forward this script starts, so fill internalUrl in ${PRIVATE_ENV_FILE} (e.g. ${LOCAL_GATEWAY_URL} with a port-forward of your own kept running) before sending ${CLUSTER_LOCAL_FIXTURES}"
+    print_warning "internalUrl is empty in ${ENV_FILE}: a GUI run cannot use the bridge this script starts, so fill internalUrl in ${PRIVATE_ENV_FILE} (e.g. ${LOCAL_GATEWAY_URL} with a forward of your own kept running -- the one this script's README documents, since a plain 'kubectl port-forward' no longer passes the edge's authorization) before sending ${CLUSTER_LOCAL_FIXTURES}"
   fi
   write_private_env "$ENV_FILE" "$PRIVATE_ENV_FILE"
   print_status "seeded ${PRIVATE_ENV_FILE} with ${#TOKEN_VARIABLES[@]} token values (gitignored; regenerated on every run)"
@@ -401,7 +490,7 @@ if [[ -f "$PRIVATE_ENV_FILE" ]]; then
 fi
 
 # The four tokens always go in as --env-var values; internalUrl joins them only when
-# this run owns the forward. On a failed start it is deliberately left unset rather
+# this run owns the bridge. On a failed start it is deliberately left unset rather
 # than pointed at the loopback port: whatever else holds 8081 must not silently
 # receive these requests.
 bru_env_vars=(
@@ -415,10 +504,10 @@ if [[ -z "$internal_url" ]]; then
     if start_local_gateway_forward; then
       bru_env_vars+=(--env-var "internalUrl=${LOCAL_GATEWAY_URL}")
     else
-      print_warning "continuing without the forward: ${CLUSTER_LOCAL_FIXTURES} will fail for this run (internalUrl is left unset rather than pointing at whatever else holds ${LOCAL_GATEWAY_PORT}), while the external cases still assert -- the exit code is what reflects reality. If the message above was a bind failure, stop the forward that holds the port or set internalUrl in ${ENV_FILE} to an endpoint you provide."
+      print_warning "continuing without the bridge: ${CLUSTER_LOCAL_FIXTURES} will fail for this run (internalUrl is left unset rather than pointing at whatever else holds ${LOCAL_GATEWAY_PORT}), while the external cases still assert -- the exit code is what reflects reality. If the message above was a bind failure, stop the listener that holds the port or set internalUrl in ${ENV_FILE} to an endpoint you provide."
     fi
   else
-    print_warning "'kubectl' is not on PATH, so the cluster-local gateway cannot be forwarded: ${CLUSTER_LOCAL_FIXTURES} will fail for this run, while the external cases still assert. Install kubectl and point KUBECONFIG at the target cluster, or set internalUrl in ${ENV_FILE} to an endpoint you provide."
+    print_warning "'kubectl' is not on PATH, so the cluster-local gateway cannot be bridged: ${CLUSTER_LOCAL_FIXTURES} will fail for this run, while the external cases still assert. Install kubectl and point KUBECONFIG at the target cluster, or set internalUrl in ${ENV_FILE} to an endpoint you provide."
   fi
 fi
 

@@ -53,9 +53,10 @@ It reads `authentikUrl` from the same environment file, mints the four tokens
 through `authentik-test-token`, and passes them to `bru run` as `--env-var`
 values, so nothing token-shaped is written anywhere. When the environment's
 `internalUrl` is empty it also provisions the internal hop the three
-cluster-local requests need (a `knative-local-gateway` forward, see "What each
-request asserts"), so one command runs the whole matrix. `--gui` seeds
-`environments/<name>-private.bru` with fresh values and opens the GUI instead.
+cluster-local requests need (an exec-bridged forward of the
+`knative-local-gateway`, see "What each request asserts"), so one command runs the
+whole matrix. `--gui` seeds `environments/<name>-private.bru` with fresh values
+and opens the GUI instead.
 
 Nothing runs this collection automatically: it talks to a deployed miura
 installation, which is not something the Nix checks have.
@@ -81,7 +82,7 @@ are never edited to point somewhere else).
 | Variable | Meaning |
 | --- | --- |
 | `baseUrl` | `scheme://host[:port]` of the endpoint fronting the functions, with no trailing slash — e.g. the dedicated miura gateway that fronts the function hosts (master-stack's `miura-gateway`, which an environment enables explicitly; its own load-balancer address) or a port-forward. It carries the scheme and the port, so there is no separate scheme/port variable. The three cluster-local requests use `internalUrl` instead; see below. |
-| `internalUrl` | `scheme://host[:port]` of an endpoint that reaches the cluster's **internal** network, with no trailing slash — the base URL for the three cluster-local requests (`schedule`, `events`, `events-and-schedule`), whose Knative `Service`s are `Visibility: ClusterLocal` and therefore have no external `VirtualService` at all. Empty (both committed environments) means "`bruno-matrix` provisions it": the script forwards `svc/knative-local-gateway` in `istio-system` (port 8081), injects `http://127.0.0.1:8081`, and kills the forward when the run ends. A value you set is used as-is and nothing is forwarded — that is the user-managed case. No other request reads it. |
+| `internalUrl` | `scheme://host[:port]` of an endpoint that reaches the cluster's **internal** network, with no trailing slash — the base URL for the three cluster-local requests (`schedule`, `events`, `events-and-schedule`), whose Knative `Service`s are `Visibility: ClusterLocal` and therefore have no external `VirtualService` at all. Empty (both committed environments) means "`bruno-matrix` provisions it": the script starts an exec-bridged forward to the `knative-local-gateway` in `istio-system` (a `socat` listener on `127.0.0.1:8081` whose connections become `kubectl exec … nc <podIP> 8081`), injects `http://127.0.0.1:8081`, and kills the bridge when the run ends. A value you set is used as-is and nothing is bridged — that is the user-managed case. No other request reads it. |
 | `authentikUrl` | Base URL of the Authentik instance that issues this cluster's tokens, with no trailing slash — what token minting uses as the token endpoint's base. No request sends it: it is the environment's record of *which* IdP its tokens come from, so `bruno-matrix` can mint against the right one without a flag. |
 | `authToken` | Bearer token for the `http-jwt` request: audience, `groups` and the required `fixture:read` scope all correct. Empty means "send the request unauthenticated". |
 | `authTokenNoScope` | Bearer token for the `http-jwt-no-scope` request: audience and `groups` correct, but without the function's required `fixture:read` scope. Empty skips that request. |
@@ -267,17 +268,19 @@ That hop is **`bruno-matrix`'s job, not yours**. The internal entry point is the
 `knative-local-gateway` `Service` in `istio-system` (port 8081; its `Gateway`
 listens on 8081 with `hosts: *` and selects the edge pods), and when `internalUrl`
 is empty — which is how both committed environments leave it — the script
-forwards that Service, waits for the port, injects
-`internalUrl=http://127.0.0.1:8081` into the run, and kills the forward on exit
-(an `EXIT` trap, so Ctrl-C leaves nothing behind either). Setting `internalUrl`
-yourself takes the hop over: a set value is used as-is and the script forwards
-nothing. The forward is needed for those three requests *only* — `minimal` and
-the four `http-jwt*` requests route externally through `baseUrl` and never touch
-it. Running `bru run` directly, without `bruno-matrix`, means provisioning
-`internalUrl` yourself; left empty it makes those three requests fail at the
-transport layer. See
+provisions the hop itself: its exec-bridged forward (a listener on
+`127.0.0.1:8081` whose connections are dialed from *inside* a gateway pod, see
 [`bruno-matrix`'s README](../../../../../../nix/scripts/scripts/bruno-matrix/README.md),
-"The cluster-local fixtures".
+"The cluster-local fixtures", for the mechanism and for why a plain
+`kubectl port-forward` no longer passes the edge's authorization), a wait for the
+port to accept, `internalUrl=http://127.0.0.1:8081` injected into the run, and a
+kill on exit (an `EXIT` trap, so Ctrl-C leaves nothing behind either). Setting
+`internalUrl` yourself takes the hop over: a set value is used as-is and the
+script provisions nothing. The forward is needed for those three requests *only* —
+`minimal` and the four `http-jwt*` requests route externally through `baseUrl`
+and never touch it. Running `bru run` directly, without `bruno-matrix`, means
+provisioning `internalUrl` yourself; left empty it makes those three requests
+fail at the transport layer.
 
 ## Relationship to `test/fixtures/`
 

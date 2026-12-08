@@ -26,7 +26,7 @@ routing values. Three of its variables matter here:
 | --- | --- |
 | `authentikUrl` | The Authentik base URL to mint against (e.g. `https://iam.staging-cluster-lb.lan`). |
 | `baseUrl` | Printed for context only, so a run that fails at the transport layer is obvious before `bru` reports it. |
-| `internalUrl` | The base URL for the three cluster-local requests. Empty means "this script provisions it": it forwards the cluster-local gateway and injects the loopback URL (see "The cluster-local fixtures" below). A set value is used as-is and nothing is forwarded. |
+| `internalUrl` | The base URL for the three cluster-local requests. Empty means "this script provisions it": it bridges the cluster-local gateway with `socat` + `kubectl exec` and injects the loopback URL (see "The cluster-local fixtures" below). A set value is used as-is and nothing is bridged. |
 
 Nothing else is read, and nothing is written to the collection on the headless
 path.
@@ -47,8 +47,8 @@ what make each token's claim set different.
 
 The matrix is printed before the run, including the `minimal` request's `200`
 and a note that `schedule`, `events` and `events-and-schedule` are cluster-local
-(`204` only through the script's own forward) — see "The cluster-local
-fixtures" below for how that hop is provisioned.
+(`204` only through the exec-bridged forward the script provisions) — see "The
+cluster-local fixtures" below for how that hop is provisioned.
 
 Two status semantics worth keeping straight, since they are two different
 rejection layers: an absent token is denied by the `DENY` policy (`403 RBAC:
@@ -56,7 +56,7 @@ access denied`), while a token the `RequestAuthentication` rejects — wrong
 audience, issuer, signature, malformed — is answered `401`. The collection
 asserts both, and the README's "What each request asserts" explains why.
 
-## The cluster-local fixtures (the forward this script owns)
+## The cluster-local fixtures (the exec-bridged forward this script owns)
 
 Three of the requests — `schedule`, `events` and `events-and-schedule` — address
 Knative `Service`s with no HTTP trigger. Those are `Visibility: ClusterLocal`, so
@@ -71,32 +71,80 @@ The internal entry point is the `knative-local-gateway` `Service` in
 selects the shared edge pods), and this script owns that hop:
 
 - **`internalUrl` empty** — how both committed environments leave it, so it is
-  the default: the script starts
-  `kubectl port-forward svc/knative-local-gateway -n istio-system 8081:80` in the
-  background (local 8081 onto the Service's `80`, its only HTTP port — the Gateway's
-  8081 is an envoy listener, not a Service port), waits until `127.0.0.1:8081`
-  accepts (a bash `/dev/tcp` probe, ~15s budget), passes
-  `internalUrl=http://127.0.0.1:8081` to `bru run`, and kills the forward on exit.
+  the default: the script starts an exec bridge listening on `127.0.0.1:8081`,
+  waits until the port accepts (a bash `/dev/tcp` probe, ~15s budget), passes
+  `internalUrl=http://127.0.0.1:8081` to `bru run`, and kills the bridge on exit.
   The kill is an `EXIT` trap, so the normal path, a failing assertion, `errexit`
   and Ctrl-C all clean up identically — no orphaned `kubectl`.
-- **`internalUrl` set** — used as-is and nothing is forwarded. That is the
-  user-managed case: your own `kubectl port-forward`, an address reachable from
-  inside the cluster, whatever you have.
+- **`internalUrl` set** — used as-is and nothing is bridged. That is the
+  user-managed case: a forward of your own, an address reachable from inside the
+  cluster, whatever you have.
 
-The forward needs `kubectl` on `PATH` and a `KUBECONFIG` pointing at the cluster
-being tested — the same ambient context the sibling scripts assume, since no
-`--context` is passed. It is needed *only* for those three cases: the JWT requests
-and `minimal` route externally through `baseUrl` and never touch it.
+### Why it is an exec bridge, not a `kubectl port-forward`
 
-Both failure modes are non-fatal by design — the external cases still assert, and
-`bru`'s exit code is what reflects the run:
+`kubectl port-forward` used to be this script's transport and no longer passes the
+cluster's edge authorization. It is served by containerd, which makes the
+terminating connection *inside the edge pod's own network namespace*, so envoy's
+accepted socket peer is `127.0.0.1` — observed on staging, 2026-12-08, in the
+pod's TCP table during an active forward (`127.0.0.1:33678 → 127.0.0.1:8081`).
+The edge is deny-by-default (`explicit-deny-all`, plus the `allow-intra-cluster`
+and `allow-cluster-local` tiers), and no tier admits a loopback source, so all
+three cluster-local fixtures answered `403 RBAC: access denied`. The edge policy
+is deliberately unchanged: a port-forward bypasses envoy's authorization layer by
+construction (anyone with `pods/portforward` rights can dial any pod directly,
+whatever the policy says), so a loopback tier would buy no security while
+widening the edge.
+
+The bridge dials the endpoint's **pod IP** from inside the pod instead — the
+source the pod-CIDR tier admits:
+
+```
+bruno → 127.0.0.1:8081 (socat TCP-LISTEN, host side)
+      → per accepted connection: kubectl exec -i <edge-pod> -c istio-proxy -- nc <podIP> <port>
+      → envoy listener, source = the pod's own IP   ← admitted by the pod-CIDR tier
+```
+
+The script resolves the dial target at start-up and then runs, in the background:
+
+```sh
+socat TCP-LISTEN:8081,fork,reuseaddr \
+  EXEC:'kubectl exec -i -n istio-system <pod> -c istio-proxy -- nc <podIP> <port>'
+```
+
+- **The endpoint** comes from the Service's `EndpointSlice` (the `v1 Endpoints`
+  API is deprecated since 1.33): its first ready endpoint's address and the port
+  that slice gives it. The endpoint listens on 8081, while the Service's `80` is
+  only a mapping onto it — which is also why the older `8081:8081`/`8081:80`
+  port-forward specs are gone.
+- **The pod** is the one carrying that endpoint IP (`--field-selector
+  status.podIP=…`), and `istio-proxy` must be among its containers; the name is
+  checked before exec'ing, and a pod that lacks it is reported (naming the
+  containers it does have) instead of failing once per connection.
+- **The mechanics:** `EXEC` (not `EXECUTE`, and no `pty`) hands the accepted
+  socket to the child's stdin/stdout, and that two-way pipe through
+  `kubectl exec -i` is the whole bridge. `fork` gives every connection its own
+  exec child; `reuseaddr` keeps a re-run from tripping over the previous run's
+  `TIME_WAIT`. Killing `socat` closes the pipe, the remote `nc` sees EOF and the
+  exec child exits — which is why the trap leaves no orphaned `kubectl`. The
+  readiness probe opens and closes one connection, i.e. spawns one no-op child.
+
+The bridge needs `socat` and `kubectl` on `PATH` and a `KUBECONFIG` pointing at
+the cluster being tested — the same ambient context the sibling scripts assume,
+since no `--context` is passed. It is needed *only* for those three cases: the JWT
+requests and `minimal` route externally through `baseUrl` and never touch it.
+
+Every failure is non-fatal by design — the external cases still assert, and
+`bru`'s exit code is what reflects the run. Each one warns, names what will fail,
+and leaves `internalUrl` unset rather than pointing it at the loopback port:
 
 | Failure | What happens |
 | --- | --- |
-| `kubectl` not on `PATH` | A warning naming the three cases that will fail. |
-| Port 8081 already bound (typically another forward) | `kubectl` exits at once with its own `bind: address already in use` message, which the script prints. `internalUrl` is then left unset for the run rather than pointed at whatever else holds the port, so a foreign listener never receives these requests. |
+| `socat` not on `PATH` | A warning naming the three cases that will fail. |
+| `kubectl` not on `PATH`, or it cannot read the `EndpointSlice` | The same warning, with `kubectl`'s own message above it. |
+| No ready endpoint, no pod carrying that IP, or no `istio-proxy` container | A warning naming the step that failed and what it found there. |
+| Port 8081 already bound (typically another forward) | `socat` exits at once with its own `bind …: Address already in use` message, which the script prints. `internalUrl` is then left unset for the run rather than pointed at whatever else holds the port, so a foreign listener never receives these requests. |
 
-`--gui` is the documented exception: the forward only lives as long as a headless
+`--gui` is the documented exception: the bridge only lives as long as a headless
 run, so a GUI session needs `internalUrl` filled in — the script warns when it is
 empty rather than leaving three requests silently broken.
 
@@ -183,12 +231,13 @@ bru run --env staging --reporter-junit results.xml \
     --authentik-url https://iam.staging-cluster-lb.lan --scopes 'openid profile fixture:read')"
 ```
 
-A direct `bru run` has no forward behind it, so add
-`--env-var internalUrl=http://127.0.0.1:8081` (with a
-`kubectl port-forward svc/knative-local-gateway -n istio-system 8081:80` of your
-own running) if you also want the three cluster-local requests to assert —
-otherwise they fail at the transport layer, which is the same trade the empty
-`internalUrl` convention describes above.
+A direct `bru run` has no bridge behind it, so add
+`--env-var internalUrl=http://127.0.0.1:8081` (with a forward of your own
+running — the `socat` + `kubectl exec` line above, since a plain
+`kubectl port-forward` no longer passes the edge's authorization) if you also
+want the three cluster-local requests to assert — otherwise they fail at the
+transport layer, which is the same trade the empty `internalUrl` convention
+describes above.
 
 No CI job runs any of this: it talks to a deployed miura installation, which the
 Nix checks have no access to.
@@ -213,4 +262,10 @@ Nix checks have no access to.
   empty until you fill it in (a port-forward). The script warns when it is empty.
 - `kubectl` on `PATH` with a `KUBECONFIG` for the cluster under test, unless the
   environment sets `internalUrl` itself: the three cluster-local fixtures need the
-  forward described above, and without it the script warns and those three fail.
+  bridge described above, and without it the script warns and those three fail.
+  It also needs the RBAC that bridge uses — `create` on `pods/exec` in
+  `istio-system`, plus `get` on `pods` and `endpointslice` there (the
+  port-forward it replaced needed `pods/portforward` instead).
+- `socat` on `PATH` for the same three fixtures: it is the host end of that
+  bridge. Without it the script warns and those three fail, exactly like a
+  missing `kubectl`.
