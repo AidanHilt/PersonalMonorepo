@@ -58,13 +58,19 @@ readonly LOCAL_GATEWAY_NAMESPACE="istio-system"
 # Gateway binds -- never a Service port. 2026-12-08 live check: the Service declares
 # only 80/TCP and 443/TCP (`kubectl get svc -n istio-system knative-local-gateway`),
 # while its endpoint (an edge pod) answers 8081, so the remote side is resolved from
-# the Service's EndpointSlice at start-up rather than declared here (an earlier
+# the Service's EndpointSlice at start-up, by port name (the constant below) rather than
+# declared here (an earlier
 # `8081:8081` port-forward spec answered `error: Service knative-local-gateway does
 # not have a service port 8081` for exactly that reason).
 readonly LOCAL_GATEWAY_PORT="8081"
 # The container that serves the edge's envoy listeners (the gateway chart's container),
 # resolved against the endpoint's pod and refused if absent.
 readonly LOCAL_GATEWAY_CONTAINER="istio-proxy"
+# The Service-port name that maps to the plaintext envoy listener (Knative's stable
+# naming; 443/https maps to 8444 by the same convention). EndpointSlice port order is
+# not the Service's -- on the 2026-12-08 staging cluster the single slice lists https
+# first -- so the port is chosen by name, not by position.
+readonly LOCAL_GATEWAY_PORT_NAME="http2"
 readonly LOCAL_GATEWAY_URL="http://127.0.0.1:${LOCAL_GATEWAY_PORT}"
 readonly CLUSTER_LOCAL_FIXTURES="schedule, events and events-and-schedule"
 
@@ -171,8 +177,8 @@ trap stop_local_gateway_forward EXIT
 # tiers.
 start_local_gateway_forward() {
   local attempts=0
-  local line ready rest
-  local slices containers
+  local line ready
+  local slices containers slice_ports
   local endpoint_ip=""
   local endpoint_port=""
   local endpoint_pod=""
@@ -183,23 +189,26 @@ start_local_gateway_forward() {
   fi
 
   # The dial target: the first ready endpoint of the Service's EndpointSlice, and the
-  # port that slice gives it. EndpointSlice rather than the deprecated v1 Endpoints API
-  # (a 1.33+ apiserver keeps slices authoritative), and the port comes from the slice
-  # because the endpoint listens on 8081 while the Service's 80 is only a mapping onto
-  # it. Readiness is printed as text and filtered here rather than with a jsonpath filter
-  # expression, which has no reliable form for a boolean field.
+  # slice port named `$LOCAL_GATEWAY_PORT_NAME` (resolved in its own step below).
+  # EndpointSlice rather than the deprecated v1 Endpoints API (a 1.33+ apiserver keeps
+  # slices authoritative), and the port comes from the slice because the endpoint listens
+  # on 8081 while the Service's 80 is only a mapping onto it. Readiness is printed as
+  # text and filtered here rather than with a jsonpath filter expression, which has no
+  # reliable form for a boolean field.
   if ! slices="$(kubectl get endpointslice --namespace "$LOCAL_GATEWAY_NAMESPACE" \
     -l "kubernetes.io/service-name=${LOCAL_GATEWAY_SERVICE}" \
-    -o jsonpath='{range .items[*]}{range .endpoints[*]}{.conditions.ready}{"|"}{range .addresses[*]}{.}{" "}{end}{"\n"}{end}{end}')"; then
+    -o jsonpath='{range .items[*]}{range .endpoints[*]}{.conditions.ready}{"|"}{.addresses[0]}{"\n"}{end}{end}')"; then
     print_warning "could not read the EndpointSlice of svc/${LOCAL_GATEWAY_SERVICE} -n ${LOCAL_GATEWAY_NAMESPACE} (kubectl's own message above), so there is nothing to bridge: ${CLUSTER_LOCAL_FIXTURES} will fail for this run."
     return 1
   fi
   while IFS= read -r line; do
     ready="${line%%|*}"
-    rest="${line#*|}"
-    # jsonpath joins a multi-address endpoint (dual-stack) with spaces, so the first
-    # address is the token before the first space.
-    endpoint_ip="${rest%% *}"
+    # The bare current-node form `{.}` prints nothing in kubectl's jsonpath
+    # (2026-12-08: `{range .addresses[*]}{.}` produced an empty field), so the
+    # address is indexed instead. Dual-stack endpoints would offer more addresses,
+    # but the pod tier the edge allows matches the node's v4 pod IP -- the first
+    # entry is the right dial target.
+    endpoint_ip="${line#*|}"
     if [[ "$ready" == "true" && -n "$endpoint_ip" ]]; then
       break
     fi
@@ -209,12 +218,26 @@ start_local_gateway_forward() {
     print_warning "svc/${LOCAL_GATEWAY_SERVICE} -n ${LOCAL_GATEWAY_NAMESPACE} has no ready endpoint to bridge to, so ${CLUSTER_LOCAL_FIXTURES} will fail for this run (internalUrl is left unset rather than pointed at whatever else holds ${LOCAL_GATEWAY_PORT})."
     return 1
   fi
-  # Every slice of one Service carries that Service's own port list, so the first
-  # slice's first port is the plaintext listener (Service 80 -> endpoint 8081).
-  if ! endpoint_port="$(kubectl get endpointslice --namespace "$LOCAL_GATEWAY_NAMESPACE" \
+  # The dial port: the EndpointSlice port whose name is the Service's plaintext port
+  # name. Slices carry the full port list but in no particular order (the 2026-12-08
+  # staging slice lists https/8444 before http2/8081), so position is meaningless; the
+  # name is the stable handle. Printed text and filtered here rather than with a
+  # jsonpath filter, matching the endpoint loop above.
+  if ! slice_ports="$(kubectl get endpointslice --namespace "$LOCAL_GATEWAY_NAMESPACE" \
     -l "kubernetes.io/service-name=${LOCAL_GATEWAY_SERVICE}" \
-    -o jsonpath='{.items[0].ports[0].port}')" || [[ -z "$endpoint_port" ]]; then
-    print_warning "the EndpointSlice of svc/${LOCAL_GATEWAY_SERVICE} -n ${LOCAL_GATEWAY_NAMESPACE} carries no port to dial, so there is nothing to bridge: ${CLUSTER_LOCAL_FIXTURES} will fail for this run."
+    -o jsonpath='{range .items[*]}{range .ports[*]}{.name}{"|"}{.port}{"\n"}{end}{end}')"; then
+    print_warning "could not read the EndpointSlice ports of svc/${LOCAL_GATEWAY_SERVICE} -n ${LOCAL_GATEWAY_NAMESPACE} (kubectl's own message above), so there is nothing to bridge: ${CLUSTER_LOCAL_FIXTURES} will fail for this run (internalUrl is left unset rather than pointed at whatever else holds ${LOCAL_GATEWAY_PORT})."
+    return 1
+  fi
+  endpoint_port=""
+  while IFS= read -r line; do
+    if [[ "${line%%|*}" == "$LOCAL_GATEWAY_PORT_NAME" ]]; then
+      endpoint_port="${line#*|}"
+      break
+    fi
+  done <<<"$slice_ports"
+  if [[ -z "$endpoint_port" ]]; then
+    print_warning "the EndpointSlice of svc/${LOCAL_GATEWAY_SERVICE} -n ${LOCAL_GATEWAY_NAMESPACE} carries no '${LOCAL_GATEWAY_PORT_NAME}' port to dial, so there is nothing to bridge to: ${CLUSTER_LOCAL_FIXTURES} will fail for this run (internalUrl is left unset rather than pointed at whatever else holds ${LOCAL_GATEWAY_PORT})."
     return 1
   fi
   # The bridge execs into the pod, so it is resolved from the endpoint's IP (the pod

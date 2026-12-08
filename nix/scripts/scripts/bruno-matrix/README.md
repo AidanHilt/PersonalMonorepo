@@ -112,10 +112,18 @@ socat TCP-LISTEN:8081,fork,reuseaddr \
 ```
 
 - **The endpoint** comes from the Service's `EndpointSlice` (the `v1 Endpoints`
-  API is deprecated since 1.33): its first ready endpoint's address and the port
-  that slice gives it. The endpoint listens on 8081, while the Service's `80` is
-  only a mapping onto it — which is also why the older `8081:8081`/`8081:80`
-  port-forward specs are gone.
+  API is deprecated since 1.33): its first ready endpoint's first address,
+  indexed (`addresses[0]`) rather than the bare jsonpath current-node form —
+  observed 2026-12-08: `{range .addresses[*]}{.}` printed an empty field.
+  Dual-stack endpoints would offer more addresses, but the pod tier the edge
+  allows matches the node's v4 pod IP, so the first entry is the right dial
+  target.
+- **The port** is selected by the Service's plaintext port name (`http2`), because
+  the slice's port order is not the Service's — observed 2026-12-08: the single
+  slice lists `https`/8444 first and `http2`/8081 second, so picking a port by
+  position dials the TLS listener. The endpoint listens on 8081, while the
+  Service's `80` is only a mapping onto it — which is also why the older
+  `8081:8081`/`8081:80` port-forward specs are gone.
 - **The pod** is the one carrying that endpoint IP (`--field-selector
   status.podIP=…`), and `istio-proxy` must be among its containers; the name is
   checked before exec'ing, and a pod that lacks it is reported (naming the
@@ -141,7 +149,7 @@ and leaves `internalUrl` unset rather than pointing it at the loopback port:
 | --- | --- |
 | `socat` not on `PATH` | A warning naming the three cases that will fail. |
 | `kubectl` not on `PATH`, or it cannot read the `EndpointSlice` | The same warning, with `kubectl`'s own message above it. |
-| No ready endpoint, no pod carrying that IP, or no `istio-proxy` container | A warning naming the step that failed and what it found there. |
+| No ready endpoint, no endpoint port named `http2` (the Service's plaintext port name), no pod carrying that IP, or no `istio-proxy` container | A warning naming the step that failed and what it found there. |
 | Port 8081 already bound (typically another forward) | `socat` exits at once with its own `bind …: Address already in use` message, which the script prints. `internalUrl` is then left unset for the run rather than pointed at whatever else holds the port, so a foreign listener never receives these requests. |
 
 `--gui` is the documented exception: the bridge only lives as long as a headless
@@ -154,6 +162,7 @@ empty rather than leaving three requests silently broken.
 bruno-matrix [OPTIONS] --env NAME
 
 Options:
+
       --env NAME          Bruno environment name, i.e. environments/NAME.bru (required)
       --cluster NAME      Alias of --env: in this collection the environment name
                           IS the cluster key
