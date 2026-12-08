@@ -342,7 +342,7 @@ postgres:
   chart: cloudnative-pg
   destinationNamespace: postgres
   syncWave: "5"
-  version: 0.26.0
+  version: 1.30.2
   serverSideApply: true
   dependentApps:
     postgres-cluster:
