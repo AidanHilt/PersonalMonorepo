@@ -116,6 +116,7 @@ let
         profile = {
           name = "authentik default OAuth Mapping: OpenID 'profile'";
         };
+      };
       # The bootstrap RSA certificate authentik ships: pinning it as the
       # providers signing key makes mints RS256 and therefore verifiable
       # by the JWT /jwks/ surface the miura operator RA fetches. 2026-12-08:
@@ -129,7 +130,6 @@ let
       };
       };
     };
-  };
 
   vaultProvider = import ../../lib/vault-provider.nix {
     inherit lib;
