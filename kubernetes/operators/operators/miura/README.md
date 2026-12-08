@@ -231,6 +231,13 @@ a custom header. The operator-wide pair
 be the one Terraform configured in Authentik, and the JWKS URI is where the edge
 fetches its signing keys.
 
+Two rejection statuses are part of that client contract: a `Jwt` function answers
+`403 RBAC: access denied` when the request carries **no token at all** (the
+`DENY` policy's no-principal rule), and `401 Unauthorized` when it carries a token
+the `RequestAuthentication` rejects — wrong audience, issuer or signature. The
+test collection pins both ends; see
+[test/api/README.md](test/api/README.md), "What each request asserts".
+
 ## Reading status
 
 - `status.conditions` — check `Ready` for overall health; `PlatformReady`,

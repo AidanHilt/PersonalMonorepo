@@ -130,6 +130,17 @@ sets no token location, i.e. Istio's default; `auth_test.go` pins the absence of
 `fromHeaders`/`fromParams`), and `X-Miura-Token` is fully retired — no code, test,
 fixture or doc names it any more.
 
+Status semantics belong to the same entry, since they are what tells the two
+generated objects' rejections apart: a request with **no token at all** is denied
+by the `DENY` policy's no-principal rule and comes back `403 RBAC: access denied`,
+while a token the `RequestAuthentication` rejects (wrong audience, issuer,
+signature, malformed) is an authentication failure answered `401`. The Bruno
+collection's `http-jwt` assertion used to claim `401` for the absent-token case,
+which the deployed policy never produced; it asserts `403` now, and
+`http-jwt-wrong-audience` remains the request that pins the `401`
+(`kubernetes/operators/operators/miura/test/api/README.md`, "What each request
+asserts").
+
 **JWT-only in v1alpha1.** `triggers.http.auth.mode` supports only `None`
 and `Jwt`. A browser-based frontend that needs full authorization-code
 flow can use PKCE directly against Authentik, or sit behind its own

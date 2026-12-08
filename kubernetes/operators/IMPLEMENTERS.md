@@ -456,9 +456,11 @@ applied as YAML and break the loop.
   it and none is in scope here.
 - **Parameterization contract.** No request file carries a host, path or
   credential: every value is a variable, and every environment file under
-  `api/environments/` declares exactly the same variable set — `baseUrl`, the
-  four tokens, plus a `hostHeader<Fixture>`/`functionPath<Fixture>` pair per
-  request. The tokens are one per `http-jwt` claim variant (`authToken`,
+  `api/environments/` declares exactly the same variable set — `baseUrl`,
+  `authentikUrl`, the four tokens, plus a `hostHeader<Fixture>`/
+  `functionPath<Fixture>` pair per request. `authentikUrl` is the environment's
+  Authentik base URL: no request sends it, it is what token minting targets.
+  The tokens are one per `http-jwt` claim variant (`authToken`,
   `authTokenNoScope`, `authTokenNoGroups`, `authTokenWrongAudience`), so the
   whole collection passes in a single run. Adding an environment means copying
   an env file and changing *values only*; request files are never edited to
@@ -476,6 +478,8 @@ applied as YAML and break the loop.
   scopes each of the four tokens needs is in
   `operators/miura/test/api/README.md`, which is the authoritative contract;
   `operators/miura/IMPLEMENTERS.md` covers how the fixtures are routed.
+  `bruno-matrix` (`nix/scripts`) wraps all four mints plus the `bru run` that
+  consumes them into one command.
 
 ## Gotchas
 

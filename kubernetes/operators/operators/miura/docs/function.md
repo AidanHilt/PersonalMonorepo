@@ -484,9 +484,10 @@ How the requirements are enforced:
   `RequestAuthentication`'s job. Istio accepts a token carrying any of the
   listed audiences; a token with the wrong audience, issuer or signature is
   simply not a valid token, and an invalid token is treated like no token at
-  all.
+  all — the difference is the status it comes back with, `401` (below).
 - **Requiring a token** is the `DENY` policy's first rule: any request with no
-  authenticated principal is denied. That is why the pair is two objects — a
+  authenticated principal is denied, and the gateway answers `403 RBAC: access
+  denied`. That is why the pair is two objects — a
   `RequestAuthentication` validates tokens but does not demand one.
 - **`requiredGroups`** is any-of: the token is accepted if its `groups` claim
   carries at least one listed group, so the rule denies a token whose `groups`
@@ -494,6 +495,17 @@ How the requirements are enforced:
 - **`requiredScopes`** is all-of: every listed scope must be in the token's
   `scope` claim. Istio treats that claim as space-delimited, so each scope is
   matched individually; the policy carries one deny rule per scope.
+
+**The two rejection statuses, and why they are separate.** A request that carries
+**no token at all** is denied by the `DENY` policy's no-principal rule, and the
+gateway answers `403 RBAC: access denied`. A token the `RequestAuthentication`
+rejects — wrong audience, wrong issuer, bad signature, malformed — is an
+authentication failure instead: `401 Unauthorized`. The distinction is the
+client-side contract, not just a test detail — `401` means "that token is not one
+I accept" (mint a fresh one), `403` means "this token is valid but policy denies
+the request" (a different token will not help). The Bruno collection pins both
+ends (`test/api/README.md`, "What each request asserts"): `http-jwt` with an
+empty token expects `403`, `http-jwt-wrong-audience` expects `401`.
 
 Enforcement is a separate `DENY` object and never folded into the `ALLOW`
 policy: Istio unions `ALLOW` policies, so a JWT requirement expressed there
