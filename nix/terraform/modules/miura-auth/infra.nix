@@ -224,7 +224,7 @@ let
           # {"alg":"HS256"} while the JWKS holds RSA keys), which the edge
           # envoy rejects: Jwt verification fails. The default self-signed
           # certificate makes tokens RS256 and JWKS-verifiable.
-          signing_key = "${data.acd.authentik_certificate_key_pair.default_self_signed.id}";
+          signing_key = "\${data.authentik_certificate_key_pair.default_self_signed.id}";
           client_type = "confidential";
           authorization_flow = "\${data.authentik_flow.default-authorization-flow.id}";
           invalidation_flow = "\${data.authentik_flow.default-invalidation-flow.id}";
