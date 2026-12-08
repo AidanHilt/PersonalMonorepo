@@ -1059,6 +1059,20 @@ overrides them with `--set-string`/`-f`. Empty plus a `mode: Jwt` Function that
 sets neither field is the `AuthConfigured=False`/`IssuerMissing` case described
 under "JWT authentication", not a startup failure.
 
+The two placeholders are also **deliberately split** (2026-12-08): the issuer is
+the provider's external URL (`https://iam.<domain>/application/o/<slug>/`),
+because istio only string-matches it against the token's `iss` claim, while the
+JWKS URI names the Authentik `Service` in-cluster
+(`http://authentik-server.authentik.svc.cluster.local/application/o/<slug>/jwks/`),
+because that is where the gateway pod actually fetches signing keys. The external
+JWKS URL was live-broken: envoy resolved it out of its own pod through the MetalLB
+wildcard path, a hairpin that never arrives, and authentik logged zero `/jwks/`
+requests across a full matrix run while every minted token was 401-rejected. `http`
+in-cluster is intentional (mesh traffic, no extra TLS hop). Changing the chart
+does not touch a live `RequestAuthentication` on its own — the pair is rendered
+into it on the operator's next reconcile, so a stale `jwksUri` on a running
+cluster is an operator redeploy away, not an operator code change.
+
 `operators/miura/chart/templates/_helpers.tpl` is an
 empty Helm partial (leading-underscore filename, never rendered as a
 manifest) that exists purely so `chart/templates/` is a non-empty

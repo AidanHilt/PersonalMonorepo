@@ -20,12 +20,13 @@ for what the collection is and what each request asserts.
 The environment name *is* the cluster key: `--env staging` reads
 `kubernetes/operators/operators/miura/test/api/environments/staging.bru`, the
 committed environment file that already carries that cluster's non-secret
-routing values. Two of its variables matter here:
+routing values. Three of its variables matter here:
 
 | Variable | Used for |
 | --- | --- |
 | `authentikUrl` | The Authentik base URL to mint against (e.g. `https://iam.staging-cluster-lb.lan`). |
 | `baseUrl` | Printed for context only, so a run that fails at the transport layer is obvious before `bru` reports it. |
+| `internalUrl` | The base URL for the three cluster-local requests. Empty means "this script provisions it": it forwards the cluster-local gateway and injects the loopback URL (see "The cluster-local fixtures" below). A set value is used as-is and nothing is forwarded. |
 
 Nothing else is read, and nothing is written to the collection on the headless
 path.
@@ -46,14 +47,56 @@ what make each token's claim set different.
 
 The matrix is printed before the run, including the `minimal` request's `200`
 and a note that `schedule`, `events` and `events-and-schedule` are cluster-local
-(`204` only from the cluster's internal network) and are therefore not asserted
-by an external run.
+(`204` only through the script's own forward) — see "The cluster-local
+fixtures" below for how that hop is provisioned.
 
 Two status semantics worth keeping straight, since they are two different
 rejection layers: an absent token is denied by the `DENY` policy (`403 RBAC:
 access denied`), while a token the `RequestAuthentication` rejects — wrong
 audience, issuer, signature, malformed — is answered `401`. The collection
 asserts both, and the README's "What each request asserts" explains why.
+
+## The cluster-local fixtures (the forward this script owns)
+
+Three of the requests — `schedule`, `events` and `events-and-schedule` — address
+Knative `Service`s with no HTTP trigger. Those are `Visibility: ClusterLocal`, so
+net-istio publishes no external `VirtualService` for them and no load balancer can
+reach them at all: `baseUrl` cannot answer them however the cluster is set up.
+They are addressed through the collection's `internalUrl` variable instead, with a
+`Host` header naming the Service's cluster-local hostname
+(`<name>.miura-dev.svc.cluster.local` for the committed values).
+
+The internal entry point is the `knative-local-gateway` `Service` in
+`istio-system` (port 8081; its `Gateway` listens on 8081 with `hosts: *` and
+selects the shared edge pods), and this script owns that hop:
+
+- **`internalUrl` empty** — how both committed environments leave it, so it is
+  the default: the script starts
+  `kubectl port-forward svc/knative-local-gateway -n istio-system 8081:8081` in the
+  background, waits until `127.0.0.1:8081` accepts (a bash `/dev/tcp` probe, ~15s
+  budget), passes `internalUrl=http://127.0.0.1:8081` to `bru run`, and kills the
+  forward on exit. The kill is an `EXIT` trap, so the normal path, a failing
+  assertion, `errexit` and Ctrl-C all clean up identically — no orphaned `kubectl`.
+- **`internalUrl` set** — used as-is and nothing is forwarded. That is the
+  user-managed case: your own `kubectl port-forward`, an address reachable from
+  inside the cluster, whatever you have.
+
+The forward needs `kubectl` on `PATH` and a `KUBECONFIG` pointing at the cluster
+being tested — the same ambient context the sibling scripts assume, since no
+`--context` is passed. It is needed *only* for those three cases: the JWT requests
+and `minimal` route externally through `baseUrl` and never touch it.
+
+Both failure modes are non-fatal by design — the external cases still assert, and
+`bru`'s exit code is what reflects the run:
+
+| Failure | What happens |
+| --- | --- |
+| `kubectl` not on `PATH` | A warning naming the three cases that will fail. |
+| Port 8081 already bound (typically another forward) | `kubectl` exits at once with its own `bind: address already in use` message, which the script prints. `internalUrl` is then left unset for the run rather than pointed at whatever else holds the port, so a foreign listener never receives these requests. |
+
+`--gui` is the documented exception: the forward only lives as long as a headless
+run, so a GUI session needs `internalUrl` filled in — the script warns when it is
+empty rather than leaving three requests silently broken.
 
 ## Usage
 
@@ -138,6 +181,13 @@ bru run --env staging --reporter-junit results.xml \
     --authentik-url https://iam.staging-cluster-lb.lan --scopes 'openid profile fixture:read')"
 ```
 
+A direct `bru run` has no forward behind it, so add
+`--env-var internalUrl=http://127.0.0.1:8081` (with a
+`kubectl port-forward svc/knative-local-gateway -n istio-system 8081:8081` of your
+own running) if you also want the three cluster-local requests to assert —
+otherwise they fail at the transport layer, which is the same trade the empty
+`internalUrl` convention describes above.
+
 No CI job runs any of this: it talks to a deployed miura installation, which the
 Nix checks have no access to.
 
@@ -158,5 +208,7 @@ Nix checks have no access to.
   cask on macOS).
 - The environment's `baseUrl` must actually reach the cluster — that is the
   committed gateway address for `staging`, but `local`'s `baseUrl` is deliberately
-  empty until you fill it in (a port-forward, the cluster-local gateway). The
-  script warns when it is empty.
+  empty until you fill it in (a port-forward). The script warns when it is empty.
+- `kubectl` on `PATH` with a `KUBECONFIG` for the cluster under test, unless the
+  environment sets `internalUrl` itself: the three cluster-local fixtures need the
+  forward described above, and without it the script warns and those three fail.

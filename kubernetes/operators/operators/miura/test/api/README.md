@@ -51,7 +51,10 @@ bruno-matrix --env staging
 
 It reads `authentikUrl` from the same environment file, mints the four tokens
 through `authentik-test-token`, and passes them to `bru run` as `--env-var`
-values, so nothing token-shaped is written anywhere. `--gui` seeds
+values, so nothing token-shaped is written anywhere. When the environment's
+`internalUrl` is empty it also provisions the internal hop the three
+cluster-local requests need (a `knative-local-gateway` forward, see "What each
+request asserts"), so one command runs the whole matrix. `--gui` seeds
 `environments/<name>-private.bru` with fresh values and opens the GUI instead.
 
 Nothing runs this collection automatically: it talks to a deployed miura
@@ -77,21 +80,22 @@ are never edited to point somewhere else).
 
 | Variable | Meaning |
 | --- | --- |
-| `baseUrl` | `scheme://host[:port]` of the endpoint fronting the functions, with no trailing slash — e.g. the dedicated miura gateway that fronts the function hosts (master-stack's `miura-gateway`, which an environment enables explicitly; its own load-balancer address), a port-forward, or the cluster-local Knative gateway. It carries the scheme and the port, so there is no separate scheme/port variable. |
+| `baseUrl` | `scheme://host[:port]` of the endpoint fronting the functions, with no trailing slash — e.g. the dedicated miura gateway that fronts the function hosts (master-stack's `miura-gateway`, which an environment enables explicitly; its own load-balancer address) or a port-forward. It carries the scheme and the port, so there is no separate scheme/port variable. The three cluster-local requests use `internalUrl` instead; see below. |
+| `internalUrl` | `scheme://host[:port]` of an endpoint that reaches the cluster's **internal** network, with no trailing slash — the base URL for the three cluster-local requests (`schedule`, `events`, `events-and-schedule`), whose Knative `Service`s are `Visibility: ClusterLocal` and therefore have no external `VirtualService` at all. Empty (both committed environments) means "`bruno-matrix` provisions it": the script forwards `svc/knative-local-gateway` in `istio-system` (port 8081), injects `http://127.0.0.1:8081`, and kills the forward when the run ends. A value you set is used as-is and nothing is forwarded — that is the user-managed case. No other request reads it. |
 | `authentikUrl` | Base URL of the Authentik instance that issues this cluster's tokens, with no trailing slash — what token minting uses as the token endpoint's base. No request sends it: it is the environment's record of *which* IdP its tokens come from, so `bruno-matrix` can mint against the right one without a flag. |
 | `authToken` | Bearer token for the `http-jwt` request: audience, `groups` and the required `fixture:read` scope all correct. Empty means "send the request unauthenticated". |
 | `authTokenNoScope` | Bearer token for the `http-jwt-no-scope` request: audience and `groups` correct, but without the function's required `fixture:read` scope. Empty skips that request. |
 | `authTokenNoGroups` | Bearer token for the `http-jwt-no-groups` request: the required `fixture:read` scope present, but minted without the `profile` scope, so it carries no `groups` claim at all. Empty skips that request. |
 | `authTokenWrongAudience` | Bearer token for the `http-jwt-wrong-audience` request: a real Authentik token issued by a different provider, so its `aud` is not accepted. Empty skips that request. |
-| `hostHeader<Fixture>` | Value sent as the `Host` header for that fixture's request. The edge gateway routes on the `Host` header (see `../../IMPLEMENTERS.md`, "Routing: why miura publishes none"), so this is the function's own hostname — `<name>.<domain>`, where `<domain>` is the installation's `--default-domain` (`minimal.api.staging-cluster-lb.lan` on staging) — not the gateway's. |
+| `hostHeader<Fixture>` | Value sent as the `Host` header for that fixture's request. The edge gateway routes on the `Host` header (see `../../IMPLEMENTERS.md`, "Routing: why miura publishes none"), so for the two externally served fixtures it is the function's own hostname — `<name>.<domain>`, where `<domain>` is the installation's `--default-domain` (`minimal.api.staging-cluster-lb.lan` on staging) — not the gateway's. For `Schedule`, `Events` and `EventsAndSchedule` it is the Service's cluster-local hostname instead, `<name>.<namespace>.svc.cluster.local`, matching the `Host` the mesh-mode `VirtualService` net-istio generates expects. |
 | `functionPath<Fixture>` | Path appended to `baseUrl` for that fixture's request. |
 
 `<Fixture>` is one of `Minimal`, `Schedule`, `Events`, `EventsAndSchedule`,
 `HttpJwt` — one host/path pair per request. Tokens are not part of that
 pairing: each of the four tokens belongs to exactly one request (the same
 function, a different claim set per token — see "What each request asserts").
-Counting everything, every environment file declares sixteen names: `baseUrl`,
-`authentikUrl`, the four tokens, and ten
+Counting everything, every environment file declares seventeen names: `baseUrl`,
+`internalUrl`, `authentikUrl`, the four tokens, and ten
 `hostHeader<Fixture>`/`functionPath<Fixture>` values.
 
 Host and path are per request rather than one shared `hostHeader` and
@@ -103,17 +107,21 @@ The committed environments carry the non-secret routing values for the
 environment they name — `staging.bru` points `baseUrl` at the staging cluster's
 dedicated miura gateway (master-stack's `miura-gateway`, on its own
 load-balancer address), `authentikUrl` at that cluster's Authentik
-(`https://iam.staging-cluster-lb.lan`), and the `hostHeader<Fixture>` values at
-the function hosts under `api.staging-cluster-lb.lan` that miura routes there —
-so a fresh clone can run against that cluster without editing anything. An
-environment for somewhere else (a different cluster, a port-forward, the
-cluster-local Knative gateway) is a copy with different values; what one looks
-like (values are illustrative — the hosts and the gateway address are
+(`https://iam.staging-cluster-lb.lan`), and leaves `internalUrl` empty so
+`bruno-matrix` provisions the internal hop — so a fresh clone can run against
+that cluster without editing anything. The `hostHeader<Fixture>` values are
+split to match: the externally routed `minimal` and `http-jwt` requests name the
+hosts under `api.staging-cluster-lb.lan` that miura serves, while the three
+cluster-local ones name `<name>.miura-dev.svc.cluster.local` (`miura-dev` is the
+namespace the fixtures are installed in). An environment for somewhere else (a
+different cluster, a port-forward) is a copy with different values; what one
+looks like (values are illustrative — the hosts and the gateway address are
 placeholders):
 
 ```
 vars {
   baseUrl: https://gateway.example.internal
+  internalUrl:
   authentikUrl: https://iam.example.internal
   authToken:
   authTokenNoScope:
@@ -121,11 +129,11 @@ vars {
   authTokenWrongAudience:
   hostHeaderMinimal: minimal.example.internal
   functionPathMinimal:
-  hostHeaderSchedule: schedule.example.internal
+  hostHeaderSchedule: schedule.functions.example.svc.cluster.local
   functionPathSchedule:
-  hostHeaderEvents: events.example.internal
+  hostHeaderEvents: events.functions.example.svc.cluster.local
   functionPathEvents:
-  hostHeaderEventsAndSchedule: events-and-schedule.example.internal
+  hostHeaderEventsAndSchedule: events-and-schedule.functions.example.svc.cluster.local
   functionPathEventsAndSchedule:
   hostHeaderHttpJwt: http-jwt.example.internal
   functionPathHttpJwt:
@@ -136,13 +144,17 @@ The `functionPath<Fixture>` values are empty because routing is by the `Host`
 header alone: the request URL is `{{baseUrl}}/{{functionPath<Fixture>}}`, so
 an empty path is the single `/` at the gateway root, which the
 `VirtualService` for that host matches. Only fill in a path if something in
-front of the gateway needs one.
+front of the gateway needs one. The three cluster-local requests build the same
+URL shape from `internalUrl` (`{{internalUrl}}/`) and have no per-fixture path
+at all — the `Host` header is the whole routing decision there too.
 
 ## Adding an environment
 
 1. Copy `environments/staging.bru` to `environments/<name>.bru`.
 2. Change values only — point `baseUrl` at that cluster's gateway and
-   `authentikUrl` at that cluster's Authentik, and leave the four token
+   `authentikUrl` at that cluster's Authentik, leave `internalUrl` empty so
+   `bruno-matrix` provisions the cluster-local hop (or set it to your own
+   endpoint and manage it yourself), and leave the four token
    variables empty — but put credentials in `<name>-private.bru` (see
    "Credentials"). Do not add, rename or drop variables, and never edit a file
    under `fixtures/`.
@@ -151,19 +163,20 @@ front of the gateway needs one.
 
 `environments/local.bru` is the deliberate exception to "committed values
 work as they are": its `baseUrl` is empty, because "local" means whatever
-the operator points a port-forward or a cluster-local gateway at, and there
-is no single right guess — and its `authentikUrl` is empty for the same reason,
-since which Authentik issues the tokens depends on the cluster being pointed at
-(`bruno-matrix` asks for `--authentik-url` when it is empty). Fill them in
-locally (or in a `local-private.bru`);
-its `hostHeader<Fixture>` values are the same function hosts as `staging`.
+the operator points a port-forward at, and there is no single right guess — and
+its `authentikUrl` is empty for the same reason, since which Authentik issues the
+tokens depends on the cluster being pointed at (`bruno-matrix` asks for
+`--authentik-url` when it is empty). Its `internalUrl` is empty like `staging`'s,
+so `bruno-matrix` still provisions the cluster-local hop; fill it in (locally or
+in a `local-private.bru`) only if you want to bring your own. Its
+`hostHeader<Fixture>` values are the same function hosts as `staging`.
 
 ## Credentials
 
 Routing values are not secrets, and the committed environment files hold
-them so a fresh clone works with no local edit: `baseUrl`, `authentikUrl`,
-`hostHeader<Fixture>` and `functionPath<Fixture>` are shared across machines and
-are expected in git.
+them so a fresh clone works with no local edit: `baseUrl`, `internalUrl`,
+`authentikUrl`, `hostHeader<Fixture>` and `functionPath<Fixture>` are shared across
+machines and are expected in git.
 
 Credentials are different. `authToken`, `authTokenNoScope`, `authTokenNoGroups`
 and `authTokenWrongAudience` are empty in every committed file and must stay
@@ -242,12 +255,29 @@ handed), so a bare `GET` at their URL is what proves the function is served
 and reachable.
 
 `schedule`, `events` and `events-and-schedule` have no `triggers.http`, so
-their Knative `Service` is cluster-local and net-istio generates no external
-`VirtualService` for them: point `baseUrl` at something that reaches the
-cluster's internal network (a port-forward to the cluster-local Knative
-gateway is the easy one) and set `hostHeader<Fixture>` for those requests to
-the service's cluster-local hostname, `<name>.<namespace>.svc.cluster.local` —
-the host Knative serves them under.
+their Knative `Service` is cluster-local (`Visibility: ClusterLocal`) and
+net-istio generates no external `VirtualService` for them: no load balancer can
+reach them, by design, which is why they are the only three requests that use
+`internalUrl` instead of `baseUrl`. Their `Host` header is the service's
+cluster-local hostname, `<name>.<namespace>.svc.cluster.local` —
+`<name>.miura-dev.svc.cluster.local` for the committed values — which is the host
+Knative serves them under.
+
+That hop is **`bruno-matrix`'s job, not yours**. The internal entry point is the
+`knative-local-gateway` `Service` in `istio-system` (port 8081; its `Gateway`
+listens on 8081 with `hosts: *` and selects the edge pods), and when `internalUrl`
+is empty — which is how both committed environments leave it — the script
+forwards that Service, waits for the port, injects
+`internalUrl=http://127.0.0.1:8081` into the run, and kills the forward on exit
+(an `EXIT` trap, so Ctrl-C leaves nothing behind either). Setting `internalUrl`
+yourself takes the hop over: a set value is used as-is and the script forwards
+nothing. The forward is needed for those three requests *only* — `minimal` and
+the four `http-jwt*` requests route externally through `baseUrl` and never touch
+it. Running `bru run` directly, without `bruno-matrix`, means provisioning
+`internalUrl` yourself; left empty it makes those three requests fail at the
+transport layer. See
+[`bruno-matrix`'s README](../../../../../../nix/scripts/scripts/bruno-matrix/README.md),
+"The cluster-local fixtures".
 
 ## Relationship to `test/fixtures/`
 

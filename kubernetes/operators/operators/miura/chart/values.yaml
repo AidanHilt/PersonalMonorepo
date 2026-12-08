@@ -60,12 +60,24 @@ manager:
     # AuthConfigured=False/IssuerMissing and no auth object is written. These name
     # the staging cluster's provider — the `miura-auth` Terraform module's
     # `http-jwt-fixture` application (so an accepted token's `aud` is that
-    # application's client id), served by the cluster's Authentik at the shared
-    # edge — so a Function that sets no pair of its own gets working auth out of
-    # the box. An install in another environment overrides them with
-    # --set-string/-f.
+    # application's client id) — so a Function that sets no pair of its own gets
+    # working auth out of the box. An install in another environment overrides
+    # them with --set-string/-f.
+    #
+    # The pair is deliberately split, one destination each (2026-12-08): the issuer
+    # stays the external per-provider URL, because istio only string-matches it
+    # against the token's `iss` claim and never fetches it, while the JWKS URI is
+    # where the gateway pod actually fetches signing keys — so that one names the
+    # Authentik Service in-cluster, the same destination the `iam.` VirtualService
+    # forwards to. The external JWKS URL did not work: envoy resolved it out of its
+    # own pod via the MetalLB .201 wildcard path, a hairpin that never arrives, and
+    # authentik logged ZERO /jwks/ requests across a whole matrix run while every
+    # minted token was 401-rejected for want of a signing key. `http` in-cluster is
+    # intentional (mesh traffic, no TLS hop) and affects nothing else: the issuer
+    # string is unchanged, so the pair stays set and the both-or-neither CEL rule
+    # is satisfied.
     - --default-jwt-issuer=https://iam.staging-cluster-lb.lan/application/o/http-jwt-fixture/
-    - --default-jwt-jwks-uri=https://iam.staging-cluster-lb.lan/application/o/http-jwt-fixture/jwks/
+    - --default-jwt-jwks-uri=http://authentik-server.authentik.svc.cluster.local/application/o/http-jwt-fixture/jwks/
     - --default-poll-interval=5m
     - --default-base-image=cgr.dev/chainguard/static:latest
     - --ko-image=ghcr.io/ko-build/ko:latest

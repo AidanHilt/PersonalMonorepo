@@ -457,15 +457,20 @@ applied as YAML and break the loop.
 - **Parameterization contract.** No request file carries a host, path or
   credential: every value is a variable, and every environment file under
   `api/environments/` declares exactly the same variable set — `baseUrl`,
-  `authentikUrl`, the four tokens, plus a `hostHeader<Fixture>`/
-  `functionPath<Fixture>` pair per request. `authentikUrl` is the environment's
-  Authentik base URL: no request sends it, it is what token minting targets.
-  The tokens are one per `http-jwt` claim variant (`authToken`,
-  `authTokenNoScope`, `authTokenNoGroups`, `authTokenWrongAudience`), so the
-  whole collection passes in a single run. Adding an environment means copying
-  an env file and changing *values only*; request files are never edited to
-  retarget. Committed env files hold empty placeholders — real values go in an
-  ignored `*-private.bru` or the GUI's own environment.
+  `internalUrl`, `authentikUrl`, the four tokens, plus a
+  `hostHeader<Fixture>`/`functionPath<Fixture>` pair per request.
+  `authentikUrl` is the environment's Authentik base URL: no request sends it, it
+  is what token minting targets. `internalUrl` is the base URL for the three
+  cluster-local requests (`schedule`, `events`, `events-and-schedule`, whose
+  Knative `Service`s are `Visibility: ClusterLocal` and have no external
+  `VirtualService`); empty means `bruno-matrix` provisions it with a
+  `knative-local-gateway` port-forward it starts, injects and trap-kills, and a set
+  value means the user manages that hop themselves. The tokens are one per
+  `http-jwt` claim variant (`authToken`, `authTokenNoScope`, `authTokenNoGroups`,
+  `authTokenWrongAudience`), so the whole collection passes in a single run. Adding
+  an environment means copying an env file and changing *values only*; request
+  files are never edited to retarget. Committed env files hold empty placeholders —
+  real values go in an ignored `*-private.bru` or the GUI's own environment.
 - **Fixture move.** The former `test/fixtures/valid-but-heavy/` directory
   (the four heavier valid fixtures: `events`, `events-and-schedule`,
   `http-jwt`, `schedule`) is gone; those files now sit beside

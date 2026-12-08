@@ -10,6 +10,11 @@ set -euo pipefail
 # -- and then either runs the collection headlessly (`bru run`) or seeds the
 # gitignored private environment file and opens the GUI.
 #
+# It also owns the one hop the collection cannot do without: the three cluster-local
+# fixtures are reached through `internalUrl`, and an empty internalUrl in the
+# environment file makes provisioning it this script's job (forward, probe, inject,
+# trap-clean -- see the constants below).
+#
 # Minting itself is deliberately not implemented here: authentik-test-token owns
 # that contract (OAuth2 client credentials read out of Vault KV), and this script
 # only knows which four mints the collection's four token variables want. The two
@@ -34,6 +39,27 @@ readonly SCOPES_FIXTURE_ONLY="fixture:read"
 # the monorepo root rather than from wherever this script was invoked.
 readonly COLLECTION_SUBPATH="kubernetes/operators/operators/miura/test/api"
 readonly TOKEN_VARIABLES=(authToken authTokenNoScope authTokenNoGroups authTokenWrongAudience)
+
+# The three cluster-local fixtures can never answer through an external load balancer:
+# their Knative Service is `Visibility: ClusterLocal`, so net-istio publishes no
+# external VirtualService for it by design. The internal entry point is the
+# knative-local-gateway Service in istio-system (port 8081; its Gateway listens on
+# 8081 with `hosts: *` and selects the shared edge pods), so the forward below IS
+# the "internal network" as far as a laptop is concerned -- and this script owns its
+# lifecycle: an empty internalUrl in the environment file means "provision it",
+# which is start the forward, wait for the port, inject the loopback URL into the
+# run, and kill it on exit (a trap, so Ctrl-C and an exiting `bru` both clean up).
+# A set internalUrl is used as-is and nothing is managed. The JWT and minimal cases
+# route externally and never need the forward at all.
+readonly LOCAL_GATEWAY_SERVICE="knative-local-gateway"
+readonly LOCAL_GATEWAY_NAMESPACE="istio-system"
+readonly LOCAL_GATEWAY_PORT="8081"
+readonly LOCAL_GATEWAY_URL="http://127.0.0.1:${LOCAL_GATEWAY_PORT}"
+readonly CLUSTER_LOCAL_FIXTURES="schedule, events and events-and-schedule"
+
+# Owned-forward state, read by the EXIT trap below.
+forward_pid=""
+forward_log=""
 
 ENV_NAME=""
 AUTHENTIK_URL="${AUTHENTIK_URL:-}"
@@ -88,6 +114,70 @@ require_tool() {
   fi
 }
 
+# Probes the forwarded port. bash's own /dev/tcp is the whole client -- no curl or nc
+# dependency added -- and a refused connection is just a failed redirection, i.e.
+# exactly the "not ready yet" signal the retry loop below wants.
+local_gateway_ready() {
+  (exec 3<>"/dev/tcp/127.0.0.1/${LOCAL_GATEWAY_PORT}") 2>/dev/null
+}
+
+# Cleanup for both owned resources: the forward process (only when this run started
+# it) and its log. Installed as an EXIT trap so every way out -- bru's own exit code,
+# errexit, Ctrl-C -- takes the same path and leaves no orphaned kubectl behind.
+stop_local_gateway_forward() {
+  if [[ -n "$forward_pid" ]]; then
+    kill "$forward_pid" 2>/dev/null || true
+    wait "$forward_pid" 2>/dev/null || true
+    forward_pid=""
+  fi
+  if [[ -n "$forward_log" ]]; then
+    rm -f "$forward_log"
+    forward_log=""
+  fi
+}
+
+trap stop_local_gateway_forward EXIT
+
+# Starts `kubectl port-forward` on the cluster-local gateway and waits for the port to
+# accept (~15s: long enough for a cold apiserver round-trip, short enough not to
+# hang). Returns 1 with kubectl's own message printed when it cannot come up -- the
+# caller warns and continues rather than failing the run, because the external cases
+# still assert and the exit code is what reflects reality.
+start_local_gateway_forward() {
+  local attempts=0
+  local line
+
+  forward_log="$(mktemp "${TMPDIR:-/tmp}/bruno-matrix-forward.XXXXXX")"
+  print_status "starting the cluster-local gateway forward: svc/${LOCAL_GATEWAY_SERVICE} -n ${LOCAL_GATEWAY_NAMESPACE} ${LOCAL_GATEWAY_PORT}:${LOCAL_GATEWAY_PORT}"
+  kubectl port-forward --namespace "$LOCAL_GATEWAY_NAMESPACE" "svc/${LOCAL_GATEWAY_SERVICE}" \
+    "${LOCAL_GATEWAY_PORT}:${LOCAL_GATEWAY_PORT}" >"$forward_log" 2>&1 &
+  forward_pid=$!
+
+  # One pause before the first probe. kubectl needs a moment to bind, and a listener
+  # that is already there belongs to someone else's forward: probing first would let
+  # this run mistake it for its own. A port already bound makes kubectl exit instead,
+  # which the liveness check below catches and reports with kubectl's own bind error.
+  sleep 0.5
+  while [[ "$attempts" -lt 56 ]]; do
+    if ! kill -0 "$forward_pid" 2>/dev/null; then
+      break
+    fi
+    if local_gateway_ready; then
+      print_status "local-gateway forward ready: ${LOCAL_GATEWAY_URL} (kubectl pid ${forward_pid})"
+      return 0
+    fi
+    sleep 0.25
+    attempts=$((attempts + 1))
+  done
+
+  print_warning "the cluster-local gateway forward did not come up; kubectl said:"
+  while IFS= read -r line; do
+    printf '    %s\n' "$line"
+  done <"$forward_log"
+  stop_local_gateway_forward
+  return 1
+}
+
 # Mints one token through authentik-test-token (the repo's only minting
 # implementation) and assigns it to the named shell variable. That script prints
 # the token on stdout and everything else on stderr, so plain command substitution
@@ -122,7 +212,7 @@ print_matrix() {
   printf '  %-24s %s\n' "http-jwt-no-groups" "403  (authTokenNoGroups: no groups claim)"
   printf '  %-24s %s\n' "http-jwt-wrong-audience" "401  (authTokenWrongAudience: audience not accepted)"
   echo ""
-  print_warning "schedule, events and events-and-schedule answer 204 but are cluster-local, so they are reachable only from the cluster's internal network (a port-forward is the easy one). Nothing above asserts them; see the collection README."
+  print_warning "${CLUSTER_LOCAL_FIXTURES} answer 204 but are cluster-local (Visibility ClusterLocal, no external VirtualService by design), so they are reached through internalUrl -- normally the knative-local-gateway forward this script starts for the run. The JWT and minimal cases route externally and never need it; see the collection README."
   echo ""
 }
 
@@ -236,12 +326,21 @@ fi
 authentik_url="${AUTHENTIK_URL%/}"
 
 base_url="$(env_file_value baseUrl "$ENV_FILE")" || base_url=""
+# internalUrl is the internal entry point the three cluster-local fixtures use; empty
+# is the convention that makes it this script's job (see the constants above). A
+# missing declaration reads the same as an empty one.
+internal_url="$(env_file_value internalUrl "$ENV_FILE")" || internal_url=""
 
 print_status "environment: ${ENV_NAME} (${ENV_FILE})"
 print_status "authentik: ${authentik_url}"
 print_status "baseUrl: ${base_url:-<empty: fill it in locally and/or port-forward>}"
 if [[ -z "$base_url" ]]; then
-  print_warning "baseUrl is empty in ${ENV_FILE}, so every request would fail at the transport layer; that is expected for 'local' until something (a port-forward, the cluster-local gateway) is named there"
+  print_warning "baseUrl is empty in ${ENV_FILE}, so every request routed through it would fail at the transport layer; that is expected for 'local' until a port-forward (or another endpoint) is named there"
+fi
+if [[ -z "$internal_url" ]]; then
+  print_status "internalUrl: <empty: this run forwards svc/${LOCAL_GATEWAY_SERVICE} -n ${LOCAL_GATEWAY_NAMESPACE} and injects ${LOCAL_GATEWAY_URL}>"
+else
+  print_status "internalUrl: ${internal_url} (set: used as-is, this run forwards nothing)"
 fi
 
 auth_token=""
@@ -278,6 +377,9 @@ else
 fi
 
 if [[ "$GUI" == true ]]; then
+  if [[ -z "$internal_url" ]]; then
+    print_warning "internalUrl is empty in ${ENV_FILE}: a GUI run cannot use the forward this script starts, so fill internalUrl in ${PRIVATE_ENV_FILE} (e.g. ${LOCAL_GATEWAY_URL} with a port-forward of your own kept running) before sending ${CLUSTER_LOCAL_FIXTURES}"
+  fi
   write_private_env "$ENV_FILE" "$PRIVATE_ENV_FILE"
   print_status "seeded ${PRIVATE_ENV_FILE} with ${#TOKEN_VARIABLES[@]} token values (gitignored; regenerated on every run)"
   launch_gui
@@ -291,15 +393,33 @@ if [[ -f "$PRIVATE_ENV_FILE" ]]; then
   print_warning "${PRIVATE_ENV_FILE} exists but is not used for this run: the four tokens are passed as --env-var values instead, so a stale token in it cannot be picked up"
 fi
 
+# The four tokens always go in as --env-var values; internalUrl joins them only when
+# this run owns the forward. On a failed start it is deliberately left unset rather
+# than pointed at the loopback port: whatever else holds 8081 must not silently
+# receive these requests.
+bru_env_vars=(
+  --env-var "authToken=${auth_token}"
+  --env-var "authTokenNoScope=${auth_token_no_scope}"
+  --env-var "authTokenNoGroups=${auth_token_no_groups}"
+  --env-var "authTokenWrongAudience=${auth_token_wrong_audience}"
+)
+if [[ -z "$internal_url" ]]; then
+  if command -v kubectl >/dev/null 2>&1; then
+    if start_local_gateway_forward; then
+      bru_env_vars+=(--env-var "internalUrl=${LOCAL_GATEWAY_URL}")
+    else
+      print_warning "continuing without the forward: ${CLUSTER_LOCAL_FIXTURES} will fail for this run (internalUrl is left unset rather than pointing at whatever else holds ${LOCAL_GATEWAY_PORT}), while the external cases still assert -- the exit code is what reflects reality. If the message above was a bind failure, stop the forward that holds the port or set internalUrl in ${ENV_FILE} to an endpoint you provide."
+    fi
+  else
+    print_warning "'kubectl' is not on PATH, so the cluster-local gateway cannot be forwarded: ${CLUSTER_LOCAL_FIXTURES} will fail for this run, while the external cases still assert. Install kubectl and point KUBECONFIG at the target cluster, or set internalUrl in ${ENV_FILE} to an endpoint you provide."
+  fi
+fi
+
 print_status "running: bru run --env ${ENV_NAME} (from ${COLLECTION_DIR})"
 bru_rc=0
 (
   cd "$COLLECTION_DIR" || exit 1
-  exec bru run --env "$ENV_NAME" \
-    --env-var "authToken=${auth_token}" \
-    --env-var "authTokenNoScope=${auth_token_no_scope}" \
-    --env-var "authTokenNoGroups=${auth_token_no_groups}" \
-    --env-var "authTokenWrongAudience=${auth_token_wrong_audience}"
+  exec bru run --env "$ENV_NAME" "${bru_env_vars[@]}"
 ) || bru_rc=$?
 
 if [[ "$bru_rc" -ne 0 ]]; then
