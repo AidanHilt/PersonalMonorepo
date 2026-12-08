@@ -86,6 +86,8 @@
       "which *": "allow",
       "helm *": "allow",
       "tr *": "allow",
+      "uniq *": "allow",
+      "bash -n *": "allow",
       "luacheck *": "allow",
       "helm install *": "deny",
       "helm upgrade *": "deny",
