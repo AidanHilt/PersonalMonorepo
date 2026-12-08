@@ -23,7 +23,9 @@
       "/home/pi/.pi/*": "deny",
       "/home/pi/.cache": "allow",
       "/tmp/*": "allow",
-      "/private/tmp/*": "allow"
+      "/private/tmp/*": "allow",
+      "/var/lib/pi/.pi/agent/agents/*": "allow",
+      "/private/var/lib/pi/.pi/agent/agents/*": "allow"
     },
     "read": "allow",
     "find": "deny",
@@ -33,7 +35,7 @@
     "ffgrep": "allow",
     "fffind": "allow",
     "fetch_content": "allow",
-    "write": "deny",
+    "write": "allow",
     "python3": "deny",
     "edit": "deny",
     "ask_user_question": "allow",

@@ -28,173 +28,26 @@ Items in this section are the key pieces that are meant to be surfaced in a conv
 The planning step is not finished until the user has seen the final plan, and approved it. If the user provides corrections, but otherwise says you are good to dispatch, you do not need to provide the plan again, but substantial alterations should require showing the plan again, or at the very least the edits.
 
 ### Planning step output
-The expected next step after completing the "planning" task is dispatching an
-IMPLEMENT subagent. The ENTIRE plan -- context, steps, style guide,
-out-of-scope, notes, research, plus the recorded `--paths`/`--new-paths`
-planning metadata -- is written by `agent-plan-create` to a fixed
-shared path, `/tmp/pi-agent-plans/IMPLEMENT-<n>.md`, and only that absolute
-path is printed to stdout. You dispatch the allocated `IMPLEMENT-<n>` with a
-short instruction such as:
+The planning agent writes the plan and the dispatch slot itself — no CLI call for plan generation. Two write grants cover both locations (the write tool, scoped by path_write in the stack permission config): the plan file under shared /tmp, readable from the subagent detached worktree, and the agents dir holding the per-dispatch definitions.
 
-```
-Read /tmp/pi-agent-plans/IMPLEMENT-<n>.md before doing anything else. It
-contains your complete implementation plan and validation command.
-```
+In order, once the plan is agreed:
 
-That plan file is the one deliberate exception to "the subagent only sees
-what you put in the prompt or what is committed at HEAD": it lives in
-shared `/tmp`, NOT in the repository, so it is readable from the subagent's
-isolated worktree even though that worktree is a detached checkout of HEAD
-that does not see your (or the user's) uncommitted/untracked files. Anything
-else the subagent needs must still be in the plan file or already committed
-at HEAD.
+1. Tools and prerequisites. If the plan checks need a tool that is missing, ask the user to add it to nix/mono-flake and run update — do not attempt to install it or work around it. The subagent cannot do this itself.
+2. Allocate a slot. Scan the agents dir (PI_CODING_AGENT_DIR or ~/.pi/agent, under agents/) with the read tools for the first free IMPLEMENT-n file (n in 1..10). A slot is occupied while its dispatch is live; agent-stage --slot n frees it on a successful stage.
+3. Write the per-dispatch agent definition. Copy the base IMPLEMENT.md template to IMPLEMENT-<n>.md, preserving its frontmatter, and extend the permission.bash allow rules for exactly what this dispatch needs: always plain agent-validate (exact match, no arguments), plus any verbatim, plan-specific commands (a scoped git add for files the flake must see, or a one-off nix build). Rules are last-match-wins: place specific allows after any broad denies in the template. Plan-specific permissions are planning metadata — decide them while writing the plan, not at dispatch time.
+4. Write the plan file. /tmp/pi-agent-plans/IMPLEMENT-<n>.md (atomic write; the file must never be observed half-written). It contains the entire plan — context, steps, style guide, out-of-scope, notes, research, and the recorded planning paths (the files/dirs the subagent will touch or create) under their conventional section headings — because the dispatched subagent only reliable context besides HEAD is this file. Plan correctness is the planning agent own discipline: every touched-path entry must exist on disk, every to-be-created entry declared, required tools listed — there is no CLI preflight anymore.
+5. Dispatch IMPLEMENT-<n> with the short prompt below, always with run_in_background true — background-only, never a foreground call. Worktree isolation is automatic; nothing extra to do for it. The prompt:
 
-Dispatching the implementation subagent once a plan is agreed is your (the
-planning agent's) responsibility — it is not a separate step the user
-triggers. Before dispatch, in order:
+    ```
+    Read /tmp/pi-agent-plans/IMPLEMENT-<n>.md before doing anything else. It contains your complete implementation plan and validation command.
+    ```
 
-1. If the plan's checks need a tool that is missing, ask the user to add it
-   to `nix/mono-flake` (host system packages) and run `update` -- do not
-   attempt to install it yourself. The subagent cannot do this itself.
-2. Run `agent-plan-create` (below) to write the plan file. If it
-   exits complaining about missing tools, go back to step 1 and retry.
-3. Dispatch the subagent_type stated in the plan file (`IMPLEMENT-<n>`, one of
-   a fixed 10-slot pool -- `agent-plan-create` also prints the slot number
-   `<n>` to stderr on its own line) with a short prompt telling it to read the
-   printed plan path first, and always with `run_in_background: true` --
-   background-only, never a foreground/blocking call. Worktree isolation is
-   automatic (see "Worktrees" below) -- nothing extra to do for it.
-4. Once the subagent finishes, run `agent-stage <branch> --slot <n>` (the
-   same `<n>` from step 3) to stage its changes onto the current branch
-   for review, without committing, and free the dispatch slot. If
-   `agent-stage` refuses because the artifact is missing or mismatched,
-   don't reach for `--force` as a default -- run the checks yourself first
-   and only force past it once you've confirmed the work is actually
-   sound.
-5. Tell the user to review the staged diff and run `kommit` themselves.
-   Planning/dispatch agents never commit.
+6. Stage. After the subagent finishes, run agent-stage <branch> --slot <n> to stage its changes onto the current branch for review (and free the slot: the stage removes both the agent definition and the plan file). If agent-stage refuses for an artifact mismatch, do not reach for --force by default — run the checks yourself and only proceed once the work is actually sound.
+7. Hand off. Tell the user to review the staged diff and run kommit. Planning/dispatch agents never commit.
 
-`agent-plan-create` is available as a plain executable on PATH in this
-environment (provided via devShells.default / the agentic-ai-stack dev
-shell, sourced from nix/scripts/scripts/agent/agent-plan-create) -- invoke it
-directly as `agent-plan-create ...` or `agent-plan-create --help`. Do not go
-looking for and running the underlying script file
-(nix/scripts/scripts/agent/agent-plan-create/run.sh) by hand; that's an
-implementation detail, not the invocation path. `agent-stage` works the same
-way, sourced from nix/scripts/scripts/agent/agent-stage.
+agent-plan-create remains available as a fallback (its frontmatter mode is still useful to amend an existing slot permission rules without rewriting the file), but nothing in the normal loop calls it. Creating a same-named agent file by hand overrides any default; removing it on error un-leaks a slot.
 
-Primary mode (what you'll use almost always):
-
-```
-agent-plan-create --paths <files/dirs> --context <text> --steps <text> --out-of-scope <text> \
-                   [--style-guide <text>] [--notes <text>] [--research <text>] \
-                   [--tools <comma-list>]
-```
-
-- `--paths`, `--context`, `--steps`, and `--out-of-scope` are all required.
-  `--paths` is a space- and/or comma-separated list of the files/directories
-  the subagent will touch. It is planning metadata only: it drives the
-  required-tool preflight and is recorded in the generated plan as a
-  repo-relative list (`## Planning paths`). It is NOT turned into
-  `agent-validate` arguments -- the subagent is granted exactly plain
-  `agent-validate`, which discovers the actual changed files itself at run
-  time. Every `--paths` entry must already exist on disk -- a missing entry
-  is now a hard error (no plan file written, no slot allocated) rather than a
-  silent warning.
-- `--new-paths <list>` is an optional, separate, space-/comma-separated list
-  for paths the subagent will CREATE during the work (e.g. a new doc or
-  module that doesn't exist yet): it skips the existence check `--paths`
-  enforces and is recorded in the plan as a separate expected-to-be-created
-  list. Like `--paths` it is planning metadata, never an `agent-validate`
-  argument; discovery covers newly-created files on its own.
-- Both `--paths` and `--new-paths` are resolved relative to the session's
-  current working directory -- which is wherever `start-agent.sh` was
-  launched from, NOT necessarily the repo root -- or accepted as absolute
-  paths, which always work regardless of cwd. The same rule applies to
-  `ffgrep`/`fffind`'s own path filters. A repo-relative path (e.g.
-  `nix/agentic-ai-stack/...`) only resolves correctly if the session's cwd
-  happens to be the repo root; otherwise prefer an absolute path or a path
-  relative to the actual launch directory.
-- `--style-guide`, `--notes`, and `--research` are optional extra sections.
-- `--tools` adds extra required tool names beyond what `--paths` infers.
-
-It writes the complete plan to `/tmp/pi-agent-plans/IMPLEMENT-<n>.md` (an
-atomic temp-file-plus-rename, so a reader never sees a partial plan) and
-prints only that absolute path to stdout, with status/diagnostics on stderr.
-It also allocates a per-dispatch agent definition as a side effect: it picks
-the first free slot `n` in 1..10 for
-which `${agents_dir}/IMPLEMENT-n.md` doesn't already exist (`agents_dir`
-resolves to `${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/agents`, a tmpfs path
-outside the repo), copies the global `${agents_dir}/IMPLEMENT.md` template
-to `${agents_dir}/IMPLEMENT-n.md`, and grants that copy permission to run
-exactly one bash command: plain `agent-validate`, with no arguments, through
-an exact-match `permission.bash` allow rule (so the rule is independent of
-the dispatch's expected paths). If all 10 slots are taken, or a tool the
-detected profiles need isn't on PATH, it exits non-zero without writing a
-plan file or allocating a slot; ask the user to add the missing tools to
-`nix/mono-flake` and run `update`, or free a slot (normally done by
-`agent-stage --slot <n>` after that dispatch finishes), then retry. If
-writing the plan file fails after a slot was allocated, the per-dispatch
-agent definition is removed again so the slot is not leaked.
-
-`agent-validate` is a committed command installed on PATH outside the
-worktree (so the subagent cannot tamper with it). The dispatched subagent is
-granted exactly plain `agent-validate`, with no arguments: it discovers the
-files to validate itself through Git (tracked changes against `HEAD` plus
-untracked, non-ignored files, excluding `.agent/`) when it actually runs, so
-files created during the work are covered too, not just what existed at
-dispatch time. Explicit `--path` values are a manual override for that
-discovery -- they win completely, and a directory `--path` is re-expanded
-recursively -- while a real Git failure is always an error, never an empty
-selection. With no changed files and no `--path`, the run is a successful
-no-op: no phases run, but the artifact is still written (empty `paths` and
-`results`) and the failure count is reset.
-
-Checks run in the same fixed order -- FORMAT (mutating formatters), LINT
-(boolean checks), then BUILD/TEST -- against the same 10-run failure budget,
-except that flake-owned paths are validated by their flake instead: any
-selected path at or below a `flake.nix` root (whatever its file type,
-documentation included, or an explicitly given directory) makes that flake an
-"affected flake", and its own `checks.<system>.agent-validate` aggregate
-replaces the legacy per-file LINT/BUILD_TEST checks for those paths
-(shellcheck, `bash -n`, go vet/build/test, yamllint, statix,
-`terraform validate`, hadolint, helm lint, luacheck for non-flake lua).
-FORMAT checks are never suppressed. Before any formatting, agent-validate
-resolves the current system with Nix and preflights every affected flake for
-`checks.<system>.agent-validate` with `nix eval` (checked/exposed without
-being built). Missing contracts are reported together and normally exit `24`
-without running any check; the manual `--warn-missing-flake-checks` flag
-instead prints the complete gap list, runs the checks that do exist, skips the
-missing aggregates, and records both the warning mode and the gaps in the
-artifact. Each existing aggregate is then built with exactly `nix build
-<local-flake-dir>#checks.<system>.agent-validate` -- there is no generic
-`nix flake check` fallback.
-
-On full success it writes `.agent/validated.json` (schema_version 3) with
-`validator` (the agent-validate executable that ran), `tree_sha` (of the
-working tree excluding only `.agent/`), `timestamp`, `selection`
-(`git-discovery` or `explicit-paths`), `warn_missing_flake_checks`,
-`missing_flake_checks` (normally empty; otherwise
-`{"flake": <repo-relative flake root>, "check": <attribute path>}` entries),
-`paths` (the explicit `--path` overrides or the discovered files),
-`results` (per-check pass records), and `tool_versions`. Exit codes: `0`
-everything passed and the artifact was written; `10` a check failed (counts
-against the failure budget); `20` a required tool is missing; `21` a network
-error; `22` a permission error; `23` an expected artifact value (tree_sha,
-timestamp, or a tool version) could not be computed -- agent-validate aborted
-without writing the artifact rather than degrade it silently; `24` an
-affected flake is missing its checks.<system>.agent-validate contract and
-warning mode was not enabled; `99` the failure budget is exhausted.
-`agent-stage` recomputes that same `tree_sha` from the
-branch itself before staging, so a mismatch (or missing artifact) means the
-branch's working tree moved after agent-validate last ran clean -- don't
-take that on faith.
-
-There is also a secondary `frontmatter` mode (`agent-plan-create frontmatter
-<agent-file.md> key=value [key=value ...] [--allow-bash <cmd>]`), used
-internally by the primary mode to set up each per-dispatch
-`IMPLEMENT-n.md`, for merging key/value pairs into an existing agent `.md`
-file's YAML frontmatter and/or granting an exact-match bash allow rule.
+This is a summary — if the worktree extension behavior has drifted from what is written here, treat the extension and agent-stage own show_help as authoritative and update this section.
 
 ### Worktrees
 The IMPLEMENT subagent runs in an isolated git worktree, via the
