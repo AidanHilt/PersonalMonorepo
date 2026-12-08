@@ -128,8 +128,8 @@ let
           name = "authentik Self-signed Certificate";
         };
       };
-      };
     };
+  };
 
   vaultProvider = import ../../lib/vault-provider.nix {
     inherit lib;
@@ -264,9 +264,23 @@ let
   # One Vault KV-v2 secret per entry at mount miura-auth, path <entry>, holding
   # exactly the keys the token script reads: client_id, client_secret (the
   # provider's generated secret, passed through as a Terraform interpolation)
-  # and default_scopes (space-separated, so a default mint already carries this
-  # entry's custom scopes). Folded into one attrset so the per-entry
-  # vault_mount/variable definitions collapse instead of being declared twice.
+  # and default_scopes, the baseline a default mint (a mint that requests no
+  # scopes) asks for: "openid profile", deliberately WITHOUT this entry's
+  # requiredScopes.
+  #
+  # That makes a default mint the "valid token, missing the required scope"
+  # case, which is the contract three documents already state: bruno-matrix's
+  # authTokenNoScope mints with no --scopes on purpose and expects the
+  # operator's requiredScopes DENY to answer 403 (authentik-test-token's README
+  # and the operator's test/api README spell out the same matrix). Appending
+  # requiredScopes here reversed it: the default mint carried the scope it was
+  # supposed to be denied for and answered 200 (diagnosed live on staging
+  # 2026-12-08, with the operator's DENY policy verified correct -- the token
+  # was the only explanation). Explicit mints still carry requiredScopes: the
+  # per-required-scope property mappings stay attached to the provider.
+  #
+  # Folded into one attrset so the per-entry vault_mount/variable definitions
+  # collapse instead of being declared twice.
   vaultSecrets = builtins.foldl' lib.recursiveUpdate { } (
     builtins.concatMap (
       environment:
@@ -279,13 +293,10 @@ let
             data = {
               client_id = key;
               client_secret = "\${authentik_provider_oauth2.${key}-${environment}[0].client_secret}";
-              default_scopes = lib.concatStringsSep " " (
-                [
-                  "openid"
-                  "profile"
-                ]
-                ++ (entry.requiredScopes or [ ])
-              );
+              default_scopes = lib.concatStringsSep " " [
+                "openid"
+                "profile"
+              ];
             };
           } environment { inherit standalone; }
         ) entries

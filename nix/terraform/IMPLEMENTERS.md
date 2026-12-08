@@ -137,7 +137,11 @@ selectively applied per cluster with `-var <env>=true`.
   audience = Authentik `client_id` = application name/slug = provider name,
   with credentials in Vault at mount `miura-auth`, path `<key>`, keys
   `client_id`, `client_secret`, and optional space-separated
-  `default_scopes`.
+  `default_scopes`. `default_scopes` is the baseline `"openid profile"` a
+  default mint requests, deliberately excluding the entry's
+  `requiredScopes` — the negative JWT-test mints (`bruno-matrix`'s
+  `authTokenNoScope`) depend on a no-scope mint lacking the scope it is
+  denied for, so don't append `requiredScopes` back in.
 - **New files**: `git add` them. Nix flakes only see files tracked (or at
   least staged) by git; an untracked new `lib/*.nix`, `modules/*/infra.nix` or
   `modules/miura-auth/data.yaml` silently won't be picked up.
