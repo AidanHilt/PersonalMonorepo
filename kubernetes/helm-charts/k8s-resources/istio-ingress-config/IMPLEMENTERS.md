@@ -12,11 +12,11 @@ chart conventions.
 ## Overview
 
 The chart is driven by one `values.yaml` entry per published app (`argocd`,
-`jellyfin`, `immich`, …) plus two chart-wide settings that are *not* ingress
-entries — the `hostnames` list and `internalPodCIDRs` (see
+`jellyfin`, `immich`, …) plus three chart-wide settings that are *not* ingress
+entries — the `hostnames` list, `internalPodCIDRs` and `internalNodeCIDRs` (see
 ["AuthorizationPolicy layering"](#authorizationpolicy-layering)). Every template
-that ranges over `.Values` names both in its skip guard (`main.yaml`,
-`auth.yaml`, and three loops in `multihost.yaml`), so a third chart-wide setting
+that ranges over `.Values` names all three in its skip guard (`main.yaml`,
+`auth.yaml`, and three loops in `multihost.yaml`), so a fourth chart-wide setting
 has to be added to all five or those loops will treat it as an ingress and fail
 to render — the loop bodies assume a map. `master-stack` renders it as
 its `istio` dependentApp `ingress-config` with `followMasterConfig: true` (see
@@ -73,14 +73,18 @@ servers are minted.
 
 ## AuthorizationPolicy layering
 
-`auth-static.yaml` renders the two namespace-wide policies that set the mesh's
+`auth-static.yaml` renders the three namespace-wide policies that set the mesh's
 baseline — `explicit-deny-all` (`spec: {}`, nothing allowed until an `ALLOW`
-matches) and `allow-intra-cluster` (the in-cluster `ALLOW`) — plus the authentik
-outpost policies. They live in `istio-system` because that is the mesh's **root
-namespace**, so a selector-less policy there is enforced cluster-wide, not just
-on this namespace's workloads. Everything else this chart renders (`auth.yaml`'s
-per-ingress `ALLOW`/`CUSTOM` policies, and the per-hostname outpost pair in the
-same file) is the per-host layer stacked on top of those two.
+matches), `allow-intra-cluster` (the in-cluster `ALLOW`) and
+`allow-cluster-local` (the ClusterLocal host `ALLOW`, see
+["`allow-cluster-local`"](#allow-cluster-local-the-clusterlocal-admit-path)) —
+plus the authentik outpost policies. They live in `istio-system` because that is
+the mesh's **root namespace**, so a selector-less policy there is enforced
+cluster-wide, not just on this namespace's workloads (`allow-cluster-local` is
+the one exception: it selects the shared edge). Everything else this chart
+renders (`auth.yaml`'s per-ingress `ALLOW`/`CUSTOM` policies, and the
+per-hostname outpost pair in the same file) is the per-host layer stacked on top
+of those.
 
 `allow-intra-cluster` therefore carries a **two-tier source rule — mesh identity
 OR in-cluster CIDR** — in a single `rules` entry, so the two are OR'd:
@@ -117,6 +121,56 @@ narrowing lives) and remains deny-by-default. Two consequences worth knowing:
   rendering `source: {}`, which Istio reads as *match every source* — i.e. it
   would allow the whole cluster through every sidecar. The `with` guard in the
   template is what prevents that.
+
+### `allow-cluster-local`: the ClusterLocal admit path
+
+`allow-intra-cluster` admits *callers*, not hosts — its rules carry no `to` —
+so it does not give the shared edge an inbound path to a particular hostname.
+That is invisible for every published app (each has its own per-host `ALLOW`
+in `auth.yaml`), but a ClusterLocal Knative Service has none: net-istio
+publishes no VirtualService for `Visibility: ClusterLocal`, so no per-host
+policy exists and no load balancer can reach it at all — `explicit-deny-all`
+answers `403` before net-istio's local route ever forwards anything.
+`auth-static.yaml` therefore renders a third policy, `allow-cluster-local`, in
+`istio-system`:
+
+- **Selector.** `matchLabels: {app: istio-gateway}`, i.e. the shared edge — the
+  same key every other policy here uses, and deliberately not `istio` (that key
+  is single-valued and pinned to Knative's `ingressgateway`; see
+  [`master-stack/values.yaml`](../master-stack/values.yaml)).
+- **`to`.** One operation with `hosts: ["*.svc.cluster.local"]`.
+- **`from`.** The same three-tier source rule as `allow-intra-cluster`, in one
+  rule so the tiers are OR'd: `principals: [cluster.local/*]`, then
+  `.Values.internalPodCIDRs` and `.Values.internalNodeCIDRs` as `ipBlocks`, each
+  behind its own `with` guard (an empty list drops that tier instead of
+  rendering `source: {}`, which Istio reads as *match every source*).
+
+The hosts wildcard is not host-per-Service on purpose: ClusterLocal hostnames
+churn with every miura fixture (`<name>.<ns>.svc.cluster.local` per Knative
+Service), so an explicit list would mean editing this chart per function. The
+policy is additive — folding the host clause into `allow-intra-cluster` instead
+would narrow that policy's existing hostless semantics, which other callers
+depend on.
+
+The node-IP tier is the one that actually fires for the documented consumer,
+`bruno-matrix`'s `internalUrl` hop (see
+[its README, "The cluster-local fixtures"](../../../../nix/scripts/scripts/bruno-matrix/README.md)):
+`kubectl port-forward svc/knative-local-gateway -n istio-system 8081:80`. The
+TCP connection envoy terminates there comes from the kubelet, not a client —
+the gateway pods are not sidecar-managed, so there is no SPIFFE identity to
+match — and its source address is the node's (`172.20.0.2` on staging), outside
+the pod CIDR. Live evidence, staging 2026-12-08: the `0.0.0.0_8081` listener's
+envoy reported `rbac.denied: 3`, exactly the three ClusterLocal fixtures
+(`schedule`, `events`, `events-and-schedule`).
+
+Tradeoff, accepted deliberately: source-scoping keeps crafted-`Host` requests
+off the LAN without exposing a wildcard host rule to it, but the node CIDR has
+to be maintained per cluster — a different node network overrides
+`internalNodeCIDRs` in that cluster's `ingress-config.yaml` (the same mechanism
+`internalPodCIDRs` uses), and DHCP node-IP drift silently re-breaks this path
+as `403`s rather than as an error. Overriding it means enabling `configuration`
+on `master-stack`'s `ingress-config` dependentApp and adding
+`configuration-data/<cluster>/ingress-config.yaml`.
 
 ## `internal-gateway`
 

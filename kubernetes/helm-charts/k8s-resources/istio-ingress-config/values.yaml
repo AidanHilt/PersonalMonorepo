@@ -12,6 +12,22 @@
 # falls back to the identity-only tier of the policy.
 internalPodCIDRs:
   - 10.244.0.0/16
+# Node-network CIDRs of the cluster(s) this chart's mesh covers. Consumed only
+# by auth-static.yaml's `allow-cluster-local` policy, whose node-IP tier admits
+# raw callers — ones with no mesh identity to match instead: `kubectl
+# port-forward` (the documented transport for ClusterLocal Knative functions,
+# e.g. bruno-matrix's forward of `svc/knative-local-gateway`) terminates at the
+# edge as a socket from kubelet, whose source IP is a node address, not a pod
+# address. See IMPLEMENTERS.md.
+#
+# 172.20.0.0/16 is the kind/kubeadm-style default node network (staging: a
+# single node at 172.20.0.2). A cluster with a different node network must
+# override this the same way as `internalPodCIDRs` — per cluster, via an
+# `ingress-config.yaml` values file for master-stack's `ingress-config`
+# dependentApp. Omitting the list entirely drops this tier of the policy (the
+# policy never renders `source: {}`).
+internalNodeCIDRs:
+  - 172.20.0.0/16
 hostnames:
   - localhost
 argocd:

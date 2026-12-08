@@ -33,9 +33,9 @@
        keep the two in sync if that guard changes. */ -}}
 {{- $standardCertIssuerNamespaces := dict }}
 {{- range $ingressName, $ingress := .Values }}
-  {{- /* `hostnames` and `internalPodCIDRs` are chart-wide settings, not
-         ingress entries; every other top-level key is one. */}}
-  {{- if and (ne $ingressName "hostnames") (ne $ingressName "internalPodCIDRs") }}
+  {{- /* `hostnames`, `internalPodCIDRs` and `internalNodeCIDRs` are chart-wide
+         settings, not ingress entries; every other top-level key is one. */}}
+  {{- if and (ne $ingressName "hostnames") (ne $ingressName "internalPodCIDRs") (ne $ingressName "internalNodeCIDRs") }}
     {{- $create := not (hasKey $ingress "multiHost" | ternary $ingress.multiHost false) }}
     {{- $enabled := or $ingress.enabled (include "common.isItemEnabled" (dict "item" $ingress "Values" $.Values)) }}
     {{- if and $enabled $create $ingress.destinationSvc }}
@@ -45,7 +45,7 @@
   {{- end }}
 {{- end }}
 {{- range $ingressName, $ingress := .Values }}
-  {{- if and (ne $ingressName "hostnames") (ne $ingressName "internalPodCIDRs") }}
+  {{- if and (ne $ingressName "hostnames") (ne $ingressName "internalPodCIDRs") (ne $ingressName "internalNodeCIDRs") }}
     {{- if and $ingress.enabled $ingress.destinationSvc ($ingress.multiHost | default false) }}
       {{- $hosts := list }}
       {{- range $hostname := $.Values.hostnames }}
@@ -205,7 +205,7 @@ subjects:
 ---
 {{- end }}
 {{- range $ingressName, $ingress := .Values }}
-  {{- if and (ne $ingressName "hostnames") (ne $ingressName "internalPodCIDRs") }}
+  {{- if and (ne $ingressName "hostnames") (ne $ingressName "internalPodCIDRs") (ne $ingressName "internalNodeCIDRs") }}
     {{- if and $ingress.enabled $ingress.destinationSvc ($ingress.multiHost | default false) }}
       {{- range $entry := index $ingressHosts $ingressName }}
 apiVersion: networking.istio.io/v1alpha3
