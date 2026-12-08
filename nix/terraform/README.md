@@ -1,15 +1,9 @@
 # nix/terraform
 
 Nix modules that generate Terraform (as JSON, via [terranix](https://terranix.org/))
-<<<<<<< HEAD
 for Authentik, miura Function auth, SeaweedFS, Vault, and Vault PKI. The
 generated modules are run by [terragrunt/](../../terragrunt) (not covered here
-— see that directory's own docs, which are still forthcoming).
-=======
-for Authentik, SeaweedFS, Vault, and Vault PKI. The generated modules are run
-by [terragrunt/](../../terragrunt) (not covered here — see
-[terragrunt/README.md](../../terragrunt/README.md)).
->>>>>>> pi-agent-bd156f5d-0fbe-411
+— see [terragrunt/README.md](../../terragrunt/README.md)).
 
 ## Overview
 

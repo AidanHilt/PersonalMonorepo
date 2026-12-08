@@ -244,12 +244,16 @@ exercises the Darwin tier.
   literal, `{value}`, or `{tfVar}` have their plaintext result stored in
   Terraform state (and then written into the corresponding
   `vault_kv_secret_v2`) — treat the state file as sensitive accordingly.
-- **Provider version pinning is inconsistent.** `authentik`
-  (`goauthentik/authentik`, pinned `2026.2.0`) and `seaweedfs`
-  (`JonasKop/seaweedfs`, pinned `0.2.0`) declare
-  `terraform.required_providers`; `vault`, `kubernetes`, and `random` do
-  not appear anywhere in this directory, so their provider versions are
-  whatever Terraform/terragrunt resolves unpinned.
+- **Provider version pinning is inconsistent, and pins are per-module.**
+  `authentik` and `miura-auth` both use `goauthentik/authentik` but at
+  different versions: `authentik` (`goauthentik/authentik`, pinned
+  `2026.2.0` — proxy-grant support deliberately deferred) and `miura-auth`
+  (`goauthentik/authentik`, pinned `2026.5.2` — needs the writable
+  `grant_types` field, which authentik 2026.5.0+ servers require for M2M
+  providers), along with `seaweedfs` (`JonasKop/seaweedfs`, pinned
+  `0.2.0`), declare `terraform.required_providers`; `vault`, `kubernetes`,
+  and `random` do not appear anywhere in this directory, so their provider
+  versions are whatever Terraform/terragrunt resolves unpinned.
 - **`vault` module needs a pre-existing `vault-sa-token` secret.**
   `vault-provider.nix`'s `standalone = true` path reads a Kubernetes secret
   named by `var.auth_secret_name` (default `vault-sa-token`) in
