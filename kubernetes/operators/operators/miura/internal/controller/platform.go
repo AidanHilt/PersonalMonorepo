@@ -109,9 +109,15 @@ const (
 // scope a marker to a namespace, so the object grants are cluster-wide; miura
 // only ever writes the one namespace it is configured with.
 //
+// The namespaces grant carries update/patch for one reason: eventing.go labels a
+// Function's namespace with Knative Eventing's broker-injection label so the
+// default Broker is created there (see "Eventing" in IMPLEMENTERS.md, and
+// ensureBrokerInjection). It is a patch of that single label key on a namespace
+// miura did not create.
+//
 // +kubebuilder:rbac:groups=operator.knative.dev,resources=knativeservings,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=operator.knative.dev,resources=knativeeventings,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;create
+// +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;create;update;patch
 
 // --- Startup bootstrap (before manager.Start) --------------------------------
 //

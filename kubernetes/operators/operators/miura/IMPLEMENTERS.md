@@ -255,11 +255,14 @@ What this replaced, and why:
   and `config-istio` and reintroduce the cluster-local-only ingresses above.
 - **Lazy eventing.** `KnativeEventing` (namespace `miura-eventing`) is created
   the first time a Function sets `triggers.events` or `triggers.schedules`.
-  Nothing in v1alpha1 delivers those events yet, and knative 1.21.1's eventing
-  install fails on staging ("manifests of the target version 1.21.1 are not
-  available to this release") while serving installs fine — installing lazily,
-  and reporting it on `EventingReady` instead of failing the reconcile, keeps
-  that failure out of the serving path entirely.
+  Delivery itself is `eventing.go`'s (see "Eventing" below), and it runs only
+  while `EventingReady` — this stage's verdict on that instance — is True, so a
+  broken eventing install (knative 1.21.1's eventing install fails on staging:
+  "manifests of the target version 1.21.1 are not available to this release",
+  while serving installs fine) keeps that failure out of the serving path
+  entirely: the instance is never created at startup, its failure is reported on
+  a condition instead of failing the reconcile, and nothing touches the
+  Trigger/PingSource APIs until it is Ready.
 - **Contract.** (1) the knative-operator is installed and healthy — miura
   consumes it, never installs it; (2) an LB-exposed Istio edge gateway workload
   exists and is selected by `--default-gateway-selector` — since 2026-12-07 the
@@ -274,6 +277,50 @@ What this replaced, and why:
   one cluster collide. Miura's isolation holds only while it is the sole
   net-istio consumer; the live cluster is expected to be recreated rather than
   migrated, and there is deliberately no migration code.
+
+**Eventing delivery (2026-12-13).** The eventing half of the fold is
+`eventing.go`: one Knative `Trigger` per `triggers.events[]` entry and one
+`PingSource` per `triggers.schedules[]` entry, in the Function's own namespace,
+owner-referenced, labelled and swept. The choices in it were settled up front by
+the user and are recorded here because each one has a plausible alternative:
+
+- **Broker ownership is a namespace label, not a Broker object.** Miura never
+  creates a `Broker`. It patches the Function's namespace with Knative
+  Eventing's `eventing.knative.dev/injection: enabled`, and the eventing
+  controller mints the broker — one per namespace, necessarily named `default`.
+  So `broker: default` needs no setup, and any other name is the user's to
+  provision (and the user's problem to diagnose, on the `Trigger`'s own `Ready`).
+  Writing a `Broker` of our own was rejected: it would mean owning a broker
+  class, its addressability, and its lifecycle for a feature whose only
+  requirement is "there is a broker here".
+- **The label is never removed**, in any code path. Removing it makes the
+  eventing controller delete the injected broker, which breaks every Trigger
+  already consuming from it — including other Functions' Triggers in the same
+  namespace. A Function that stops asking for events keeps its namespace label
+  and its broker; only its own children are swept. A different existing value
+  (`disabled` is the other documented one) *is* overwritten to `enabled`, with
+  the previous value in the log line: the silent alternative is a Trigger that
+  never becomes ready, since readiness is not mirrored onto the Function (next
+  point).
+- **Readiness stays platform-only.** `EventingReady` reports the
+  `KnativeEventing` instance, exactly as `PlatformReady` reports
+  `KnativeServing`. No child status is mirrored onto the Function and no new
+  condition was added; a Trigger's/PingSource's `Ready` is visible on the object
+  itself. The reason is the same as `PlatformReady`'s: a condition that has to
+  distinguish "the platform is broken" from "this one trigger is misconfigured"
+  ends up reporting per-child state miura does not own.
+- **No watches on Trigger/PingSource.** Their CRDs are installed lazily, so an
+  informer for them would have to be startable before `manager.Start()` — the
+  exact class of deadlock `BootstrapPlatform` exists to avoid (see "Startup
+  order"). Repair rides the Function's existing requeues (source polling, build
+  polling) instead of a child event; the children are content-hashed names, so
+  "is today's object there?" is answered by a `Get`/`CreateOrUpdate`, not by a
+  watch.
+- **Eventing reuses `--knative-serving-version`.** The `KnativeEventing` CR's
+  `spec.version` comes from the same flag as the serving instance's (it already
+  did), rather than growing a `--knative-eventing-version`. Splitting the flags
+  is a contingency only if a serving/eventing version skew actually has to be
+  pinned on a live cluster; there is deliberately no code for it this round.
 
 **`ko` as the builder.** Functions are built with `ko` rather than
 buildpacks or a hand-rolled `go build` + image-assembly step: `ko` is
@@ -359,6 +406,13 @@ fold described at the top of this file:
   required, `requiredGroups` any-of, `requiredScopes` all-of), both in the
   gateway namespace next to `gateway.go`'s ALLOW policy, plus their own label
   sweep and the `IssuerMissing` fallback. See "JWT authentication" below.
+- `eventing.go` — event/schedule delivery: one `Trigger` per
+  `triggers.events[]` entry and one `PingSource` per `triggers.schedules[]`
+  entry, both in the Function's own namespace, owner-referenced, labelled with
+  the `miura.io/*` scheme and swept by name; plus the namespace patch that asks
+  Knative Eventing to inject the default `Broker`, and the `EventingReady` gate
+  that keeps the whole stage off those APIs until the eventing CRDs are served.
+  See "Eventing" below.
 - `status.go` — computes the `Ready` condition as the logical AND of
   whichever of `SourceResolved`/`Built`/`PlatformReady`/`Routed`/
   `AuthConfigured`/`EventingReady` currently apply (see
@@ -430,11 +484,14 @@ trips. See also the `operator.knative.dev` gotcha below.
 
 ### Scope of this round
 
-This implementation round covers the HTTP serving path end to end, in both
-auth modes: `test/fixtures/valid/minimal.yaml` (`auth.mode: None`) and
-`test/fixtures/valid/http-jwt.yaml` (`auth.mode: Jwt`, exercises audiences,
-required groups and required scopes together). JWT auth is implemented by
-`auth.go` — a `RequestAuthentication` plus a host-scoped `DENY`
+This implementation round covers the whole fold described at the top of this
+file: the HTTP serving path end to end, in both auth modes, and event/schedule
+delivery.
+
+Serving, in both auth modes: `test/fixtures/valid/minimal.yaml`
+(`auth.mode: None`) and `test/fixtures/valid/http-jwt.yaml` (`auth.mode: Jwt`,
+exercises audiences, required groups and required scopes together). JWT auth is
+implemented by `auth.go` — a `RequestAuthentication` plus a host-scoped `DENY`
 `AuthorizationPolicy` in the dedicated function gateway's namespace, and the
 `AuthConfigured` condition — see "JWT authentication" below and the decision
 log's "JWT auth objects" and "Dedicated function gateway" entries. That is
@@ -443,13 +500,18 @@ host-scoped `ALLOW` `AuthorizationPolicy` `gateway.go` attaches to the same
 workloads ("Edge allow policies" below): the ALLOW policy decides which hosts
 the edge admits, the DENY policy decides that one of them requires a token.
 
-Deliberately **not** implemented:
-delivery of `triggers.events`/`triggers.schedules` (`Trigger`/`PingSource` —
-only the lazy `KnativeEventing` install and its `EventingReady` condition
-exist, so a Function asking for events gets a platform report but no
-delivery),
-`source.secretRef` (private repository support — only public repos
-resolve/clone), and `FunctionRepository`.
+Eventing: `eventing.go` delivers both trigger kinds, exercised by
+`test/fixtures/valid/events.yaml`, `schedule.yaml` and `events-and-schedule.yaml`
+— a `Trigger` per `triggers.events[]` entry and a `PingSource` per
+`triggers.schedules[]` entry, plus the namespace label that gets the default
+`Broker` injected. See "Eventing" below and the decision log's "Eventing
+delivery" entry.
+
+Deliberately **not** implemented: `source.secretRef` (private repository
+support — only public repos resolve/clone), `FunctionRepository`, delivery
+options (retries, dead-letter sinks) beyond what Knative's own defaults give a
+`Trigger`/`PingSource`, and JWT on eventing deliveries (deliveries are
+in-cluster and never reach the edge — see "JWT authentication" below).
 
 ### Build Job design
 
@@ -859,11 +921,16 @@ the `+kubebuilder:rbac` markers for `security.istio.io`
 `authorizationpolicies` and `requestauthentications`; `platform.go` carries the
 ones for
 `operator.knative.dev` `knativeservings`/`knativeeventings` and for
-cluster-scoped `namespaces` (get/list/watch/create). controller-gen cannot
+cluster-scoped `namespaces` (get/list/watch/create, plus update/patch for the
+broker-injection label `eventing.go` writes — the only namespace mutation miura
+performs, and a single-key merge patch); `eventing.go` carries the ones for
+`eventing.knative.dev` `triggers` and `sources.knative.dev` `pingsources`.
+controller-gen cannot
 scope a marker to a namespace, so these are cluster-wide grants in the
 generated role; the operator only ever writes policies in
-`--default-gateway-namespace` and Knative objects in
-`--knative-serving-namespace`/`miura-eventing`. There is deliberately no
+`--default-gateway-namespace`, Knative objects in
+`--knative-serving-namespace`/`miura-eventing`, and Triggers/PingSources plus
+that one namespace label in a Function's own namespace. There is deliberately no
 `networking.istio.io` grant any more: miura creates no `VirtualService` and no
 `Gateway`.
 
@@ -904,6 +971,15 @@ DENY rule composition for groups-only, scopes-only, both and neither, the sweep'
 `jwtAuthDesired`/attribution predicates, and — like the gateway gate test —
 `reconcileJWTAuth` with a `nil` `Client` under `--ensure-function-gateway=false`,
 which panics if the opted-out path touches the API at all.
+`eventing_test.go` covers the delivery stage (see "Eventing" below): both
+children's naming rules (a Trigger's hash over the broker and the key-sorted
+filter, a PingSource's over `cron` + `data`, stable across a JSON round trip and
+— for a PingSource — across a delivery-option change), both object shapes
+including the owner reference, the merged labels and the omitted empty
+`filter`/`data`/`timezone`/`contentType` keys, the sweep's staleness predicate
+(another Function's child, or an unlabelled one, is never stale), all three
+cases of the broker-injection decision, and `reconcileEventingDelivery` with a
+`nil` `Client` on a Function whose `EventingReady` is not True.
 
 ### JWT authentication (RequestAuthentication + DENY AuthorizationPolicy)
 
@@ -1007,6 +1083,99 @@ wedge `Ready` with the unhelpful "has not been reconciled yet".
 Knative Service (see "Routing: why miura publishes none"), so a host-scoped DENY
 covers every path the Function serves. Eventing deliveries bypass the edge (they
 are in-cluster), so scoping to the host is not a problem for them either.
+
+### Eventing (Trigger / PingSource delivery)
+
+`eventing.go` owns delivery: for every `triggers.events[]` entry one Knative
+`Trigger` (`eventing.knative.dev/v1`), for every `triggers.schedules[]` entry one
+`PingSource` (`sources.knative.dev/v1`), both in the Function's own namespace and
+both owner-referenced to it:
+
+| Object | Name | Spec |
+| --- | --- | --- |
+| `Trigger` | `<fn-name>-trigger-<hash8>` (`eventTriggerName`) | `broker` = the entry's broker; `filter.attributes` = the entry's `filter`, the whole `filter` key omitted when the map is empty; `subscriber.ref` = the Function's Knative `Service` (`knativeServiceSinkRef`) |
+| `PingSource` | `<fn-name>-pingsource-<hash8>` (`eventPingSourceName`) | `schedule` = `cron`; `timezone`, `data`, `contentType` only when set; `sink.ref` = the same Knative `Service` |
+
+**The name is the identity, and it is a content hash.** `hash8` is the first 8
+hex characters of a SHA-256 over a deterministic serialization: a Trigger's
+broker followed by its filter's keys in ascending order with their values
+(`eventTriggerHash`, via an explicit `[]eventFilterAttribute` rather than the map,
+so an encoder change cannot reorder it), a PingSource's `cron` + `data`
+(`eventPingSourceHash`) — the derivation docs/function.md pins. It is the same
+trick `buildJobName` uses: no status field records "last applied events", the
+reconciler computes today's names and reconciles them, and a spec edit produces a
+different name, i.e. a new child. Two consequences are intentional:
+
+- PingSource *delivery options* (`timezone`, `contentType`) are not part of the
+  identity, so changing one updates the object in place rather than replacing it
+  — and the documented `cron` + `data` rule stays exactly what the API docs say.
+  The same cron+data with two option sets is therefore one child; that is the
+  "one child per distinct trigger" reading the events side has too.
+- Function names are capped at 40 characters, so `<name>-pingsource-<hash8>` is at
+  most 62 — inside the 63-character DNS-label limit as well as the 253-character
+  object-name limit. (The build Job uses `hash10` because `-build-` is shorter
+  than `-pingsource-`.)
+
+**Write path.** `CreateOrUpdate` with `applyEventingChild`: the owner reference,
+the labels merged (never replaced, so another writer's labels survive) and the
+whole `spec` replaced. These objects are entirely miura's — unlike the
+`KnativeServing` instance, nobody is expected to hand-edit a Trigger — and their
+`status` is Knative's, never written here. Labels are `miura.io/managed=true`,
+`miura.io/function`, `miura.io/function-namespace`; `miura.io/host` has no meaning
+for a Trigger (it has a broker, not a Function host).
+
+**Sweep instead of names.** A removed entry leaves a child whose name nothing
+derives any more, so at the end of the stage both kinds are listed by label
+(`miura.io/function` + `miura.io/function-namespace`, in the Function's namespace)
+and every object whose name is not in today's desired set is deleted
+(`sweepEventingChildren` + `eventingChildIsStale`). An object that does not name
+this Function in its labels is never stale — it belongs to another Function or to
+a miura that did not attribute its children. The owner reference on top of that is
+what deletes the children of a deleted Function instantly; the sweep is what
+handles a spec that merely stops asking for a delivery, and a Function that drops
+`triggers.events`/`triggers.schedules` entirely runs it with an empty desired set.
+
+**The gate is `EventingReady`, and it is the whole reason this file can exist
+safely.** Eventing's CRDs are installed lazily by the platform stage and its
+install is known to fail on staging, so the stage runs only when the Function's
+`EventingReady` condition is True — the only cheap signal that
+`eventing.knative.dev/v1` and `sources.knative.dev/v1` are actually being served.
+Anything else (absent, `Installing`, `InstallFailed`) returns before the first API
+call, so a broken or still-installing eventing never turns every Function's
+reconcile into a `no matches for kind` error, and no `Trigger`/`PingSource` informer
+is needed to notice the change (the platform watch re-reconciles every Function
+when the `KnativeEventing` CR's status moves).
+
+**Broker: one namespace label, never a `Broker` object.** Miura patches the
+Function's namespace with `eventing.knative.dev/injection: enabled`
+(`ensureBrokerInjection`), Knative Eventing's own request that its injection
+controller create a broker named `default` there. `brokerInjectionDecision` is the
+testable half: absent/empty → set, already `enabled` → no-op (one `GET` per
+reconcile), any other value → overwrite *and log the previous value*. Two rules
+that are not up for negotiation in the code:
+
+- The label is **never removed**. Removing it makes the eventing controller delete
+  the injected broker, breaking every Trigger already consuming from it —
+  including other Functions' Triggers in the same namespace. So a Function that
+  stops asking for events keeps the label and the broker; only its own children go.
+- Only `default` is ever provisioned. Any other `broker:` name is the user's to
+  create; miura knows nothing about it and does not clean it up. A missing broker
+  surfaces on the `Trigger`'s own `Ready`, not on the Function.
+
+**No new conditions, no client-side readiness mirror, no new flags.** `EventingReady`
+stays exactly what `platform.go` derives from the `KnativeEventing` instance, in
+the same way `PlatformReady` derives from `KnativeServing`. A child's `Ready` is
+not copied onto the Function and no condition was added for delivery — the settled
+choice recorded in the decision log's "Eventing delivery" entry. Eventing's version
+also stays `--knative-serving-version` (`desiredKnativeEventing`), with no
+`--knative-eventing-version` flag unless a real serving/eventing skew has to be
+pinned.
+
+**A failure in the stage is an ordinary reconcile error**, reported the way
+`reconcileServing`'s is (return, requeue) rather than as a condition: the only
+conditions this stage could write belong to the platform stage or would be the
+readiness mirror ruled out above. It runs last in `doReconcile`, after serving
+(the sink it references) and after auth, and before `computeReady`.
 
 ### Operator-wide flags (`internal/config`)
 

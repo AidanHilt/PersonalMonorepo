@@ -250,7 +250,7 @@ knative:
   enabled: false
   repo: https://knative.github.io/operator
   chart: knative-operator
-  version: 1.21.1
+  version: 1.24.0
   destinationNamespace: knative
 # The knative-config chart this used to enable was retired on 2026-12-12: miura
 # now owns the KnativeServing/KnativeEventing custom resources itself (see

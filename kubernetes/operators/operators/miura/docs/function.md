@@ -223,7 +223,9 @@ Condition types (`metav1.Condition`):
 - `EventingReady` — only present when `triggers.events` or
   `triggers.schedules` is set. Same reasons as `PlatformReady`; a `False` here
   never fails the Function's reconcile, so its build and HTTP serving keep
-  working.
+  working. It is also the delivery gate: while it is not `True`, no `Trigger` or
+  `PingSource` is read or written (their CRDs may not be served yet) — see
+  "Event delivery" below.
 - `Routed` — only present when `triggers.http` is set. Mirrors the generated
   Knative Service's own `RoutesReady` condition; reasons: `Configured`,
   `Failed`, `NotReady`.
@@ -254,9 +256,14 @@ children, created and garbage-collected automatically:
   reference: they have to live in the dedicated function gateway's namespace, so
   they are cleaned up by a label sweep instead — see "JWT authentication".
 - Knative `Trigger` — one per `triggers.events[]` entry, named
-  `<name>-trigger-<hash8>`
+  `<name>-trigger-<hash8>`, labelled `miura.io/managed=true`,
+  `miura.io/function`, `miura.io/function-namespace`
 - Knative `PingSource` — one per `triggers.schedules[]` entry, named
-  `<name>-pingsource-<hash8>`
+  `<name>-pingsource-<hash8>`, with the same labels
+
+Those two labels are how the child of a spec entry that was *removed* is found
+and deleted: its name is a content hash of an entry that no longer exists, and an
+owner reference cannot back a `List` selector. See "Event delivery" below.
 
 It owns no `VirtualService`: the Function's external route is net-istio's,
 bound to the `knative-ingress-gateway` Gateway of the Knative Serving instance
@@ -305,16 +312,101 @@ Consequences worth knowing:
   the `default-istio-injection` Kyverno policy: a Knative control plane's
   admission webhooks are dialed by kube-apiserver directly, and that TLS
   stream does not survive an injected sidecar.
-- **Knative Eventing is installed on demand.** The `KnativeEventing` instance
-  (namespace `miura-eventing`) is created the first time a `Function` sets
-  `triggers.events` or `triggers.schedules`. Nothing in v1alpha1 delivers those
-  events yet, and a broken eventing install (knative 1.21.1's "manifests of the
-  target version are not available" on staging, 2026-12-06) then stays out of
-  the serving path instead of blocking every Function.
+- **Knative Eventing is installed on demand, and delivers on demand.** The
+  `KnativeEventing` instance (namespace `miura-eventing`) is created the first
+  time a `Function` sets `triggers.events` or `triggers.schedules`, and
+  `EventingReady` reports its progress. Until it is `Ready` nothing is delivered
+  and nothing is even attempted against the eventing APIs, so a broken eventing
+  install (knative 1.21.1's "manifests of the target version are not available"
+  on staging, 2026-12-06) stays out of the serving path instead of blocking every
+  Function. See "Event delivery" below for what is generated once it is Ready.
 - **Shared `istio-system` names.** net-istio generates fixed-name ingress
   plumbing there (notably the `knative-local-gateway` `Service`), so two
   net-istio-based `KnativeServing` instances in one cluster collide. Miura's
   isolation holds only while it is the only net-istio consumer.
+
+## Event delivery
+
+`triggers.events[]` and `triggers.schedules[]` are delivered by Knative Eventing
+objects **inside the Function's own namespace**, generated and reconciled by
+miura once `EventingReady` is `True` (see "Knative platform ownership" above for
+the lazily installed instance that condition reports on):
+
+| Object | Generated per | Name | Spec |
+| --- | --- | --- | --- |
+| Knative `Trigger` (`eventing.knative.dev/v1`) | one per `triggers.events[]` entry | `<name>-trigger-<hash8>` | `spec.broker` = the entry's broker; `spec.filter.attributes` = the entry's `filter` (the whole `filter` key is omitted when the map is empty); `spec.subscriber.ref` = the Function's Knative `Service` |
+| Knative `PingSource` (`sources.knative.dev/v1`) | one per `triggers.schedules[]` entry | `<name>-pingsource-<hash8>` | `spec.schedule` = `cron`; `spec.data`, `spec.contentType` and `spec.timezone` only when the entry sets them; `spec.sink.ref` = the Function's Knative `Service` |
+
+The hash makes the name the entry's identity, so there is no "last applied"
+status field: `hash8` is the first eight hex characters of a SHA-256 over the
+entry's content (a Trigger: the broker, then the filter's keys in ascending
+order with their values; a PingSource: `cron` + `data`, as documented above), and
+recomputing it every reconcile is how miura finds the object it wrote. Two
+consequences worth knowing:
+
+- Editing an entry produces a different name, i.e. a new child; a label sweep at
+the end of every reconcile deletes children of *this* Function whose name is no
+longer in today's set. Dropping `triggers.events`/`triggers.schedules` entirely
+deletes all of them.
+- Delivery options are not part of a PingSource's identity: changing `timezone`
+or `contentType` updates the existing object in place instead of replacing it.
+
+Both children carry `miura.io/managed=true`, `miura.io/function` and
+`miura.io/function-namespace` — the sweep's selection criteria — and are
+owner-referenced to the `Function`, so deleting the Function deletes them with
+it. Their `spec` is entirely miura's and is replaced wholesale on every
+reconcile; anything else on the object (labels, annotations) survives, and their
+`status` is Knative's.
+
+### Brokers
+
+A `Trigger` consumes from a Knative `Broker` **in the Function's namespace**.
+Miura provisions exactly one, and only implicitly: it labels the Function's
+namespace with `eventing.knative.dev/injection: enabled`, which is Knative
+Eventing's own request that its injection controller create a `Broker` named
+`default` there. So:
+
+- `broker: default` works with no setup — the labelled namespace gets the broker.
+- **The label is never removed.** Removing it makes the eventing controller delete
+  the injected broker, which would break every `Trigger` already consuming from it
+  — including other Functions' `Trigger`s in the same namespace. A Function that
+  stops asking for events therefore leaves its namespace, and that broker, alone;
+  only its own children are swept.
+- **Any other `broker:` name is yours to provision.** Miura knows nothing about a
+  `broker: my-broker` beyond the `Trigger` that names it, creates nothing for it,
+  and does not clean it up. A missing broker surfaces as the `Trigger`'s own
+  `Ready` condition, not as a `Function` condition (see below).
+- An existing *different* value of that label — `disabled` is the only other
+  documented one — is overwritten with `enabled`, with a log line naming the
+  previous value. Delivery is what `triggers.events` asked for, and the silent
+  alternative is a `Trigger` that simply never becomes ready.
+
+Miura does not configure the `miura-eventing` control plane's broker class, does
+not manage brokers beyond that label, and creates no `Broker` object itself.
+
+### What is not surfaced
+
+`EventingReady` reports the *platform* (the `KnativeEventing` instance), exactly
+as `PlatformReady` reports `KnativeServing`. A `Trigger`'s or `PingSource`'s own
+`Ready` condition is deliberately **not** mirrored onto the `Function`, and there
+is no second condition for delivery: the children are visible where Knative
+reports on them.
+
+```
+kubectl get triggers,pingsources -n <namespace>
+```
+
+That is where an unresolvable subscriber, a missing broker or a rejected cron
+shows up. There are also no watches on `Trigger`/`PingSource`: their CRDs are
+installed lazily by the platform reconciler, and an informer for them would have
+to start before the manager does — the startup deadlock `BootstrapPlatform`
+exists to avoid. Repair after a spec edit rides the `Function`'s ordinary
+requeues (source and build polling) rather than an event on the child.
+
+Eventing deliveries carry **no JWT**. They are in-cluster CloudEvents posted to
+the Function's Knative `Service`, while the objects described under "JWT
+authentication" attach to the edge gateway's workloads; a delivery never reaches
+that edge, so nothing there applies to it.
 
 ## Routing ownership
 

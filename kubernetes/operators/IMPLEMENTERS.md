@@ -51,20 +51,23 @@ which is what reaches a cluster whose node lives on another host). See
 is `miura`, its CRD kind is `Function` (group `miura.io`, short name
 `fn`), and its reconciler is `FunctionReconciler`. The `Function` fold is
 implemented end-to-end for the HTTP serving path in both auth modes
-(`auth.mode: None` and `Jwt`) — source resolution, build `Job`, the Knative
+(`auth.mode: None` and `Jwt`) and for event/schedule delivery — source
+resolution, build `Job`, the Knative
 Serving instance the
 operator owns (`KnativeServing`, plus a lazily-installed `KnativeEventing`),
 the Knative `Service`, one host-scoped `ALLOW` `AuthorizationPolicy` per
-HTTP `Function`, and for `Jwt` a `RequestAuthentication` plus a host-scoped
+HTTP `Function`, for `Jwt` a `RequestAuthentication` plus a host-scoped
 `DENY` `AuthorizationPolicy` — the last three written in the edge gateway
 workloads' namespace and cleaned
-up by a label sweep rather than owner references. Miura publishes no Istio
+up by a label sweep rather than owner references — and, for
+`triggers.events`/`triggers.schedules`, one Knative `Trigger`/`PingSource` per
+entry in the `Function`'s namespace. Miura publishes no Istio
 `VirtualService` or `Gateway`: routing is net-istio's, generated from the
-Knative Serving instance miura configures (retired 2026-12-12). Event/schedule
-delivery and `FunctionRepository` are not reconciled yet; see
+Knative Serving instance miura configures (retired 2026-12-12).
+`FunctionRepository` is not reconciled yet; see
 `operators/miura/IMPLEMENTERS.md` for the design ("Knative platform ownership"
-covers the control plane, "Edge allow policies" and "JWT authentication" the
-policy layers), and its
+covers the control plane, "Edge allow policies", "JWT authentication" and
+"Eventing" the object layers), and its
 "Scope of this round" for the exact boundary.
 
 ## Directory layout
@@ -539,9 +542,9 @@ applied as YAML and break the loop.
   of work; this flake does not push or publish anything today.
 - **Much of the `Function` spec is accepted by the API but not
   reconciled.** The HTTP serving path is implemented in both auth modes
-  (see "Overview" above);
-  `triggers.events`/`triggers.schedules` generate no `Trigger`/
-  `PingSource`, `source.secretRef` (private repos) is ignored, and the
+  (see "Overview" above) and `triggers.events`/`triggers.schedules` are
+  delivered as one Knative `Trigger`/`PingSource` per entry;
+  `source.secretRef` (private repos) is ignored, and the
   `FunctionRepository` kind exists only in `docs/funcrepo.md`. Worth
   knowing before relying on `miura` as a fully functioning operator — see
   `operators/miura/IMPLEMENTERS.md` "Scope of this round".
