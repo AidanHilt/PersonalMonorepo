@@ -116,6 +116,17 @@ let
         profile = {
           name = "authentik default OAuth Mapping: OpenID 'profile'";
         };
+      # The bootstrap RSA certificate authentik ships: pinning it as the
+      # providers signing key makes mints RS256 and therefore verifiable
+      # by the JWT /jwks/ surface the miura operator RA fetches. 2026-12-08:
+      # a null signing_key on an API-created provider falls back to HS256
+      # with the client secret (upstream goauthentik/authentik issue 9250),
+      # which the served JWKS cannot verify.
+      authentik_certificate_key_pair = {
+        default_self_signed = {
+          name = "authentik Self-signed Certificate";
+        };
+      };
       };
     };
   };
@@ -207,6 +218,13 @@ let
           # (and to the Vault secret's client_id). client_secret stays
           # generated/read-only and is read back into Vault below.
           client_id = key;
+          # 2026-12-08: an explicit RSA signing key. With signing_key left
+          # unset, authentik signs mints with HS256 keyed on the client
+          # secret (upstream goauthentik/authentik issue 9250 — tokens carry
+          # {"alg":"HS256"} while the JWKS holds RSA keys), which the edge
+          # envoy rejects: Jwt verification fails. The default self-signed
+          # certificate makes tokens RS256 and JWKS-verifiable.
+          signing_key = "${data.acd.authentik_certificate_key_pair.default_self_signed.id}";
           client_type = "confidential";
           authorization_flow = "\${data.authentik_flow.default-authorization-flow.id}";
           invalidation_flow = "\${data.authentik_flow.default-invalidation-flow.id}";

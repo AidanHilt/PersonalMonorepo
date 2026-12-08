@@ -53,6 +53,7 @@
     },
     "bash": {
       "*": "ask",
+      "cut *": "allow",
       "rg *": "allow",
       "find *": "deny",
       "cd *": "allow",
