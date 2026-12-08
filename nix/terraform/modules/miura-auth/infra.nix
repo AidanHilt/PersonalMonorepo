@@ -75,9 +75,15 @@ let
       };
     };
 
+    # Pinned to the 2026.5.x provider series deliberately, not to whatever is
+    # newest: 2026.5 is the first series with the writable `grant_types`
+    # argument on authentik_provider_oauth2 (see the provider resource below),
+    # and its schema matches the deployed authentik server 2026.5.0. The
+    # sibling `authentik` module keeps its own 2026.2.0 pin — the pin is
+    # per-module here, and its proxy providers need nothing from 2026.5.
     terraform.required_providers.authentik = {
       source = "goauthentik/authentik";
-      version = "2026.2.0";
+      version = "2026.5.2";
     };
 
     provider = {
@@ -204,6 +210,17 @@ let
           client_type = "confidential";
           authorization_flow = "\${data.authentik_flow.default-authorization-flow.id}";
           invalidation_flow = "\${data.authentik_flow.default-invalidation-flow.id}";
+          # Required since authentik 2026.5.0 (diagnosed 2026-12-08, upstream
+          # goauthentik/authentik issue 28230, commit 8f1bdc0 "providers/oauth2:
+          # Configure allowed grant types"): the server now keeps a per-provider
+          # grant-type allowlist as an ArrayField defaulting to an EMPTY list, so
+          # a provider created via the API without this field denies EVERY grant
+          # and each mint answers HTTP 400 invalid_grant (server log:
+          # {"event":"Invalid grant_type for provider"). Providers that predate
+          # 2026.5 were migrated to all-grants-selected; these M2M providers are
+          # API-created, so state the one grant they exist for. Without this the
+          # whole audience check silently dies at token issuance.
+          grant_types = [ "client_credentials" ];
           # openid + profile (the groups claim) + this entry's own scopes.
           property_mappings = [
             "\${data.authentik_property_mapping_provider_scope.openid.id}"

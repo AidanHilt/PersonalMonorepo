@@ -73,7 +73,7 @@ environment).
 | `vault` | Creates the Vault Kubernetes auth backend + config, then one Vault KV-v2 mount/policy/auth-role/secret per enabled `vault-config` entry, per environment. | `vault-config` (every entry with `enabled: true`) | Per-entry `tfVar`s declared in `data.*` (e.g. `access_key`, `email`), plus `vault_url`, `vault_token`, `kubeconfig_*` (from the providers) | `standalone = true` — creates the `vault_auth_backend.kubernetes` resource itself. **Must be applied before every other module.** |
 | `vault-pki` | Per environment, per hostname in `istio-ingress-config` (every hostname, including bare IPs — no filtering), creates a root CA, an intermediate CA, and a `cert-manager` Vault role/policy/Kubernetes auth role. | `istio-ingress-config` (`hostnames` list per env) | None beyond the environment bools | `standalone = false` — reads the Kubernetes auth backend via `data.vault_auth_backend.kubernetes`, so it needs `vault` applied first. |
 | `authentik` | Per environment, per non-IP hostname, per `istio-ingress-config` entry with `auth.proxy.enabled: true`, creates an Authentik proxy provider, application, and outpost. | `istio-ingress-config` (every entry with `auth.proxy.enabled: true`) | `authentik_access_url`, `authentik_token`, `authentik_insecure`, `authentik_subdomain`, `secure` | `standalone = false`. Requires a running Authentik instance + API token. |
-| `miura-auth` | Per environment, per enabled `data.yaml` entry (currently the `http-jwt-fixture` and `http-jwt-wrong` test audiences), creates the Authentik OAuth2 provider whose `client_id` **is** the audience, its scope mappings, its groups, a pre-created `service_account` user, the application, and a Vault KV-v2 secret at `miura-auth/<key>` with keys `client_id`, `client_secret`, `default_scopes`. | **None** — reads `modules/miura-auth/data.yaml` directly, not Helm values; does not touch the pinned `personalMonorepo` input | `authentik_access_url`, `authentik_token`, `authentik_insecure`, `authentik_subdomain`, `secure` | `standalone = false`. Requires a running Authentik instance + API token; `vault` applied first. |
+| `miura-auth` | Per environment, per enabled `data.yaml` entry (currently the `http-jwt-fixture` and `http-jwt-wrong` test audiences), creates the Authentik OAuth2 provider whose `client_id` **is** the audience, its scope mappings, its groups, a pre-created `service_account` user, the application, and a Vault KV-v2 secret at `miura-auth/<key>` with keys `client_id`, `client_secret`, `default_scopes`. | **None** — reads `modules/miura-auth/data.yaml` directly, not Helm values; does not touch the pinned `personalMonorepo` input | `authentik_access_url`, `authentik_token`, `authentik_insecure`, `authentik_subdomain`, `secure` | `standalone = false`. Requires a running Authentik instance + API token; `vault` applied first. Pins `goauthentik/authentik` at **2026.5.2** (first series with the writable `grant_types` argument, matching the 2026.5.0 server schema) and sets `grant_types = ["client_credentials"]` on every provider — authentik 2026.5 defaults API-created providers to an *empty* grant allowlist, which denies every grant. |
 | `seaweedfs` | Per environment: an admin master secret (if `vault-config`'s `seaweedfs` entry is `enabled: true`), plus a bucket + IAM user + Vault secret for every `vault-config` entry with `seaweedfsSecret.enabled: true` (currently `rxresu`, `tandoor`). | `vault-config` (`seaweedfs` entry + any entry's `seaweedfsSecret.enabled`) | `access_key`, `secret_key` (admin creds), `seaweedfs_endpoint` (default `http://localhost:8333`), `kubeconfig_*` | `standalone = false`. Requires a running SeaweedFS instance reachable at `seaweedfs_endpoint`, with admin `access_key`/`secret_key` already provisioned. |
 
 ### The `miura-auth` stopgap
@@ -105,6 +105,16 @@ entry, and a
 `service_account` user pre-created under the name Authentik auto-generates for
 an M2M provider (`ak-<key>-client_credentials`) — whether issuance reuses that
 account is verified on the first real token mint, not by this module.
+
+Every provider also sets `grant_types = ["client_credentials"]` explicitly.
+Since authentik 2026.5.0 the server keeps a per-provider grant-type allowlist
+that defaults to an *empty* list for API-created providers, which denies every
+grant (HTTP 400 `invalid_grant`, `{"event":"Invalid grant_type for provider"}`
+in the server log) — upstream goauthentik/authentik issue 28230. Providers that
+predate 2026.5 were migrated to all-grants-selected, so only these API-created
+M2M providers need it stated, and `client_credentials` is the only grant these
+audiences use. The writable `grant_types` argument is why this module pins the
+provider at 2026.5.2.
 
 ### Apply order
 
