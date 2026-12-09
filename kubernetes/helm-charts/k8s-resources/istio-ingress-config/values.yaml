@@ -1,6 +1,35 @@
+# Pod CIDRs of the cluster(s) this chart's mesh covers. `istio-system` is the
+# mesh ROOT namespace, so auth-static.yaml's policies are enforced
+# cluster-wide, and `allow-intra-cluster` allows plaintext in-cluster callers
+# by source IP (they have no SPIFFE identity to match instead). See
+# IMPLEMENTERS.md.
+#
+# 10.244.0.0/16 is the kind/kubeadm default pod CIDR. A cluster with a
+# different pod network must override this — QA and the other clusters are not
+# guaranteed to use this range. Per cluster: add `internalPodCIDRs` here via an
+# `ingress-config.yaml` values file (enable `configuration` on master-stack's
+# `ingress-config` dependentApp for that cluster). Omitting the list entirely
+# falls back to the identity-only tier of the policy.
+internalPodCIDRs:
+  - 10.244.0.0/16
+# Node-network CIDRs of the cluster(s) this chart's mesh covers. Consumed only
+# by auth-static.yaml's `allow-cluster-local` policy, whose node-IP tier admits
+# raw callers — ones with no mesh identity to match instead: `kubectl
+# port-forward` (the documented transport for ClusterLocal Knative functions,
+# e.g. bruno-matrix's forward of `svc/knative-local-gateway`) terminates at the
+# edge as a socket from kubelet, whose source IP is a node address, not a pod
+# address. See IMPLEMENTERS.md.
+#
+# 172.20.0.0/16 is the kind/kubeadm-style default node network (staging: a
+# single node at 172.20.0.2). A cluster with a different node network must
+# override this the same way as `internalPodCIDRs` — per cluster, via an
+# `ingress-config.yaml` values file for master-stack's `ingress-config`
+# dependentApp. Omitting the list entirely drops this tier of the policy (the
+# policy never renders `source: {}`).
+internalNodeCIDRs:
+  - 172.20.0.0/16
 hostnames:
   - localhost
-
 argocd:
   # This breaks the rule we have going here, BUT, if you're running this,
   # it's probably with ArgoCD, so we should be able to access it no matter
@@ -81,6 +110,11 @@ hashi-vault:
   destinationSvc: hashi-vault.vault.svc.cluster.local
   destinationPort: 8200
 homepage:
+  # multiHost ingresses are rendered by templates/multihost.yaml — one
+  # VirtualService per hostname, all bound to the shared `internal-gateway`
+  # that the same template creates. main.yaml skips multiHost ingresses
+  # entirely, so its per-hostname gateways are not an option for them. See
+  # IMPLEMENTERS.md.
   multiHost: true
   enabled: false
   prefixes:

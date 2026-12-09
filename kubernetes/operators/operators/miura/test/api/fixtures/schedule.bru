@@ -1,0 +1,21 @@
+meta {
+  name: schedule
+  type: http
+  seq: 2
+}
+
+get {
+  url: {{internalUrl}}/
+  body: none
+  auth: none
+}
+
+headers {
+  Host: {{hostHeaderSchedule}}
+}
+
+tests {
+  test("cmd/cron-sink answers 204 (no content)", function() {
+    expect(res.getStatus()).to.equal(204);
+  });
+}

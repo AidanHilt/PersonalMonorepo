@@ -56,11 +56,11 @@ why `vault-pki`/`authentik` don't need to.
 
 ## Provider pinning
 
-`terraform.required_providers` is declared for `authentik`
-(`goauthentik/authentik`, pinned `2026.2.0`) and `seaweedfs`
-(`JonasKop/seaweedfs`, pinned `0.2.0`), but not for `vault`, `kubernetes`,
-or `random` anywhere in this directory — those resolve to whatever
-Terraform/terragrunt picks unpinned.
+`terraform.required_providers` is declared for `authentik` and `miura-auth`
+(both `goauthentik/authentik`, pinned per module: `authentik` at `2026.2.0`,
+`miura-auth` at `2026.5.2`) and `seaweedfs` (`JonasKop/seaweedfs`, pinned
+`0.2.0`), but not for `vault`, `kubernetes`, or `random` anywhere in this
+directory — those resolve to whatever Terraform/terragrunt picks unpinned.
 
 ## `personalMonorepo` pin
 

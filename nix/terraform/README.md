@@ -1,18 +1,20 @@
 # nix/terraform
 
 Nix modules that generate Terraform (as JSON, via [terranix](https://terranix.org/))
-for Authentik, SeaweedFS, Vault, and Vault PKI. The generated modules are run
-by [terragrunt/](../../terragrunt) (not covered here — see that directory's
-own docs, which are still forthcoming).
+for Authentik, miura Function auth, SeaweedFS, Vault, and Vault PKI. The
+generated modules are run by [terragrunt/](../../terragrunt) (not covered here
+— see [terragrunt/README.md](../../terragrunt/README.md)).
 
 ## Overview
 
 Each directory under `modules/` with an `infra.nix` becomes one buildable
 Terraform package: `modules/vault`, `modules/vault-pki`, `modules/authentik`,
-`modules/seaweedfs`. `lib/` holds the shared Nix helpers each module is built
-from — value loading, per-service Vault secret/mount generation, Vault PKI
-cert-manager stacks, SeaweedFS buckets/IAM, Authentik proxy applications, and
-the two Terraform providers (`vault`, `kubernetes`).
+`modules/miura-auth`, `modules/seaweedfs`. `lib/` holds the shared Nix helpers
+each module is built from — value loading, per-service Vault secret/mount
+generation, Vault PKI cert-manager stacks, SeaweedFS buckets/IAM, Authentik
+proxy applications, and the two Terraform providers (`vault`, `kubernetes`).
+`miura-auth` is the one module that does not read Helm values — see
+["The `miura-auth` stopgap"](#the-miura-auth-stopgap).
 
 ## The "helm-linked terraform" concept
 
@@ -71,14 +73,62 @@ environment).
 | `vault` | Creates the Vault Kubernetes auth backend + config, then one Vault KV-v2 mount/policy/auth-role/secret per enabled `vault-config` entry, per environment. | `vault-config` (every entry with `enabled: true`) | Per-entry `tfVar`s declared in `data.*` (e.g. `access_key`, `email`), plus `vault_url`, `vault_token`, `kubeconfig_*` (from the providers) | `standalone = true` — creates the `vault_auth_backend.kubernetes` resource itself. **Must be applied before every other module.** |
 | `vault-pki` | Per environment, per hostname in `istio-ingress-config` (every hostname, including bare IPs — no filtering), creates a root CA, an intermediate CA, and a `cert-manager` Vault role/policy/Kubernetes auth role. | `istio-ingress-config` (`hostnames` list per env) | None beyond the environment bools | `standalone = false` — reads the Kubernetes auth backend via `data.vault_auth_backend.kubernetes`, so it needs `vault` applied first. |
 | `authentik` | Per environment, per non-IP hostname, per `istio-ingress-config` entry with `auth.proxy.enabled: true`, creates an Authentik proxy provider, application, and outpost. | `istio-ingress-config` (every entry with `auth.proxy.enabled: true`) | `authentik_access_url`, `authentik_token`, `authentik_insecure`, `authentik_subdomain`, `secure` | `standalone = false`. Requires a running Authentik instance + API token. |
+| `miura-auth` | Per environment, per enabled `data.yaml` entry (currently the `http-jwt-fixture` and `http-jwt-wrong` test audiences), creates the Authentik OAuth2 provider whose `client_id` **is** the audience, its scope mappings, its groups, a pre-created `service_account` user, the application, and a Vault KV-v2 secret at `miura-auth/<key>` with keys `client_id`, `client_secret`, `default_scopes` (the baseline `"openid profile"` a default mint requests, deliberately *excluding* that entry's `requiredScopes` — the negative JWT-test mints depend on a no-scope mint lacking the scope it is denied for). | **None** — reads `modules/miura-auth/data.yaml` directly, not Helm values; does not touch the pinned `personalMonorepo` input | `authentik_access_url`, `authentik_token`, `authentik_insecure`, `authentik_subdomain`, `secure` | `standalone = false`. Requires a running Authentik instance + API token; `vault` applied first. Pins `goauthentik/authentik` at **2026.5.2** (first series with the writable `grant_types` argument, matching the 2026.5.0 server schema) and sets `grant_types = ["client_credentials"]` on every provider — authentik 2026.5 defaults API-created providers to an *empty* grant allowlist, which denies every grant. also sets `signing_key` to the authentik Self-signed Certificate — with signing_key unset, authentik 2026.5 signs mints with HS256 keyed on the client secret, which the served JWKS cannot verify (upstream issue 9250; diagnosed 2026-12-08). |
 | `seaweedfs` | Per environment: an admin master secret (if `vault-config`'s `seaweedfs` entry is `enabled: true`), plus a bucket + IAM user + Vault secret for every `vault-config` entry with `seaweedfsSecret.enabled: true` (currently `rxresu`, `tandoor`). | `vault-config` (`seaweedfs` entry + any entry's `seaweedfsSecret.enabled`) | `access_key`, `secret_key` (admin creds), `seaweedfs_endpoint` (default `http://localhost:8333`), `kubeconfig_*` | `standalone = false`. Requires a running SeaweedFS instance reachable at `seaweedfs_endpoint`, with admin `access_key`/`secret_key` already provisioned. |
+
+### The `miura-auth` stopgap
+
+`miura-auth` is the one module here that is not helm-linked: its entries come
+from a plain committed YAML file, `modules/miura-auth/data.yaml`, read with
+`builtins.readFile`/`builtins.fromYAML` while the module evaluates. Hand
+driving that file is a stopgap, deliberately explicit: the intent is that a
+generator derives the entries from the repo structure (the miura Function auth
+specs) later, and until then the file is edited by hand. Because it lives in
+this working tree rather than in the pinned `personalMonorepo` input, a
+`data.yaml` change takes effect on the next `terragrunt` invocation — no push
+and no `nix flake update` (the build is a local path flake build, so the file
+just has to be tracked/staged like any other source). Entries are gated at
+evaluation time on `enabled: true`: a disabled entry emits nothing, and
+deleting an entry destroys its Authentik and Vault resources on the next
+apply.
+
+One string is the contract for an entry (`key` = the audience): the Authentik
+`client_id` (so `aud` in the minted token is the key, and a Function declaring
+`audiences: [<key>]` is validated for real), the application name/slug (the
+token URL segment is `/application/o/<key>/token/`), the provider name, and the
+Vault KV-v2 path under mount `miura-auth` (`miura-auth/<key>`, keys
+`client_id`, `client_secret`, and optional space-separated `default_scopes`).
+`default_scopes` is the baseline `"openid profile"` that a default mint (a mint
+with no explicit scope request) asks for, deliberately **without** the entry's
+`requiredScopes`: it is what makes a default mint the "valid token, missing the
+required scope" case that the negative JWT tests (`bruno-matrix`'s
+`authTokenNoScope`) rely on. A mint that asks for a scope explicitly still gets
+it — see the provider's scope mappings below.
+
+Per entry the module also attaches Authentik's default `openid`/`profile` scope
+mappings (`profile` is what puts the service account's groups in the token),
+one scope mapping per `requiredScopes` entry, one group per `requiredGroups`
+entry, and a
+`service_account` user pre-created under the name Authentik auto-generates for
+an M2M provider (`ak-<key>-client_credentials`) — whether issuance reuses that
+account is verified on the first real token mint, not by this module.
+
+Every provider also sets `grant_types = ["client_credentials"]` explicitly.
+Since authentik 2026.5.0 the server keeps a per-provider grant-type allowlist
+that defaults to an *empty* list for API-created providers, which denies every
+grant (HTTP 400 `invalid_grant`, `{"event":"Invalid grant_type for provider"}`
+in the server log) — upstream goauthentik/authentik issue 28230. Providers that
+predate 2026.5 were migrated to all-grants-selected, so only these API-created
+M2M providers need it stated, and `client_credentials` is the only grant these
+audiences use. The writable `grant_types` argument is why this module pins the
+provider at 2026.5.2.
 
 ### Apply order
 
 `vault` **must** be applied first — it creates the Kubernetes auth backend
-(`vault_auth_backend.kubernetes`) that `vault-pki`, `authentik`, and
-`seaweedfs` all read via `data.vault_auth_backend.kubernetes` (their
-`standalone = false`). The other three modules are order-independent
+(`vault_auth_backend.kubernetes`) that `vault-pki`, `authentik`, `miura-auth`,
+and `seaweedfs` all read via `data.vault_auth_backend.kubernetes` (their
+`standalone = false`). The other four modules are order-independent
 relative to each other.
 
 ## Worked examples

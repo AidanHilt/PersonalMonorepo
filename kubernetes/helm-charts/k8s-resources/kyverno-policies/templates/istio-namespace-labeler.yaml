@@ -1,4 +1,19 @@
 {{- if index .Values "istio-namespace-labeler" "enabled" }}
+# Namespaces hosting a control plane's kube-apiserver-facing admission webhooks
+# must not be sidecar-injected: kube-apiserver dials the webhook Service
+# directly (port 443 -> targetPort 8443) and that TLS stream does not survive
+# passthrough through an injected istio-proxy, so every admission call fails
+# (observed live: net-istio-webhook logging "http: TLS handshake error ...
+# EOF" while kube-apiserver reported "failed calling webhook ...: EOF" for
+# every Knative revision Deployment).
+#
+# Since 2026-12-12 the Knative Serving and Eventing instances live in miura's
+# own namespaces (miura-serving, miura-eventing), created by the operator rather
+# than by a chart, so this list is their only protection from the label; miura
+# also sets the istio.io/injection-policy: "disabled" annotation on the
+# Namespaces it creates, which is this policy's other designed opt-out.
+# The knative-* entries are that retired chart's namespaces, kept for rollback
+# (kubernetes/helm-charts/k8s-resources/knative-config).
 apiVersion: kyverno.io/v1
 kind: ClusterPolicy
 metadata:
@@ -7,7 +22,9 @@ metadata:
     policies.kyverno.io/title: Default Istio Injection
     policies.kyverno.io/description: >-
       Automatically adds istio-injection=enabled label to new namespaces
-      unless explicitly excluded or disabled.
+      unless explicitly excluded or disabled. Control-plane namespaces whose
+      webhooks are dialed by kube-apiserver are excluded below, because an
+      injected sidecar breaks TLS to those webhook ports.
 spec:
   validationFailureAction: enforce
   background: true
@@ -29,6 +46,13 @@ spec:
           - postgres
           - local-path-storage
           - nvidia
+          - miura-serving
+          - miura-eventing
+          # Vestigial: the retired knative-config chart's namespaces, kept so a
+          # rollback to that chart still works.
+          - knative
+          - knative-serving
+          - knative-eventing
       - resources:
           annotations:
             istio.io/injection-policy: "disabled"

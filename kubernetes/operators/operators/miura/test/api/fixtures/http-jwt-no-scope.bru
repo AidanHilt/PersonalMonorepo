@@ -1,0 +1,45 @@
+meta {
+  name: http-jwt-no-scope
+  type: http
+  seq: 6
+}
+
+get {
+  url: {{baseUrl}}/{{functionPathHttpJwt}}
+  body: none
+  auth: none
+}
+
+headers {
+  Host: {{hostHeaderHttpJwt}}
+}
+
+script:pre-request {
+  // Same function as http-jwt, addressed the same way; only the token differs.
+  // authTokenNoScope must be a token Authentik issued that does *not* carry the
+  // function's required `fixture:read` scope -- mint one with the default
+  // scopes, which give the audience and the `groups` claim but no fixture
+  // scope:
+  //   authentik-test-token --entry http-jwt-fixture
+  // (see nix/scripts/scripts/authentik-test-token/README.md -- this request does
+  // not mint anything itself).
+  // Leave the variable empty to skip: the unauthenticated 401 case is already
+  // http-jwt's job.
+  const token = bru.getEnvVar("authTokenNoScope");
+  if (token) {
+    req.setHeader("Authorization", "Bearer " + token);
+  }
+}
+
+tests {
+  test("403 when a valid token lacks the required scope", function() {
+    // Deliberately not `200`-or-`403`: this request exists to pin the
+    // requiredScopes DENY rule, and a token that Authentik considers valid but
+    // that is short one scope must be refused by the gateway (403, not 401 --
+    // the token itself validated, so there *is* a principal).
+    const token = bru.getEnvVar("authTokenNoScope");
+    if (token) {
+      expect(res.getStatus()).to.equal(403);
+    }
+  });
+}

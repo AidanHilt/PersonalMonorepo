@@ -1,0 +1,21 @@
+meta {
+  name: events
+  type: http
+  seq: 3
+}
+
+get {
+  url: {{internalUrl}}/
+  body: none
+  auth: none
+}
+
+headers {
+  Host: {{hostHeaderEvents}}
+}
+
+tests {
+  test("cmd/event-sink answers 204 (no content)", function() {
+    expect(res.getStatus()).to.equal(204);
+  });
+}

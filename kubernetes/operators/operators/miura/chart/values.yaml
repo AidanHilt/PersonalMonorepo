@@ -1,0 +1,93 @@
+# Hand-authored values merged with the Nix-generated ones by
+# mk-operator.nix (see ../../../IMPLEMENTERS.md "Chart assembly"). Must
+# never declare image.tag or chart.version — those keys are Nix-owned.
+#
+# manager.args/manager.env are read by ../../../nix/templates/manager.yaml
+# to configure the operator-wide defaults documented in
+# ../IMPLEMENTERS.md and ../docs/function.md. The values below are
+# placeholders: a real install is expected to override at least
+# default-registry (and usually default-push-secret/default-domain) via
+# --set-string/-f at install time, since there is no single correct
+# default for a registry, push secret, or domain across environments.
+manager:
+  args:
+    - --default-registry=ghcr.io/aidanhilt
+    - --default-push-secret=miura-config-secret
+    # The domain miura hands the KnativeServing instance it owns (config-domain)
+    # and therefore the suffix of every Function's public host,
+    # <name>.<domain>. Empty here means "no domain configured", which leaves every
+    # Function ingress cluster-local — a real install must set it.
+    - --default-domain=api.staging-cluster-lb.lan
+    # miura owns its Knative Serving instance (2026-12-12): these name it, the
+    # release the knative-operator installs, and the edge Service net-istio sends
+    # a Function's public host to. The edge Service is the DEDICATED miura gateway
+    # (master-stack's `miura-gateway` dependentApp), not the shared edge: only a
+    # workload-scoped istio security object can require a JWT without
+    # parse-rejecting every other host's Authorization header on the same proxy,
+    # so the stack installs a second gateway for the function hosts
+    # (kubernetes/operators/operators/miura/IMPLEMENTERS.md, "Dedicated function
+    # gateway").
+    - --knative-serving-namespace=miura-serving
+    - --knative-serving-name=miura-serving
+    - --knative-serving-version=1.21.1
+    - --edge-gateway-service=miura-gateway.miura-gateway.svc.cluster.local
+    # The gateway a Function is reached through, and the label selector of the
+    # workload(s) implementing it. The selector is rendered into every generated
+    # AuthorizationPolicy/RequestAuthentication, so miura's objects land on the
+    # pods that serve the function hosts and no others. `app: miura-gateway` is
+    # what the upstream istio `gateway` chart derives from the release name of
+    # that dependentApp; the shared edge's `app: istio-gateway` is deliberately
+    # not selected any more (a RequestAuthentication there is workload-scoped and
+    # would reject other hosts' bearer tokens — the 2026-12-06 staging incident).
+    # Selecting on `app` rather than `istio` keeps working regardless of the
+    # `istio` label, which is single-valued and pinned to `ingressgateway` on the
+    # shared edge (Knative's standard, hardcoded by net-istio's
+    # knative-local-gateway Service/Gateway).
+    - --default-gateway-name=knative-ingress-gateway
+    - --default-gateway-namespace=miura-gateway
+    - --default-gateway-selector=app=miura-gateway
+    # Manage the edge allow rules: one ALLOW AuthorizationPolicy per HTTP Function.
+    # Set to false to leave them to whatever already provides them (no writes in
+    # default-gateway-namespace at all). Miura no longer creates a Gateway object or
+    # a VirtualService — routing is net-istio's, from the KnativeServing config above.
+    - --ensure-function-gateway=true
+    # Operator-wide JWT defaults for triggers.http.auth.mode: Jwt. The issuer must
+    # match the OAuth2/OIDC provider Terraform owns in Authentik; the JWKS URI is
+    # where the edge fetches that provider's signing keys. A Function may override
+    # both per-instance (triggers.http.auth.jwt.issuer/jwksUri, which the API
+    # requires to be set as a pair). Empty means every Jwt Function has to supply
+    # its own pair: with neither in place the Function settles at
+    # AuthConfigured=False/IssuerMissing and no auth object is written. These name
+    # the staging cluster's provider — the `miura-auth` Terraform module's
+    # `http-jwt-fixture` application (so an accepted token's `aud` is that
+    # application's client id) — so a Function that sets no pair of its own gets
+    # working auth out of the box. An install in another environment overrides
+    # them with --set-string/-f.
+    #
+    # The pair is deliberately split, one destination each (2026-12-08): the issuer
+    # stays the external per-provider URL, because istio only string-matches it
+    # against the token's `iss` claim and never fetches it, while the JWKS URI is
+    # where the gateway pod actually fetches signing keys — so that one names the
+    # Authentik Service in-cluster, the same destination the `iam.` VirtualService
+    # forwards to. The external JWKS URL did not work: envoy resolved it out of its
+    # own pod via the MetalLB .201 wildcard path, a hairpin that never arrives, and
+    # authentik logged ZERO /jwks/ requests across a whole matrix run while every
+    # minted token was 401-rejected for want of a signing key. `http` in-cluster is
+    # intentional (mesh traffic, no TLS hop) and affects nothing else: the issuer
+    # string is unchanged, so the pair stays set and the both-or-neither CEL rule
+    # is satisfied.
+    - --default-jwt-issuer=https://iam.staging-cluster-lb.lan/application/o/http-jwt-fixture/
+    - --default-jwt-jwks-uri=http://authentik-server.authentik.svc.cluster.local/application/o/http-jwt-fixture/jwks/
+    - --default-poll-interval=5m
+    - --default-base-image=cgr.dev/chainguard/static:latest
+    - --ko-image=ghcr.io/ko-build/ko:latest
+    - --git-image=alpine/git:latest
+    # The build Job's "record" container: it waits for the build container to write
+    # the pushed image reference into the shared workspace, then records it in the
+    # Job's result ConfigMap (see ../IMPLEMENTERS.md, "Build Job design"). It needs
+    # kubectl, which neither the ko nor the git image carries, so it is its own
+    # operator-wide image. Placeholder as above: override it if an install pulls
+    # from a different registry.
+    - --build-result-image=bitnami/kubectl:latest
+    - --default-max-scale=10
+    - --build-history-limit=5

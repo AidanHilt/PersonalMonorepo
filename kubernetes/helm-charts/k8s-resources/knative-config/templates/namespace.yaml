@@ -1,0 +1,12 @@
+# Retired 2026-12-12 — nothing renders here.
+#
+# This template used to create the knative-serving/knative-eventing Namespaces
+# (and, with them, the istio-injection opt-out annotation) for the Knative
+# control plane. Miura creates and owns those namespaces now:
+# internal/controller/platform.go creates miura-serving and miura-eventing and
+# sets the same istio.io/injection-policy: "disabled" annotation, and both are
+# in the default-istio-injection Kyverno policy's exclude list
+# (k8s-resources/kyverno-policies).
+#
+# The file is kept only because the dispatch that retired the chart could not
+# delete files. See ./README.md.

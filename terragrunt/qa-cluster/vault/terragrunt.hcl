@@ -12,9 +12,11 @@ inputs = {
   vpn_config = get_env("VPN_CONFIG")
   vault_url = get_env("VAULT_ADDR")
   vault_token = get_env("VAULT_TOKEN")
-  kubeconfig_context = "kind-kind"
+  kubeconfig_context = "qa-cluster"
   hwr_applicationkey = run_cmd("--terragrunt-quiet", "keepass-retrieve-secret", "--secret-path", "Server/MyScript", "--key-name", "Username")
   hwr_hmac = run_cmd("--terragrunt-quiet", "keepass-retrieve-secret", "--secret-path", "Server/MyScript")
   open_subtitles_username = run_cmd("--terragrunt-quiet", "keepass-retrieve-secret", "--secret-path", "Internet/OpenSubtitles", "--key-name", "Username")
   open_subtitles_password = run_cmd("--terragrunt-quiet", "keepass-retrieve-secret", "--secret-path", "Internet/OpenSubtitles")
+  miura_username = run_cmd("--terragrunt-quiet", "keepass-retrieve-secret", "--secret-path", "Server/Miura Dev Push Secret", "--key-name", "Username")
+  miura_password = run_cmd("--terragrunt-quiet", "keepass-retrieve-secret", "--secret-path", "Server/Miura Dev Push Secret")
 }

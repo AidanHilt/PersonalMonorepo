@@ -16,11 +16,101 @@ metadata:
   namespace: istio-system
 spec:
   action: ALLOW
+  # Two-tier source rule: a caller is allowed if it either (a) holds a mesh
+  # identity, or (b) reaches us from inside the cluster's pod network.
+  #
+  # istio-system is the mesh ROOT namespace (rootNamespace), so this
+  # selector-less policy is enforced CLUSTER-WIDE, not just on this
+  # namespace's workloads. (a) alone is not enough for that: a pod without a
+  # sidecar has no SPIFFE identity, so `principals` can never match it. Since
+  # 2026-12-06 the Knative control plane (activator, autoscaler, net-istio-*)
+  # is deliberately un-injected, so every probe it sent into a revision pod
+  # was answered `403 RBAC: access denied` and hung in flight. Live evidence,
+  # 2026-12-12, on a revision pod's inbound sidecar: the activator's
+  # `Failed probing pods ... got 403`, net-istio's ingress probes failed the
+  # same way so the ingress never became Ready, and `curl 127.0.0.1:8012`
+  # returned 200 from inside the pod while `curl <podIP>:8012` through the
+  # sidecar returned exactly `403 RBAC: access denied`. (b) restores those
+  # callers.
+  #
+  # (b) does not widen the edge: an external client's source IP is outside the
+  # pod CIDR, so it still has to match a per-host ALLOW policy (auth.yaml's
+  # `<ingress>-ingress-istio`) and stays deny-by-default.
   rules:
     - from:
       - source:
           principals:
             - "cluster.local/*"
+      # In-cluster peers with no mesh identity — matched by source IP instead.
+      # Override `.Values.internalPodCIDRs` per cluster when the pod network
+      # differs from the default; an empty list drops this tier
+      # (`source: {}` would otherwise match every source).
+  {{- with .Values.internalPodCIDRs }}
+      - source:
+          ipBlocks:
+    {{- range . }}
+            - {{ . }}
+    {{- end }}
+  {{- end }}
+---
+# ClusterLocal Knative Services have no public VirtualService — net-istio
+# publishes none for them — so nothing reaches them through auth.yaml's
+# per-host ALLOW policies and `explicit-deny-all` answers 403 at the edge
+# instead of routing. The consumer this exists for is bruno-matrix's documented
+# forward (see its README, "The cluster-local fixtures"):
+# `kubectl port-forward svc/knative-local-gateway -n istio-system 8081:80`
+# lands on this edge's 8081 listener with a `Host` naming the Service's
+# cluster-local hostname. Live evidence, staging 2026-12-08: that listener's
+# envoy reported `rbac.denied: 3` — exactly the three ClusterLocal fixtures
+# (schedule, events, events-and-schedule).
+#
+# Source rule deliberately mirrors allow-intra-cluster (mesh identity OR pod
+# CIDR) and adds a third tier: the node network. The terminating TCP connection
+# a port-forward produces is the kubelet's, so it carries no SPIFFE identity
+# (the gateway pods are not sidecar-managed) and its source IP is a node
+# address — 172.20.0.2 on staging, outside the pod CIDR — which is why
+# `.Values.internalNodeCIDRs` has to exist at all.
+#
+# The hosts wildcard is not host-per-service on purpose: ClusterLocal hostnames
+# churn with every miura fixture, and a per-Service list would mean editing this
+# policy (and the rendered release) per function. The tradeoff of source-scoping
+# instead is that the node CIDR has to be maintained per cluster — DHCP
+# node-IP drift would silently re-break this path (403s, not errors).
+apiVersion: security.istio.io/v1beta1
+kind: AuthorizationPolicy
+metadata:
+  name: allow-cluster-local
+  namespace: istio-system
+spec:
+  action: ALLOW
+  rules:
+    - from:
+      - source:
+          principals:
+            - "cluster.local/*"
+      # Same two IP tiers as allow-intra-cluster, kept separate so an empty
+      # list drops only its own tier (`source: {}` would match every source).
+  {{- with .Values.internalPodCIDRs }}
+      - source:
+          ipBlocks:
+    {{- range . }}
+            - {{ . }}
+    {{- end }}
+  {{- end }}
+  {{- with .Values.internalNodeCIDRs }}
+      - source:
+          ipBlocks:
+    {{- range . }}
+            - {{ . }}
+    {{- end }}
+  {{- end }}
+      to:
+      - operation:
+          hosts:
+            - "*.svc.cluster.local"
+  selector:
+    matchLabels:
+      app: istio-gateway
 ---
 apiVersion: security.istio.io/v1beta1
 kind: AuthorizationPolicy
@@ -61,9 +151,9 @@ spec:
         - /outpost.goauthentik.io
         - /outpost.goauthentik.io/*
 ---
-{{- range $hostname := .Values.hostnames }}
-{{- $safeHostname := replace "." "-" $hostname }}
-{{- $gatewayName := printf "shared-%s-gateway" $safeHostname }}
+  {{- range $hostname := .Values.hostnames }}
+    {{- $safeHostname := replace "." "-" $hostname }}
+    {{- $gatewayName := printf "shared-%s-gateway" $safeHostname }}
 ---
 apiVersion: networking.istio.io/v1beta1
 kind: VirtualService
@@ -85,5 +175,5 @@ spec:
             port:
               number: 9000
 ---
-{{- end }}
+  {{- end }}
 {{- end }}

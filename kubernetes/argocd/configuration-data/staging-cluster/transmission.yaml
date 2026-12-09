@@ -1,19 +1,14 @@
 transmission:
   alternateUi:
     enabled: true
-
 serviceAccount:
   create: true
   name: transmission
   annotations:
     "helm.sh/hook": pre-install
     "helm.sh/hook-weight": "-2"
-
 env:
   TRANSMISSION_WEB_HOME: /custom/flood-for-transmission
-  TRANSMISSION_DOWNLOAD_DIR: /videos/downloads
-  TRANSMISSION_INCOMPLETE_DIR: /videos/downloads/incomplete
-
 persistence:
   videos:
     enabled: true
@@ -23,7 +18,6 @@ persistence:
   config:
     enabled: true
     size: 1Gi
-
 vpn:
   enabled: true
   authSecret: vpn-config-secret
@@ -35,7 +29,6 @@ vpn:
     down: |-
       #!/bin/bash
       echo "disconnected" > /shared/vpnstatus
-
 initContainers:
   fix-permissions:
     image: busybox
@@ -43,6 +36,3 @@ initContainers:
     volumeMounts:
       - name: videos
         mountPath: /videos
-
-nodeSelector:
-  kubernetes.io/hostname: staging-cluster-2

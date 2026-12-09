@@ -14,18 +14,18 @@
       "*.pem": "deny",
       "*serviceaccount*.json": "deny",
       "*id_rsa*": "deny",
-      "*id_ed25519*": "deny",
-      ".git/*": "deny"
+      "*id_ed25519*": "deny"
     },
     "path_read": {
-      "/home/pi/.pi/*": "allow",
-      "/home/pi/.cache": "allow",
-      "/tmp/*": "allow"
+      "*": "allow"
     },
     "path_write": {
       "/home/pi/.pi/*": "deny",
       "/home/pi/.cache": "allow",
-      "/tmp/*": "allow"
+      "/tmp/*": "allow",
+      "/private/tmp/*": "allow",
+      "/var/lib/pi/.pi/agent/agents/*": "allow",
+      "/private/var/lib/pi/.pi/agent/agents/*": "allow"
     },
     "read": "allow",
     "find": "deny",
@@ -34,12 +34,16 @@
     "get_subagent_result": "allow",
     "ffgrep": "allow",
     "fffind": "allow",
-    "write": "deny",
+    "fetch_content": "allow",
+    "write": "allow",
     "python3": "deny",
     "edit": "deny",
     "ask_user_question": "allow",
     "ask_parent": "allow",
     "notify_parent": "allow",
+    "get_search_content": "allow",
+    "source_check": "allow",
+    "web_search": "allow",
     "skill": {
       "*": "deny",
       "golang-design-patterns": "allow",
@@ -49,6 +53,7 @@
     },
     "bash": {
       "*": "ask",
+      "cut *": "allow",
       "rg *": "allow",
       "find *": "deny",
       "cd *": "allow",
@@ -71,6 +76,22 @@
       "fff *": "allow",
       "agent-plan-create *": "allow",
       "agent-stage *": "allow",
+      "echo *": "allow",
+      "statix *": "allow",
+      "nixfmt *": "allow",
+      "yamlfmt *": "allow",
+      "helmfmt *": "allow",
+      "kubectl *": "allow",
+      "istioctl *": "allow",
+      "kubeconform": "allow",
+      "which *": "allow",
+      "helm *": "allow",
+      "tr *": "allow",
+      "uniq *": "allow",
+      "bash -n *": "allow",
+      "luacheck *": "allow",
+      "helm install *": "deny",
+      "helm upgrade *": "deny",
       "python3": "deny",
       "git *": "deny",
       "nix *": "deny",
@@ -92,15 +113,13 @@
       "sudo *": "deny",
       "kubectl apply *": "deny",
       "kubectl delete *": "deny",
-      "kubectl exec *": "deny",
+      "kubectl exec *": "allow",
       "cp *": "deny",
       "rm *": "deny",
-      "mkdir *": "deny",
-      "*echo *---*": "allow"
+      "mkdir *": "deny"
     },
     "external_directory_read": {
-      "/home/pi/.pi/*": "allow",
-      "/tmp/*": "allow"
+      "*": "allow"
     },
     "external_directory_write": {
       "/tmp/*": "allow"

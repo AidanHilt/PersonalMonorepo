@@ -1,0 +1,11 @@
+# Retired 2026-12-12 — nothing renders here.
+#
+# This template used to create the KnativeServing and KnativeEventing custom
+# resources (operator.knative.dev/v1beta1) with a bare spec.version. Both are
+# miura's now: internal/controller/platform.go creates and reconciles them from
+# the operator's own flags (--knative-serving-namespace/-name/-version,
+# --default-domain, --default-gateway-selector, --edge-gateway-service) and is
+# the single writer of their configuration.
+#
+# The file is kept only because the dispatch that retired the chart could not
+# delete files. See ./README.md.

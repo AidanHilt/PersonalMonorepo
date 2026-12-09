@@ -1,0 +1,21 @@
+meta {
+  name: minimal
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{baseUrl}}/{{functionPathMinimal}}
+  body: none
+  auth: none
+}
+
+headers {
+  Host: {{hostHeaderMinimal}}
+}
+
+tests {
+  test("cmd/hello answers 200", function() {
+    expect(res.getStatus()).to.equal(200);
+  });
+}

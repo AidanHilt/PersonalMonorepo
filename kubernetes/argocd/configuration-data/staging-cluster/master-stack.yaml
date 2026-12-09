@@ -1,14 +1,28 @@
 env: staging-cluster
-
 hostnames:
   - staging-cluster-lb.lan
-  - 192.168.86.23
-
-gitRevision: master
-
-flaresolverr:
+  - 192.168.86.201
+gitRevision: project-appocalypse/knative-function-operator
+knative:
   enabled: true
-
+authentik:
+  enabled: true
+  configuration:
+    enabled: true
+bentopdf:
+  enabled: true
+prowlarr:
+  enabled: true
+  configuration:
+    enabled: true
+cert-manager:
+  enabled: true
+seaweedfs:
+  enabled: false
+  configuration:
+    enabled: true
+homepage:
+  enabled: false
 hashi-vault:
   enabled: true
   configuration:
@@ -17,60 +31,38 @@ hashi-vault:
     vault-secrets-operator:
       configuration:
         enabled: true
-
-istio:
-  enabled: true
-
-job-templates:
-  enabled: true
-
-jellyfin:
-  enabled: true
-  configuration:
-    enabled: true
-
-jellyseerr:
-  enabled: true
-  configuration:
-    enabled: true
-
-kyverno:
-  enabled: true
-
-longhorn:
-  enabled: true
-  configuration:
-    enabled: true
-
 metallb:
   enabled: true
   dependentApps:
     metallb-config:
       configuration:
         enabled: true
-
+istio:
+  enabled: true
+  configuration:
+    enabled: true
+  dependentApps:
+    kiali:
+      enabled: false
+    # The dedicated gateway miura's function hosts are served through (it is
+    # `enabled: false` in the master-stack defaults: only an environment running
+    # miura Functions needs it). Its own LB Service therefore needs its own DNS:
+    # point the function hosts at this gateway's IP, not at the shared edge's.
+    miura-gateway:
+      enabled: true
+      # Attach this cluster's per-env values file,
+      # configuration-data/staging-cluster/miura-gateway.yaml, which pins the
+      # gateway's LoadBalancer address. master-stack only emits `valueFiles` for
+      # a dependentApp under `configuration.enabled` (see
+      # kubernetes/helm-charts/k8s-resources/master-stack/templates/main.yaml).
+      configuration:
+        enabled: true
+kyverno:
+  enabled: true
+  configuration:
+    enabled: true
 postgres:
   enabled: true
-
-prowlarr:
+miura:
   enabled: true
-  configuration:
-    enabled: true
-
-radarr:
-  enabled: true
-  configuration:
-    enabled: true
-
-sonarr:
-  enabled: true
-  configuration:
-    enabled: true
-
-transmission:
-  enabled: true
-  configuration:
-    enabled: true
-
-video-stack-configuration:
-  enabled: true
+  destinationNamespace: miura-dev

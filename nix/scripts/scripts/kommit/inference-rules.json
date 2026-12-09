@@ -101,6 +101,11 @@
     },
     {
       "field": "scope",
+      "scope": "miura",
+      "path": "kubernetes/operators/operators/miura/**"
+    },
+    {
+      "field": "scope",
       "scope": "mono-flake",
       "path": "nix/mono-flake/**"
     },

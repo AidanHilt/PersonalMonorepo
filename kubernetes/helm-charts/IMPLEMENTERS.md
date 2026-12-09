@@ -15,9 +15,20 @@ Two kinds of chart live here:
 - A **k8s-resources chart** (`k8s-resources/`) creates resources that can
   support multiple apps, or use the configuration from an app.
 
-This directory does not document individual charts — see each chart's own
-`Chart.yaml`/`values.yaml` for that. What follows are the conventions
-shared across charts.
+This directory generally does not document individual charts — see each
+chart's own `Chart.yaml`/`values.yaml` for that. One chart carries an
+`IMPLEMENTERS.md` because its behaviour is not obvious from those files:
+[`k8s-resources/istio-ingress-config/IMPLEMENTERS.md`](k8s-resources/istio-ingress-config/IMPLEMENTERS.md),
+which covers the shared `internal-gateway` that `multiHost` ingresses bind and
+the two gateway-rendering templates. What follows are the conventions shared
+across charts.
+
+The Knative control plane is **not** a chart here. The retired
+`k8s-resources/knative-config` chart (a comment-only stub as of 2026-12-12, see
+its `IMPLEMENTERS.md`) used to create the `KnativeServing`/`KnativeEventing`
+custom resources and their namespaces; miura owns both now —
+`kubernetes/operators/operators/miura` creates and reconciles them, and is the
+single writer of Knative configuration.
 
 ## Directory layout
 
@@ -121,6 +132,33 @@ slated for deletion.
   `common.yaml` pattern above.
 
 ## Gotchas
+
+- **Istio sidecar injection is default-on for every namespace.** The
+  `default-istio-injection` ClusterPolicy
+  ([`k8s-resources/kyverno-policies`](k8s-resources/kyverno-policies/templates/istio-namespace-labeler.yaml))
+  labels every new namespace `istio-injection: enabled`. A `Namespace` in a
+  chart here that must *not* be injected has two designed opt-outs, and the
+  convention is to use both: the namespace's name in that policy's exclude
+  list, and the `istio.io/injection-policy: "disabled"` annotation on the
+  `Namespace` manifest. Do not use a hard `istio-injection: "disabled"`
+  label — the policy's `+(istio-injection): enabled` patch overwrites it.
+  Namespaces created outside a chart here (e.g. operator/`destinationNamespace`
+  namespaces created by ArgoCD's `CreateNamespace=true`, or miura's
+  `miura-serving`/`miura-eventing`) can only rely on the exclude list. That
+  list is where the Knative control plane's namespaces now come from, since the
+  `knative-config` chart that used to own them was retired on 2026-12-12; the
+  rationale it documented (kube-apiserver-dialed admission webhooks break TLS
+  behind a sidecar) still applies and is recorded in miura's
+  [`IMPLEMENTERS.md`](../operators/operators/miura/IMPLEMENTERS.md).
+  The exception in the other direction is `miura-gateway`: the namespace
+  `master-stack` gives its `miura-gateway` dependentApp — the second
+  installation of the istio `gateway` chart that fronts miura's function hosts
+  — is deliberately **not** in that exclude list. That gateway exists to carry
+  miura's workload-scoped `RequestAuthentication`/`AuthorizationPolicy`
+  objects, which only mean anything on an injected proxy, and its chart already
+  pins injection for its own pods (`sidecar.istio.io/inject`). Everything
+  excluded above is a control plane whose webhooks kube-apiserver dials; a
+  gateway is data plane and wants the sidecar.
 
 - **`randAlphaNum` defaults re-render under ArgoCD.** Several charts
   (`jellyfin`, `jellyseerr`, `lidarr`, `prowlarr`, `radarr`, `sonarr`,

@@ -53,12 +53,6 @@ why it matters. Nothing here is fixed by this document — it's a backlog.
   `lima-additional-guestagents-1.2.2`); these will silently stop working
   the moment `nixos-lima` bumps its lima version, with no indication of
   why until the build fails.
-- `lib-internal/packages.nix`'s `patches` overlay re-hashes two specific
-  `grub2` patches by name and sets `aiohttp`'s `doCheck = false`, with a
-  large block of commented-out `disabledTests` left in the file. Both
-  look like temporary pins against a specific nixpkgs revision rather
-  than permanent policy; worth revisiting (and cleaning up the dead
-  comment) next time nixpkgs is bumped.
 
 ## Branch naming inconsistency
 
@@ -72,20 +66,6 @@ why it matters. Nothing here is fixed by this document — it's a backlog.
   inconsistent enough across the flake to cause real confusion about
   which branch a given host is actually tracking.
 
-## Duplicated config
-
-- `machines/x86_64-linux/staging-cluster-1/configuration.nix`,
-  `staging-cluster-2/configuration.nix` and
-  `staging-cluster-3/configuration.nix` each inline a `home-manager =
-  { ... }` block (`useGlobalPkgs`, `useUserPackages`,
-  `backupFileExtension`, `extraSpecialArgs`, `users.${username} = import
-  ./home.nix ...`) that duplicates what
-  `modules/roles/universal/_home-manager.nix` (pulled in transitively via
-  `linux-universal.nix` → `universal-base.nix`) already provides for
-  every host. Not currently harmful (NixOS merges the two module
-  definitions), but it's copy-pasted cruft that should be removed, and a
-  trap for anyone copying one of these hosts as a template.
-
 ## Darwin guided setup
 
 - `modules/roles/darwin/_guided-setup.nix`'s `finish-setup` script runs
@@ -95,12 +75,6 @@ why it matters. Nothing here is fixed by this document — it's a backlog.
 
 ## Secrets / credentials in-repo
 
-- `modules/shared-values/laptop-cluster.nix` and
-  `modules/shared-values/staging-cluster.nix` commit a `mkpasswd`-hashed
-  login password directly in plaintext Nix (not agenix-encrypted).
-  Low-severity (it's a hash, not the password, and these are
-  dev/lab-cluster values files) but worth flagging since it's an
-  unencrypted credential in version control.
 - `modules/shared-machine-configs/bootstrap-image.nix` (used by the
   `iso-image-*` hosts) sets `services.openssh.settings.PermitRootLogin =
   "yes"`, `PermitEmptyPasswords = "yes"`, and

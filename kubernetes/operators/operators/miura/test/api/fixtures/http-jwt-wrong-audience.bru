@@ -1,0 +1,42 @@
+meta {
+  name: http-jwt-wrong-audience
+  type: http
+  seq: 7
+}
+
+get {
+  url: {{baseUrl}}/{{functionPathHttpJwt}}
+  body: none
+  auth: none
+}
+
+headers {
+  Host: {{hostHeaderHttpJwt}}
+}
+
+script:pre-request {
+  // Same function as http-jwt; authTokenWrongAudience must be a real Authentik
+  // token issued by a *different* provider, i.e. one whose `aud` is not
+  // http-jwt-fixture:
+  //   authentik-test-token --entry <some-other-audience>
+  const token = bru.getEnvVar("authTokenWrongAudience");
+  if (token) {
+    req.setHeader("Authorization", "Bearer " + token);
+  }
+}
+
+tests {
+  test("401 when the token's audience is not accepted", function() {
+    // 401, not 403: `audiences` is enforced by the RequestAuthentication's
+    // jwtRule, so a wrong-audience token is not a valid token at all. Istio
+    // leaves the request with no principal, and the DENY policy's
+    // `notRequestPrincipals` rule answers 401. A 403 here would mean the
+    // claim-level DENY rules (not the audience check) rejected it, i.e. the
+    // token was accepted as valid and this test would be proving nothing --
+    // hence the exact assertion rather than a `401 or 403` hedge.
+    const token = bru.getEnvVar("authTokenWrongAudience");
+    if (token) {
+      expect(res.getStatus()).to.equal(401);
+    }
+  });
+}

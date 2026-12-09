@@ -1,0 +1,21 @@
+meta {
+  name: events-and-schedule
+  type: http
+  seq: 4
+}
+
+get {
+  url: {{internalUrl}}/
+  body: none
+  auth: none
+}
+
+headers {
+  Host: {{hostHeaderEventsAndSchedule}}
+}
+
+tests {
+  test("cmd/event-sink answers 204 (no content)", function() {
+    expect(res.getStatus()).to.equal(204);
+  });
+}

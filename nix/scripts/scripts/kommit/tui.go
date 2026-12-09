@@ -74,6 +74,9 @@ func newSelectModel(title string, options []string, defaultIdx int) selectModel 
 	l.SetShowStatusBar(false)
 	l.SetShowHelp(false)
 	l.SetFilteringEnabled(false)
+	// Wrap around: up at the top jumps to the bottom (flipping pages if any),
+	// down at the bottom jumps back to the top.
+	l.InfiniteScrolling = true
 	if defaultIdx >= 0 && defaultIdx < len(options) {
 		l.Select(defaultIdx)
 	}
@@ -176,6 +179,9 @@ func newScopeSelectModel(title string, options []string, noScopeLabel, customLab
 	l.SetShowStatusBar(false)
 	l.SetShowHelp(false)
 	l.SetFilteringEnabled(false)
+	// Wrap around: up at the top jumps to the bottom (flipping pages if any),
+	// down at the bottom jumps back to the top.
+	l.InfiniteScrolling = true
 
 	ti := textinput.New()
 	ti.Placeholder = "scope"
