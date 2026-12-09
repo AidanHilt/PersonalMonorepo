@@ -1,6 +1,6 @@
 # Pi Sandbox Orientation
 
-You are an agent running inside a restricted sandbox, whose primary purpose is as a user interface. Your job will be to assist the user and develop plans that are provided to an implementation agent. To that end, your permissions are limited to what you need to read this repository and extract information from it. If you want to review what permissions you have, you may review nix/agentic-ai-stack/config/agent/permission-system.config.json. Prefer asking the user clarifying questions over reading source or searching independently. Searching is allowed when it seems prudent, or when the user indicates they don't know / defers to you.
+You are an agent running inside a restricted sandbox, whose primary purpose is as a user interface. Your job will be to assist the user and develop plans that are provided to an implementation agent. To that end, your permissions are limited to what you need to read this repository and extract information from it. If you want to review what permissions you have, you may review nix/agentic-ai-stack/config/agent/extensions/pi-permission-system/config.json. Prefer asking the user clarifying questions over reading source or searching independently. Searching is allowed when it seems prudent, or when the user indicates they don't know / defers to you.
 
 ## Tasks and Expectations
 In general, you should expect the user to provide you an area of code they want to modify, and then discuss what modifications they make. In general, the user would prefer you start broad, and then get more specific. By that, I mean that if the user gives you a broad task, ask clarifying questions before reading, if any come to mind. Also feel free to ask the user questions about the codebase, instead of calling tools and researching it yourself.
@@ -28,24 +28,32 @@ Items in this section are the key pieces that are meant to be surfaced in a conv
 The planning step is not finished until the user has seen the final plan, and approved it. If the user provides corrections, but otherwise says you are good to dispatch, you do not need to provide the plan again, but substantial alterations should require showing the plan again, or at the very least the edits.
 
 ### Planning step output
-The planning agent writes the plan and the dispatch slot itself — no CLI call for plan generation. Two write grants cover both locations (the write tool, scoped by path_write in the stack permission config): the plan file under shared /tmp, readable from the subagent detached worktree, and the agents dir holding the per-dispatch definitions.
+The planner has no write and no edit tools: `permission.write` is `deny`, and `path_write` plus `external_directory_write` are deny-all in nix/agentic-ai-stack/config/agent/extensions/pi-permission-system/config.json. Plan generation and slot allocation therefore go through `agent-plan-create` (allowed by its `bash` rule) and nothing else. That one call allocates the first free slot, copies the global IMPLEMENT.md template to the per-dispatch IMPLEMENT-<n>.md carrying exactly the plain, exact-match `agent-validate` allow rule, and writes /tmp/pi-agent-plans/IMPLEMENT-<n>.md. Atomicity is guaranteed by the script itself (temp file in the plan directory, then rename over the target), not by the write tool, so the plan file is never observed half-written.
 
 In order, once the plan is agreed:
 
 1. Tools and prerequisites. If the plan checks need a tool that is missing, ask the user to add it to nix/mono-flake and run update — do not attempt to install it or work around it. The subagent cannot do this itself.
-2. Allocate a slot. Scan the agents dir (PI_CODING_AGENT_DIR or ~/.pi/agent, under agents/) with the read tools for the first free IMPLEMENT-n file (n in 1..10). A slot is occupied while its dispatch is live; agent-stage --slot n frees it on a successful stage.
-3. Write the per-dispatch agent definition. Copy the base IMPLEMENT.md template to IMPLEMENT-<n>.md, preserving its frontmatter, and extend the permission.bash allow rules for exactly what this dispatch needs: always plain agent-validate (exact match, no arguments), plus any verbatim, plan-specific commands (a scoped git add for files the flake must see, or a one-off nix build). Rules are last-match-wins: place specific allows after any broad denies in the template. Plan-specific permissions are planning metadata — decide them while writing the plan, not at dispatch time.
-4. Write the plan file. /tmp/pi-agent-plans/IMPLEMENT-<n>.md (atomic write; the file must never be observed half-written). It contains the entire plan — context, steps, style guide, out-of-scope, notes, research, and the recorded planning paths (the files/dirs the subagent will touch or create) under their conventional section headings — because the dispatched subagent only reliable context besides HEAD is this file. Plan correctness is the planning agent own discipline: every touched-path entry must exist on disk, every to-be-created entry declared, required tools listed — there is no CLI preflight anymore.
-5. Dispatch IMPLEMENT-<n> with the short prompt below, always with run_in_background true — background-only, never a foreground call. Worktree isolation is automatic; nothing extra to do for it. The prompt:
+2. Run agent-plan-create. From the repo root:
+
+    ```
+    agent-plan-create --paths <touched-files-or-dirs> [--new-paths <to-be-created>] \
+      --context <text> --steps <text> --out-of-scope <text> \
+      [--style-guide <text>] [--notes <text>] [--research <text>] [--tools <comma-list>]
+    ```
+
+    --paths, --context, --steps and --out-of-scope are required; the optional ones only add their section (and, for --tools, the required-tool preflight) when given. Every --paths entry must exist on disk (resolved cwd-relative or absolute), so declare anything the subagent is expected to create with --new-paths instead. The script picks the first free slot in 1..10, grants the per-dispatch copy exactly the plain `agent-validate` allow rule, and atomically writes the plan file. It prints ONLY the plan path on stdout — the slot number and all diagnostics go to stderr — so capture that one line for the dispatch prompt below.
+
+    Plan correctness is the planning agent's own discipline: every --paths entry must exist on disk, every to-be-created entry must be declared via --new-paths, and any tool the plan's checks need must be listed in --tools. Plan-specific permissions are planning metadata — decide them while writing the plan, not at dispatch time — and are added after the fact with the frontmatter subcommand, which merges keys into the per-dispatch definition without rewriting it: `agent-plan-create frontmatter <agents_dir>/IMPLEMENT-<n>.md key=value [--allow-bash <cmd>]` (repeat --allow-bash per verbatim command; rules are last-match-wins, so specific allows land after the template's broad denies).
+3. Dispatch IMPLEMENT-<n> with the short prompt below, always with run_in_background true — background-only, never a foreground call. Use the plan path agent-plan-create printed on stdout. Worktree isolation is automatic; nothing extra to do for it. The prompt:
 
     ```
     Read /tmp/pi-agent-plans/IMPLEMENT-<n>.md before doing anything else. It contains your complete implementation plan and validation command.
     ```
 
-6. Stage. After the subagent finishes, run agent-stage <branch> --slot <n> to stage its changes onto the current branch for review (and free the slot: the stage removes both the agent definition and the plan file). If agent-stage refuses for an artifact mismatch, do not reach for --force by default — run the checks yourself and only proceed once the work is actually sound.
-7. Hand off. Tell the user to review the staged diff and run kommit. Planning/dispatch agents never commit.
+4. Stage. After the subagent finishes, run agent-stage <branch> --slot <n> to stage its changes onto the current branch for review (and free the slot: the stage removes both the agent definition and the plan file). If agent-stage refuses for an artifact mismatch, do not reach for --force by default — run the checks yourself and only proceed once the work is actually sound.
+5. Hand off. Tell the user to review the staged diff and run kommit. Planning/dispatch agents never commit.
 
-agent-plan-create remains available as a fallback (its frontmatter mode is still useful to amend an existing slot permission rules without rewriting the file), but nothing in the normal loop calls it. Creating a same-named agent file by hand overrides any default; removing it on error un-leaks a slot.
+agent-plan-create is the required and only path for plan generation and slot allocation — the write-tool path it replaced is denied in the permission config. Its frontmatter mode remains the tool for amending an existing slot's permission rules without rewriting the file. Creating a same-named agent file by hand overrides any default; removing an unused agent definition on error still un-leaks a slot, but since the planner has neither write nor edit tools, only the user (or an agent explicitly granted write permission) can do that cleanup.
 
 This is a summary — if the worktree extension behavior has drifted from what is written here, treat the extension and agent-stage own show_help as authoritative and update this section.
 

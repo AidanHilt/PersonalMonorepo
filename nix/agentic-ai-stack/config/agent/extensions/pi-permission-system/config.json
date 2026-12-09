@@ -20,12 +20,7 @@
       "*": "allow"
     },
     "path_write": {
-      "/home/pi/.pi/*": "deny",
-      "/home/pi/.cache": "allow",
-      "/tmp/*": "allow",
-      "/private/tmp/*": "allow",
-      "/var/lib/pi/.pi/agent/agents/*": "allow",
-      "/private/var/lib/pi/.pi/agent/agents/*": "allow"
+      "*": "deny"
     },
     "read": "allow",
     "find": "deny",
@@ -35,7 +30,7 @@
     "ffgrep": "allow",
     "fffind": "allow",
     "fetch_content": "allow",
-    "write": "allow",
+    "write": "deny",
     "python3": "deny",
     "edit": "deny",
     "ask_user_question": "allow",
@@ -123,7 +118,7 @@
       "*": "allow"
     },
     "external_directory_write": {
-      "/tmp/*": "allow"
+      "*": "deny"
     }
   }
 }
