@@ -357,7 +357,7 @@ Consequences worth knowing:
   | `spec.config` | Value | What it fixes |
   | --- | --- | --- |
   | `sugar.namespace-selector` | the label selector `eventing.knative.dev/injection In (enabled)` | the sugar controller — the reconciler that mints a default `Broker` in a labelled namespace — matches **no** namespace when no selector is configured, so the injection label below would be silently inert. |
-  | `br.default-br-config` | `MTChannelBasedBroker` template pointing at `config-br-default-channel` in `miura-eventing` | the knative-operator's own block names namespace `knative-eventing`, which does not exist under a dedicated instance; every default `Broker` would mis-resolve its channel. |
+  | `br-defaults.default-br-config` | `MTChannelBasedBroker` template pointing at `config-br-default-channel` in `miura-eventing` | the knative-operator's own block names namespace `knative-eventing`, which does not exist under a dedicated instance; every default `Broker` would mis-resolve its channel. |
 - **Shared `istio-system` names.** net-istio generates fixed-name ingress
   plumbing there (notably the `knative-local-gateway` `Service`), so two
   net-istio-based `KnativeServing` instances in one cluster collide. Miura's

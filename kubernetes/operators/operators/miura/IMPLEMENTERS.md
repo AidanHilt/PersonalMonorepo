@@ -45,16 +45,23 @@ whole difference between "events are delivered" and "no broker ever appears":
   documented label-based opt-in, so the namespaces that get a Broker stay exactly
   the ones that asked for one — the alternative reading (a match-everything
   selector) would inject a broker into every namespace in the cluster.
-- **`br.default-br-config`** — the template a `Broker` with no template of its
-  own is created from, i.e. its channel. The knative-operator applies
-  `config-br-defaults` from its static manifest verbatim, and that manifest names
-  namespace `knative-eventing` for the channel ConfigMap
-  (`config-br-default-channel`). Nothing lives there under miura's dedicated
-  eventing instance — eventing, and that ConfigMap with it, is installed into
-  `miura-eventing` — so a Broker created from the untouched default would point
-  its channel at a ConfigMap in a namespace that does not exist. Miura writes the
-  operator's own block with only the namespace corrected, so the broker class
-  (`MTChannelBasedBroker`, the in-memory channel) stays the operator's choice.
+- **`br-defaults.default-br-config`** — the template a `Broker` with no
+  template of its own is created from, i.e. its channel. The dotted name is a
+  `spec.config` key plus a data key inside the ConfigMap that key names: the
+  operator writes `spec.config[key]` as the data of the ConfigMap named
+  `config-<key>`, so the first half is `br-defaults`, not `br`. With `br` the
+  operator consulted a `config-br` that no eventing manifest ships and silently
+  left `config-br-defaults` untouched, so every `Broker` failed
+  `Ready=False`/`ChannelTemplateFailed` until the key was corrected (live,
+  2026-12-08). The knative-operator applies `config-br-defaults` from its static
+  manifest verbatim, and that manifest names namespace `knative-eventing` for the
+  channel ConfigMap (`config-br-default-channel`). Nothing lives there under
+  miura's dedicated eventing instance — eventing, and that ConfigMap with it, is
+  installed into `miura-eventing` — so a Broker created from the untouched
+  default would point its channel at a ConfigMap in a namespace that does not
+  exist. Miura writes the operator's own block with only the namespace corrected,
+  so the broker class (`MTChannelBasedBroker`, the in-memory channel) stays the
+  operator's choice.
 
 Why on the CR miura owns, rather than patching the two ConfigMaps itself: the
 operator is their writer (it applies them from its manifests and would revert a
