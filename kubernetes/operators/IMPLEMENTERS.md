@@ -452,6 +452,10 @@ purpose: `operator-test-reconcile` (`nix/scripts`) `kubectl apply`s every
 regular file under `fixtures/valid/`, so a `.bru` file in there would be
 applied as YAML and break the loop.
 
+- **Funcrepo fixture.** `fixtures/valid/` also contains a
+  `FunctionRepository` fixture (`funcrepo.yaml`, scanning the monorepo-root
+  `functions/` layout), so a live run additionally generates/reconciles its
+  managed Functions in the target namespace.
 - **Manual import only.** Nothing in this repository configures the Bruno
   GUI — open the directory as a collection. The CLI (`bru`, from
   `pkgs.bruno-cli`, installed by the `personal-development` role) runs it

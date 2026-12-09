@@ -4,7 +4,9 @@
 // PingSources both deliver as POST requests carrying a CloudEvent) and
 // replies 204 No Content. The two fixtures differ only in which miura
 // trigger invokes them (triggers.events vs triggers.schedules), not in
-// behavior, so they share this implementation.
+// behavior, so they share this implementation. This is the self-contained
+// copy under functions/ that backs the events-sink and cron-sink
+// functions (each function directory is its own module root).
 package eventlog
 
 import (

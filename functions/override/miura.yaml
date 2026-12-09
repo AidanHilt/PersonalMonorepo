@@ -1,0 +1,13 @@
+# override — funcrepo coverage of the defaults cascade: this manifest
+# deepens the root miura-defaults.yaml's build.env with one more key
+# (key-wise merge; the common key repeats the inherited value) and sets
+# nothing else. The generated Function's build Job runs ko with
+# CGO_ENABLED=0 and GOFLAGS=-trimpath.
+triggers:
+  http:
+    auth:
+      mode: None
+build:
+  env:
+    CGO_ENABLED: "0"
+    GOFLAGS: "-trimpath"

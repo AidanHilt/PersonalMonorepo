@@ -1,0 +1,9 @@
+# cron-sink — funcrepo coverage of a dedicated schedule-triggered
+# function (cron, data and timezone together, mirroring the schedule
+# fixture's shape). Cluster-local Service; delivery via its PingSource
+# child. Its Go source ALSO backs the user-authored `schedule` fixture.
+triggers:
+  schedules:
+    - cron: "0 2 * * *"
+      data: '{"fixture":"cron-sink"}'
+      timezone: America/New_York

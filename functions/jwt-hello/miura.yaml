@@ -1,0 +1,16 @@
+# jwt-hello — funcrepo coverage of a repository-declared JWT trigger. The
+# manifest itself carries audiences, requiredGroups and requiredScopes;
+# miura generates the edge RequestAuthentication/DENY pair through the
+# ordinary Function pipeline. Name comes from the directory; the hostname
+# is bare (`jwt-hello.<domain>`).
+triggers:
+  http:
+    auth:
+      mode: Jwt
+      jwt:
+        audiences:
+          - jwt-hello-fixture
+        requiredGroups:
+          - fixture-admins
+        requiredScopes:
+          - fixture:read

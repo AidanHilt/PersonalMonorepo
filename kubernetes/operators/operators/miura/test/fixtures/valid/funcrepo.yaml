@@ -1,0 +1,16 @@
+# The FunctionRepository miura's funcrepo reconciler is tested against:
+# it scans this repository's functions/ directory (source.root), whose
+# layout — every directory containing miura.yaml — generates one
+# managed Function per test case (see the per-file comments there, and
+# docs/funcrepo.md). spec.build/spec.domain are deliberately unset so
+# the operator-wide defaults apply; generated Functions land in the same
+# namespace as the user-authored ones but carry the funcrepo labels.
+apiVersion: miura.io/v1alpha1
+kind: FunctionRepository
+metadata:
+  name: monorepo
+spec:
+  source:
+    url: ${FIXTURE_REPO_URL}
+    ref: ${FIXTURE_REF}
+    root: functions

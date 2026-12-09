@@ -1,0 +1,14 @@
+# events-sink — funcrepo coverage of eventing delivery from repository
+# data: one events entry (with the attribute filter from the events
+# fixture) and one schedule entry in the same manifest. The generated
+# Function's Knative Service is cluster-local (no http trigger); check
+# delivery via the Trigger/PingSource children. Its Go source ALSO backs
+# the user-authored `events` and `events-and-schedule` fixtures.
+triggers:
+  events:
+    - broker: default
+      filter:
+        type: io.miura.fixture.event
+  schedules:
+    - cron: "*/15 * * * *"
+      data: '{"fixture":"events-sink"}'
