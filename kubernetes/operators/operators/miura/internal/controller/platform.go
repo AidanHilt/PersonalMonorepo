@@ -32,8 +32,9 @@ import (
 // prerequisite — miura is a *consumer* of it, never an installer — but nothing
 // else in the repository writes Knative configuration any more, so miura's
 // spec.config is the single source of domains, the domain template and the istio
-// gateway wiring. See IMPLEMENTERS.md "Knative platform ownership" for why the
-// chart was retired and for the shared-name caveat that comes with net-istio.
+// gateway wiring (serving), and of the sugar namespace selector and broker
+// defaults (eventing). See IMPLEMENTERS.md "Knative platform ownership" for why
+// the chart was retired and for the shared-name caveat that comes with net-istio.
 //
 // This file is self-contained (its own GVKs, constants, RBAC markers and
 // helpers) so the platform reconciler is one file per stage of the fold — see
@@ -86,6 +87,27 @@ const (
 	// path entirely.
 	knativeEventingNamespace = "miura-eventing"
 	knativeEventingName      = "miura-eventing"
+
+	// sugarNamespaceSelectorKey is the config-sugar data key the eventing "sugar"
+	// controllers read their namespace filter from. It is what turns the
+	// eventing.knative.dev/injection label eventing.go writes into a Broker: with
+	// no selector configured (the shipped config-sugar holds only an `_example`
+	// block) the parsed selector is nil and matches *nothing* —
+	// metav1.LabelSelectorAsSelector(nil) is labels.Nothing(), not
+	// labels.Everything() — so every labelled namespace is skipped silently and no
+	// Broker is ever created (live finding on staging, eventing 1.21.1,
+	// 2026-12-08).
+	sugarNamespaceSelectorKey = "namespace-selector"
+
+	// brDefaultConfigKey is the config-br-defaults data key holding the
+	// clusterDefault/branchDefault template a Broker gets when it names no
+	// template of its own. See brDefaultConfig for why miura has to write it.
+	brDefaultConfigKey = "default-br-config"
+
+	// brDefaultChannelConfigMapName is the ConfigMap the default Broker template
+	// points at for its channel: eventing's InMemoryChannel (MTChannelBasedBroker)
+	// template, which lives in the eventing instance's own namespace.
+	brDefaultChannelConfigMapName = "config-br-default-channel"
 
 	// istioInjectionAnnotation is the default-istio-injection Kyverno policy's
 	// designed per-namespace opt-out. It is set on the namespaces miura creates
@@ -409,15 +431,132 @@ func istioExternalGateways(cfg *config.Config) (string, error) {
 }
 
 // desiredKnativeEventing builds the KnativeEventing instance miura installs on
-// demand. Like KnativeServing it is deliberately minimal: spec.version only,
-// since miura has no eventing configuration of its own to assert.
-func desiredKnativeEventing(cfg *config.Config) *unstructured.Unstructured {
+// demand: spec.version, plus the two config entries without which the eventing
+// delivery stage cannot work (see knativeEventingConfig). It is spec-shaped like
+// its serving counterpart for the same reason — this is the object every later
+// reconcile re-asserts its half of (applyKnativeEventing).
+func desiredKnativeEventing(cfg *config.Config) (*unstructured.Unstructured, error) {
+	specConfig, err := knativeEventingConfig()
+	if err != nil {
+		return nil, err
+	}
+
 	cr := &unstructured.Unstructured{Object: map[string]interface{}{}}
 	cr.SetGroupVersionKind(knativeEventingGVK)
 	cr.SetName(knativeEventingName)
 	cr.SetNamespace(knativeEventingNamespace)
-	cr.Object["spec"] = map[string]interface{}{"version": cfg.KnativeServingVersion}
-	return cr
+	if err := unstructured.SetNestedField(cr.Object, cfg.KnativeServingVersion, "spec", "version"); err != nil {
+		return nil, err
+	}
+	if err := unstructured.SetNestedMap(cr.Object, specConfig, "spec", "config"); err != nil {
+		return nil, err
+	}
+	return cr, nil
+}
+
+// knativeEventingConfig assembles the eventing instance's spec.config: the two
+// Knative ConfigMaps miura is the single writer of (config-sugar and
+// config-br-defaults), in the shape the knative-operator applies them.
+//
+// Why every leaf here is a string: exactly as on the serving instance, the
+// operator writes each key's value verbatim as the *data* of the ConfigMap named
+// "config-<key>", and ConfigMap data is map[string]string — see the long comment
+// on knativeServingConfig. A nested map under spec.config is rejected by the CRD
+// schema.
+//
+// Only these two keys are asserted. The operator's other eventing ConfigMaps
+// (config-features, config-br-default-channel itself, ...) stay operator-managed.
+//
+// Unlike the serving instance's config, none of this is derived from a flag: the
+// eventing namespace is a constant of the install (knativeEventingNamespace), and
+// both values are fixed statements about how miura asks for brokers.
+func knativeEventingConfig() (map[string]interface{}, error) {
+	namespaceSelector, err := sugarNamespaceSelector()
+	if err != nil {
+		return nil, err
+	}
+	return map[string]interface{}{
+		// config-sugar: the broker-provisioning interface. Miura never creates a
+		// Broker; it labels a Function's namespace with
+		// eventing.knative.dev/injection: enabled and the sugar controller mints
+		// the `default` Broker there (see IMPLEMENTERS.md, "Eventing"). That
+		// handoff only exists once a namespace selector says the label means
+		// something, which is what this entry is.
+		"sugar": map[string]interface{}{
+			sugarNamespaceSelectorKey: namespaceSelector,
+		},
+		// config-br-defaults: what a Broker with no template of its own gets.
+		"br": map[string]interface{}{
+			brDefaultConfigKey: brDefaultConfig(),
+		},
+	}, nil
+}
+
+// sugarLabelSelector is the config-sugar namespace-selector miura writes, in
+// metav1.LabelSelector's wire shape — the shape eventing's sugar config parses
+// it into (a *metav1.LabelSelector, then LabelSelectorAsSelector). It is a
+// struct rather than a hand-written JSON literal so the text stays valid if it
+// ever grows an entry.
+type sugarLabelSelector struct {
+	MatchExpressions []sugarLabelSelectorRequirement `json:"matchExpressions"`
+}
+
+// sugarLabelSelectorRequirement is one matchExpression: Key/Operator/Values in
+// the same wire spelling as metav1.LabelSelectorRequirement.
+type sugarLabelSelectorRequirement struct {
+	Key      string   `json:"key"`
+	Operator string   `json:"operator"`
+	Values   []string `json:"values"`
+}
+
+// sugarNamespaceSelector renders config-sugar's namespace-selector: every
+// namespace carrying the broker-injection label eventing.go sets, and nothing
+// else. This is Knative's documented label-based opt-in, so the set of namespaces
+// that get a Broker is exactly the set of namespaces that asked for one — an
+// empty selector would inject into every namespace in the cluster.
+//
+// The rendering is deterministic for the same reason istioExternalGateways' is:
+// the value is opaque text that becomes one ConfigMap data entry, so the same
+// config must render byte-identical or every reconcile rewrites the CR.
+// encoding/json emits struct fields in declaration order and there is no map
+// here, so the output is a fixed literal.
+func sugarNamespaceSelector() (string, error) {
+	rendered, err := json.Marshal(sugarLabelSelector{
+		MatchExpressions: []sugarLabelSelectorRequirement{{
+			Key:      knativeBrokerInjectionLabel,
+			Operator: "In",
+			Values:   []string{knativeBrokerInjectionEnabled},
+		}},
+	})
+	if err != nil {
+		return "", fmt.Errorf("render config-sugar namespace-selector: %w", err)
+	}
+	return string(rendered), nil
+}
+
+// brDefaultConfig renders config-br-defaults' default-br-config: the template
+// every Broker miura causes to exist is created from.
+//
+// It is the knative-operator's own block with one value corrected. The operator
+// applies its static manifest verbatim, and that manifest names namespace
+// knative-eventing for the default channel ConfigMap — but nothing lives there
+// under miura's dedicated eventing instance: eventing, and so
+// config-br-default-channel with it, is installed into miura-eventing. Left
+// alone, every Broker sugar creates would point its channel at a ConfigMap in a
+// namespace that does not exist (live finding on staging, 2026-12-08).
+//
+// A single interpolated literal rather than a rendered struct: this is YAML that
+// the operator writes as one ConfigMap data entry (see knativeEventingConfig), so
+// there is no encoder to hand it to, and one fixed format string is as
+// deterministic as it gets.
+func brDefaultConfig() string {
+	return fmt.Sprintf(`clusterDefault:
+  apiVersion: v1
+  brokerClass: MTChannelBasedBroker
+  kind: ConfigMap
+  name: %s
+  namespace: %s
+`, brDefaultChannelConfigMapName, knativeEventingNamespace)
 }
 
 // reconcilePlatform ensures miura's Knative Serving instance exists and is
@@ -527,7 +666,10 @@ func applyKnativeServing(cr, desired *unstructured.Unstructured) error {
 // missing, and otherwise updates only the fields miura owns — the same
 // single-writer rule as ensureKnativeServing.
 func (r *FunctionReconciler) ensureKnativeEventing(ctx context.Context) (*unstructured.Unstructured, error) {
-	desired := desiredKnativeEventing(r.Config)
+	desired, err := desiredKnativeEventing(r.Config)
+	if err != nil {
+		return nil, err
+	}
 	if err := r.ensureNamespace(ctx, knativeEventingNamespace); err != nil {
 		return nil, err
 	}
@@ -550,13 +692,42 @@ func (r *FunctionReconciler) ensureKnativeEventing(ctx context.Context) (*unstru
 	return cr, nil
 }
 
-// applyKnativeEventing mirrors applyKnativeServing for the eventing CR.
+// applyKnativeEventing mirrors applyKnativeServing for the eventing CR: the whole
+// spec on create, then only the fields miura owns — spec.version and spec.config —
+// so anything else somebody put on the instance survives, while spec.config is
+// replaced as a whole (a config key miura does not render is dropped, exactly as
+// on the serving instance). The single-writer argument is the serving one: a
+// second writer of config-sugar/config-br-defaults would revert the namespace
+// selector (making the injection label inert again) or the channel namespace
+// pointer. The operator's other eventing ConfigMaps (config-features, ...) are
+// untouched by this either way; they are not under spec.config at all.
 func applyKnativeEventing(cr, desired *unstructured.Unstructured) error {
+	if cr.GetResourceVersion() == "" {
+		spec, found, err := unstructured.NestedMap(desired.Object, "spec")
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("desired knativeeventing has no spec")
+		}
+		return unstructured.SetNestedMap(cr.Object, spec, "spec")
+	}
+
 	version, _, err := unstructured.NestedString(desired.Object, "spec", "version")
 	if err != nil {
 		return err
 	}
-	return unstructured.SetNestedField(cr.Object, version, "spec", "version")
+	if err := unstructured.SetNestedField(cr.Object, version, "spec", "version"); err != nil {
+		return err
+	}
+	specConfig, found, err := unstructured.NestedMap(desired.Object, "spec", "config")
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("desired knativeeventing has no spec.config")
+	}
+	return unstructured.SetNestedMap(cr.Object, specConfig, "spec", "config")
 }
 
 // reconcileEventing installs Knative Eventing because fn asks for it, and

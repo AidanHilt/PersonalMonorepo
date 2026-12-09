@@ -173,7 +173,10 @@ func TestDesiredKnativeServingInvalidSelector(t *testing.T) {
 }
 
 func TestDesiredKnativeEventing(t *testing.T) {
-	cr := desiredKnativeEventing(platformTestConfig())
+	cr, err := desiredKnativeEventing(platformTestConfig())
+	if err != nil {
+		t.Fatalf("desiredKnativeEventing: %v", err)
+	}
 
 	if got, want := cr.GroupVersionKind(), knativeEventingGVK; got != want {
 		t.Errorf("GVK = %v, want %v", got, want)
@@ -186,6 +189,84 @@ func TestDesiredKnativeEventing(t *testing.T) {
 	}
 	if version, _, _ := unstructured.NestedString(cr.Object, "spec", "version"); version != "1.21.1" {
 		t.Errorf("spec.version = %q, want 1.21.1", version)
+	}
+
+	// config-sugar: the namespace selector that makes the
+	// eventing.knative.dev/injection: enabled label something the sugar controller
+	// acts on. The shipped ConfigMap has no selector at all, and an absent selector
+	// matches NO namespace — so this entry is what a labelled namespace needs in
+	// order to get a Broker (live finding on staging, 2026-12-08). The value is a
+	// string for the same reason every serving spec.config value is: it is written
+	// verbatim as ConfigMap data.
+	selector, found, err := unstructured.NestedString(cr.Object, "spec", "config", "sugar", "namespace-selector")
+	if err != nil || !found {
+		t.Fatalf("read spec.config.sugar.namespace-selector: found=%v err=%v", found, err)
+	}
+	if want := `{"matchExpressions":[{"key":"eventing.knative.dev/injection","operator":"In","values":["enabled"]}]}`; selector != want {
+		t.Errorf("spec.config.sugar.namespace-selector = %q, want %q", selector, want)
+	}
+	// Parsed, not just compared as text, because this string is what eventing
+	// hands to metav1.LabelSelectorAsSelector: invalid JSON here is a silently
+	// inert selector, not a rejected CR.
+	var parsed struct {
+		MatchExpressions []struct {
+			Key      string   `json:"key"`
+			Operator string   `json:"operator"`
+			Values   []string `json:"values"`
+		} `json:"matchExpressions"`
+	}
+	if err := json.Unmarshal([]byte(selector), &parsed); err != nil {
+		t.Fatalf("spec.config.sugar.namespace-selector does not parse as a metav1.LabelSelector: %v", err)
+	}
+	if got, want := len(parsed.MatchExpressions), 1; got != want {
+		t.Fatalf("namespace-selector has %d matchExpressions, want %d: %s", got, want, selector)
+	}
+	if expression := parsed.MatchExpressions[0]; expression.Key != knativeBrokerInjectionLabel ||
+		expression.Operator != "In" || len(expression.Values) != 1 ||
+		expression.Values[0] != knativeBrokerInjectionEnabled {
+		t.Errorf("namespace-selector matchExpressions[0] = %+v, want {%s In [%s]}",
+			expression, knativeBrokerInjectionLabel, knativeBrokerInjectionEnabled)
+	}
+
+	// config-br-defaults: the default Broker template, with the channel
+	// ConfigMap's namespace corrected to miura's own eventing namespace. The
+	// operator's static manifest points at knative-eventing, which does not exist
+	// under a dedicated instance — so a Broker created from the untouched default
+	// would mis-resolve its channel (live finding on staging, 2026-12-08).
+	brConfig, found, err := unstructured.NestedString(cr.Object, "spec", "config", "br", "default-br-config")
+	if err != nil || !found {
+		t.Fatalf("read spec.config.br.default-br-config: found=%v err=%v", found, err)
+	}
+	// Compared as the exact document, not parsed: the value is YAML the operator
+	// writes as one ConfigMap data entry and eventing parses with its own schema,
+	// so a line-for-line pin is both the strictest check and the one that needs no
+	// YAML dependency in this module. The trailing newline is part of the shape.
+	wantBR := "clusterDefault:\n" +
+		"  apiVersion: v1\n" +
+		"  brokerClass: MTChannelBasedBroker\n" +
+		"  kind: ConfigMap\n" +
+		"  name: config-br-default-channel\n" +
+		"  namespace: miura-eventing\n"
+	if brConfig != wantBR {
+		t.Errorf("spec.config.br.default-br-config = %q, want %q", brConfig, wantBR)
+	}
+	// The operator's own block names namespace knative-eventing for the channel
+	// ConfigMap, where nothing exists under a dedicated instance. Stated
+	// separately from the exact pin so the reason a wrong namespace matters is in
+	// the failure message.
+	if strings.Contains(brConfig, "knative-eventing") {
+		t.Errorf("spec.config.br.default-br-config = %q, want no reference to the operator's own namespaces: "+
+			"eventing, and config-br-default-channel with it, is installed into miura-eventing", brConfig)
+	}
+
+	// Exactly those two ConfigMaps are asserted; anything else the operator
+	// manages (config-features, ...) stays operator-managed.
+	config, found, err := unstructured.NestedMap(cr.Object, "spec", "config")
+	if err != nil || !found {
+		t.Fatalf("read spec.config: found=%v err=%v", found, err)
+	}
+	if got, want := len(config), 2; got != want {
+		t.Errorf("spec.config has %d keys (%v), want exactly %d: sugar and br", got, config, want)
 	}
 }
 
@@ -262,25 +343,89 @@ func TestApplyKnativeServing(t *testing.T) {
 	})
 }
 
-// TestApplyKnativeEventing pins the same rule for the eventing CR, which miura
-// only ever asserts a version on.
+// TestApplyKnativeEventing pins the same rule for the eventing CR: on create miura
+// writes the whole spec, and on every later reconcile it re-asserts only
+// spec.version and spec.config — so somebody else's extra spec keys survive, and
+// miura's own two config entries cannot be quietly dropped or duplicated.
 func TestApplyKnativeEventing(t *testing.T) {
-	desired := desiredKnativeEventing(platformTestConfig())
-	cr := &unstructured.Unstructured{Object: map[string]interface{}{
-		"metadata": map[string]interface{}{"resourceVersion": "7"},
-		"spec":     map[string]interface{}{"version": "1.20.0", "config": map[string]interface{}{"x": "y"}},
-	}}
-	cr.SetGroupVersionKind(knativeEventingGVK)
+	desired, err := desiredKnativeEventing(platformTestConfig())
+	if err != nil {
+		t.Fatalf("desiredKnativeEventing: %v", err)
+	}
 
-	if err := applyKnativeEventing(cr, desired); err != nil {
-		t.Fatalf("applyKnativeEventing: %v", err)
-	}
-	if version, _, _ := unstructured.NestedString(cr.Object, "spec", "version"); version != "1.21.1" {
-		t.Errorf("spec.version = %q, want 1.21.1", version)
-	}
-	if config, found, _ := unstructured.NestedStringMap(cr.Object, "spec", "config"); !found || config["x"] != "y" {
-		t.Errorf("spec.config = %v (found=%v), want the untouched entry preserved", config, found)
-	}
+	t.Run("create writes the whole spec", func(t *testing.T) {
+		cr := &unstructured.Unstructured{Object: map[string]interface{}{}}
+		cr.SetGroupVersionKind(knativeEventingGVK)
+		cr.SetName("miura-eventing")
+		cr.SetNamespace("miura-eventing")
+
+		if err := applyKnativeEventing(cr, desired); err != nil {
+			t.Fatalf("applyKnativeEventing: %v", err)
+		}
+		if version, _, _ := unstructured.NestedString(cr.Object, "spec", "version"); version != "1.21.1" {
+			t.Errorf("spec.version = %q, want 1.21.1", version)
+		}
+		if selector, found, err := unstructured.NestedString(cr.Object, "spec", "config", "sugar", "namespace-selector"); err != nil || !found || selector == "" {
+			t.Errorf("spec.config.sugar.namespace-selector = %q (found=%v err=%v), want it written on a create",
+				selector, found, err)
+		}
+	})
+
+	t.Run("update asserts miura's fields and keeps the rest", func(t *testing.T) {
+		// A live CR somebody has extended, carrying a stale version, a stale
+		// selector, a config key miura does not render, and an extra spec key.
+		cr := &unstructured.Unstructured{Object: map[string]interface{}{
+			"metadata": map[string]interface{}{"resourceVersion": "7"},
+			"spec": map[string]interface{}{
+				"version": "1.20.0",
+				"config": map[string]interface{}{
+					"x":     "y",
+					"sugar": map[string]interface{}{"namespace-selector": "stale"},
+				},
+				"resources": []interface{}{
+					map[string]interface{}{
+						"container": map[string]interface{}{"name": "controller"},
+					},
+				},
+			},
+		}}
+		cr.SetGroupVersionKind(knativeEventingGVK)
+		cr.SetName("miura-eventing")
+		cr.SetNamespace("miura-eventing")
+
+		if err := applyKnativeEventing(cr, desired); err != nil {
+			t.Fatalf("applyKnativeEventing: %v", err)
+		}
+
+		// Owned fields are re-asserted, including a stale selector a previous
+		// reconcile (or a hand edit) left behind.
+		if version, _, _ := unstructured.NestedString(cr.Object, "spec", "version"); version != "1.21.1" {
+			t.Errorf("spec.version = %q, want it updated to 1.21.1", version)
+		}
+		selector, found, err := unstructured.NestedString(cr.Object, "spec", "config", "sugar", "namespace-selector")
+		if err != nil || !found {
+			t.Fatalf("read spec.config.sugar.namespace-selector: found=%v err=%v", found, err)
+		}
+		if strings.Contains(selector, "stale") || !strings.Contains(selector, knativeBrokerInjectionLabel) {
+			t.Errorf("spec.config.sugar.namespace-selector = %q, want miura's selector (not the stale one)", selector)
+		}
+		if brConfig, found, err := unstructured.NestedString(cr.Object, "spec", "config", "br", "default-br-config"); err != nil || !found || brConfig == "" {
+			t.Errorf("spec.config.br.default-br-config = %q (found=%v err=%v), want it asserted", brConfig, found, err)
+		}
+
+		// spec.config is replaced wholesale, exactly as on the serving instance:
+		// miura owns the eventing instance's configuration, so a key it does not
+		// render is dropped rather than merged around.
+		if got, found, err := unstructured.NestedString(cr.Object, "spec", "config", "x"); err != nil || found {
+			t.Errorf("spec.config.x = %q (found=%v err=%v), want it dropped: spec.config is miura's alone",
+				got, found, err)
+		}
+
+		// Everything else — the keys outside spec.version/spec.config — survives.
+		if resources, found, err := unstructured.NestedSlice(cr.Object, "spec", "resources"); err != nil || !found || len(resources) != 1 {
+			t.Errorf("spec.resources = %v (found=%v err=%v), want somebody else's one entry preserved", resources, found, err)
+		}
+	})
 }
 
 // TestOperatorInstallCondition pins the mapping from the knative-operator's own

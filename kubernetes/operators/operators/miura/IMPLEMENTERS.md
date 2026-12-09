@@ -262,7 +262,11 @@ What this replaced, and why:
   while serving installs fine) keeps that failure out of the serving path
   entirely: the instance is never created at startup, its failure is reported on
   a condition instead of failing the reconcile, and nothing touches the
-  Trigger/PingSource APIs until it is Ready.
+  Trigger/PingSource APIs until it is Ready. The instance asserts two
+  `spec.config` entries as well — `sugar.namespace-selector` and
+  `br.default-br-config` — because without them the delivery stage has nothing to
+  deliver from; see the decision log's "Eventing config" entry for the live
+  finding that forced them and for why they live on the CR miura owns.
 - **Contract.** (1) the knative-operator is installed and healthy — miura
   consumes it, never installs it; (2) an LB-exposed Istio edge gateway workload
   exists and is selected by `--default-gateway-selector` — since 2026-12-07 the
@@ -321,6 +325,44 @@ the user and are recorded here because each one has a plausible alternative:
   did), rather than growing a `--knative-eventing-version`. Splitting the flags
   is a contingency only if a serving/eventing version skew actually has to be
   pinned on a live cluster; there is deliberately no code for it this round.
+
+**Eventing config (2026-12-13): sugar + broker defaults.** Miura's
+`KnativeEventing` instance asserts two `spec.config` entries, and they are the
+whole difference between "events are delivered" and "no broker ever appears":
+
+- **`sugar.namespace-selector`** —
+  `{"matchExpressions":[{"key":"eventing.knative.dev/injection","operator":"In","values":["enabled"]}]}`.
+  The broker-injection label `eventing.go` patches onto a Function's namespace is
+  read by eventing's "sugar" controller, which filters namespaces through the
+  `config-sugar` ConfigMap. With no selector configured — what the operator
+  ships, its `config-sugar` holding only an `_example` block — the parsed
+  selector is nil, and `metav1.LabelSelectorAsSelector(nil)` is
+  `labels.Nothing()`, not `labels.Everything()`: every labelled namespace is
+  skipped silently and no `Broker` is ever created. The label was therefore inert
+  by default, and the `Trigger`s naming `broker: default` never left `NotReady`
+  (live diagnosis on staging, eventing 1.21.1, 2026-12-08). The selector is the
+  documented label-based opt-in, so the namespaces that get a Broker stay exactly
+  the ones that asked for one — the alternative reading (a match-everything
+  selector) would inject a broker into every namespace in the cluster.
+- **`br.default-br-config`** — the template a `Broker` with no template of its
+  own is created from, i.e. its channel. The knative-operator applies
+  `config-br-defaults` from its static manifest verbatim, and that manifest names
+  namespace `knative-eventing` for the channel ConfigMap
+  (`config-br-default-channel`). Nothing lives there under miura's dedicated
+  eventing instance — eventing, and that ConfigMap with it, is installed into
+  `miura-eventing` — so a Broker created from the untouched default would point
+  its channel at a ConfigMap in a namespace that does not exist. Miura writes the
+  operator's own block with only the namespace corrected, so the broker class
+  (`MTChannelBasedBroker`, the in-memory channel) stays the operator's choice.
+
+Why on the CR miura owns, rather than patching the two ConfigMaps itself: the
+operator is their writer (it applies them from its manifests and would revert a
+direct edit), while `spec.config` is the one interface it offers for changing
+them — and the interface miura already uses for the serving instance. Both values
+are string leaves for the same reason every serving `spec.config` value is (see
+"Knative platform ownership" above). Nothing else about eventing is asserted:
+`config-features` and the rest stay operator-managed, and the version stays
+`--knative-serving-version`.
 
 **`ko` as the builder.** Functions are built with `ko` rather than
 buildpacks or a hand-rolled `go build` + image-assembly step: `ko` is
@@ -1149,7 +1191,10 @@ when the `KnativeEventing` CR's status moves).
 **Broker: one namespace label, never a `Broker` object.** Miura patches the
 Function's namespace with `eventing.knative.dev/injection: enabled`
 (`ensureBrokerInjection`), Knative Eventing's own request that its injection
-controller create a broker named `default` there. `brokerInjectionDecision` is the
+controller create a broker named `default` there — a request that only has an
+effect because miura's `KnativeEventing` instance configures the sugar namespace
+selector that makes the label mean something (see the decision log's "Eventing
+config" entry). `brokerInjectionDecision` is the
 testable half: absent/empty → set, already `enabled` → no-op (one `GET` per
 reconcile), any other value → overwrite *and log the previous value*. Two rules
 that are not up for negotiation in the code:
@@ -1169,7 +1214,9 @@ not copied onto the Function and no condition was added for delivery — the set
 choice recorded in the decision log's "Eventing delivery" entry. Eventing's version
 also stays `--knative-serving-version` (`desiredKnativeEventing`), with no
 `--knative-eventing-version` flag unless a real serving/eventing skew has to be
-pinned.
+pinned. The two `spec.config` entries are constants rather than flags for the same
+reason: they describe how miura asks for brokers, not where an install happens to
+run (see the decision log's "Eventing config" entry).
 
 **A failure in the stage is an ordinary reconcile error**, reported the way
 `reconcileServing`'s is (return, requeue) rather than as a condition: the only

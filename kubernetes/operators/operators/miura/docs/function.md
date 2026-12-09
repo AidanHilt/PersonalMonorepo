@@ -320,6 +320,13 @@ Consequences worth knowing:
   install (knative 1.21.1's "manifests of the target version are not available"
   on staging, 2026-12-06) stays out of the serving path instead of blocking every
   Function. See "Event delivery" below for what is generated once it is Ready.
+  The instance asserts two `spec.config` entries of its own, because without them
+  the delivery stage cannot work at all:
+
+  | `spec.config` | Value | What it fixes |
+  | --- | --- | --- |
+  | `sugar.namespace-selector` | the label selector `eventing.knative.dev/injection In (enabled)` | the sugar controller — the reconciler that mints a default `Broker` in a labelled namespace — matches **no** namespace when no selector is configured, so the injection label below would be silently inert. |
+  | `br.default-br-config` | `MTChannelBasedBroker` template pointing at `config-br-default-channel` in `miura-eventing` | the knative-operator's own block names namespace `knative-eventing`, which does not exist under a dedicated instance; every default `Broker` would mis-resolve its channel. |
 - **Shared `istio-system` names.** net-istio generates fixed-name ingress
   plumbing there (notably the `knative-local-gateway` `Service`), so two
   net-istio-based `KnativeServing` instances in one cluster collide. Miura's
@@ -367,6 +374,10 @@ Eventing's own request that its injection controller create a `Broker` named
 `default` there. So:
 
 - `broker: default` works with no setup — the labelled namespace gets the broker.
+  That only works because miura also configures the sugar controller's namespace
+  selector on the `KnativeEventing` instance it owns (see "Knative platform
+  ownership" above): the label on its own is inert, since an unconfigured
+  selector matches no namespace at all.
 - **The label is never removed.** Removing it makes the eventing controller delete
   the injected broker, which would break every `Trigger` already consuming from it
   — including other Functions' `Trigger`s in the same namespace. A Function that
@@ -381,8 +392,12 @@ Eventing's own request that its injection controller create a `Broker` named
   previous value. Delivery is what `triggers.events` asked for, and the silent
   alternative is a `Trigger` that simply never becomes ready.
 
-Miura does not configure the `miura-eventing` control plane's broker class, does
-not manage brokers beyond that label, and creates no `Broker` object itself.
+Miura configures only the *defaults* the injected broker is created from — the
+namespace selector that makes the label above mean anything, and the
+`config-br-defaults` template naming the `MTChannelBasedBroker` channel
+(`config-br-default-channel` in `miura-eventing`, see "Knative platform
+ownership"). It does not manage brokers beyond that label, and creates no
+`Broker` object itself.
 
 ### What is not surfaced
 
