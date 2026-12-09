@@ -123,6 +123,31 @@ Knative contract: listen on `$PORT`). HTTP requests arrive as normal
 HTTP; CloudEvents from `triggers.events`/`triggers.schedules` arrive as
 HTTP POSTs, not through a separate event-handling SDK surface.
 
+**Custom-host routing via `serving.knative.dev/v1beta1` DomainMapping.**
+Since the 2026-12-12 VirtualService retirement, miura authors no route: it
+relies on net-istio's generated ingress for the one host Knative derives
+(`<name>.<--default-domain>`). A `spec.triggers.http.hostname` that differed
+from that was admitted by the edge ALLOW policy and routed by nothing —
+observed live as the funcrepo-generated `hola` answering 404, since
+funcrepo-derived hostnames made overrides load-bearing. domainmapping.go
+fixes it inside the knative object model, not with an Istio object: miura
+reconciles a Knative `DomainMapping` per Function whose effective hostname
+differs from the derived route host (with `--default-domain` empty, any
+hostname), names it the hostname itself (the API requires the mapping's
+name to BE the fqdn it serves), and net-istio generates the mapping's
+ingress from the same gateways — routing ownership stays net-istio, there
+is still no miura-authored VirtualService. It runs inside
+`reconcileServing` (it binds exactly the Service that stage writes, and
+inherits its built-image gate), is owner-referenced and label-swept like
+the eventing children, and is deliberately NOT gated on
+`--ensure-function-gateway`: that flag owns only gateway-namespace edge
+objects, while a mapping is serving-plane, in the Function's namespace.
+status.go folds the mapping's `Ready` into the existing `Routed` condition
+(both RoutesReady and, when a mapping exists, mapping-Ready must be True;
+same `Configured`/`Failed`/`NotReady` reasons, no new condition type) and
+moves `status.url` to the custom host once the mapping is `Ready`.
+TLS stays out: the Function API has no certificate field.
+
 **FunctionRepository.** A `funcrepo` turns a git repository's directory
 layout into managed `Function`s: its reconcile resolves `source.ref`
 in-process with the same `lsRemote` machinery, lists the layout through a

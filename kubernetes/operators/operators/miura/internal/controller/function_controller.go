@@ -59,6 +59,15 @@ type FunctionReconciler struct {
 // +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
 // +kubebuilder:rbac:groups=serving.knative.dev,resources=services,verbs=get;list;watch;create;update;patch;delete
+// DomainMapping is serving.knative.dev's custom-host-to-Service binding,
+// written by domainmapping.go for a Function whose effective hostname differs
+// from the route host net-istio derives. Serving-plane, so — unlike the two
+// istio marks below — it is NOT gated on --ensure-function-gateway, which owns
+// only the gateway-namespace edge objects (docs/function.md, "Routing
+// ownership"). Like every marker this is a cluster-wide grant
+// (controller-gen cannot scope a marker to a namespace); miura only ever
+// writes DomainMappings in a Function's own namespace.
+// +kubebuilder:rbac:groups=serving.knative.dev,resources=domainmappings,verbs=get;list;watch;create;update;patch;delete
 // AuthorizationPolicy is the edge allow rule from gateway.go (gated on
 // --ensure-function-gateway). controller-gen has no way to scope a marker to a
 // namespace, so this is a cluster-wide grant; the operator only ever writes it in

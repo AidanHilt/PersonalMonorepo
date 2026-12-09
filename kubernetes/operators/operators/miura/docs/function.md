@@ -183,13 +183,11 @@ Notes:
   edge allow rule is written for it. Miura creates no route object either way:
   net-istio generates the ingress for a public Function from the Knative
   Serving instance's configuration (see "Routing ownership" below).
-- `status.url` mirrors the generated Knative Service's own `status.url`, i.e.
+- `status.url` mirrors the *effective external host*: `http://<triggers.http.hostname>` — the custom host's DomainMapping, see "Routing ownership" below — once that mapping is `Ready`, and otherwise the generated Knative Service's own `status.url`, i.e.
   `http://<name>.<domain>` with no path suffix (the Function's
-  `triggers.http.pathPrefix` is not part of any route any more), and is empty
-  until Knative reports one. `triggers.http.hostname` overrides the host the
-  edge allow rule admits, but the URL Knative reports is still the one Knative
-  derives — miura does not rewrite it. There is no TLS/certificate field
-  anywhere in the `Function` API, so nothing here reports `https://`.
+  `triggers.http.pathPrefix` is not part of any route any more); it is empty
+  until one is available. There is no TLS/certificate field anywhere in the
+  `Function` API, so nothing here reports `https://`.
 - `Routed`'s reasons (`Configured`/`Failed`/`NotReady`) and `Ready`'s
   non-`Paused` reasons (`Ready`/`ComponentNotReady`) are not enumerated as
   named constants the way `SourceResolved`/`Built`/`Ready`-while-`Paused` are
@@ -258,8 +256,11 @@ Condition types (`metav1.Condition`):
   `PingSource` is read or written (their CRDs may not be served yet) — see
   "Event delivery" below.
 - `Routed` — only present when `triggers.http` is set. Mirrors the generated
-  Knative Service's own `RoutesReady` condition; reasons: `Configured`,
-  `Failed`, `NotReady`.
+  Knative Service's own `RoutesReady` condition and — when miura generated a
+  DomainMapping for the Function's host (see "Routing ownership" below) — the
+  DomainMapping's own `Ready`: both must be `True`. Reasons: `Configured`,
+  `Failed`, `NotReady` (vocabulary unchanged; a mapping that has not reported
+  yet is `NotReady`, a mapping reporting failure is `Failed`).
 - `AuthConfigured` — only present when `triggers.http.auth.mode: Jwt`.
   Reasons: `Configured` (both generated objects reconciled), `Failed` (the
   reconcile could not write them, or miura is not managing the edge at all
@@ -282,6 +283,11 @@ children, created and garbage-collected automatically:
 
 - Build `Job` (runs `ko`)
 - Knative `Service`
+- Knative `DomainMapping` (`serving.knative.dev/v1beta1`) — at most one,
+  named the effective external hostname verbatim, and only when that hostname
+  differs from the Knative-derived route host (see "Routing ownership"
+  below); labelled `miura.io/managed=true`, `miura.io/function`,
+  `miura.io/function-namespace`
 - `RequestAuthentication` + `AuthorizationPolicy` — only when
   `triggers.http.auth.mode: Jwt`. These are the one exception to the owner
   reference: they have to live in the dedicated function gateway's namespace, so
@@ -478,6 +484,48 @@ routes the Function's whole host), and `triggers.http.gateway.name`/`.namespace`
 no longer influence routing at all — they only decide whether miura writes the
 Function's edge allow rule, below.
 
+### Custom hosts: DomainMappings
+
+A host net-istio derives — `triggers.http.hostname` unset, or equal to
+`<name>.<--default-domain>` — needs nothing from miura: net-istio routes it
+from the Knative Serving instance's configuration above. A host that differs
+from it is a different matter: the edge allow rule admits it and nothing
+routes it (observed live as 404s from funcrepo-derived hostnames, whose
+`<path>.<funcrepo domain>` hosts are usually not the derived ones). For
+exactly that case miura generates a Knative `DomainMapping`
+(`serving.knative.dev/v1beta1`), the platform's custom-host-to-Service
+binding:
+
+- Generated when the effective hostname (`triggers.http.hostname`) is
+  non-empty and differs from the derived route host. With `--default-domain`
+  empty the platform configures no domain and derives no external host at
+  all, so any hostname gets a mapping.
+- Named the hostname itself, verbatim: a DomainMapping's name must BE the
+  fqdn it serves. It lives in the Function's own namespace, with
+  `spec.hostname` set to the hostname and `spec.ref` pointing at the
+  Function's Knative `Service`.
+- Owned by the Function via owner reference (garbage-collected with it), and
+  labelled `miura.io/managed=true`, `miura.io/function`,
+  `miura.io/function-namespace`. A label sweep removes a function's mappings
+  whose name is no longer the effective hostname — renamed host, overridden
+  host equal to the derived one again, or `triggers.http` gone. No
+  finalizer is involved; deleting the Function takes the mapping via the
+  owner reference regardless.
+- net-istio generates the mapping's ingress `VirtualService` bound to the
+  same gateways it routes the derived host through, so routing ownership
+  stays net-istio: miura still authors no `VirtualService` and no `Gateway`.
+- Not gated on `--ensure-function-gateway=false`: that flag owns only the
+  gateway-namespace objects (the allow rule and, for `Jwt`, the auth pair),
+  while a DomainMapping is serving-plane, in the Function's namespace, like
+  the Knative Service itself.
+- TLS stays absent: the `Function` API has no certificate field, and there
+  is nothing to configure a DomainMapping's certificate from. URLs keep
+  reporting `http://`.
+
+Because of the mapping, `Routed` (above) requires both the Service's
+`RoutesReady` and — when a mapping exists — the DomainMapping's own `Ready`,
+and `status.url` moves to the custom host once its mapping is `Ready`.
+
 HTTP only: the `Function` API has no TLS/certificate field, so miura
 configures no HTTPS listener. An HTTPS listener added to the same workload
 by whoever owns the certificates is untouched, and `status.url`/`Routed`
@@ -516,7 +564,7 @@ function hosts' DNS at that gateway's own load-balancer address.
 | gateway `Deployment`/`Service` (the workload) | not miura | Provisioned by the stack as master-stack's `miura-gateway` dependentApp: the upstream istio `gateway` chart, release/namespace `miura-gateway`, pods labelled `app: miura-gateway`, its own `LoadBalancer` Service and its own address. Miura *selects* it, never deploys or configures it — which is what keeps Functions' JWT objects off the shared edge that serves everything else. |
 | `KnativeServing` / `KnativeEventing` | miura, one each | Cluster-level, no owner reference, labelled by nothing — see "Knative platform ownership". |
 | per-Function `AuthorizationPolicy` | miura, one per HTTP Function | Labelled `miura.io/managed=true`, `miura.io/function`, `miura.io/function-namespace`, `miura.io/host`; no owner reference (a different namespace from the `Function`). |
-| net-istio `VirtualService` + `knative-ingress-gateway` `Gateway` | not miura | Generated by net-istio inside the Knative Serving namespace, from the instance miura configures. It is the only route a Function has. |
+| net-istio `VirtualService` + `knative-ingress-gateway` `Gateway` | not miura | Generated by net-istio inside the Knative Serving namespace, from the instance miura configures. It routes the Function's derived host; a custom host is routed by a DomainMapping's generated VirtualService instead — see "Routing ownership", "Custom hosts". |
 
 ### Opting out
 
@@ -772,6 +820,13 @@ changed after creation and are reconciled in place.
   intended for, a `Function` in another namespace. Multi-tenant
   allowlisting/conflict-detection for hostnames and gateways is
   deferred to the reconciler implementation.
+  The routing half of this is no longer theoretical since DomainMappings (see
+  "Routing ownership", "Custom hosts"): a claimed hostname that differs from
+  the derived host is now actually routed, so a cross-namespace clash means
+  two `Function`s genuinely fighting over one host — two DomainMappings
+  naming the same fqdn, whose ingress `VirtualService`s net-istio would
+  dedupe unpredictably — and miura does not detect it. The allow-rule half is
+  unchanged (each namespace's policy still admits its own host).
 - Secret key expectations for `source.secretRef` and
   `build.pushSecretRef` are not enforced by the CRD schema (and likely
   never will be, since Secret shape isn't something CEL can usefully

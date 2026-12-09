@@ -161,7 +161,13 @@ leaf-most parent is adjacent to the function name:
 where `<base>` is `domain` on the funcrepo spec, falling back to the
 operator-wide `--default-domain`. A function directly at the scan root
 contributes no labels: its host is the bare `<name>.<base>`, identical to
-a user-authored Function's default.
+a user-authored Function's default. Whatever hostname a function ends up
+with — path-derived or overridden — is its effective external host, and it
+is actually routed: whenever it differs from the route host Knative derives
+from the Function's name and the operator's `--default-domain`, miura
+generates a Knative DomainMapping for it (see
+[function.md](function.md), "Routing ownership"), which is what makes a
+funcrepo-hosted function reachable under the funcrepo's own base domain.
 
 Rules, in precedence order:
 
