@@ -3,6 +3,11 @@
 # miura generates the edge RequestAuthentication/DENY pair through the
 # ordinary Function pipeline. Name comes from the directory; the hostname
 # is bare (`jwt-hello.<domain>`).
+#
+# The issuer/jwksUri pair is spelled out because the operator-wide
+# --default-jwt-issuer/--default-jwt-jwks-uri pair is single-tenant: it names
+# ONE Authentik application, and Authentik's issuer is per application, so
+# every other audience has to carry its own pair here.
 triggers:
   http:
     auth:
@@ -14,3 +19,5 @@ triggers:
           - fixture-admins
         requiredScopes:
           - fixture:read
+        issuer: https://iam.staging-cluster-lb.lan/application/o/jwt-hello-fixture/
+        jwksUri: http://authentik-server.authentik.svc.cluster.local/application/o/jwt-hello-fixture/jwks/

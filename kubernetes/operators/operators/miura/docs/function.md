@@ -668,6 +668,17 @@ Both default to empty, because no value is correct across environments. A
 — a settled state, fixed by setting the spec fields or reinstalling the
 operator with the flags; the reconciler does not retry it as an error.
 
+The operator-wide pair is **single-tenant**: it names one Authentik
+application (both URLs end in that application's slug), so it only ever
+validates tokens whose `iss` is that application's issuer. Authentik issues
+per application, so every other `Jwt` audience must set its own spec pair —
+otherwise the generated `RequestAuthentication` keeps the default issuer, the
+token's `iss` claim does not match it, and every request is `401` however
+correct the `audiences` list is. The `miura-auth` Terraform module is what
+keeps the two in step: its contract is one string for audience = `client_id`
+= application slug = provider name, so a new fixture audience arrives with
+the URL path its issuer and JWKS URI end in.
+
 ### Opting out
 
 Like the `ALLOW` policy, these objects are part of
