@@ -11,3 +11,9 @@ http-jwt-fixture:
     - fixture:read
 http-jwt-wrong:
   enabled: true
+jwt-hello-fixture:
+  enabled: true
+  requiredGroups:
+    - fixture-admins
+  requiredScopes:
+    - fixture:read

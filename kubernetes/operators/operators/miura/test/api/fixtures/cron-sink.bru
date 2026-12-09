@@ -1,0 +1,28 @@
+meta {
+  name: cron-sink
+  type: http
+  seq: 13
+}
+
+get {
+  url: {{internalUrl}}/
+  body: none
+  auth: none
+}
+
+headers {
+  Host: {{hostHeaderCronSink}}
+}
+
+tests {
+  // The funcrepo-generated `cron-sink` (functions/cron-sink) shares
+  // cmd/cron-sink's source with the `schedule` fixture; what is new here is that
+  // its schedule comes from the repository manifest, so this request asserts the
+  // *generated* Knative Service is served (delivery itself is the PingSource
+  // child's job). No http trigger means a cluster-local Service: reached
+  // through internalUrl with the Service's own cluster-local Host, exactly like
+  // schedule -- see README.md, "What each request asserts".
+  test("cmd/cron-sink answers 204 (no content)", function() {
+    expect(res.getStatus()).to.equal(204);
+  });
+}

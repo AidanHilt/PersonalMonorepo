@@ -7,9 +7,9 @@ against one environment — the whole JWT matrix in one command:
 bruno-matrix --env staging
 ```
 
-That is four mints (via
+That is eight mints (via
 [authentik-test-token](../authentik-test-token/README.md), which owns the
-minting contract) plus one `bru run` with all four tokens injected. There is no
+minting contract) plus one `bru run` with all eight tokens injected. There is no
 token to copy, no environment file to edit and no shell history full of
 credentials. See the collection's own
 [README](../../../../kubernetes/operators/operators/miura/test/api/README.md)
@@ -26,15 +26,18 @@ routing values. Three of its variables matter here:
 | --- | --- |
 | `authentikUrl` | The Authentik base URL to mint against (e.g. `https://iam.staging-cluster-lb.lan`). |
 | `baseUrl` | Printed for context only, so a run that fails at the transport layer is obvious before `bru` reports it. |
-| `internalUrl` | The base URL for the three cluster-local requests. Empty means "this script provisions it": it bridges the cluster-local gateway with `socat` + `kubectl exec` and injects the loopback URL (see "The cluster-local fixtures" below). A set value is used as-is and nothing is bridged. |
+| `internalUrl` | The base URL for the cluster-local requests (`schedule`, `events`, `events-and-schedule`, `events-sink`, `cron-sink`). Empty means "this script provisions it": it bridges the cluster-local gateway with `socat` + `kubectl exec` and injects the loopback URL (see "The cluster-local fixtures" below). A set value is used as-is and nothing is bridged. |
 
 Nothing else is read, and nothing is written to the collection on the headless
 path.
 
-## The four mints
+## The eight mints
 
-One token per JWT request in the collection. The entry names are test-artifact
-names owned by the `miura-auth` Terraform module
+One token per JWT request in the collection, four for each of the two JWT
+functions: the user-authored `http-jwt` fixture (audience `http-jwt-fixture`) and
+the repository-declared `jwt-hello` function (audience `jwt-hello-fixture`, from
+`functions/jwt-hello/miura.yaml`). The entry names are test-artifact names owned
+by the `miura-auth` Terraform module
 ([data.yaml](../../../terraform/modules/miura-auth/data.yaml)); the scopes are
 what make each token's claim set different.
 
@@ -44,11 +47,16 @@ what make each token's claim set different.
 | `authTokenNoScope` | `--entry http-jwt-fixture` (scopes from the entry's Vault `default_scopes`) | `403` — valid token, missing `fixture:read`. |
 | `authTokenNoGroups` | `--entry http-jwt-fixture --scopes fixture:read` | `403` — valid token with no `groups` claim at all. |
 | `authTokenWrongAudience` | `--entry http-jwt-wrong` | `401` — the `RequestAuthentication` rejects the audience outright. |
+| `authTokenJwtHello` | `--entry jwt-hello-fixture --scopes "openid profile fixture:read"` | `200` — same claim set, `jwt-hello`'s audience. |
+| `authTokenJwtHelloNoScope` | `--entry jwt-hello-fixture` (its `default_scopes`) | `403` — valid token, missing `fixture:read`. |
+| `authTokenJwtHelloNoGroups` | `--entry jwt-hello-fixture --scopes fixture:read` | `403` — valid token with no `groups` claim at all. |
+| `authTokenJwtHelloWrongAudience` | `--entry http-jwt-wrong` | `401` — the same wrong-audience provider the `http-jwt` case uses. |
 
-The matrix is printed before the run, including the `minimal` request's `200`
-and a note that `schedule`, `events` and `events-and-schedule` are cluster-local
-(`204` only through the exec-bridged forward the script provisions) — see "The
-cluster-local fixtures" below for how that hop is provisioned.
+The matrix is printed before the run: the `200`s (`minimal`, `hello`, `override`,
+`hola`), the eight JWT cases, and a note that `schedule`, `events`,
+`events-and-schedule`, `events-sink` and `cron-sink` are cluster-local (`204` only
+through the exec-bridged forward the script provisions) — see "The cluster-local
+fixtures" below for how that hop is provisioned.
 
 Two status semantics worth keeping straight, since they are two different
 rejection layers: an absent token is denied by the `DENY` policy (`403 RBAC:
@@ -58,8 +66,10 @@ asserts both, and the README's "What each request asserts" explains why.
 
 ## The cluster-local fixtures (the exec-bridged forward this script owns)
 
-Three of the requests — `schedule`, `events` and `events-and-schedule` — address
-Knative `Service`s with no HTTP trigger. Those are `Visibility: ClusterLocal`, so
+Three of the user-authored requests — `schedule`, `events` and
+`events-and-schedule` — address Knative `Service`s with no HTTP trigger, and the
+two funcrepo-generated ones (`events-sink`, `cron-sink`) are in exactly the same
+position. Those are `Visibility: ClusterLocal`, so
 net-istio publishes no external `VirtualService` for them and no load balancer can
 reach them at all: `baseUrl` cannot answer them however the cluster is set up.
 They are addressed through the collection's `internalUrl` variable instead, with a
@@ -89,7 +99,7 @@ accepted socket peer is `127.0.0.1` — observed on staging, 2026-12-08, in the
 pod's TCP table during an active forward (`127.0.0.1:33678 → 127.0.0.1:8081`).
 The edge is deny-by-default (`explicit-deny-all`, plus the `allow-intra-cluster`
 and `allow-cluster-local` tiers), and no tier admits a loopback source, so all
-three cluster-local fixtures answered `403 RBAC: access denied`. The edge policy
+five cluster-local fixtures answered `403 RBAC: access denied`. The edge policy
 is deliberately unchanged: a port-forward bypasses envoy's authorization layer by
 construction (anyone with `pods/portforward` rights can dial any pod directly,
 whatever the policy says), so a loopback tier would buy no security while
@@ -138,8 +148,9 @@ socat TCP-LISTEN:8081,fork,reuseaddr \
 
 The bridge needs `socat` and `kubectl` on `PATH` and a `KUBECONFIG` pointing at
 the cluster being tested — the same ambient context the sibling scripts assume,
-since no `--context` is passed. It is needed *only* for those three cases: the JWT
-requests and `minimal` route externally through `baseUrl` and never touch it.
+since no `--context` is passed. It is needed *only* for those five cases: the
+plain HTTP requests (`minimal`, `hello`, `override`, `hola`) and the JWT requests
+route externally through `baseUrl` and never touch it.
 
 Every failure is non-fatal by design — the external cases still assert, and
 `bru`'s exit code is what reflects the run. Each one warns, names what will fail,
@@ -147,14 +158,14 @@ and leaves `internalUrl` unset rather than pointing it at the loopback port:
 
 | Failure | What happens |
 | --- | --- |
-| `socat` not on `PATH` | A warning naming the three cases that will fail. |
+| `socat` not on `PATH` | A warning naming the five cases that will fail. |
 | `kubectl` not on `PATH`, or it cannot read the `EndpointSlice` | The same warning, with `kubectl`'s own message above it. |
 | No ready endpoint, no endpoint port named `http2` (the Service's plaintext port name), no pod carrying that IP, or no `istio-proxy` container | A warning naming the step that failed and what it found there. |
 | Port 8081 already bound (typically another forward) | `socat` exits at once with its own `bind …: Address already in use` message, which the script prints. `internalUrl` is then left unset for the run rather than pointed at whatever else holds the port, so a foreign listener never receives these requests. |
 
 `--gui` is the documented exception: the bridge only lives as long as a headless
 run, so a GUI session needs `internalUrl` filled in — the script warns when it is
-empty rather than leaving three requests silently broken.
+empty rather than leaving five requests silently broken.
 
 ## Usage
 
@@ -192,7 +203,7 @@ bruno-matrix --env staging --gui
 
 ## The GUI variant
 
-`--gui` mints the same four tokens, writes them into
+`--gui` mints the same eight tokens, writes them into
 `environments/<name>-private.bru` and opens Bruno. It runs no request.
 
 The private file is the mechanism, not a convenience: the GUI cannot reliably be
@@ -200,7 +211,7 @@ handed an `--env`/`--env-var` pair on any platform, while a
 `<name>-private.bru` is layered over the committed `<name>.bru` for that
 environment and is picked up by the GUI's environment selector. It is
 [gitignored](../../../../kubernetes/operators/operators/miura/test/api/.gitignore),
-holds the committed routing values with the four token values added, and is
+holds the committed routing values with the eight token values added, and is
 re-seeded on every run — its tokens are short-lived, so regenerating is the
 point. The collection itself stays credential-free: no request file and no
 committed environment ever carries a token.
@@ -244,7 +255,7 @@ A direct `bru run` has no bridge behind it, so add
 `--env-var internalUrl=http://127.0.0.1:8081` (with a forward of your own
 running — the `socat` + `kubectl exec` line above, since a plain
 `kubectl port-forward` no longer passes the edge's authorization) if you also
-want the three cluster-local requests to assert — otherwise they fail at the
+want the cluster-local requests to assert — otherwise they fail at the
 transport layer, which is the same trade the empty `internalUrl` convention
 describes above.
 
@@ -260,8 +271,9 @@ Nix checks have no access to.
   (`pkgs.ahilt-scripts.authentik-test-token`).
 - An active Vault context with `VAULT_ADDR`/`VAULT_TOKEN` that can read the
   `miura-auth` KV mount, and the `miura-auth` Terraform module already applied on
-  that cluster (Authentik providers `http-jwt-fixture`/`http-jwt-wrong`, their
-  service accounts and their Vault entries). A missing one is reported by the
+  that cluster (Authentik providers
+  `http-jwt-fixture`/`jwt-hello-fixture`/`http-jwt-wrong`, their service accounts
+  and their Vault entries). A missing one is reported by the
   mint as a failure naming exactly that, never as an empty token.
 - `bru` (Bruno CLI, `pkgs.bruno-cli`) on `PATH` for the headless path; for
   `--gui`, the desktop app (`pkgs.bruno` on NixOS desktops, the `bruno` Homebrew
@@ -270,11 +282,11 @@ Nix checks have no access to.
   committed gateway address for `staging`, but `local`'s `baseUrl` is deliberately
   empty until you fill it in (a port-forward). The script warns when it is empty.
 - `kubectl` on `PATH` with a `KUBECONFIG` for the cluster under test, unless the
-  environment sets `internalUrl` itself: the three cluster-local fixtures need the
-  bridge described above, and without it the script warns and those three fail.
+  environment sets `internalUrl` itself: the cluster-local fixtures need the
+  bridge described above, and without it the script warns and those five fail.
   It also needs the RBAC that bridge uses — `create` on `pods/exec` in
   `istio-system`, plus `get` on `pods` and `endpointslice` there (the
   port-forward it replaced needed `pods/portforward` instead).
-- `socat` on `PATH` for the same three fixtures: it is the host end of that
-  bridge. Without it the script warns and those three fail, exactly like a
+- `socat` on `PATH` for the same fixtures: it is the host end of that
+  bridge. Without it the script warns and those five fail, exactly like a
   missing `kubectl`.

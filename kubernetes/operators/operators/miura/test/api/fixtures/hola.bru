@@ -1,0 +1,29 @@
+meta {
+  name: hola
+  type: http
+  seq: 11
+}
+
+get {
+  url: {{baseUrl}}/{{functionPathHola}}
+  body: none
+  auth: none
+}
+
+headers {
+  Host: {{hostHeaderHola}}
+}
+
+tests {
+  // The funcrepo-generated `hola` (functions/api/hola): same Go source as
+  // `hello`, but it sits one directory deep, so its hostname is derived from the
+  // path -- `hola` + the `api` label + the installation's whole default domain
+  // (`api.staging-cluster-lb.lan`), hence the doubled label in the environment
+  // file. See docs/funcrepo.md, "Hostnames", and README.md, "What each request
+  // asserts": the body assertion is what tells a real answer apart from an
+  // edge-only 200.
+  test("cmd/hello answers 200 with the server's body", function() {
+    expect(res.getStatus()).to.equal(200);
+    expect(res.getBody()).to.contain("hello from miura");
+  });
+}

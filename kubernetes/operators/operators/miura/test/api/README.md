@@ -1,13 +1,15 @@
 # miura API collection (Bruno)
 
-A [Bruno](https://www.usebruno.com) collection with one request per valid
-`Function` fixture in [`../fixtures/valid/`](../fixtures/valid/) — `minimal`,
-`schedule`, `events`, `events-and-schedule` and `http-jwt` — plus three
-claim-level variants of the `http-jwt` request (`http-jwt-no-scope`,
-`http-jwt-wrong-audience`, `http-jwt-no-groups`) that pin one JWT enforcement
-rule each. Each request calls the deployed function over HTTP and asserts the
-status the fixture's `ko` package (`../functions/`) — or, for the JWT
-cases, the Istio auth layer in front of it — replies with.
+A [Bruno](https://www.usebruno.com) collection with one request per `Function`
+the test installation serves: the five user-authored fixtures (`minimal`,
+`schedule`, `events`, `events-and-schedule`, `http-jwt`) and the six the
+`FunctionRepository` reconciler generates from this repository's
+[`functions/`](../../../../../../functions/) tree (`hello`, `override`, `hola`,
+`events-sink`, `cron-sink`, `jwt-hello`). Three claim-level variants of
+`http-jwt` (`http-jwt-no-scope`, `http-jwt-wrong-audience`, `http-jwt-no-groups`)
+and three of `jwt-hello` pin one JWT enforcement rule each. Each request calls the
+deployed function over HTTP and asserts the status the function's `ko` package —
+or, for the JWT cases, the Istio auth layer in front of it — replies with.
 
 The collection is *fully parameterized*: no request file carries a host, a
 path or a credential. Every value comes from a Bruno environment, so moving
@@ -41,7 +43,7 @@ request's test fails, so it is what a future CI job would call; a JUnit
 reporter (`bru run --env local --reporter-junit results.xml`) is the intended
 shape for that, but no CI wiring exists yet and none is in scope here.
 
-Minting all four tokens and running the collection in one command is
+Minting all eight tokens and running the collection in one command is
 `bruno-matrix` (see
 [its README](../../../../../../nix/scripts/scripts/bruno-matrix/README.md)):
 
@@ -49,11 +51,11 @@ Minting all four tokens and running the collection in one command is
 bruno-matrix --env staging
 ```
 
-It reads `authentikUrl` from the same environment file, mints the four tokens
+It reads `authentikUrl` from the same environment file, mints the eight tokens
 through `authentik-test-token`, and passes them to `bru run` as `--env-var`
 values, so nothing token-shaped is written anywhere. When the environment's
-`internalUrl` is empty it also provisions the internal hop the three
-cluster-local requests need (an exec-bridged forward of the
+`internalUrl` is empty it also provisions the internal hop the five cluster-local
+requests need (an exec-bridged forward of the
 `knative-local-gateway`, see "What each request asserts"), so one command runs the
 whole matrix. `--gui` seeds `environments/<name>-private.bru` with fresh values
 and opens the GUI instead.
@@ -66,7 +68,7 @@ installation, which is not something the Nix checks have.
 | Path | What it is |
 | --- | --- |
 | `bruno.json` | Collection root marker (name, type, ignore list). |
-| `fixtures/` | One request per valid fixture, plus the three claim-level `http-jwt` variants, named after the fixture. |
+| `fixtures/` | One request per fixture — the five user-authored ones and the six funcrepo-generated ones — plus the three claim-level `http-jwt` and three `jwt-hello` variants, named after the fixture or generated Function. |
 | `environments/` | One `.bru` file per environment. Values only. |
 
 `fixtures/` is a Bruno folder, not a fixtures directory in the
@@ -81,28 +83,33 @@ are never edited to point somewhere else).
 
 | Variable | Meaning |
 | --- | --- |
-| `baseUrl` | `scheme://host[:port]` of the endpoint fronting the functions, with no trailing slash — e.g. the dedicated miura gateway that fronts the function hosts (master-stack's `miura-gateway`, which an environment enables explicitly; its own load-balancer address) or a port-forward. It carries the scheme and the port, so there is no separate scheme/port variable. The three cluster-local requests use `internalUrl` instead; see below. |
-| `internalUrl` | `scheme://host[:port]` of an endpoint that reaches the cluster's **internal** network, with no trailing slash — the base URL for the three cluster-local requests (`schedule`, `events`, `events-and-schedule`), whose Knative `Service`s are `Visibility: ClusterLocal` and therefore have no external `VirtualService` at all. Empty (both committed environments) means "`bruno-matrix` provisions it": the script starts an exec-bridged forward to the `knative-local-gateway` in `istio-system` (a `socat` listener on `127.0.0.1:8081` whose connections become `kubectl exec … nc <podIP> 8081`), injects `http://127.0.0.1:8081`, and kills the bridge when the run ends. A value you set is used as-is and nothing is bridged — that is the user-managed case. No other request reads it. |
+| `baseUrl` | `scheme://host[:port]` of the endpoint fronting the functions, with no trailing slash — e.g. the dedicated miura gateway that fronts the function hosts (master-stack's `miura-gateway`, which an environment enables explicitly; its own load-balancer address) or a port-forward. It carries the scheme and the port, so there is no separate scheme/port variable. The cluster-local requests use `internalUrl` instead; see below. |
+| `internalUrl` | `scheme://host[:port]` of an endpoint that reaches the cluster's **internal** network, with no trailing slash — the base URL for the cluster-local requests (`schedule`, `events`, `events-and-schedule`, `events-sink`, `cron-sink`), whose Knative `Service`s are `Visibility: ClusterLocal` and therefore have no external `VirtualService` at all. Empty (both committed environments) means "`bruno-matrix` provisions it": the script starts an exec-bridged forward to the `knative-local-gateway` in `istio-system` (a `socat` listener on `127.0.0.1:8081` whose connections become `kubectl exec … nc <podIP> 8081`), injects `http://127.0.0.1:8081`, and kills the bridge when the run ends. A value you set is used as-is and nothing is bridged — that is the user-managed case. No other request reads it. |
 | `authentikUrl` | Base URL of the Authentik instance that issues this cluster's tokens, with no trailing slash — what token minting uses as the token endpoint's base. No request sends it: it is the environment's record of *which* IdP its tokens come from, so `bruno-matrix` can mint against the right one without a flag. |
 | `authToken` | Bearer token for the `http-jwt` request: audience, `groups` and the required `fixture:read` scope all correct. Empty means "send the request unauthenticated". |
 | `authTokenNoScope` | Bearer token for the `http-jwt-no-scope` request: audience and `groups` correct, but without the function's required `fixture:read` scope. Empty skips that request. |
 | `authTokenNoGroups` | Bearer token for the `http-jwt-no-groups` request: the required `fixture:read` scope present, but minted without the `profile` scope, so it carries no `groups` claim at all. Empty skips that request. |
 | `authTokenWrongAudience` | Bearer token for the `http-jwt-wrong-audience` request: a real Authentik token issued by a different provider, so its `aud` is not accepted. Empty skips that request. |
-| `hostHeader<Fixture>` | Value sent as the `Host` header for that fixture's request. The edge gateway routes on the `Host` header (see `../../IMPLEMENTERS.md`, "Routing: why miura publishes none"), so for the two externally served fixtures it is the function's own hostname — `<name>.<domain>`, where `<domain>` is the installation's `--default-domain` (`minimal.api.staging-cluster-lb.lan` on staging) — not the gateway's. For `Schedule`, `Events` and `EventsAndSchedule` it is the Service's cluster-local hostname instead, `<name>.<namespace>.svc.cluster.local`, matching the `Host` the mesh-mode `VirtualService` net-istio generates expects. |
+| `authTokenJwtHello` | Bearer token for the `jwt-hello` request: audience `jwt-hello-fixture`, `groups` and the required `fixture:read` scope all correct. Empty means "send the request unauthenticated". |
+| `authTokenJwtHelloNoScope` | Bearer token for the `jwt-hello-no-scope` request: audience and `groups` correct, but without the function's required `fixture:read` scope. Empty skips that request. |
+| `authTokenJwtHelloNoGroups` | Bearer token for the `jwt-hello-no-groups` request: the required `fixture:read` scope present, but minted without the `profile` scope, so it carries no `groups` claim at all. Empty skips that request. |
+| `authTokenJwtHelloWrongAudience` | Bearer token for the `jwt-hello-wrong-audience` request: a token issued by a different provider (the same wrong-audience provider the `http-jwt` case uses), so its `aud` is not `jwt-hello-fixture`. Empty skips that request. |
+| `hostHeader<Fixture>` | Value sent as the `Host` header for that fixture's request. The edge gateway routes on the `Host` header (see `../../IMPLEMENTERS.md`, "Routing: why miura publishes none"), so for a fixture with an HTTP trigger it is the function's own hostname — `<name>.<domain>`, where `<domain>` is the installation's `--default-domain` (`minimal.api.staging-cluster-lb.lan` on staging) — not the gateway's. A funcrepo-generated function additionally gets the labels its directory path contributes: `hola` lives at `functions/api/hola`, so its host is `hola.api.` + the whole domain `api.staging-cluster-lb.lan` → `hola.api.api.staging-cluster-lb.lan` (see `../../docs/funcrepo.md`, "Hostnames"). For `Schedule`, `Events`, `EventsAndSchedule`, `EventsSink` and `CronSink` it is the Service's cluster-local hostname instead, `<name>.<namespace>.svc.cluster.local`, matching the `Host` the mesh-mode `VirtualService` net-istio generates expects. |
 | `functionPath<Fixture>` | Path appended to `baseUrl` for that fixture's request. |
 
 `<Fixture>` is one of `Minimal`, `Schedule`, `Events`, `EventsAndSchedule`,
-`HttpJwt` — one host/path pair per request. Tokens are not part of that
-pairing: each of the four tokens belongs to exactly one request (the same
-function, a different claim set per token — see "What each request asserts").
-Counting everything, every environment file declares seventeen names: `baseUrl`,
-`internalUrl`, `authentikUrl`, the four tokens, and ten
-`hostHeader<Fixture>`/`functionPath<Fixture>` values.
+`HttpJwt`, `Hello`, `Override`, `Hola`, `EventsSink`, `CronSink` and `JwtHello` —
+one host/path pair per fixture (the claim-level variants reuse their function's
+pair). Tokens are not part of that pairing: each of the eight tokens belongs to
+exactly one request (the same function, a different claim set per token — see
+"What each request asserts"). Counting everything, every environment file
+declares thirty-three names: `baseUrl`, `internalUrl`, `authentikUrl`, the eight
+tokens, and twenty-two `hostHeader<Fixture>`/`functionPath<Fixture>` values.
 
-Host and path are per request rather than one shared `hostHeader` and
+Host and path are per fixture rather than one shared `hostHeader` and
 `functionPath` because each `Function` is its own Knative `Service` with its
-own URL, and (for the two with `triggers.http`) its own `VirtualService`
-host: one environment can address all five functions at once.
+own URL, and (for those with `triggers.http`) its own `VirtualService`
+host: one environment can address all eleven functions at once.
 
 The committed environments carry the non-secret routing values for the
 environment they name — `staging.bru` points `baseUrl` at the staging cluster's
@@ -111,10 +118,12 @@ load-balancer address), `authentikUrl` at that cluster's Authentik
 (`https://iam.staging-cluster-lb.lan`), and leaves `internalUrl` empty so
 `bruno-matrix` provisions the internal hop — so a fresh clone can run against
 that cluster without editing anything. The `hostHeader<Fixture>` values are
-split to match: the externally routed `minimal` and `http-jwt` requests name the
-hosts under `api.staging-cluster-lb.lan` that miura serves, while the three
-cluster-local ones name `<name>.miura-dev.svc.cluster.local` (`miura-dev` is the
-namespace the fixtures are installed in). An environment for somewhere else (a
+split to match: the externally routed requests (`minimal`, `http-jwt`, `hello`,
+`override`, `hola`, `jwt-hello`) name the hosts under `api.staging-cluster-lb.lan`
+that miura serves — including `hola`'s doubled `api.api` label, which is exactly
+what deriving its hostname from its `functions/api/hola` path produces — while
+the five cluster-local ones name `<name>.miura-dev.svc.cluster.local` (`miura-dev`
+is the namespace the fixtures are installed in). An environment for somewhere else (a
 different cluster, a port-forward) is a copy with different values; what one
 looks like (values are illustrative — the hosts and the gateway address are
 placeholders):
@@ -128,6 +137,10 @@ vars {
   authTokenNoScope:
   authTokenNoGroups:
   authTokenWrongAudience:
+  authTokenJwtHello:
+  authTokenJwtHelloNoScope:
+  authTokenJwtHelloNoGroups:
+  authTokenJwtHelloWrongAudience:
   hostHeaderMinimal: minimal.example.internal
   functionPathMinimal:
   hostHeaderSchedule: schedule.functions.example.svc.cluster.local
@@ -138,6 +151,18 @@ vars {
   functionPathEventsAndSchedule:
   hostHeaderHttpJwt: http-jwt.example.internal
   functionPathHttpJwt:
+  hostHeaderHello: hello.example.internal
+  functionPathHello:
+  hostHeaderOverride: override.example.internal
+  functionPathOverride:
+  hostHeaderHola: hola.api.example.internal
+  functionPathHola:
+  hostHeaderEventsSink: events-sink.functions.example.svc.cluster.local
+  functionPathEventsSink:
+  hostHeaderCronSink: cron-sink.functions.example.svc.cluster.local
+  functionPathCronSink:
+  hostHeaderJwtHello: jwt-hello.example.internal
+  functionPathJwtHello:
 }
 ```
 
@@ -145,7 +170,7 @@ The `functionPath<Fixture>` values are empty because routing is by the `Host`
 header alone: the request URL is `{{baseUrl}}/{{functionPath<Fixture>}}`, so
 an empty path is the single `/` at the gateway root, which the
 `VirtualService` for that host matches. Only fill in a path if something in
-front of the gateway needs one. The three cluster-local requests build the same
+front of the gateway needs one. The five cluster-local requests build the same
 URL shape from `internalUrl` (`{{internalUrl}}/`) and have no per-fixture path
 at all — the `Host` header is the whole routing decision there too.
 
@@ -155,7 +180,7 @@ at all — the `Host` header is the whole routing decision there too.
 2. Change values only — point `baseUrl` at that cluster's gateway and
    `authentikUrl` at that cluster's Authentik, leave `internalUrl` empty so
    `bruno-matrix` provisions the cluster-local hop (or set it to your own
-   endpoint and manage it yourself), and leave the four token
+   endpoint and manage it yourself), and leave the eight token
    variables empty — but put credentials in `<name>-private.bru` (see
    "Credentials"). Do not add, rename or drop variables, and never edit a file
    under `fixtures/`.
@@ -179,9 +204,10 @@ them so a fresh clone works with no local edit: `baseUrl`, `internalUrl`,
 `authentikUrl`, `hostHeader<Fixture>` and `functionPath<Fixture>` are shared across
 machines and are expected in git.
 
-Credentials are different. `authToken`, `authTokenNoScope`, `authTokenNoGroups`
-and `authTokenWrongAudience` are empty in every committed file and must stay
-that way; real values belong in
+Credentials are different. `authToken`, `authTokenNoScope`, `authTokenNoGroups`,
+`authTokenWrongAudience`, `authTokenJwtHello`, `authTokenJwtHelloNoScope`,
+`authTokenJwtHelloNoGroups` and `authTokenJwtHelloWrongAudience` are empty in
+every committed file and must stay that way; real values belong in
 
 - `environments/<name>-private.bru` — ignored by
   [`.gitignore`](.gitignore), so a local copy with real values never shows up
@@ -191,7 +217,7 @@ that way; real values belong in
 
 Leaving `authToken` empty in the committed files is not an accident: it is
 the unauthenticated case the `http-jwt` request asserts (answered `403` by the
-`DENY` policy — see below). The other three token variables have no meaning when
+`DENY` policy — see below). The other seven token variables have no meaning when
 empty — those requests simply skip their assertion.
 
 ## What each request asserts
@@ -206,6 +232,22 @@ empty — those requests simply skip their assertion.
 | `schedule` | `cmd/cron-sink` | `204` |
 | `events` | `cmd/event-sink` | `204` |
 | `events-and-schedule` | `cmd/event-sink` | `204` |
+| `hello` | `cmd/hello` (funcrepo `hello`) | `200` whose body contains `hello from miura` |
+| `override` | `cmd/hello` (funcrepo `override`) | `200` whose body contains `hello from miura` |
+| `hola` | `cmd/hello` (funcrepo `hola`, derived hostname) | `200` whose body contains `hello from miura` |
+| `events-sink` | `cmd/event-sink` (funcrepo `events-sink`) | `204` |
+| `cron-sink` | `cmd/cron-sink` (funcrepo `cron-sink`) | `204` |
+| `jwt-hello` | `cmd/hello` (funcrepo `jwt-hello`) | `403` with an empty `authTokenJwtHello`, `200` with one |
+| `jwt-hello-no-scope` | `cmd/hello` (funcrepo `jwt-hello`) | `403` with an `authTokenJwtHelloNoScope` that lacks the required `fixture:read` scope; skipped when empty |
+| `jwt-hello-wrong-audience` | `cmd/hello` (funcrepo `jwt-hello`) | `401` with an `authTokenJwtHelloWrongAudience` issued for another audience; skipped when empty |
+| `jwt-hello-no-groups` | `cmd/hello` (funcrepo `jwt-hello`) | `403` with an `authTokenJwtHelloNoGroups` that has no `groups` claim; skipped when empty |
+
+The three funcrepo-built copies of `cmd/hello` (`hello`, `override`, `hola`)
+assert the body as well as the status, unlike `minimal`: a `200` alone would also
+be what an edge answering on its own behalf returns. `override` differs from
+`hello` only in its build env (`miura-defaults.yaml` cascade) and `hola` only in
+its derived hostname, so the body is what proves each generated function is
+really served at its own host.
 
 The three `http-jwt-*` requests exist because `mode: Jwt` enforcement has three
 independently deniable layers and a single `200` proves none of them (see
@@ -226,6 +268,15 @@ independently deniable layers and a single `200` proves none of them (see
   scope has no `groups` claim at all, so this request is what pins the
   fail-closed reading.
 
+The four `jwt-hello*` requests repeat exactly those three cases against a second
+Function whose JWT spec comes from the repository rather than a user-authored
+fixture: `functions/jwt-hello/miura.yaml` declares `mode: Jwt` with audience
+`jwt-hello-fixture`, the same `fixture-admins` group and the same `fixture:read`
+scope, so the operator generates that edge pair through the ordinary Function
+pipeline and the same three statuses must come back. A `403` where `401` is
+expected (or the reverse) means the rejection moved between layers there too —
+which is why each function gets its own four tokens rather than one shared set.
+
 The status a rejection comes back with is itself meaningful, because two layers
 can reject: a request carrying **no token at all** is denied by the `DENY`
 policy's "no principal" rule, and the gateway answers `403 RBAC: access denied`;
@@ -241,13 +292,16 @@ attach to the dedicated miura gateway, which serves function hosts and nothing
 else, so there is no custom token header to know about (see
 `../../IMPLEMENTERS.md`, the decision log's "Dedicated function gateway").
 
-Each of the four tokens has its own variable even though all four requests
-address the same function through the same host and path: the difference
+Each of the four `http-jwt*` tokens has its own variable even though all four
+requests address the same function through the same host and path: the difference
 between them is the token's claim set, not the request, and one variable per
 claim set is what lets the whole collection pass in a single `bru run`. Sharing
 a variable between `http-jwt` and `http-jwt-no-groups` would not: those two want
 opposite tokens (one *with* the `groups` claim, one without it), so either one
-of them fails depending on which token was pasted in. Mint all four with
+of them fails depending on which token was pasted in. The `jwt-hello*` quartet is
+the same shape against another audience, and `jwt-hello-wrong-audience`
+deliberately reuses `http-jwt`'s wrong-audience provider: a token that is valid
+for *neither* function is what makes the `401` meaningful. Mint all eight with
 `authentik-test-token` (see "Where do the tokens come from?" below).
 
 The `204`s are not a typo: `cmd/event-sink`/`cmd/cron-sink` reply
@@ -255,14 +309,16 @@ The `204`s are not a typo: `cmd/event-sink`/`cmd/cron-sink` reply
 handed), so a bare `GET` at their URL is what proves the function is served
 and reachable.
 
-`schedule`, `events` and `events-and-schedule` have no `triggers.http`, so
-their Knative `Service` is cluster-local (`Visibility: ClusterLocal`) and
-net-istio generates no external `VirtualService` for them: no load balancer can
-reach them, by design, which is why they are the only three requests that use
-`internalUrl` instead of `baseUrl`. Their `Host` header is the service's
-cluster-local hostname, `<name>.<namespace>.svc.cluster.local` —
+`schedule`, `events`, `events-and-schedule`, `events-sink` and `cron-sink` have
+no `triggers.http`, so their Knative `Service` is cluster-local (`Visibility:
+ClusterLocal`) and net-istio generates no external `VirtualService` for them: no
+load balancer can reach them, by design, which is why they are the only five
+requests that use `internalUrl` instead of `baseUrl`. Their `Host` header is the
+service's cluster-local hostname, `<name>.<namespace>.svc.cluster.local` —
 `<name>.miura-dev.svc.cluster.local` for the committed values — which is the host
-Knative serves them under.
+Knative serves them under. (`events-sink` and `cron-sink` are the two
+funcrepo-generated ones; their cluster-locality comes from the manifest having no
+http trigger, exactly like the user-authored three.)
 
 That hop is **`bruno-matrix`'s job, not yours**. The internal entry point is the
 `knative-local-gateway` `Service` in `istio-system` (port 8081; its `Gateway`
@@ -276,10 +332,11 @@ provisions the hop itself: its exec-bridged forward (a listener on
 port to accept, `internalUrl=http://127.0.0.1:8081` injected into the run, and a
 kill on exit (an `EXIT` trap, so Ctrl-C leaves nothing behind either). Setting
 `internalUrl` yourself takes the hop over: a set value is used as-is and the
-script provisions nothing. The forward is needed for those three requests *only* —
-`minimal` and the four `http-jwt*` requests route externally through `baseUrl`
+script provisions nothing. The forward is needed for those five requests *only* —
+`minimal`, `hello`, `override`, `hola` and the eight `http-jwt*`/`jwt-hello*`
+requests route externally through `baseUrl`
 and never touch it. Running `bru run` directly, without `bruno-matrix`, means
-provisioning `internalUrl` yourself; left empty it makes those three requests
+provisioning `internalUrl` yourself; left empty it makes those five requests
 fail at the transport layer.
 
 ## Relationship to `test/fixtures/`
@@ -319,9 +376,28 @@ already described. Nothing referenced the old path.
   authentik-test-token --entry <some-other-audience> --authentik-url https://iam.example.internal
   ```
 
+  The `jwt-hello*` quartet is the same four mints against the repository-declared
+  function's audience — `jwt-hello-fixture` instead of `http-jwt-fixture`, with
+  the same scopes and the same wrong-audience provider for the `401`:
+
+  ```sh
+  # 200 for jwt-hello
+  authentik-test-token --entry jwt-hello-fixture --authentik-url https://iam.example.internal \
+    --scopes "openid profile fixture:read"
+  # 403 for jwt-hello-no-scope
+  authentik-test-token --entry jwt-hello-fixture --authentik-url https://iam.example.internal
+  # 403 for jwt-hello-no-groups
+  authentik-test-token --entry jwt-hello-fixture --authentik-url https://iam.example.internal \
+    --scopes fixture:read
+  # 401 for jwt-hello-wrong-audience (the same wrong-audience provider)
+  authentik-test-token --entry <some-other-audience> --authentik-url https://iam.example.internal
+  ```
+
   Feed the results to `bru run` with `--env-var authToken=<token>`
   (plus `--env-var authTokenNoScope=...`, `--env-var authTokenNoGroups=...`,
-  `--env-var authTokenWrongAudience=...`),
+  `--env-var authTokenWrongAudience=...`, `--env-var authTokenJwtHello=...`,
+  `--env-var authTokenJwtHelloNoScope=...`, `--env-var authTokenJwtHelloNoGroups=...`,
+  `--env-var authTokenJwtHelloWrongAudience=...`),
   or paste them into an ignored `environments/<name>-private.bru`. Either way
   nothing token-shaped is committed; `--env-var` keeps it out of the tree at the
   cost of leaving it in shell history, which is why the private env file is the
@@ -329,14 +405,14 @@ already described. Nothing referenced the old path.
 
   `bruno-matrix` (see
   [its README](../../../../../../nix/scripts/scripts/bruno-matrix/README.md))
-  automates exactly that: all four mints above plus the `bru run` that consumes
+  automates exactly that: all eight mints above plus the `bru run` that consumes
   them, taking `--authentik-url` from the environment's `authentikUrl`.
 - **JWT enforcement is reconciled.** `triggers.http.auth.mode: Jwt` now
   generates the `RequestAuthentication` and `DENY` `AuthorizationPolicy` for
   the Function's host (see `../../IMPLEMENTERS.md`, "JWT authentication"), so
-  the `http-jwt` function really answers `403` with an empty `authToken` and
-  `200` with a token that satisfies its `audiences`/`requiredGroups`/
-  `requiredScopes`. That behavior depends on the operator having an effective
+  both `http-jwt` and the funcrepo-generated `jwt-hello` really answer `403` with
+  an empty token and `200` with one that satisfies their
+  `audiences`/`requiredGroups`/`requiredScopes`. That behavior depends on the operator having an effective
   issuer/JWKS pair — the Function's own `jwt.issuer`/`jwksUri`, or the
   operator-wide `--default-jwt-issuer`/`--default-jwt-jwks-uri`. Without one,
   the Function reports `AuthConfigured=False`/`IssuerMissing` and *no* auth

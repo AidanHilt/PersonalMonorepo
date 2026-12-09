@@ -6,41 +6,52 @@
 
 set -euo pipefail
 
-# Mints every token the miura Bruno collection needs -- all four, in one command
+# Mints every token the miura Bruno collection needs -- all eight, in one command
 # -- and then either runs the collection headlessly (`bru run`) or seeds the
 # gitignored private environment file and opens the GUI.
 #
-# It also owns the one hop the collection cannot do without: the three cluster-local
+# It also owns the one hop the collection cannot do without: the cluster-local
 # fixtures are reached through `internalUrl`, and an empty internalUrl in the
 # environment file makes provisioning it this script's job (exec-bridged forward,
 # probe, inject, trap-clean -- see the constants below).
 #
 # Minting itself is deliberately not implemented here: authentik-test-token owns
 # that contract (OAuth2 client credentials read out of Vault KV), and this script
-# only knows which four mints the collection's four token variables want. The two
-# entry names below are test-artifact names owned by the miura-auth Terraform
-# module's data file -- change them there first, not here:
+# only knows which mints the collection's token variables want. The entry names
+# below are test-artifact names owned by the miura-auth Terraform module's data
+# file -- change them there first, not here:
 #   nix/terraform/modules/miura-auth/data.yaml
+# `http-jwt-fixture` serves the four tokens of the user-authored http-jwt fixture,
+# `jwt-hello-fixture` the four of the repository-declared jwt-hello Function (its
+# audience, in functions/jwt-hello/miura.yaml), and the same wrong-audience
+# provider answers for both 401 cases.
 readonly ENTRY_FIXTURE="http-jwt-fixture"
+readonly ENTRY_FIXTURE_JWT_HELLO="jwt-hello-fixture"
 readonly ENTRY_WRONG_AUDIENCE="http-jwt-wrong"
 
-# The four mints, one per token variable (see the collection's README, "What each
-# request asserts"):
-#   authToken              fixture entry, openid profile fixture:read -> 200
-#   authTokenNoScope       fixture entry, its Vault default_scopes  -> 403
-#   authTokenNoGroups      fixture entry, fixture:read only         -> 403
-#   authTokenWrongAudience wrong entry, its default_scopes          -> 401
+# The eight mints, one per token variable (see the collection's README, "What each
+# request asserts"). The first four belong to http-jwt, the second four to
+# jwt-hello -- same shape, different audience:
+#   authToken                       fixture entry, openid profile fixture:read -> 200
+#   authTokenNoScope                fixture entry, its Vault default_scopes  -> 403
+#   authTokenNoGroups               fixture entry, fixture:read only         -> 403
+#   authTokenWrongAudience          wrong entry, its default_scopes          -> 401
+#   authTokenJwtHello               jwt-hello entry, the same three scopes   -> 200
+#   authTokenJwtHelloNoScope        jwt-hello entry, its default_scopes      -> 403
+#   authTokenJwtHelloNoGroups       jwt-hello entry, fixture:read only       -> 403
+#   authTokenJwtHelloWrongAudience  wrong entry, its default_scopes          -> 401
 # `openid` keeps it an OIDC token, `profile` is what puts a `groups` claim in it,
-# and `fixture:read` is the scope the http-jwt Function requires.
+# and `fixture:read` is the scope both JWT Functions require.
 readonly SCOPES_FIXTURE_ALL="openid profile fixture:read"
 readonly SCOPES_FIXTURE_ONLY="fixture:read"
 
 # The collection lives next to the operator it tests, so its path is resolved from
 # the monorepo root rather than from wherever this script was invoked.
 readonly COLLECTION_SUBPATH="kubernetes/operators/operators/miura/test/api"
-readonly TOKEN_VARIABLES=(authToken authTokenNoScope authTokenNoGroups authTokenWrongAudience)
+readonly TOKEN_VARIABLES=(authToken authTokenNoScope authTokenNoGroups authTokenWrongAudience
+  authTokenJwtHello authTokenJwtHelloNoScope authTokenJwtHelloNoGroups authTokenJwtHelloWrongAudience)
 
-# The three cluster-local fixtures can never answer through an external load balancer:
+# The cluster-local fixtures can never answer through an external load balancer:
 # their Knative Service is `Visibility: ClusterLocal`, so net-istio publishes no
 # external VirtualService for it by design. The internal entry point is the
 # knative-local-gateway Service in istio-system (ports 80 and 443; its Gateway listens
@@ -72,7 +83,7 @@ readonly LOCAL_GATEWAY_CONTAINER="istio-proxy"
 # first -- so the port is chosen by name, not by position.
 readonly LOCAL_GATEWAY_PORT_NAME="http2"
 readonly LOCAL_GATEWAY_URL="http://127.0.0.1:${LOCAL_GATEWAY_PORT}"
-readonly CLUSTER_LOCAL_FIXTURES="schedule, events and events-and-schedule"
+readonly CLUSTER_LOCAL_FIXTURES="schedule, events, events-and-schedule, events-sink and cron-sink"
 
 # Owned-bridge state, read by the EXIT trap below.
 forward_pid=""
@@ -83,7 +94,7 @@ AUTHENTIK_URL="${AUTHENTIK_URL:-}"
 GUI=false
 NO_MINT=false
 
-args_description "Mints all four Authentik fixture tokens the miura Bruno collection needs and runs the collection against one environment, or seeds the private environment file for the GUI. The environment name doubles as the cluster key (staging = staging-cluster); every value it needs comes from that committed environments/<name>.bru file, so the collection itself stays credential-free."
+args_description "Mints all eight Authentik fixture tokens the miura Bruno collection needs and runs the collection against one environment, or seeds the private environment file for the GUI. The environment name doubles as the cluster key (staging = staging-cluster); every value it needs comes from that committed environments/<name>.bru file, so the collection itself stays credential-free."
 args_example "$(basename "$0") --env staging"
 args_example "$(basename "$0") --env staging --gui"
 args_example "$(basename "$0") --env staging --no-mint"
@@ -166,7 +177,7 @@ trap stop_local_gateway_forward EXIT
 # served by containerd, which makes the terminating connection inside the edge pod's own
 # network namespace, so envoy's accepted socket peer is 127.0.0.1 (observed in the pod's
 # TCP table during an active forward: 127.0.0.1:33678 -> 127.0.0.1:8081). No ALLOW tier of
-# the deny-by-default edge admits a loopback source, so all three cluster-local fixtures
+# the deny-by-default edge admits a loopback source, so all cluster-local fixtures
 # answered `403 RBAC: access denied`. The bridge dials the endpoint's pod IP from inside
 # the pod instead: socat listens on the loopback port bruno already uses, and hands each
 # accepted connection to `kubectl exec -i ... nc <podIP> <port>`, whose source is the
@@ -310,7 +321,7 @@ mint_into() {
 
   print_status "minting ${var}: --entry ${entry}${*:+ $*}"
   if ! token="$(authentik-test-token --entry "$entry" --authentik-url "$authentik_url" "$@")"; then
-    die "minting ${var} for '${entry}' failed (see the message above). Prerequisites: the miura-auth Terraform module applied on the '${ENV_NAME}' cluster, so the Authentik providers '${ENTRY_FIXTURE}'/'${ENTRY_WRONG_AUDIENCE}' and their Vault KV entries under miura-auth/ exist; and an active Vault context (VAULT_ADDR/VAULT_TOKEN) that can read them."
+    die "minting ${var} for '${entry}' failed (see the message above). Prerequisites: the miura-auth Terraform module applied on the '${ENV_NAME}' cluster, so the Authentik providers '${ENTRY_FIXTURE}', '${ENTRY_FIXTURE_JWT_HELLO}' and '${ENTRY_WRONG_AUDIENCE}' and their Vault KV entries under miura-auth/ exist; and an active Vault context (VAULT_ADDR/VAULT_TOKEN) that can read them."
   fi
   printf -v "$var" '%s' "$token"
 }
@@ -319,19 +330,35 @@ mint_into() {
 # be read without opening the collection's README.
 print_matrix() {
   local http_jwt_expect="200  (authToken: audience, groups claim and fixture:read)"
+  local jwt_hello_expect="200  (authTokenJwtHello: audience, groups claim and fixture:read)"
   if [[ -z "$auth_token" ]]; then
     http_jwt_expect="403  (authToken is empty: the unauthenticated case)"
+  fi
+  if [[ -z "$auth_token_jwt_hello" ]]; then
+    jwt_hello_expect="403  (authTokenJwtHello is empty: the unauthenticated case)"
   fi
 
   echo ""
   print_status "expected matrix for environment '${ENV_NAME}' (${COLLECTION_DIR}):"
-  printf '  %-24s %s\n' "minimal" "200  (no auth at all)"
-  printf '  %-24s %s\n' "http-jwt" "${http_jwt_expect}"
-  printf '  %-24s %s\n' "http-jwt-no-scope" "403  (authTokenNoScope: no fixture:read scope)"
-  printf '  %-24s %s\n' "http-jwt-no-groups" "403  (authTokenNoGroups: no groups claim)"
-  printf '  %-24s %s\n' "http-jwt-wrong-audience" "401  (authTokenWrongAudience: audience not accepted)"
+  printf '  %-30s %s\n' "minimal" "200  (no auth at all)"
+  printf '  %-30s %s\n' "hello" "200  (funcrepo-generated; body is 'hello from miura')"
+  printf '  %-30s %s\n' "override" "200  (funcrepo-generated; body is 'hello from miura')"
+  printf '  %-30s %s\n' "hola" "200  (funcrepo-generated, derived host; body is 'hello from miura')"
+  printf '  %-30s %s\n' "http-jwt" "${http_jwt_expect}"
+  printf '  %-30s %s\n' "http-jwt-no-scope" "403  (authTokenNoScope: no fixture:read scope)"
+  printf '  %-30s %s\n' "http-jwt-no-groups" "403  (authTokenNoGroups: no groups claim)"
+  printf '  %-30s %s\n' "http-jwt-wrong-audience" "401  (authTokenWrongAudience: audience not accepted)"
+  printf '  %-30s %s\n' "jwt-hello" "${jwt_hello_expect}"
+  printf '  %-30s %s\n' "jwt-hello-no-scope" "403  (authTokenJwtHelloNoScope: no fixture:read scope)"
+  printf '  %-30s %s\n' "jwt-hello-no-groups" "403  (authTokenJwtHelloNoGroups: no groups claim)"
+  printf '  %-30s %s\n' "jwt-hello-wrong-audience" "401  (authTokenJwtHelloWrongAudience: audience not accepted)"
+  printf '  %-30s %s\n' "schedule" "204  (cluster-local: through internalUrl)"
+  printf '  %-30s %s\n' "events" "204  (cluster-local: through internalUrl)"
+  printf '  %-30s %s\n' "events-and-schedule" "204  (cluster-local: through internalUrl)"
+  printf '  %-30s %s\n' "events-sink" "204  (funcrepo-generated, cluster-local: through internalUrl)"
+  printf '  %-30s %s\n' "cron-sink" "204  (funcrepo-generated, cluster-local: through internalUrl)"
   echo ""
-  print_warning "${CLUSTER_LOCAL_FIXTURES} answer 204 but are cluster-local (Visibility ClusterLocal, no external VirtualService by design), so they are reached through internalUrl -- normally the exec-bridged forward this script starts for the run. The JWT and minimal cases route externally and never need it; see the collection README."
+  print_warning "${CLUSTER_LOCAL_FIXTURES} answer 204 but are cluster-local (Visibility ClusterLocal, no external VirtualService by design), so they are reached through internalUrl -- normally the exec-bridged forward this script starts for the run. The plain HTTP and JWT cases route externally and never need it; see the collection README."
   echo ""
 }
 
@@ -344,12 +371,16 @@ seeded_value() {
   authTokenNoScope) printf '%s' "$auth_token_no_scope" ;;
   authTokenNoGroups) printf '%s' "$auth_token_no_groups" ;;
   authTokenWrongAudience) printf '%s' "$auth_token_wrong_audience" ;;
+  authTokenJwtHello) printf '%s' "$auth_token_jwt_hello" ;;
+  authTokenJwtHelloNoScope) printf '%s' "$auth_token_jwt_hello_no_scope" ;;
+  authTokenJwtHelloNoGroups) printf '%s' "$auth_token_jwt_hello_no_groups" ;;
+  authTokenJwtHelloWrongAudience) printf '%s' "$auth_token_jwt_hello_wrong_audience" ;;
   *) return 1 ;;
   esac
 }
 
 # Writes environments/<name>-private.bru: the committed environment's variables,
-# with authentikUrl and the four token values seeded. Bruno layers a
+# with authentikUrl and the token values seeded. Bruno layers a
 # `<env>-private.bru` over the committed `<env>.bru`, which is the only reliable
 # way to hand the GUI fresh tokens on every platform -- an --env/--env-var pair is
 # a CLI-only mechanism. The file is gitignored and re-seeded on every run by
@@ -445,7 +476,7 @@ fi
 authentik_url="${AUTHENTIK_URL%/}"
 
 base_url="$(env_file_value baseUrl "$ENV_FILE")" || base_url=""
-# internalUrl is the internal entry point the three cluster-local fixtures use; empty
+# internalUrl is the internal entry point the cluster-local fixtures use; empty
 # is the convention that makes it this script's job (see the constants above). A
 # missing declaration reads the same as an empty one.
 internal_url="$(env_file_value internalUrl "$ENV_FILE")" || internal_url=""
@@ -466,6 +497,10 @@ auth_token=""
 auth_token_no_scope=""
 auth_token_no_groups=""
 auth_token_wrong_audience=""
+auth_token_jwt_hello=""
+auth_token_jwt_hello_no_scope=""
+auth_token_jwt_hello_no_groups=""
+auth_token_jwt_hello_wrong_audience=""
 
 if [[ "$NO_MINT" == true ]]; then
   # --no-mint is for tokens managed by hand: reuse whatever the private environment
@@ -477,6 +512,10 @@ if [[ "$NO_MINT" == true ]]; then
     auth_token_no_scope="$(env_file_value authTokenNoScope "$PRIVATE_ENV_FILE")" || auth_token_no_scope=""
     auth_token_no_groups="$(env_file_value authTokenNoGroups "$PRIVATE_ENV_FILE")" || auth_token_no_groups=""
     auth_token_wrong_audience="$(env_file_value authTokenWrongAudience "$PRIVATE_ENV_FILE")" || auth_token_wrong_audience=""
+    auth_token_jwt_hello="$(env_file_value authTokenJwtHello "$PRIVATE_ENV_FILE")" || auth_token_jwt_hello=""
+    auth_token_jwt_hello_no_scope="$(env_file_value authTokenJwtHelloNoScope "$PRIVATE_ENV_FILE")" || auth_token_jwt_hello_no_scope=""
+    auth_token_jwt_hello_no_groups="$(env_file_value authTokenJwtHelloNoGroups "$PRIVATE_ENV_FILE")" || auth_token_jwt_hello_no_groups=""
+    auth_token_jwt_hello_wrong_audience="$(env_file_value authTokenJwtHelloWrongAudience "$PRIVATE_ENV_FILE")" || auth_token_jwt_hello_wrong_audience=""
   else
     print_warning "${PRIVATE_ENV_FILE} does not exist, so every token is empty"
   fi
@@ -493,6 +532,14 @@ else
   mint_into auth_token_no_scope "$ENTRY_FIXTURE"
   mint_into auth_token_no_groups "$ENTRY_FIXTURE" --scopes "$SCOPES_FIXTURE_ONLY"
   mint_into auth_token_wrong_audience "$ENTRY_WRONG_AUDIENCE"
+  # The same four claim sets again, for the repository-declared jwt-hello Function:
+  # its audience is `jwt-hello-fixture` (functions/jwt-hello/miura.yaml), and the
+  # 401 case reuses the same wrong-audience provider as http-jwt's.
+  mint_into auth_token_jwt_hello "$ENTRY_FIXTURE_JWT_HELLO" --scopes "$SCOPES_FIXTURE_ALL"
+  # No --scopes here either: its default_scopes in Vault are the no-scope case.
+  mint_into auth_token_jwt_hello_no_scope "$ENTRY_FIXTURE_JWT_HELLO"
+  mint_into auth_token_jwt_hello_no_groups "$ENTRY_FIXTURE_JWT_HELLO" --scopes "$SCOPES_FIXTURE_ONLY"
+  mint_into auth_token_jwt_hello_wrong_audience "$ENTRY_WRONG_AUDIENCE"
 fi
 
 if [[ "$GUI" == true ]]; then
@@ -509,10 +556,10 @@ print_matrix
 
 require_tool bru "install the Bruno CLI (pkgs.bruno-cli) -- it is what the 'personal-development' role installs, and what runs the collection headlessly"
 if [[ -f "$PRIVATE_ENV_FILE" ]]; then
-  print_warning "${PRIVATE_ENV_FILE} exists but is not used for this run: the four tokens are passed as --env-var values instead, so a stale token in it cannot be picked up"
+  print_warning "${PRIVATE_ENV_FILE} exists but is not used for this run: the eight tokens are passed as --env-var values instead, so a stale token in it cannot be picked up"
 fi
 
-# The four tokens always go in as --env-var values; internalUrl joins them only when
+# The tokens always go in as --env-var values; internalUrl joins them only when
 # this run owns the bridge. On a failed start it is deliberately left unset rather
 # than pointed at the loopback port: whatever else holds 8081 must not silently
 # receive these requests.
@@ -521,6 +568,10 @@ bru_env_vars=(
   --env-var "authTokenNoScope=${auth_token_no_scope}"
   --env-var "authTokenNoGroups=${auth_token_no_groups}"
   --env-var "authTokenWrongAudience=${auth_token_wrong_audience}"
+  --env-var "authTokenJwtHello=${auth_token_jwt_hello}"
+  --env-var "authTokenJwtHelloNoScope=${auth_token_jwt_hello_no_scope}"
+  --env-var "authTokenJwtHelloNoGroups=${auth_token_jwt_hello_no_groups}"
+  --env-var "authTokenJwtHelloWrongAudience=${auth_token_jwt_hello_wrong_audience}"
 )
 if [[ -z "$internal_url" ]]; then
   if command -v kubectl >/dev/null 2>&1; then

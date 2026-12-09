@@ -1,0 +1,45 @@
+meta {
+  name: jwt-hello
+  type: http
+  seq: 14
+}
+
+get {
+  url: {{baseUrl}}/{{functionPathJwtHello}}
+  body: none
+  auth: none
+}
+
+headers {
+  Host: {{hostHeaderJwtHello}}
+}
+
+script:pre-request {
+  // Same shape as http-jwt, for the funcrepo *declared* JWT function: the
+  // manifest at functions/jwt-hello/miura.yaml carries the audiences,
+  // requiredGroups and requiredScopes itself, so miura generates the edge
+  // RequestAuthentication/DENY pair through the ordinary Function pipeline.
+  // authTokenJwtHello is an already-issued token for the `jwt-hello-fixture`
+  // audience -- see README.md, "Open questions"; leave it empty to send the
+  // request unauthenticated.
+  const token = bru.getEnvVar("authTokenJwtHello");
+  if (token) {
+    req.setHeader("Authorization", "Bearer " + token);
+  }
+}
+
+tests {
+  test("403 without a token, 200 with one", function() {
+    // 403, not 401, for the unauthenticated case: the DENY policy's
+    // "no principal at all" rule is what rejects a request that simply carries no
+    // token, and the gateway answers it "403 RBAC: access denied". 401 belongs to
+    // tokens the RequestAuthentication rejects (wrong audience, malformed) -- see
+    // jwt-hello-wrong-audience, which asserts exactly that.
+    const token = bru.getEnvVar("authTokenJwtHello");
+    if (token) {
+      expect(res.getStatus()).to.equal(200);
+    } else {
+      expect(res.getStatus()).to.equal(403);
+    }
+  });
+}

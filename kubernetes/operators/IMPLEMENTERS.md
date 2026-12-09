@@ -466,19 +466,22 @@ applied as YAML and break the loop.
 - **Parameterization contract.** No request file carries a host, path or
   credential: every value is a variable, and every environment file under
   `api/environments/` declares exactly the same variable set — `baseUrl`,
-  `internalUrl`, `authentikUrl`, the four tokens, plus a
-  `hostHeader<Fixture>`/`functionPath<Fixture>` pair per request.
+  `internalUrl`, `authentikUrl`, the eight tokens, plus a
+  `hostHeader<Fixture>`/`functionPath<Fixture>` pair per fixture.
   `authentikUrl` is the environment's Authentik base URL: no request sends it, it
-  is what token minting targets. `internalUrl` is the base URL for the three
-  cluster-local requests (`schedule`, `events`, `events-and-schedule`, whose
-  Knative `Service`s are `Visibility: ClusterLocal` and have no external
-  `VirtualService`); empty means `bruno-matrix` provisions it with a
+  is what token minting targets. `internalUrl` is the base URL for the
+  cluster-local requests (`schedule`, `events`, `events-and-schedule`,
+  `events-sink`, `cron-sink`, whose Knative `Service`s are
+  `Visibility: ClusterLocal` and have no external `VirtualService`); empty means
+  `bruno-matrix` provisions it with a
   `socat` + `kubectl exec` forward to the `knative-local-gateway`'s pod endpoint,
   which it starts, injects and trap-kills (mechanism: that script's README, "The
   cluster-local fixtures"), and a set value means the user manages that hop
-  themselves. The tokens are one per `http-jwt` claim variant (`authToken`,
-  `authTokenNoScope`, `authTokenNoGroups`, `authTokenWrongAudience`), so the whole
-  collection passes in a single run. Adding an environment means copying an env
+  themselves. The tokens are one per JWT claim variant — the `http-jwt` quartet
+  (`authToken`, `authTokenNoScope`, `authTokenNoGroups`,
+  `authTokenWrongAudience`) and the same four for the funcrepo-generated
+  `jwt-hello` — so the whole collection passes in a single run. Adding an
+  environment means copying an env
   file and changing *values only*; request files are never edited to retarget.
   Committed env files hold empty placeholders — real values go in an ignored
   `*-private.bru` or the GUI's own environment.
@@ -491,10 +494,10 @@ applied as YAML and break the loop.
   token from the OAuth2 client credentials the `miura-auth` Terraform module
   writes to the `miura-auth` Vault mount (one KV entry per fixture audience,
   read by `--entry`), so the collection itself stays credential-free. Which
-  scopes each of the four tokens needs is in
+  scopes each of the tokens needs is in
   `operators/miura/test/api/README.md`, which is the authoritative contract;
   `operators/miura/IMPLEMENTERS.md` covers how the fixtures are routed.
-  `bruno-matrix` (`nix/scripts`) wraps all four mints plus the `bru run` that
+  `bruno-matrix` (`nix/scripts`) wraps all eight mints plus the `bru run` that
   consumes them into one command.
 
 ## Gotchas

@@ -1,0 +1,47 @@
+meta {
+  name: jwt-hello-no-groups
+  type: http
+  seq: 16
+}
+
+get {
+  url: {{baseUrl}}/{{functionPathJwtHello}}
+  body: none
+  auth: none
+}
+
+headers {
+  Host: {{hostHeaderJwtHello}}
+}
+
+script:pre-request {
+  // Same function as jwt-hello, addressed the same way; only the token differs.
+  // authTokenJwtHelloNoGroups must be a token that carries the function's
+  // required `fixture:read` scope but was minted *without* the `profile` scope,
+  // and `groups` comes from `profile`: the claim is absent entirely rather than
+  // empty. Mint one with only the fixture scope:
+  //   authentik-test-token --entry jwt-hello-fixture --scopes fixture:read
+  // (see nix/scripts/scripts/authentik-test-token/README.md -- this request does
+  // not mint anything itself).
+  // Leave the variable empty to skip: the unauthenticated 403 case is already
+  // jwt-hello's job.
+  const token = bru.getEnvVar("authTokenJwtHelloNoGroups");
+  if (token) {
+    req.setHeader("Authorization", "Bearer " + token);
+  }
+}
+
+tests {
+  test("403 when the token has no groups claim at all", function() {
+    // This is the fail-closed case: a token with no `groups` claim satisfies a
+    // `notValues` DENY clause (an absent claim never matches the inner
+    // matcher, so NOT(inner) matches and the request is denied). The scope is
+    // present, so the requiredScopes rule passes and the requiredGroups rule
+    // is what must answer 403 -- not 200, which would mean an absent claim
+    // slipped past the group rule.
+    const token = bru.getEnvVar("authTokenJwtHelloNoGroups");
+    if (token) {
+      expect(res.getStatus()).to.equal(403);
+    }
+  });
+}
