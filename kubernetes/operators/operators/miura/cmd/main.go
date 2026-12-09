@@ -41,6 +41,8 @@ func main() {
 	// KnativeServing CR written here. BootstrapPlatform also bounds the wait and
 	// names the knative-operator when it times out, which is what makes a broken
 	// install's CrashLoopBackOff readable. See IMPLEMENTERS.md, "Startup order".
+	// (The FunctionRepository reconciler, registered below, watches only served
+	// kinds and adds no constraint of its own.)
 	if err := controller.BootstrapPlatform(ctx, restConfig, scheme, cfg); err != nil {
 		if ctx.Err() != nil {
 			setupLog.Info("shutting down before the platform bootstrap finished")
@@ -64,6 +66,22 @@ func main() {
 		Config: cfg,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Function")
+		os.Exit(1)
+	}
+
+	// Second reconciler, same shape: a FunctionRepository generates the
+	// Function objects the reconciler above reconciles end-to-end (see
+	// docs/funcrepo.md). Its SetupWithManager watches only served kinds
+	// (miura.io Functions and batch Jobs), so it needs no part of the
+	// platform bootstrap below — but it is registered after the Function
+	// reconciler all the same, since every generated child flows through
+	// that one.
+	if err = (&controller.FunctionRepositoryReconciler{
+		Client: mgr.GetClient(),
+		Scheme: mgr.GetScheme(),
+		Config: cfg,
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "FunctionRepository")
 		os.Exit(1)
 	}
 

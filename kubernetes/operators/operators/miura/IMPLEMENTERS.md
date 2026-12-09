@@ -122,3 +122,20 @@ languages.
 Knative contract: listen on `$PORT`). HTTP requests arrive as normal
 HTTP; CloudEvents from `triggers.events`/`triggers.schedules` arrive as
 HTTP POSTs, not through a separate event-handling SDK surface.
+
+**FunctionRepository.** A `funcrepo` turns a git repository's directory
+layout into managed `Function`s: its reconcile resolves `source.ref`
+in-process with the same `lsRemote` machinery, lists the layout through a
+clone Job (the build Job's ConfigMap handoff, the shared `miura-build`
+identity, `ttlSecondsAfterFinished` and the stale-ConfigMap sweep — the
+bundle rides as ONE ConfigMap data value, since ConfigMap keys forbid `/`),
+validates the whole layout atomically, and applies/prunes the generated
+Functions with no finalizer; the drift trigger is a label-selected watch on
+`Function`s, and the revert is the refreshed `status.functions[]` entry of
+the re-apply. The layout rules — scan root, defaults cascade, field
+ownership, naming, hostname derivation — live in `internal/funcrepo` as
+pure, table-tested logic (the controller only orchestrates it), and
+[docs/funcrepo.md](docs/funcrepo.md) is the authoritative spec: validation
+is the whole layout in one `Synced=False` message, never a partial sync,
+and a funcrepo never adopts a name another funcrepo or a user already
+owns in the namespace.

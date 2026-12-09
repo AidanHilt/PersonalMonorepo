@@ -64,11 +64,13 @@ up by a label sweep rather than owner references — and, for
 entry in the `Function`'s namespace. Miura publishes no Istio
 `VirtualService` or `Gateway`: routing is net-istio's, generated from the
 Knative Serving instance miura configures (retired 2026-12-12).
-`FunctionRepository` is not reconciled yet; see
-`operators/miura/IMPLEMENTERS.md` for the design ("Knative platform ownership"
-covers the control plane, "Edge allow policies", "JWT authentication" and
-"Eventing" the object layers), and its
-"Scope of this round" for the exact boundary.
+`FunctionRepository` generates `Function` objects from a repository's
+`miura.yaml`/`miura-defaults.yaml` layout; its reconciler is implemented —
+see `operators/miura/docs/funcrepo.md` for the field reference, layout
+contract and sync mechanics, and `operators/miura/IMPLEMENTERS.md` ("Knative
+platform ownership" covers the control plane, "Edge allow policies", "JWT
+authentication" and "Eventing" the object layers a generated `Function`
+shares with a user-authored one).
 
 ## Directory layout
 
@@ -555,7 +557,8 @@ applied as YAML and break the loop.
   reconciled.** The HTTP serving path is implemented in both auth modes
   (see "Overview" above) and `triggers.events`/`triggers.schedules` are
   delivered as one Knative `Trigger`/`PingSource` per entry;
-  `source.secretRef` (private repos) is ignored, and the
-  `FunctionRepository` kind exists only in `docs/funcrepo.md`. Worth
+  `source.secretRef` (private repos) is ignored — for user-authored
+  `Function`s and for `FunctionRepository`-generated ones alike: the
+  funcrepo's listing Job has no credential wiring either. Worth
   knowing before relying on `miura` as a fully functioning operator — see
   `operators/miura/IMPLEMENTERS.md` "Scope of this round".
