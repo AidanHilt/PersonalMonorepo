@@ -94,8 +94,9 @@ const (
 //
 // The struct deliberately has no `source` and no `paused` field: those are
 // forbidden in repository files (docs/funcrepo.md, "Field ownership"), so
-// their presence is detected by the strict-decode side-struct in
-// ParseLayoutFile, not silently accepted here.
+// ParseLayoutFile's strict decode captures them in a wrapper around this
+// struct — reporting them as ownership errors by name — rather than
+// silently accepting them here.
 type Manifest struct {
 	// Name overrides the effective generated name (else the directory's
 	// basename). Manifest files only.
@@ -135,39 +136,38 @@ func ParseLayoutFile(kind FileKind, path, content string) (Manifest, []string) {
 		problems = append(problems, path+": "+fmt.Sprintf(format, args...))
 	}
 
-	var manifest Manifest
-	if err := yaml.UnmarshalStrict([]byte(content), &manifest); err != nil {
-		addf("%v", err)
-		sort.Strings(problems)
-		return manifest, problems
-	}
-
-	// The ownership probe re-decodes the same document against the fields
-	// repository files may not set. Manifest itself excludes them (see its
-	// doc comment), so only this side-struct sees them; the first
-	// (strict) decode has already rejected anything genuinely unknown.
-	var probe struct {
-		// Source is present in the document struct only to detect and
-		// reject it: which repository and which ref are funcrepo-level
-		// properties, never per-function ones.
+	// The strict decode's target is Manifest plus the two fields a
+	// repository file may never set. Manifest itself excludes them (see
+	// its doc comment: they are not its fields), so they are captured
+	// here — embedded Manifest is flattened, its keys stay top-level —
+	// which is what lets their presence be reported as a named
+	// ownership error rather than as a generic unknown-field error. This
+	// ONE pass is the unknown-key authority: UnmarshalStrict's
+	// DisallowUnknownFields rejects everything Manifest and this
+	// wrapper do not declare, so a typo like `minsale` still fails.
+	document := struct {
+		Manifest
+		// Source is captured only to detect and reject it: which
+		// repository and which ref are funcrepo-level properties, never
+		// per-function ones.
 		Source miurav1alpha1.SourceSpec `json:"source,omitempty"`
-		// Paused is likewise present only to be rejected: a whole-repo
+		// Paused is likewise captured only to be rejected: a whole-repo
 		// pause via spec.paused is the granularity (docs/funcrepo.md,
 		// "Paused"). Any appearance — a `paused: false` too — is the
 		// author reaching for the wrong layer.
 		Paused *bool `json:"paused,omitempty"`
-	}
-	if err := yaml.UnmarshalStrict([]byte(content), &probe); err != nil {
-		// Unreachable in practice: whatever the probe can decode, Manifest
-		// can too (their field sets only overlap). Still treated as a
-		// problem so the ownership table can never be bypassed by a
-		// decode quirk.
+	}{}
+	if err := yaml.UnmarshalStrict([]byte(content), &document); err != nil {
 		addf("%v", err)
+		sort.Strings(problems)
+		return document.Manifest, problems
 	}
-	if probe.Source != (miurav1alpha1.SourceSpec{}) {
+	manifest := document.Manifest
+
+	if document.Source != (miurav1alpha1.SourceSpec{}) {
 		addf("field %q is forbidden in a repository file (the FunctionRepository CR owns it)", "source")
 	}
-	if probe.Paused != nil {
+	if document.Paused != nil {
 		addf("field %q is forbidden in a repository file (pause the whole FunctionRepository instead)", "paused")
 	}
 	if manifest.Build.Registry != "" {

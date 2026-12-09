@@ -181,6 +181,127 @@ triggers:
 	}
 }
 
+// TestParseLayoutFileLegitimateFields pins the regression where the
+// forbidden-field pass decoded the same document strictly against a struct
+// holding only source/paused — a strict SUBSET of Manifest's fields — so it
+// reported unknown-field errors for triggers/build on every real repository
+// file. The one strict decode into Manifest is the unknown-key authority, so
+// these documents must parse with no problem at all — unless they carry a
+// field the ownership table actually forbids.
+func TestParseLayoutFileLegitimateFields(t *testing.T) {
+	tests := []struct {
+		name     string
+		kind     FileKind
+		path     string
+		body     string
+		want     Manifest
+		problems []string
+	}{
+		{
+			name: "manifest with http trigger and build env parses",
+			kind: KindManifest,
+			path: "hello/miura.yaml",
+			body: `triggers:
+  http:
+    auth:
+      mode: None
+build:
+  env:
+    CGO_ENABLED: "0"
+`,
+			want: Manifest{
+				Build: miurav1alpha1.BuildSpec{
+					Env: map[string]string{"CGO_ENABLED": "0"},
+				},
+				Triggers: miurav1alpha1.TriggersSpec{
+					HTTP: &miurav1alpha1.HTTPTrigger{
+						Auth: miurav1alpha1.AuthSpec{Mode: miurav1alpha1.AuthModeNone},
+					},
+				},
+			},
+		},
+		{
+			name: "manifest with events and schedules parses",
+			kind: KindManifest,
+			path: "events-sink/miura.yaml",
+			body: `triggers:
+  events:
+    - broker: default
+      filter:
+        type: io.miura.fixture.event
+  schedules:
+    - cron: "*/15 * * * *"
+      data: '{"fixture":"events-sink"}'
+`,
+			want: Manifest{
+				Triggers: miurav1alpha1.TriggersSpec{
+					Events: []miurav1alpha1.EventTrigger{
+						{
+							Broker: "default",
+							Filter: map[string]string{"type": "io.miura.fixture.event"},
+						},
+					},
+					Schedules: []miurav1alpha1.ScheduleTrigger{
+						{Cron: "*/15 * * * *", Data: `{"fixture":"events-sink"}`},
+					},
+				},
+			},
+		},
+		{
+			name: "defaults file with build env parses",
+			kind: KindDefaults,
+			path: "miura-defaults.yaml",
+			body: `build:
+  env:
+    CGO_ENABLED: "0"
+`,
+			want: Manifest{
+				Build: miurav1alpha1.BuildSpec{
+					Env: map[string]string{"CGO_ENABLED": "0"},
+				},
+			},
+		},
+		{
+			name: "source is still forbidden next to legitimate fields",
+			kind: KindManifest,
+			path: "hello/miura.yaml",
+			body: `source:
+  url: https://example.com/repo.git
+triggers:
+  http:
+    auth:
+      mode: None
+build:
+  env:
+    CGO_ENABLED: "0"
+`,
+			problems: []string{`hello/miura.yaml: field "source" is forbidden in a repository file (the FunctionRepository CR owns it)`},
+		},
+		{
+			name: "paused is still forbidden in a defaults file",
+			kind: KindDefaults,
+			path: "miura-defaults.yaml",
+			body: `paused: true
+build:
+  env:
+    CGO_ENABLED: "0"
+`,
+			problems: []string{`miura-defaults.yaml: field "paused" is forbidden in a repository file (pause the whole FunctionRepository instead)`},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			manifest, problems := ParseLayoutFile(tt.kind, tt.path, tt.body)
+			if !reflect.DeepEqual(problems, tt.problems) {
+				t.Errorf("problems =\n%s\nwant\n%s", strings.Join(problems, "\n"), strings.Join(tt.problems, "\n"))
+			}
+			if len(tt.problems) == 0 && !reflect.DeepEqual(manifest, tt.want) {
+				t.Errorf("manifest =\n%+v\nwant\n%+v", manifest, tt.want)
+			}
+		})
+	}
+}
+
 // TestParseBundle pins the bundle document (a flat {path, content} list,
 // one ConfigMap data value) and the path hygiene errors a malformed
 // recording produces.
