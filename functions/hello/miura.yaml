@@ -1,0 +1,8 @@
+# hello — the minimal funcrepo test case: a plain HTTP function with no
+# overrides at all. The generated Function's name comes from the
+# directory name; its hostname is bare (`hello.<domain>` — no directory
+# contribution, this file sits directly at the scan root).
+triggers:
+  http:
+    auth:
+      mode: None

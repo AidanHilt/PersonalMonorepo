@@ -75,6 +75,7 @@
       "yq *": "allow",
       "fff *": "allow",
       "agent-plan-create *": "allow",
+      "agent-validate *": "allow",
       "agent-stage *": "allow",
       "echo *": "allow",
       "statix *": "allow",
