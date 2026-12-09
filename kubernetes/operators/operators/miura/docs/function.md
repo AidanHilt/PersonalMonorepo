@@ -137,7 +137,35 @@ Notes:
   (or, if there is none yet, the first build simply stays pending).
 - The build `Job` is cleaned up automatically via
   `ttlSecondsAfterFinished`; `status.builds[].jobName` may therefore
-  reference a `Job` that no longer exists.
+  reference a `Job` that no longer exists. Its result ConfigMap is
+  owner-referenced to the `Job`, so it is garbage-collected with it — the
+  digest itself is already in `status.image`/`status.builds[]` by then. A
+  managed result ConfigMap left without that owner reference is removed by
+  the operator's sweep; the current build's is never touched.
+- A build's image reference is recorded by the build `Job` itself, in a
+  ConfigMap named after the `Job` (`<name>-build-<hash10>`). A third container
+  of the build Pod (`record`) waits for the build container to write the
+  `image@digest` string `ko build` printed into the Pod's shared workspace,
+  then persists it there with the labels `miura.io/managed=true` and
+  `miura.io/function=<name>`. The reconciler reads `status.image` from that
+  ConfigMap once the `Job` reports success.
+
+  Pod logs and terminated containers' messages are **not** sources of truth
+  for a build's result and are never read: finished Pods can be deleted by
+  anything in the cluster (a cluster-side sweeper did exactly that on
+  2026-12-08), while the `Job`'s own status and a persisted object survive
+  them. `status.image` stays digest-pinned (`registry/repository@sha256:...`),
+  taken verbatim from what `ko build` pushed.
+- If a build `Job` reports success but its result ConfigMap is not there yet,
+  `Built` is `False` with reason `ResultNotRecorded`, and the message names
+  the `Job`. That is a wait, not a failure: the reconciler re-checks on an
+  exponential backoff (30s to start with, capped at 5m, derived from the
+  condition's own timestamp exactly like the push-secret block above), so it
+  covers a record container that is still writing as well as a brief API
+  failure, and the previously built image keeps serving meanwhile. If the
+  record container cannot write at all, it exits nonzero after a bounded wait
+  (5m), which fails the `Job` — that surfaces as the ordinary `Failed` reason
+  rather than as a build that hangs forever.
 - `triggers.schedules[]` entries have no `name` field. The generated
   child `PingSource` name is `<name>-pingsource-<hash8>`, derived from a
   hash of `cron` + `data`. Generated `Trigger` names follow the same
@@ -214,7 +242,10 @@ Condition types (`metav1.Condition`):
 
 - `SourceResolved` — reasons: `Resolved`, `RefNotFound`, `AuthFailed`
 - `Built` — reasons: `Building`, `Succeeded`, `Failed`,
-  `PushSecretNotFound`, `PushSecretKeyMissing`
+  `PushSecretNotFound`, `PushSecretKeyMissing`, `ResultNotRecorded`
+  (a build `Job` reported success, but its result ConfigMap is not there
+  yet; the previous image keeps serving and the reconciler retries on a
+  backoff)
 - `PlatformReady` — always present. Miura's view of the Knative Serving
   instance it owns (see "Knative platform ownership" below). Reasons:
   `Ready`, `Installing`, `InstallFailed`, `DependenciesNotInstalled`,
@@ -690,21 +721,40 @@ changed after creation and are reconciled in place.
   understood.
 - ~~Exact mechanics of how `ko` is packaged and invoked inside the build
   `Job` (image, flags, credentials wiring) are not yet decided.~~
-  **Resolved**: the build `Job` runs a git-clone init container (the
-  operator-wide `--git-image`, default `alpine/git`) that clones
-  `source.url` and checks out the resolved commit into a shared
-  `emptyDir`, then a main container (the operator-wide `--ko-image`,
-  default `ghcr.io/ko-build/ko`) running `ko build --bare
-  <build.mainPackage>` with its working directory set to
-  `<checkout>/<source.path>`, `KO_DOCKER_REPO` set to
-  `<registry>/<imageRepository-or-default>`, `KO_DEFAULTBASEIMAGE` set to
-  `build.baseImage` (or the operator-wide `--default-base-image`), and
-  `build.env` passed through as plain container env vars. `ko build`
-  pushes by default and prints the resulting `image@digest` to stdout;
-  the container script captures that and writes it to
-  `/dev/termination-log` (`terminationMessagePolicy: File`), which the
-  reconciler reads back from the completed Pod's container status. See
-  miura/IMPLEMENTERS.md "Build Job design" for the full rationale.
+  **Resolved**: the build `Job` has three containers sharing one `emptyDir`
+  called `workspace`.
+
+  1. A `clone` init container (the operator-wide `--git-image`, default
+     `alpine/git`) clones `source.url` and checks out the resolved commit
+     into `workspace/checkout`.
+  2. The `build` container (the operator-wide `--ko-image`, default
+     `ghcr.io/ko-build/ko`) runs with its working directory set to
+     `<checkout>/<source.path>` and the script
+     `set -eu; image=$(ko build --bare "<build.mainPackage>"); printf '%s' "$image" > /workspace/image`,
+     with `KO_DOCKER_REPO` set to `<registry>/<imageRepository-or-default>`,
+     `KO_DEFAULTBASEIMAGE` set to `build.baseImage` (or the operator-wide
+     `--default-base-image`), and `build.env` passed through as plain
+     container env vars. `ko build` pushes by default and prints the
+     resulting `image@digest` to stdout, which the script writes into the
+     shared workspace — not to `/dev/termination-log`, and the build
+     container sets no termination-message policy at all.
+  3. A `record` container (the operator-wide `--build-result-image`, default
+     `bitnami/kubectl`) waits for `/workspace/image`, then records its
+     contents in the `Job`'s result ConfigMap: named after the `Job`, with
+     the `miura.io/managed`/`miura.io/function` labels, an owner reference to
+     the `batch/v1` `Job`, and the reference under `data.image`. It reads the
+     `Job` itself (`JOB_NAME`/`JOB_NAMESPACE` are its only env vars) for the
+     owner UID and the Function label, and a duplicate create (`AlreadyExists`)
+     counts as success, so a rerun is idempotent. The Pod runs as a
+     namespace-scoped `miura-build` ServiceAccount with a `Role` granting
+     only `create` on `configmaps` and `get` on `jobs`; the operator ensures
+     all three before it creates any build `Job`.
+
+  The reconciler then reads that ConfigMap when the `Job` reports success
+  (see the notes above) instead of digging the reference out of the finished
+  Pod. See miura/IMPLEMENTERS.md "Build Job design" for the full rationale,
+  including why the previous `ko`-image-plus-termination-message design was
+  abandoned.
 - Hostname/gateway allowlisting: nothing today stops a `Function` in one
   namespace from claiming a `triggers.http.hostname` or
   `triggers.http.gateway` that collides with, or hijacks traffic

@@ -82,5 +82,12 @@ manager:
     - --default-base-image=cgr.dev/chainguard/static:latest
     - --ko-image=ghcr.io/ko-build/ko:latest
     - --git-image=alpine/git:latest
+    # The build Job's "record" container: it waits for the build container to write
+    # the pushed image reference into the shared workspace, then records it in the
+    # Job's result ConfigMap (see ../IMPLEMENTERS.md, "Build Job design"). It needs
+    # kubectl, which neither the ko nor the git image carries, so it is its own
+    # operator-wide image. Placeholder as above: override it if an install pulls
+    # from a different registry.
+    - --build-result-image=bitnami/kubectl:latest
     - --default-max-scale=10
     - --build-history-limit=5

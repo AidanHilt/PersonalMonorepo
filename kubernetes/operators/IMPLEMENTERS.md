@@ -515,7 +515,14 @@ applied as YAML and break the loop.
 - **Missing RBAC markers produce a silently incomplete role.** See "CRD
   + RBAC generation" above — there is no Nix-level check that every
   resource a reconciler touches has a corresponding
-  `+kubebuilder:rbac` marker.
+  `+kubebuilder:rbac` marker. Miura's own build path is the one place
+  where a grant is *not* a marker: the build Pod's namespaced `Role`
+  (`create` on `configmaps`, `get` on `jobs`) is written by
+  `internal/controller/build.go`'s `buildResultWriterRules`, because it
+  binds to a Pod's ServiceAccount rather than the operator's
+  `ClusterRole`. The operator-side markers for `configmaps`,
+  `serviceaccounts`, `roles` and `rolebindings` are in `build.go`
+  alongside it.
 - **Static resource names mean one install per cluster.** See
   "`manager.yaml`" above — the chart was not designed for multiple
   concurrent releases of the same operator in one cluster.

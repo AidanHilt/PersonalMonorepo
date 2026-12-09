@@ -1,6 +1,7 @@
 // Package controller implements miura's Function reconciler: resolving
-// spec.source.ref to a commit, building it with ko in a batch/v1 Job,
-// reconciling the Knative Serving instance miura owns, and reconciling the
+// spec.source.ref to a commit, building it with ko in a batch/v1 Job (and reading
+// the image it produced back from the Job's result ConfigMap), reconciling the
+// Knative Serving instance miura owns, and reconciling the
 // generated Knative Service plus its edge allow rule — see docs/function.md
 // (authoritative spec) and IMPLEMENTERS.md (design rationale) for the full
 // picture. Reconciliation logic is split by concern: source.go (ref
@@ -46,14 +47,16 @@ type FunctionReconciler struct {
 // generated role silently won't grant access to it.
 //
 // The Knative control plane's markers (operator.knative.dev CRs and namespaces)
-// live with the platform reconciler in platform.go. There is deliberately no
-// networking.istio.io grant: miura creates no VirtualService and no Gateway any
-// more (retired 2026-12-12, see IMPLEMENTERS.md).
+// live with the platform reconciler in platform.go, and the build result handoff's
+// (configmaps, serviceaccounts, roles, rolebindings) with the build reconciler in
+// build.go. There is deliberately no networking.istio.io grant: miura creates no
+// VirtualService and no Gateway any more (retired 2026-12-12, see IMPLEMENTERS.md).
+// There is no pods grant either, since 2026-12-13: a build's result is read from
+// the Job's ConfigMap, not from the finished build Pod (see build.go).
 //
 // +kubebuilder:rbac:groups=miura.io,resources=functions,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=miura.io,resources=functions/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
 // +kubebuilder:rbac:groups=serving.knative.dev,resources=services,verbs=get;list;watch;create;update;patch;delete
 // AuthorizationPolicy is the edge allow rule from gateway.go (gated on
@@ -124,6 +127,16 @@ func (r *FunctionReconciler) doReconcile(ctx context.Context, fn *miurav1alpha1.
 	if err != nil {
 		computeReady(fn)
 		return ctrl.Result{}, fmt.Errorf("reconcile build: %w", err)
+	}
+
+	// The build stage's own sweep, alongside the edge and eventing sweeps: the
+	// result ConfigMaps of earlier builds that nothing else will collect (see
+	// sweepBuildResultConfigMaps). It runs after the Job's state has been read so a
+	// build that has just succeeded keeps its result for this pass, and only once
+	// a commit is resolved — today's ConfigMap name is derived from it.
+	if err := r.sweepBuildResultConfigMaps(ctx, fn); err != nil {
+		computeReady(fn)
+		return ctrl.Result{}, fmt.Errorf("sweep build result configmaps: %w", err)
 	}
 
 	if !platformReady {

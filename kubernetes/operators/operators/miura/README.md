@@ -4,8 +4,8 @@
 > (`miura.io/v1alpha1`, `Function` / `FunctionRepository`). The `Function`
 > Go types, CRD and reconciler are implemented for the HTTP serving path in
 > both auth modes (`auth.mode: None` and `Jwt`, the latter as a generated
-> `RequestAuthentication` + `DENY` `AuthorizationPolicy`); event/schedule
-> delivery and `FunctionRepository` are not. See
+> `RequestAuthentication` + `DENY` `AuthorizationPolicy`); `FunctionRepository`
+> is not. See
 > [IMPLEMENTERS.md](IMPLEMENTERS.md) for the design, the decision log and the
 > exact boundary of what reconciles today.
 

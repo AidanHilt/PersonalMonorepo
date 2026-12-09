@@ -141,6 +141,13 @@ type Config struct {
 	// GitImage is the image used to clone source inside the build Job's
 	// init container.
 	GitImage string
+	// BuildResultImage is the image of the build Job's "record" container,
+	// which records the image reference `ko build` produced into the
+	// Job's result ConfigMap. It needs a Kubernetes API client, which the
+	// ko and git images do not carry, so it is its own operator-wide
+	// image rather than something either of those could do. See
+	// IMPLEMENTERS.md, "Build Job design".
+	BuildResultImage string
 	// DefaultMaxScale is used when spec.runtime.maxScale is unset.
 	DefaultMaxScale int32
 	// BuildHistoryLimit caps the number of entries kept in
@@ -169,6 +176,7 @@ var defaults = Config{
 	DefaultBaseImage:        "cgr.dev/chainguard/static:latest",
 	KoImage:                 "ghcr.io/ko-build/ko:latest",
 	GitImage:                "alpine/git:latest",
+	BuildResultImage:        "bitnami/kubectl:latest",
 	DefaultMaxScale:         10,
 	BuildHistoryLimit:       5,
 }
@@ -310,6 +318,7 @@ func (v *int32Value) Set(s string) error {
 //	--default-base-image        MIURA_DEFAULT_BASE_IMAGE
 //	--ko-image                  MIURA_KO_IMAGE
 //	--git-image                 MIURA_GIT_IMAGE
+//	--build-result-image        MIURA_BUILD_RESULT_IMAGE
 //	--default-max-scale         MIURA_DEFAULT_MAX_SCALE
 //	--build-history-limit       MIURA_BUILD_HISTORY_LIMIT
 func ParseFlags(fs *flag.FlagSet) *Config {
@@ -377,6 +386,10 @@ func ParseFlags(fs *flag.FlagSet) *Config {
 	fs.StringVar(&cfg.GitImage, "git-image",
 		envString("MIURA_GIT_IMAGE", defaults.GitImage),
 		"Image used to clone source inside the build Job's init container.")
+	fs.StringVar(&cfg.BuildResultImage, "build-result-image",
+		envString("MIURA_BUILD_RESULT_IMAGE", defaults.BuildResultImage),
+		"Image used by the build Job's record container to write the built image reference into the "+
+			"Job's result ConfigMap (needs kubectl, so it is not the ko or git image).")
 	cfg.DefaultMaxScale = envInt32("MIURA_DEFAULT_MAX_SCALE", defaults.DefaultMaxScale)
 	fs.Var((*int32Value)(&cfg.DefaultMaxScale), "default-max-scale",
 		"Default spec.runtime.maxScale when unset.")

@@ -61,6 +61,15 @@ const (
 	// ReasonBuildFailed is set on Built when the most recent build
 	// failed.
 	ReasonBuildFailed = "Failed"
+	// ReasonBuildResultNotRecorded is set on Built when the build Job
+	// reports success but the image reference it produced was not
+	// recorded yet (the Job's result ConfigMap, named after the Job, is
+	// not there). It is a wait rather than a failure — the record
+	// container may still be writing, or the API server was briefly
+	// unreachable — so the reconciler retries on a backoff and the
+	// previous image keeps serving. See docs/function.md (the build
+	// notes) and IMPLEMENTERS.md, "Build Job design".
+	ReasonBuildResultNotRecorded = "ResultNotRecorded"
 	// ReasonPushSecretNotFound is set on Built when the build cannot be
 	// started because the effective registry push Secret does not exist
 	// (or no push Secret is configured at all).
