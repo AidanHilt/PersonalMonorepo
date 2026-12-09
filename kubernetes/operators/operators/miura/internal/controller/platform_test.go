@@ -233,9 +233,16 @@ func TestDesiredKnativeEventing(t *testing.T) {
 	// operator's static manifest points at knative-eventing, which does not exist
 	// under a dedicated instance — so a Broker created from the untouched default
 	// would mis-resolve its channel (live finding on staging, 2026-12-08).
-	brConfig, found, err := unstructured.NestedString(cr.Object, "spec", "config", "br", "default-br-config")
+	//
+	// The spec.config key is "br-defaults", not "br": the operator writes
+	// spec.config[key] as the data of the ConfigMap named "config-<key>", so a
+	// "br" entry looked for a config-br nothing ships and silently left
+	// config-br-defaults at the operator's wrong default — every Broker then
+	// failed ChannelTemplateFailed (live, 2026-12-08). "sugar" -> config-sugar in
+	// the same test works by that same rule.
+	brConfig, found, err := unstructured.NestedString(cr.Object, "spec", "config", "br-defaults", "default-br-config")
 	if err != nil || !found {
-		t.Fatalf("read spec.config.br.default-br-config: found=%v err=%v", found, err)
+		t.Fatalf("read spec.config.br-defaults.default-br-config: found=%v err=%v", found, err)
 	}
 	// Compared as the exact document, not parsed: the value is YAML the operator
 	// writes as one ConfigMap data entry and eventing parses with its own schema,
@@ -248,14 +255,14 @@ func TestDesiredKnativeEventing(t *testing.T) {
 		"  name: config-br-default-channel\n" +
 		"  namespace: miura-eventing\n"
 	if brConfig != wantBR {
-		t.Errorf("spec.config.br.default-br-config = %q, want %q", brConfig, wantBR)
+		t.Errorf("spec.config.br-defaults.default-br-config = %q, want %q", brConfig, wantBR)
 	}
 	// The operator's own block names namespace knative-eventing for the channel
 	// ConfigMap, where nothing exists under a dedicated instance. Stated
 	// separately from the exact pin so the reason a wrong namespace matters is in
 	// the failure message.
 	if strings.Contains(brConfig, "knative-eventing") {
-		t.Errorf("spec.config.br.default-br-config = %q, want no reference to the operator's own namespaces: "+
+		t.Errorf("spec.config.br-defaults.default-br-config = %q, want no reference to the operator's own namespaces: "+
 			"eventing, and config-br-default-channel with it, is installed into miura-eventing", brConfig)
 	}
 
@@ -266,7 +273,17 @@ func TestDesiredKnativeEventing(t *testing.T) {
 		t.Fatalf("read spec.config: found=%v err=%v", found, err)
 	}
 	if got, want := len(config), 2; got != want {
-		t.Errorf("spec.config has %d keys (%v), want exactly %d: sugar and br", got, config, want)
+		t.Errorf("spec.config has %d keys (%v), want exactly %d: sugar and br-defaults", got, config, want)
+	}
+	// Named individually as well as counted, because a key the operator does not
+	// turn into a ConfigMap is silently inert: "br" (a config-br no manifest
+	// ships) left config-br-defaults at the operator's wrong default and every
+	// Broker failed ChannelTemplateFailed on staging (2026-12-08). The rule is
+	// that spec.config[key] lands in the ConfigMap named "config-<key>".
+	for _, key := range []string{"sugar", "br-defaults"} {
+		if _, ok := config[key]; !ok {
+			t.Errorf("spec.config has no %q key (%v): spec.config[key] is written into the ConfigMap named config-<key>, so any other spelling is silently inert", key, config)
+		}
 	}
 }
 
@@ -409,8 +426,8 @@ func TestApplyKnativeEventing(t *testing.T) {
 		if strings.Contains(selector, "stale") || !strings.Contains(selector, knativeBrokerInjectionLabel) {
 			t.Errorf("spec.config.sugar.namespace-selector = %q, want miura's selector (not the stale one)", selector)
 		}
-		if brConfig, found, err := unstructured.NestedString(cr.Object, "spec", "config", "br", "default-br-config"); err != nil || !found || brConfig == "" {
-			t.Errorf("spec.config.br.default-br-config = %q (found=%v err=%v), want it asserted", brConfig, found, err)
+		if brConfig, found, err := unstructured.NestedString(cr.Object, "spec", "config", "br-defaults", "default-br-config"); err != nil || !found || brConfig == "" {
+			t.Errorf("spec.config.br-defaults.default-br-config = %q (found=%v err=%v), want it asserted", brConfig, found, err)
 		}
 
 		// spec.config is replaced wholesale, exactly as on the serving instance:

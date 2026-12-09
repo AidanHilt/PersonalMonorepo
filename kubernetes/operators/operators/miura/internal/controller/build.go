@@ -849,7 +849,8 @@ func (r *FunctionReconciler) desiredBuildJob(fn *miurav1alpha1.Function, jobName
 // path in the shared workspace, %d the wait bound in recordPollInterval ticks.
 // It is a template rather than a literal so the file it waits for and the path
 // the build container writes through cannot drift apart, and so the contract is
-// testable as data (build_test.go).
+// testable as data (build_test.go). Any other percent sign in the script must be
+// written %%: fmt.Sprintf is what renders this.
 //
 // What it does, in order:
 //
@@ -869,6 +870,20 @@ func (r *FunctionReconciler) desiredBuildJob(fn *miurav1alpha1.Function, jobName
 //     rerun is idempotent and an earlier successful record is never overwritten.
 //     `create` and not `apply` on purpose: it needs only the create verb, while
 //     apply would also need get and patch on ConfigMaps.
+//
+// The manifest is assembled into a shell variable and piped in, rather than
+// written out to the workspace first: a heredoc may not be attached to the
+// command being command-substituted — `if ! out=$(kubectl create -f - <<EOF` —
+// because dash/busybox sh, which is what the record container runs (`sh -c`),
+// fails to parse it (live failure on staging: "syntax error near unexpected
+// token `then' while looking for matching `)'", every record container exiting
+// 2 and failing every build Job, 2026-12-08). A heredoc feeding `cat` *inside*
+// the substitution is valid POSIX and parses everywhere, and it is what keeps
+// the read-only workspace mount and the create-only RBAC intact: the manifest
+// is a shell variable, so nothing is written to any volume and the container's
+// only write stays the API call. The body below is the same manifest, with the
+// same unquoted delimiter so $JOB_NAME/$job_uid/$function_name/$image expand
+// when `cat` reads it.
 const recordScriptTemplate = `set -eu
 result=%s
 i=0
@@ -883,7 +898,7 @@ done
 image=$(cat "$result")
 job_uid=$(kubectl get job "$JOB_NAME" -n "$JOB_NAMESPACE" -o go-template='{{.metadata.uid}}')
 function_name=$(kubectl get job "$JOB_NAME" -n "$JOB_NAMESPACE" -o go-template='{{index .metadata.labels "miura.io/function"}}')
-if ! out=$(kubectl create -n "$JOB_NAMESPACE" -f - 2>&1 <<EOF
+manifest=$(cat <<EOF
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -901,7 +916,8 @@ metadata:
 data:
   image: "$image"
 EOF
-then
+)
+if ! out=$(printf '%%s' "$manifest" | kubectl create -n "$JOB_NAMESPACE" -f - 2>&1); then
   case "$out" in
   *AlreadyExists* | *"already exists"*) : ;;
   *)

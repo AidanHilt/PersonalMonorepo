@@ -102,6 +102,9 @@ const (
 	// brDefaultConfigKey is the config-br-defaults data key holding the
 	// clusterDefault/branchDefault template a Broker gets when it names no
 	// template of its own. See brDefaultConfig for why miura has to write it.
+	// Note this is the *data* key inside that ConfigMap, not the spec.config key
+	// miura asserts it under — that one is "br-defaults" (see
+	// knativeEventingConfig), and the two are not the same string.
 	brDefaultConfigKey = "default-br-config"
 
 	// brDefaultChannelConfigMapName is the ConfigMap the default Broker template
@@ -458,6 +461,13 @@ func desiredKnativeEventing(cfg *config.Config) (*unstructured.Unstructured, err
 // Knative ConfigMaps miura is the single writer of (config-sugar and
 // config-br-defaults), in the shape the knative-operator applies them.
 //
+// The map keys are ConfigMap names, not ConfigMap data keys: the operator writes
+// spec.config[key] as the data of the ConfigMap named "config-<key>", so the key
+// for config-br-defaults is "br-defaults", and "br" — which looked for a
+// config-br no manifest ships — silently did nothing (live failure on staging,
+// 2026-12-08: config-br-defaults kept the operator's own wrong data and every
+// Broker failed ChannelTemplateFailed).
+//
 // Why every leaf here is a string: exactly as on the serving instance, the
 // operator writes each key's value verbatim as the *data* of the ConfigMap named
 // "config-<key>", and ConfigMap data is map[string]string — see the long comment
@@ -486,7 +496,19 @@ func knativeEventingConfig() (map[string]interface{}, error) {
 			sugarNamespaceSelectorKey: namespaceSelector,
 		},
 		// config-br-defaults: what a Broker with no template of its own gets.
-		"br": map[string]interface{}{
+		//
+		// The key is the ConfigMap's own name minus the "config-" prefix, because
+		// that is the operator's rule: spec.config[key] is written as the data of
+		// the ConfigMap named "config-<key>". Anything else is silently
+		// swallowed — with "br" the operator looked for a config-br no manifest
+		// ships, left config-br-defaults at the operator's own wrong default, and
+		// every Broker created since failed Ready=False with
+		// ChannelTemplateFailed (live on staging, 2026-12-08). The sugar entry
+		// above works for precisely this reason: "sugar" -> config-sugar.
+		//
+		// Under it, brDefaultConfigKey is the *data* key inside that ConfigMap,
+		// which is a different string by the operator's design.
+		"br-defaults": map[string]interface{}{
 			brDefaultConfigKey: brDefaultConfig(),
 		},
 	}, nil

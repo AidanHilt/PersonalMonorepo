@@ -142,7 +142,8 @@ func TestRecordScript(t *testing.T) {
 		{"addresses its own Job by the injected env", "kubectl get job \"$JOB_NAME\" -n \"$JOB_NAMESPACE\""},
 		{"owner reference UID comes off the Job", "job_uid=$(kubectl get job"},
 		{"the Function label comes off the Job's labels", `index .metadata.labels "miura.io/function"`},
-		{"creates the ConfigMap (not apply: only the create verb is granted)", "kubectl create -n \"$JOB_NAMESPACE\" -f -"},
+		{"creates the ConfigMap (not apply: only the create verb is granted)", "printf '%s' \"$manifest\" | kubectl create -n \"$JOB_NAMESPACE\" -f -"},
+		{"the manifest is assembled in a shell variable, not written to a volume", "manifest=$(cat <<EOF"},
 		{"the ConfigMap is named after the Job", "name: $JOB_NAME"},
 		{"managed label for the sweep", `miura.io/managed: "true"`},
 		{"function label for the sweep", `miura.io/function: "$function_name"`},
@@ -156,6 +157,16 @@ func TestRecordScript(t *testing.T) {
 		if !strings.Contains(script, tc.want) {
 			t.Errorf("record script missing %s (%q):\n%s", tc.why, tc.want, script)
 		}
+	}
+
+	// A heredoc must not be attached to the command being command-substituted:
+	// dash/busybox sh, the record container's shell, cannot parse
+	// `$(kubectl ... <<EOF ... EOF)` at all (live failure on staging: every record
+	// container exited 2 with "syntax error near unexpected token `then'", failing
+	// every build Job, 2026-12-08). The manifest is held in a shell variable and
+	// piped in instead, which is why nothing here writes to the workspace.
+	if strings.Contains(script, "-f - <<EOF") {
+		t.Errorf("record script attaches a heredoc to the substituted kubectl command, which dash/busybox sh cannot parse:\n%s", script)
 	}
 
 	// The wait bound is the constant, in recordPollInterval ticks.
