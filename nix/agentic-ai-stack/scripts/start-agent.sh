@@ -7,15 +7,17 @@
 # "Launcher and approval helper" section for the full writeup.
 #
 # High-level flow:
-#   1. Re-sync the ONE fixed, shared PI_CODING_AGENT_DIR
-#      (/var/lib/pi/.pi/agent -- lib-common.sh's FIXED_AGENT_DIR), and
+#   1. Re-sync this PROFILE's own persistent PI_CODING_AGENT_DIR
+#      (/var/lib/pi/.pi/agent for the work profile, its agent-dm sibling
+#      for the DM profile -- lib-common.sh's agent_dir_for), and
 #      live-share the workdir + any --add/--clone extras with `pi` at
 #      their real host paths via ACLs, not a copy (see "Live file
 #      sharing" below). This is idempotent and NEVER deletes that
 #      directory first -- every launch only adds/overwrites
 #      config/extensions/skills on top -- that's what lets `--resume`
-#      mean anything, now across EVERY session regardless of --name (the
-#      agent dir is no longer per-run). This session's own transient
+#      mean anything, now across EVERY session of that profile whatever
+#      its --name (the agent dir is no longer per-run). This session's
+#      own transient
 #      bookkeeping (profile.json, shared-paths, workdir-path, etc.) still
 #      lives per-session, but under /tmp (lib-common.sh's SESSIONS_ROOT)
 #      rather than /var/lib/pi/runs -- nothing relies on it surviving a
@@ -33,29 +35,31 @@
 # normalized back to the invoking user -- at shutdown (this script's own
 # EXIT trap in foreground mode, the detached wrapper, or `nix run .#stop`).
 #
-# Every write under /var/lib/pi (the fixed agent dir, and this script's
-# own per-session /tmp bookkeeping -- as opposed to the live-shared
+# Every write under /var/lib/pi (the profile's agent dir, and this
+# script's own per-session /tmp bookkeeping -- as opposed to the
+# live-shared
 # workdir/--add/--clone paths above) still goes through a `sudo -u pi`
 # invocation (mkdir/tee/cp); every READ of the invoking user's own files
-# (config/agent/ in particular) runs as the invoking user. That split is
+# (config/agent/ or config/agent-dm/ in particular) runs as the invoking
+# user. That split is
 # what lets this work without the invoking user ever needing traversal
 # rights into pi-owned directories.
 set -euo pipefail
 
 # --- PERSONAL_MONOREPO_LOCATION / lib-common.sh ----------------------------
-# gen-profile.sh, profiles/work.base.json, and config/agent/ are all read
+# gen-profile.sh, profiles/*.base.json, and config/agent*/ are all read
 # directly from the checkout (not re-packaged into the Nix store the way
 # this script itself is, via flake.nix's writeShellApplication). gen-profile.sh
-# and work.base.json are read directly off disk by this script (running as
+# and the base profiles are read directly off disk by this script (running as
 # the invoking user), so no `pi`-readability is needed for those two.
-# config/agent/ is instead streamed in via a tar pipe (see tar_copy_to_pi
+# config/agent*/ is instead streamed in via a tar pipe (see tar_copy_to_pi
 # below), so it doesn't need to be `pi`-readable in place either.
 #
 # Sources lib-common.sh for STACK_DIR/SESSIONS_ROOT/FIXED_AGENT_DIR/
 # PI_USER_HOME/NIX_COMMAND_HOME and the resolve_or_die/resolve_stack_bin/
 # validate_run_name/nono_state_dir/nono_state_wipe_preserving_audit/
-# resolve_ca_bundle/share_*/git_safe_dir_env/git_author_identity_env
-# helpers.
+# resolve_ca_bundle/agent_dir_for/share_*/profile_flag_write/
+# git_safe_dir_env/git_author_identity_env helpers.
 : "${PERSONAL_MONOREPO_LOCATION:?PERSONAL_MONOREPO_LOCATION must point at the monorepo checkout}"
 # shellcheck source=lib-common.sh
 # shellcheck disable=SC1091
@@ -64,8 +68,11 @@ source "$PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack/scripts/lib-common.sh"
 # source above, not a misspelling of STATE_DIR (defined much further
 # down in this script).
 GEN_PROFILE_SH="$STACK_DIR/scripts/gen-profile.sh"
-BASE_PROFILE="$STACK_DIR/profiles/work.base.json"
-CONFIG_AGENT_DIR="$STACK_DIR/config/agent"
+# BASE_PROFILE/CONFIG_AGENT_DIR/AGENT_DIR are PER-PROFILE and are resolved
+# together, from PROFILE_FLAG, in the single case block after argument
+# parsing below -- so the four things that differ between profiles (nono
+# base profile, agent config tree, agent dir, and the DM-specific skips
+# further down) are all keyed off one validated flag.
 CONFIG_WEB_SEARCH="$STACK_DIR/config/web-search.json"
 # GOCACHE/GOPATH: kept EXPLICIT (rather than left to Go's own
 # $HOME-relative defaults) so cache/module locations stay deterministic
@@ -94,6 +101,7 @@ DETACHED_FLAG=0
 NAME_FLAG=""
 RESUME_FLAG=0
 DRY_RUN=0
+WORKDIR_FLAG=""
 ADD_PATHS=()
 CLONE_PATHS=()
 SECRET_ARGS=() # "NAME=VALUE" pairs from --secret, applied after the namespace scan
@@ -107,10 +115,29 @@ Starts one nono-sandboxed `pi` session as the untrusted `pi` user (nix run
 section for the full architecture writeup.
 
 Flags:
-  --profile work            Which flake-owned nono profile to use. "work"
-                             is the only value today (required to be
-                             spelled out, to leave room for a future debug
-                             profile).
+  --profile work|dm          Which flake-owned nono profile (and so which
+                             agent config tree, agent dir, and network/
+                             command policy) to use. Default "work":
+                             coding sessions against the monorepo, with
+                             the Nix daemon, GitHub/Go/exa egress and the
+                             mediated `nix` command. "dm": a Pathfinder
+                             2e planning assistant, whose workdir is a
+                             campaign folder, with NO Nix access (no
+                             daemon socket, no mediated `nix`, no Go
+                             toolchain env) and only the PF2 reference
+                             sites allow-listed. The two profiles keep
+                             completely separate PI_CODING_AGENT_DIRs
+                             (see "Idempotent per-run seeding" below) but
+                             share one auth.json and one
+                             extensions/skills bundle.
+  --workdir PATH             Use PATH as this session's live-shared
+                             workdir (nono's own "workdir") instead of
+                             the invoking shell's current directory. Goes
+                             through exactly the same share_path_check
+                             gate as `$(pwd)` does. Used by
+                             nix/scripts' start-dm-agent to point the
+                             session at a campaign folder while nix itself
+                             still runs from the stack flake.
   --audit                    Pass `--audit-integrity` to `nono run`.
   --detached                 Pass `--detached` to `nono run`: the session
                              (and its approval helper) outlive this
@@ -141,11 +168,14 @@ Flags:
                              per-session /tmp bookkeeping directory name
                              ($PI_STACK_SESSIONS_ROOT/NAME-<timestamp>/,
                              default root /tmp/pi-sessions). Default root:
-                             "pi". NOTE: the shared PI_CODING_AGENT_DIR
-                             (/var/lib/pi/.pi/agent, see "Idempotent
-                             per-run seeding / --resume" below) is what
+                             "pi". NOTE: this profile's own shared
+                             PI_CODING_AGENT_DIR (/var/lib/pi/.pi/agent
+                             for work, /var/lib/pi/.pi/agent-dm for dm --
+                             see "Idempotent per-run seeding / --resume"
+                             below) is what
                              actually makes `--resume` meaningful now --
-                             it is the SAME directory for every --name,
+                             it is the SAME directory for every --name of
+                             that profile,
                              not something this flag selects between.
   --resume                   Forwarded to `pi` itself as `--resume` (pi's
                              own session picker) -- unrelated to nono's own
@@ -195,7 +225,8 @@ Environment variables:
                                PATH. Tolerated unset.
 
 Live file sharing (workdir, --add, --clone):
-  Your current working directory (nono's own "workdir") and every
+  Your current working directory (nono's own "workdir") -- or --workdir
+  PATH, when given -- and every
   --add/--clone extra are shared LIVE and read-write at their REAL host
   path -- not copied anywhere -- via ACLs (POSIX ACLs/setfacl on Linux,
   NFSv4-style ACLs/chmod +a on macOS). A path is refused outright (before anything is granted, for ANY of the paths
@@ -214,16 +245,25 @@ Live file sharing (workdir, --add, --clone):
   is forwarded into the sandbox -- both via GIT_CONFIG_* env vars, never a
   written .gitconfig -- since git refuses to operate in a directory it
   doesn't own by default, and the sandboxed `pi` user's own $HOME means
-  your global git config is not readable there.
+  your global git config is not readable there. Under --profile dm that
+  author-identity lookup is best-effort only (a campaign folder is not a
+  git repository): a missing identity warns and the launch continues.
 
 Idempotent per-run seeding / --resume:
-  Every launch re-syncs the ONE fixed, shared /var/lib/pi/.pi/agent/
-  (PI_CODING_AGENT_DIR, the same directory regardless of --name) from
-  config/agent/ plus the pi-extra-extensions/pi-extra-skills build
+  Every launch re-syncs THIS PROFILE's own persistent agent dir --
+  /var/lib/pi/.pi/agent/ for work, /var/lib/pi/.pi/agent-dm/ for dm --
+  (PI_CODING_AGENT_DIR, the same directory for every --name of that
+  profile) from config/agent/ or config/agent-dm/ respectively, plus the
+  pi-extra-extensions/pi-extra-skills build
   outputs -- but it only ever ADDS/overwrites those specific files, never
   deletes that directory first. So anything `pi` itself persists there
-  (its own session history, included) survives across EVERY launch,
+  (its own session history, included) survives across EVERY launch of
+  that profile,
   whatever --name is given -- that's what makes --resume meaningful.
+  The two profiles never share an agent dir (work's own tree is not
+  touched by a dm launch), but they DO share one auth.json (the dm agent
+  dir's auth.json is a symlink to /var/lib/pi/.pi/auth.json, see
+  IMPLEMENTERS.md) and one extensions/skills bundle.
   --name only affects the nono session name/this launch's own transient
   /tmp bookkeeping (its recorded workdir/--add/--clone paths), which are
   re-shared/merged per --name root as before.
@@ -368,6 +408,14 @@ while [ $# -gt 0 ]; do
     handle_clone "${1#--clone=}"
     shift
     ;;
+  --workdir)
+    WORKDIR_FLAG="${2:?--workdir requires a PATH argument}"
+    shift 2
+    ;;
+  --workdir=*)
+    WORKDIR_FLAG="${1#--workdir=}"
+    shift
+    ;;
   --secret)
     secret_arg="${2:?--secret requires a NAME=VALUE argument}"
     secret_name="${secret_arg%%=*}"
@@ -397,10 +445,30 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-if [ "$PROFILE_FLAG" != "work" ]; then
-  echo "error: --profile only supports 'work' in this MVP (got: $PROFILE_FLAG)" >&2
+# --- Per-profile resolution: base nono profile, agent config tree, agent
+# dir -------------------------------------------------------------------
+# The ONE place keyed off PROFILE_FLAG. Every consumer below reads these
+# three variables (plus the profile-gated skips further down), so
+# adding/renaming a profile means touching this block, not hunting
+# hardcoded paths. Work's values are exactly what this script hardcoded
+# before --profile dm existed, so a work launch is unaffected.
+# `agent_dir_for` (lib-common.sh) is the authority on per-profile agent
+# dirs, since shell.sh resolves the same one from a run's recorded flag.
+case "$PROFILE_FLAG" in
+work)
+  BASE_PROFILE="$STACK_DIR/profiles/work.base.json"
+  CONFIG_AGENT_DIR="$STACK_DIR/config/agent"
+  ;;
+dm)
+  BASE_PROFILE="$STACK_DIR/profiles/dm.base.json"
+  CONFIG_AGENT_DIR="$STACK_DIR/config/agent-dm"
+  ;;
+*)
+  echo "error: --profile only supports 'work' and 'dm' (got: $PROFILE_FLAG)" >&2
   exit 1
-fi
+  ;;
+esac
+AGENT_DIR="$(agent_dir_for "$PROFILE_FLAG")"
 if [ "$RESUME_FLAG" = "1" ] && [ -n "$NAME_FLAG" ]; then
   echo "error: --resume and --name are mutually exclusive." >&2
   exit 1
@@ -418,7 +486,11 @@ echo "==> Session name: $SESSION_NAME" >&2
 # reported immediately, before any of the slower per-run seeding below
 # even starts. Order matters: the workdir goes first, so it's always the
 # first entry recorded in $RUN_DIR/shared-paths.
-WORKDIR="$(share_path_check "$(pwd)")"
+# The workdir is the invoking shell's $PWD unless --workdir was given (the
+# DM profile's launcher wrapper drives it that way, so `pi`'s cwd is a
+# campaign folder even though nix itself ran from the stack flake); both
+# forms go through the identical share_path_check gate.
+WORKDIR="$(share_path_check "${WORKDIR_FLAG:-$(pwd)}")"
 CHECKED_ADD_PATHS=()
 for add_path in "${ADD_PATHS[@]:-}"; do
   [ -n "$add_path" ] || continue
@@ -450,15 +522,24 @@ done
 # cannot see the invoking user's global git config -- without it, a
 # worktree commit inside the sandbox fails with "Author identity
 # unknown". Both fail early here, host-side and before any sudo/nono, if
-# the identity can't be resolved. The resulting GIT_CONFIG_* vars are
+# the identity can't be resolved -- except under --profile dm, where the
+# identity is only WARNED about (git_author_identity_env --optional): a
+# campaign folder is not a git repository, commits are not part of that
+# persona's usage, and launching must not depend on an identity being
+# configured for it. safe.directory stays registered either way (it is
+# env-only and a no-op without a repo). The resulting GIT_CONFIG_* vars are
 # threaded through `sudo --preserve-env` below so they reach the `pi`
 # process sudo starts (foreground and --detached alike), and
 # profiles/work.base.json allow-lists GIT_CONFIG_COUNT/GIT_CONFIG_KEY_*/
 # GIT_CONFIG_VALUE_* (top-level environment.allow_vars and the nix
 # command's sandboxed environment.allow_vars) so they also reach the
-# sandboxed `pi` process itself.
+# sandboxed `pi` process itself -- as does profiles/dm.base.json at the
+# top level (it has no nix command sandbox to thread them through).
 git_safe_dir_env "${SHARE_PATHS[@]}"
-git_author_identity_env "$WORKDIR"
+GIT_IDENTITY_MODE=""
+[ "$PROFILE_FLAG" = "dm" ] && GIT_IDENTITY_MODE="--optional"
+# shellcheck disable=SC2086 # intentionally unquoted: empty means "no flag"
+git_author_identity_env "$WORKDIR" $GIT_IDENTITY_MODE
 
 # --- Secrets: namespace scan first, then --secret flags (flags win) -------
 # Collected as real exported env vars on THIS process (never as `-e`/argv
@@ -578,9 +659,10 @@ for root in "${READ_ROOTS[@]}"; do
 done
 
 # --- exec-dir candidates for command_policies.executable_dirs -----------
-# nono's tool sandbox (active here because profiles/work.base.json declares
-# command_policies.commands) builds the session's EXECUTE grant from every
-# trusted directory on PATH: a binary that lives outside PATH is denied
+# nono's tool sandbox (active here because both profiles/*.base.json
+# declare command_policies.commands) builds the session's EXECUTE grant
+# from every trusted directory on PATH: a binary that lives outside PATH
+# is denied
 # unless it is reachable through PATH or listed in
 # command_policies.executable_dirs. Multi-call tools re-exec their own
 # helpers by ABSOLUTE path -- git runs <pkg>/libexec/git-core/git -- so
@@ -608,7 +690,13 @@ for exec_dir in "${EXEC_DIRS[@]:-}"; do
   EXEC_DIR_ARGS+=(--exec-dir "$exec_dir")
 done
 
-PRESERVE_LIST="$PRESERVE_LIST,SSL_CERT_FILE,NIX_SSL_CERT_FILE,NODE_EXTRA_CA_CERTS,GOCACHE,GOPATH"
+PRESERVE_LIST="$PRESERVE_LIST,SSL_CERT_FILE,NIX_SSL_CERT_FILE,NODE_EXTRA_CA_CERTS"
+# GOCACHE/GOPATH are exported (and preserved) for the work profile only --
+# the DM profile declares no Go toolchain at all, so it gets neither the
+# directories, the --add grant below, nor these env entries.
+if [ "$PROFILE_FLAG" != "dm" ]; then
+  PRESERVE_LIST="$PRESERVE_LIST,GOCACHE,GOPATH"
+fi
 
 if [ "$DRY_RUN" = "1" ]; then
   echo "==> --dry-run: no directories created, no helper started, no sudo/nono/setfacl/chmod commands run." >&2
@@ -616,7 +704,11 @@ if [ "$DRY_RUN" = "1" ]; then
   echo "  nono:                $NONO_BIN" >&2
   echo "  pi:                  $PI_BIN" >&2
   echo "  session name:        $SESSION_NAME" >&2
-  echo "  workdir (live-shared): $WORKDIR" >&2
+  echo "  profile:             $PROFILE_FLAG" >&2
+  echo "  base profile:        $BASE_PROFILE" >&2
+  echo "  agent config tree:   $CONFIG_AGENT_DIR" >&2
+  echo "  agent dir (PI_CODING_AGENT_DIR): $AGENT_DIR" >&2
+  echo "  workdir (live-shared): $WORKDIR${WORKDIR_FLAG:+ (from --workdir)}" >&2
   echo "  nono process HOME:   $HOME (inherited untouched -- nono's own environment is never rewritten)" >&2
   echo "  payload HOME:        $PI_USER_HOME (the 'pi' user's own home; assigned to the command nono launches, never to nono itself. The invoking user's HOME=$HOME stays host-side only.)" >&2
   echo "  read roots:          ${READ_ROOTS[*]}" >&2
@@ -628,7 +720,9 @@ if [ "$DRY_RUN" = "1" ]; then
   echo "  --clone (live-shared, as --add): ${CLONE_PATHS[*]:-<none>}" >&2
   echo "  secrets (names only, values redacted): ${SECRET_NAMES[*]:-<none>}" >&2
   echo "  allow-listed into profile.json environment.allow_vars (names only): ${ALLOW_VAR_NAMES[*]:-<none>}" >&2
-  echo "  git config (GIT_CONFIG_* env): safe.directory for every shared path, plus the author identity (user.name/user.email) resolved from $WORKDIR" >&2
+  GIT_IDENTITY_NOTE=""
+  [ "$PROFILE_FLAG" = "dm" ] && GIT_IDENTITY_NOTE=" (best-effort under --profile dm: a missing identity only warns)"
+  echo "  git config (GIT_CONFIG_* env): safe.directory for every shared path, plus the author identity (user.name/user.email) resolved from $WORKDIR$GIT_IDENTITY_NOTE" >&2
   echo >&2
   echo "Live-sharing actions that would be run for each of: ${SHARE_PATHS[*]}" >&2
   case "$(uname -s)" in
@@ -658,20 +752,21 @@ if [ "$DRY_RUN" = "1" ]; then
   exit 0
 fi
 
-# --- Per-session transient bookkeeping (/tmp) + the ONE fixed, shared,
-# pi-owned agent dir -------------------------------------------------------
+# --- Per-session transient bookkeeping (/tmp) + this PROFILE's
+# persistent, pi-owned agent dir -----------------------------------------
 # RUN_DIR: this launch's own transient scratch (profile.json,
-# shared-paths, workdir-path, state/sessions, supervisor files) -- lives
+# shared-paths, workdir-path, profile-flag, state/sessions, supervisor
+# files) -- lives
 # under SESSIONS_ROOT (/tmp by default), not relied on to survive a
 # reboot/tmp sweep (a live nono session is always independently
 # discoverable via `nono ps` against the shared NONO_STATE_DIR below).
-# AGENT_DIR: the ONE fixed, persistent PI_CODING_AGENT_DIR shared by every
-# session regardless of --name (lib-common.sh's FIXED_AGENT_DIR) -- never
+# AGENT_DIR: this PROFILE's persistent PI_CODING_AGENT_DIR, shared by
+# every session of that profile regardless of --name (resolved from
+# PROFILE_FLAG above via lib-common.sh's agent_dir_for) -- never
 # deleted, only ever added/overwritten below, which is what makes
 # `--resume` meaningful now. NONO_STATE_DIR is likewise the ONE shared
 # nono XDG_STATE_HOME every session uses (lib-common.sh's nono_state_dir).
 RUN_DIR="$SESSIONS_ROOT/$SESSION_NAME"
-AGENT_DIR="$FIXED_AGENT_DIR"
 STATE_DIR="$RUN_DIR/state"
 NONO_STATE_DIR="$(nono_state_dir)"
 
@@ -717,14 +812,51 @@ write_as_pi() {
   sudo -u pi tee "$1" <"$2" >/dev/null
 }
 
-echo "==> Seeding the shared agent dir $AGENT_DIR and this session's own transient state under $RUN_DIR (idempotent -- existing pi/session state is kept)..." >&2
+# seed_shared_auth_link AGENT_DIR: makes AGENT_DIR/auth.json resolve to the
+# ONE shared OAuth store at $FIXED_PI_HOME/auth.json, so the two profiles'
+# separate agent dirs share a single pi login (see IMPLEMENTERS.md's
+# "Credentials" section). Only the DM profile gets this: the work profile's
+# agent/auth.json is pi's own, written in place by `pi`'s /login, and that
+# path is left exactly as it has always been.
+#   - If AGENT_DIR/auth.json already exists in ANY form (a regular file
+#     from a login done in this profile before the shared store existed, or
+#     an already-correct symlink), it is left untouched -- a pre-existing
+#     real file always wins over this convenience link.
+#   - Otherwise the shared store is created if absent (pi-owned, mode 0600,
+#     holding an empty JSON object so the first read is valid JSON rather
+#     than a zero-byte file), and AGENT_DIR/auth.json is symlinked to it.
+# Every write here goes through `sudo -u pi`, like every other write under
+# /var/lib/pi in this script.
+seed_shared_auth_link() {
+  local agent_dir="$1" shared="$FIXED_PI_HOME/auth.json"
+  if sudo -u pi test -e "$agent_dir/auth.json" || sudo -u pi test -L "$agent_dir/auth.json"; then
+    echo "==> note: $agent_dir/auth.json already exists -- leaving it as-is (no shared-auth symlink created)." >&2
+    return 0
+  fi
+  if ! sudo -u pi test -e "$shared"; then
+    sudo -u pi mkdir -p "$FIXED_PI_HOME"
+    printf '{}\n' | sudo -u pi tee "$shared" >/dev/null
+    sudo -u pi chmod 600 "$shared"
+    echo "==> created the shared auth store $shared (pi-owned, mode 0600)." >&2
+  fi
+  sudo -u pi ln -s "$shared" "$agent_dir/auth.json"
+  echo "==> linked $agent_dir/auth.json -> $shared (one OAuth store shared across profiles)." >&2
+}
+
+echo "==> Seeding $PROFILE_FLAG's agent dir $AGENT_DIR and this session's own transient state under $RUN_DIR (idempotent -- existing pi/session state is kept)..." >&2
 # NIX_COMMAND_HOME is included here even though nothing this launcher runs
 # uses it directly: it is the HOME (and the one exact fs_write grant) of
 # the `nix` command's own mediated sandbox inside the session (see
 # profiles/work.base.json and IMPLEMENTERS.md's "Nix daemon access"). That
 # sandbox inherits none of this session's grants, so the directory has to
-# exist, pi-owned, before `pi` can run `nix` at all.
-sudo -u pi mkdir -p "$AGENT_DIR/extensions" "$AGENT_DIR/skills" "$STATE_DIR/sessions" "$NONO_STATE_DIR" "$GO_CACHE_DIR" "$GO_PATH_DIR" "$NIX_COMMAND_HOME"
+# exist, pi-owned, before `pi` can run `nix` at all. The DM profile has no
+# mediated `nix` command at all (no Nix daemon socket, no command policy),
+# so it gets neither this directory nor the Go cache/module dirs.
+SEED_DIRS=("$AGENT_DIR/extensions" "$AGENT_DIR/skills" "$STATE_DIR/sessions" "$NONO_STATE_DIR")
+if [ "$PROFILE_FLAG" != "dm" ]; then
+  SEED_DIRS+=("$GO_CACHE_DIR" "$GO_PATH_DIR" "$NIX_COMMAND_HOME")
+fi
+sudo -u pi mkdir -p "${SEED_DIRS[@]}"
 
 # --- Live file sharing: grant, then record what was granted ---------------
 # Every path in $SHARE_PATHS was already checked (share_path_check, see
@@ -754,6 +886,11 @@ done
 # that didn't actually get granted.
 share_record_paths "$RUN_DIR" "${SHARE_PATHS[@]}"
 share_write_workdir_path "$RUN_DIR" "$WORKDIR"
+# The profile flag is recorded alongside the paths so sibling scripts that
+# reuse this run's setup (shell.sh) resolve the SAME per-profile agent dir
+# and make the same profile-specific decisions instead of assuming work
+# (lib-common.sh's profile_flag_read falls back to "work" when absent).
+profile_flag_write "$RUN_DIR" "$PROFILE_FLAG"
 
 echo "    building pi-extra-extensions/pi-extra-skills..." >&2
 EXTRA_EXT_PATH="$(nix build "$STACK_DIR#pi-extra-extensions" --no-link --print-out-paths)"
@@ -763,11 +900,16 @@ EXTRA_SKILLS_PATH="$(nix build "$STACK_DIR#pi-extra-skills" --no-link --print-ou
 sudo -u pi cp -r --no-preserve=mode "$EXTRA_EXT_PATH/." "$AGENT_DIR/extensions/"
 sudo -u pi cp -r --no-preserve=mode "$EXTRA_SKILLS_PATH/." "$AGENT_DIR/skills/"
 
-echo "    layering config/agent/ (fresh settings.json/AGENTS.md/agents/*)..." >&2
+echo "    layering $PROFILE_FLAG's config tree ($CONFIG_AGENT_DIR)..." >&2
 tar_copy_to_pi "$CONFIG_AGENT_DIR" "$AGENT_DIR"
 if [ -f "$CONFIG_WEB_SEARCH" ]; then
   sudo -u pi mkdir -p "$(dirname "$FIXED_WEB_SEARCH_FILE")"
   write_as_pi "$FIXED_WEB_SEARCH_FILE" "$CONFIG_WEB_SEARCH"
+fi
+# DM only: point this agent dir's auth.json at the one shared OAuth store
+# (see seed_shared_auth_link above). Work keeps its own in-place auth.json.
+if [ "$PROFILE_FLAG" = "dm" ]; then
+  seed_shared_auth_link "$AGENT_DIR"
 fi
 
 # --workdir is passed separately (below, per mode); --add/--clone extras
@@ -792,7 +934,12 @@ fi
 # $GO_CACHE_DIR is granted here too -- it's NOT under $FIXED_PI_HOME (see
 # GO_CACHE_DIR's own comment above for why it lives outside it), so it
 # needs its own --add; $GO_PATH_DIR is already covered by $FIXED_PI_HOME.
-EXTRA_GEN_ARGS=(--add "$FIXED_PI_HOME" --add "/tmp" --add "$GO_CACHE_DIR")
+# Both are work-profile-only: --profile dm declares no Go toolchain, so it
+# never grants a Go cache path it would then have to justify.
+EXTRA_GEN_ARGS=(--add "$FIXED_PI_HOME" --add "/tmp")
+if [ "$PROFILE_FLAG" != "dm" ]; then
+  EXTRA_GEN_ARGS+=(--add "$GO_CACHE_DIR")
+fi
 while IFS= read -r shell_env_path; do
   [ -n "$shell_env_path" ] || continue
   EXTRA_GEN_ARGS+=(--add "$shell_env_path")
@@ -875,8 +1022,11 @@ if [ "$DETACHED_FLAG" != "1" ]; then
   export SSL_CERT_FILE="$CA_BUNDLE"
   export NIX_SSL_CERT_FILE="$CA_BUNDLE"
   export NODE_EXTRA_CA_CERTS="$CA_BUNDLE"
-  export GOCACHE="$GO_CACHE_DIR"
-  export GOPATH="$GO_PATH_DIR"
+  # Work only -- see the PRESERVE_LIST comment above.
+  if [ "$PROFILE_FLAG" != "dm" ]; then
+    export GOCACHE="$GO_CACHE_DIR"
+    export GOPATH="$GO_PATH_DIR"
+  fi
 
   NONO_ARGS=(run --profile "$RUN_DIR/profile.json" --allow-cwd)
   [ "$AUDIT_FLAG" = "1" ] && NONO_ARGS+=(--audit-integrity)
@@ -973,6 +1123,15 @@ NONO_RUN_EXTRA_FLAGS=""
 [ "$AUDIT_FLAG" = "1" ] && NONO_RUN_EXTRA_FLAGS=" --audit-integrity"
 PI_RESUME_SUFFIX=""
 [ "$RESUME_FLAG" = "1" ] && PI_RESUME_SUFFIX=" --resume"
+# GO_ENV_EXPORTS: the Go toolchain env lines for the generated supervisor,
+# empty under --profile dm (which declares no Go toolchain at all -- same
+# work-only condition as this script's own foreground exports above), so
+# both modes stay consistent.
+GO_ENV_EXPORTS=""
+if [ "$PROFILE_FLAG" != "dm" ]; then
+  GO_ENV_EXPORTS="export GOCACHE=\"$GO_CACHE_DIR\"
+export GOPATH=\"$GO_PATH_DIR\""
+fi
 cat >"$TMP_SUPERVISOR" <<SUPERVISOR
 #!/usr/bin/env bash
 set -uo pipefail
@@ -1001,8 +1160,7 @@ export XDG_STATE_HOME="$NONO_STATE_DIR"
 export SSL_CERT_FILE="$CA_BUNDLE"
 export NIX_SSL_CERT_FILE="$CA_BUNDLE"
 export NODE_EXTRA_CA_CERTS="$CA_BUNDLE"
-export GOCACHE="$GO_CACHE_DIR"
-export GOPATH="$GO_PATH_DIR"
+$GO_ENV_EXPORTS
 cd "$WORKDIR"
 "$NONO_BIN" run --profile "$RUN_DIR/profile.json" --allow-cwd$NONO_RUN_EXTRA_FLAGS --detached --name "$SESSION_NAME" -- \
   sh -c 'export HOME="$PI_USER_HOME"; exec "\$@"' sh "$PI_BIN"$PI_RESUME_SUFFIX

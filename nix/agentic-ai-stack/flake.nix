@@ -237,6 +237,108 @@
 
                 touch $out
               '';
+
+          # A REAL profile generated from profiles/dm.base.json through
+          # scripts/gen-profile.sh, in the same Darwin/no-closure mode and
+          # with the same jq-assertion approach as work-profile above. The
+          # DM (Pathfinder 2e planning assistant) profile is the one place
+          # in this flake that deliberately has LESS access than work, so
+          # these assertions pin the reductions that must survive any
+          # future edit to dm.base.json: no Nix daemon socket, no mediated
+          # `nix` command policy, only the six deny-only system commands,
+          # PF2 reference-domain egress instead of the work allowlist, no
+          # Kubernetes open_port, and no Go toolchain environment.
+          #
+          # What it can NOT assert: the DM persona's config tree
+          # (config/agent-dm/) is laid down by the launcher, not
+          # gen-profile.sh, so it is not visible to this check.
+          dm-profile =
+            pkgs.runCommand "dm-profile-check"
+              {
+                nativeBuildInputs = [
+                  pkgs.bash
+                  pkgs.coreutils
+                  pkgs.gawk
+                  pkgs.jq
+                ];
+              }
+              ''
+                set -eu
+                mkdir -p work/home work/tmp
+                export HOME="$PWD/work/home"
+                export TMPDIR="$PWD/work/tmp"
+
+                profile="$PWD/work/profile.json"
+                webhook_url="http://127.0.0.1:65535/dm-profile-check-token"
+                bash ${./scripts/gen-profile.sh} \
+                  --base ${./profiles/dm.base.json} \
+                  --out "$profile" \
+                  --webhook-url "$webhook_url" \
+                  --workdir "$PWD/work/workdir" \
+                  --os darwin
+
+                fail() {
+                  echo "dm-profile-check FAIL: $*" >&2
+                  exit 1
+                }
+
+                jq empty "$profile" || fail "generated profile is not valid JSON"
+
+                cmds='.command_policies.commands'
+
+                # 1. No Nix daemon access at all -- there is no unix_socket
+                #    grant, so nothing here can talk to the daemon through a
+                #    socket even if a nix binary were reachable.
+                jq -e '((.filesystem.unix_socket // []) | length) == 0' "$profile" >/dev/null ||
+                  fail "the DM profile still grants filesystem.unix_socket"
+
+                # 2. Exactly the six system-mutating commands, each deny-only,
+                #    and NO mediated `nix` command policy (there is no socket
+                #    to mediate it through, and the DM persona has no business
+                #    evaluating flakes).
+                jq -e --argjson want '["darwin-rebuild","home-manager","nix-channel","nix-env","nixos-rebuild","update"]' \
+                  "$cmds | keys | sort == \$want" "$profile" >/dev/null ||
+                  fail "command_policies.commands is not exactly the six deny-only system commands"
+                jq -e "$cmds | has(\"nix\") | not" "$profile" >/dev/null ||
+                  fail "the DM profile carries a mediated 'nix' command policy"
+                for cmd in update nixos-rebuild darwin-rebuild home-manager nix-env nix-channel; do
+                  got="$(jq -r --arg c "$cmd" "$cmds | .[\$c].from.session // \"<missing>\"" "$profile")"
+                  [ "$got" = "deny" ] ||
+                    fail "command policy '$cmd' session mode is '$got', expected 'deny'"
+                done
+
+                # 3. Egress is the PF2 reference sites plus the model/search
+                #    providers -- no GitHub/Go/Nix-cache hosts, which the DM
+                #    persona has no use for.
+                for host in aonprd.com 2e.aonprd.com paizo.com; do
+                  jq -e --arg h "$host" '.network.allow_domain | index($h) != null' "$profile" >/dev/null ||
+                    fail "network.allow_domain is missing $host"
+                done
+                for host in github.com proxy.golang.org nix-community.cachix.org; do
+                  jq -e --arg h "$host" '(.network.allow_domain // []) | index($h) == null' "$profile" >/dev/null ||
+                    fail "network.allow_domain still lists $host"
+                done
+
+                # 4. No Kubernetes API-server port grant (the work profile
+                #    carries 6443 for kind; the DM profile has no cluster
+                #    access and must not carry it by inheritance).
+                jq -e '((.network.open_port // []) | index(6443)) == null' "$profile" >/dev/null ||
+                  fail "network.open_port still grants 6443"
+
+                # 5. No Go toolchain environment (no GOCACHE/GOPATH).
+                jq -e '[.environment.allow_vars[] | select(startswith("GO"))] | length == 0' "$profile" >/dev/null ||
+                  fail "environment.allow_vars still carries a GO* entry"
+
+                # 6. The approval webhook placeholder was substituted with
+                #    this check's own URL, everywhere it appears.
+                jq -e '[.. | strings | select(contains("__APPROVAL_WEBHOOK_URL__"))] | length == 0' "$profile" >/dev/null ||
+                  fail "the __APPROVAL_WEBHOOK_URL__ placeholder was not substituted"
+                got_url="$(jq -r '.network.approval_backends.dialog.url' "$profile")"
+                [ "$got_url" = "$webhook_url" ] ||
+                  fail "approval webhook url is '$got_url', expected '$webhook_url'"
+
+                touch $out
+              '';
         };
 
         # The flake's own checks.<system>.agent-validate aggregate.

@@ -60,10 +60,16 @@ only `pi`'s own calls within the nono ceiling; subprocesses it spawns get
 the full nono ceiling, so a deterministic tool spawned as a subprocess may
 end up wider than the `pi` tool itself.
 
-## Work profile and `gen-profile.sh` composition
+## Profiles: work and DM
 
-- `profiles/work.base.json` — the flake-owned, static base profile.
-  Extends nono's built-in `default`. Groups kept: `node_runtime`,
+Two personas, each with its own flake-owned static base profile, agent
+config tree, and agent dir. They share the runtime (one `pi`/`nono`
+build, one `pi-extra-extensions`/`pi-extra-skills` bundle, one
+`auth.json` store) — the difference is entirely configuration-layer.
+
+- `profiles/work.base.json` — the flake-owned, static base profile for the
+  work (coding) persona. Extends nono's built-in `default`. Groups kept:
+  `node_runtime`,
   `user_caches_{macos,linux}`, `linux_sysfs_read`, `git_config`,
   `unlink_protection`; `security.signal_mode = isolated`;
   `capability_elevation = false`; `open_urls` (`auth.openai.com`,
@@ -79,6 +85,40 @@ end up wider than the `pi` tool itself.
   backend whose URL is the literal placeholder token
   `__APPROVAL_WEBHOOK_URL__`, filled in at launch time by
   `scripts/gen-profile.sh` once the approval helper is running.
+- `profiles/dm.base.json` — the DM (Pathfinder 2e planning assistant)
+  persona's static base profile. Same shape, deliberately LESS access, and
+  the reductions are the point (pinned by the `dm-profile` check, see
+  "Checks" below):
+  - **no `filesystem.unix_socket` at all** (no Nix daemon socket) and
+    **no mediated `nix` command policy** — there is nothing for one to
+    talk to, and that persona has no business evaluating flakes;
+  - `command_policies.commands` is exactly the six deny-only system
+    commands (`update`, `nixos-rebuild`, `darwin-rebuild`,
+    `home-manager`, `nix-env`, `nix-channel`), all
+    `{"from": {"session": "deny"}}`. The mere PRESENCE of that block
+    still activates nono's tool sandbox for the whole session (see "Exec
+    gate under command mediation" below) with no per-command policy
+    beyond those denies — deliberate, and the reason `--exec-dir`
+    handling in `start-agent.sh` stays profile-independent;
+  - `groups.include` drops `git_config` (a campaign folder is not a git
+    repository) and keeps the rest;
+  - `network.allow_domain` is only `pi.dev`, `ollama.com`,
+    `auth.openai.com`, `api.exa.ai`, `aonprd.com`, `2e.aonprd.com`,
+    `paizo.com`, with **no `open_port`** (no Kubernetes API grant) and
+    the same `approval_backends`/`approval_defaults` (same placeholder)
+    as work;
+  - `open_urls.allow_origins` is just `https://auth.openai.com`;
+  - `environment.allow_vars` keeps `PI_*` (which is what lets
+    `start-agent.sh`'s exported `PI_CODING_AGENT_DIR` reach the payload —
+    without it the DM session would silently fall back to the work
+    agent dir) but drops the work-list's `GOCACHE`/`GOPATH` (no Go
+    toolchain) and its now-unused `PI_SANDBOX__SECRET__*` pattern (the
+    launcher strips that prefix before exporting, and secret names are
+    allow-listed dynamically anyway — see "Environment variable
+    filtering").
+
+## `gen-profile.sh` composition
+
 - `scripts/gen-profile.sh` — composes a launch-ready profile from a base
   profile plus per-launch filesystem grants, per-launch environment
   variable NAMES to allow-list (`--allow-var`, see "Environment variable
@@ -154,7 +194,8 @@ This is defence in depth, not a hard guarantee: interpreters already
 present in the baseline closure can still run agent-written scripts.
 
 **Exec gate under command mediation (`command_policies.executable_dirs`)**:
-`work.base.json` declares `command_policies.commands`, so nono's tool
+BOTH base profiles declare `command_policies.commands` (`dm.base.json`
+keeps the six deny-only system commands and nothing else), so nono's tool
 sandbox is always active for this stack, and that gate builds the
 session's EXECUTE grant from every trusted directory on `PATH` (see nono's
 [Tool Sandbox](https://nono.sh/docs/cli/features/tool-sandbox) docs): a
@@ -179,7 +220,9 @@ host, so a missing/relocated `git` degrades to no exec-dir entry rather
 than a broken launch. The mechanism generalizes to any other multi-call
 tool that needs it; nothing else is granted this way today.
 
-**Nix daemon access**: the daemon socket plus read access on the store
+**Nix daemon access** (work profile only — the DM profile has no daemon
+socket and no mediated `nix` command at all): the daemon socket plus read
+access on the store
 paths actually needed. `nix` is mediated via `command_policies`'
 `invocation_policy`: allows `build`, `eval`, `develop`, `flake check`,
 `flake show`, and `--version`; denies `profile`, `copy`, `--option`,
@@ -262,6 +305,16 @@ leftover; nothing depends on it any more.)
 is overwritten afterwards by `set_vars` (see "Nix daemon access" above),
 which is why `HOME` still appears in that block's own `allow_vars`.
 
+`dm.base.json`'s top-level list is the same minus the work-only entries:
+no `GOCACHE`/`GOPATH` (that persona has no Go toolchain) and no
+`PI_SANDBOX__SECRET__*` leftover. It DOES keep `PI_*`, which is
+load-bearing rather than cosmetic: `start-agent.sh` exports
+`PI_CODING_AGENT_DIR` for the payload, and without the `PI_*` pattern
+nono would strip it, leaving the DM session pointed at `pi`'s own
+`$HOME`-relative default — i.e. the WORK agent dir. It also has no `nix`
+command policy, so there is no nested `sandbox.environment` to keep in
+sync there.
+
 ## Launcher and approval helper
 
 ### Approval helper (`approval-helper/`)
@@ -308,60 +361,113 @@ webhook v1 approval protocol:
 
 ### Launcher (`scripts/start-agent.sh`)
 
-Flags: `--profile work` (only value today, leaving room for a future
-debug profile), `--audit` (-> `nono --audit-integrity`), `--detached`
+Flags: `--profile work|dm` (which persona — see "Profiles: work and DM"
+above; default `work`), `--workdir PATH` (replaces the invoking shell's
+`$PWD` as the session's live-shared workdir — same
+`share_path_check` gate, and what lets `nix/scripts`'
+`start-dm-agent` run nix from the stack flake's own directory while `pi`
+opens in a campaign folder), `--audit` (-> `nono --audit-integrity`),
+`--detached`
 (-> `nono run --detached`), `--add`/`--clone` (real host paths, live-
 shared — see "Live file sharing" below), `--secret`/
 `PI_SANDBOX__SECRET__<NAME>`, `--name` (nono's own session name),
 `--resume` (pi's own flag, forwarded after `--`), `--dry-run` (prints the
-resolved command, secrets redacted by name only, performs no directory
-creation/sudo/nono calls).
+resolved command INCLUDING the per-profile base profile, config tree,
+agent dir and workdir, secrets redacted by name only, performs no
+directory creation/sudo/nono calls).
+
+**Per-profile wiring**: `PROFILE_FLAG` drives exactly one `case` block
+(next to the argument parser) that resolves the base nono profile
+(`profiles/work.base.json` / `profiles/dm.base.json`), the agent config
+tree (`config/agent/` / `config/agent-dm/`), and the agent dir
+(`scripts/lib-common.sh`'s `agent_dir_for`). Everything else that differs
+between personas hangs off the same flag, so there are no other
+hardcoded persona paths in the launcher:
+
+- the seeding destinations (`$AGENT_DIR`) and the DM-only steps below;
+  the seeding invariants are unchanged — never delete the agent dir,
+  only add/overwrite specific paths, `sudo -u pi` for every write under
+  `/var/lib/pi`, tar-pipe copies;
+- **DM skips**: no `NIX_COMMAND_HOME` (`/tmp/pi-nix-home`) creation, no
+  `GOCACHE`/`GOPATH` export/creation, no `--add` grant or
+  `PRESERVE_LIST` entry for them, no Go env lines in the `--detached`
+  supervisor heredoc (the two modes stay consistent: the Go exports are
+  written into the heredoc from a precomputed string that is empty for
+  DM, the same trick `NONO_RUN_EXTRA_FLAGS` uses);
+- **git identity demotion**: `git_author_identity_env` still runs for DM
+  but with `--optional`, so a campaign folder with no `user.name`/
+  `user.email` warns instead of aborting the launch (commits are not
+  part of that persona's usage). `git_safe_dir_env` still runs — it is
+  env-only and harmless without a repo. Work keeps the hard fail;
+- **shared auth**: after seeding, a DM launch makes `$AGENT_DIR/auth.json`
+  a symlink to the one shared store `/var/lib/pi/.pi/auth.json` (created
+  pi-owned, mode 0600, if absent). An `auth.json` that already exists in
+  the DM agent dir in any form — notably a real file from an earlier
+  login — is left untouched; the work agent dir is never touched at all
+  (see "Credentials" below).
 
 **Read-as-invoking-user / write-as-`pi` split**: every write under
-`/var/lib/pi` (the fixed agent dir and the launcher's own per-session
+`/var/lib/pi` (the profile's agent dir and the launcher's own per-session
 /tmp bookkeeping, as opposed to the live-shared workdir/`--add`/`--clone`
 paths) goes through a narrow `sudo -u pi <cmd>` invocation (`mkdir`,
-`tee`, `tar -xf`, `cp` from a world-readable Nix store path); every read
-of the invoking user's own files (`config/agent/` in particular) runs as
+`tee`, `tar -xf`, `ln -s`, `chmod`, `cp` from a world-readable Nix store
+path); every read
+of the invoking user's own files (`config/agent/` or
+`config/agent-dm/` in particular) runs as
 the invoking user. The `tar_copy_to_pi`/`write_as_pi` helpers stream
 bytes through a pipe rather than granting either user direct filesystem
 access into the other's trust domain — this is what lets the launcher
 work without the invoking user needing traversal rights into pi-owned
 directories.
 
-**Fixed agent dir**: every `start-agent.sh`/`shell.sh` session, whatever
-its `--name`, shares the SAME `PI_CODING_AGENT_DIR` at
-`/var/lib/pi/.pi/agent/` (`scripts/lib-common.sh`'s `FIXED_AGENT_DIR`) —
+**Fixed agent dir (one per profile)**: every `start-agent.sh`/`shell.sh`
+session of a given profile, whatever
+its `--name`, shares that profile's `PI_CODING_AGENT_DIR` —
+`/var/lib/pi/.pi/agent/` for work (`scripts/lib-common.sh`'s
+`FIXED_AGENT_DIR`) and `/var/lib/pi/.pi/agent-dm/` for DM (both resolved
+through `agent_dir_for`);
 there is no more per-run `pi/agent/` subtree. `PI_CODING_AGENT_DIR` is
 still `export`ed explicitly by every script that launches `pi` or a
 shell inside the sandbox (`start-agent.sh`, `shell.sh`, the detached
 supervisor), rather than relying on `pi`'s own `$HOME`-relative default,
 since `sudo -u pi` is not guaranteed to reset `$HOME` the way a full
-login shell would. This directory (and its sibling
-`/var/lib/pi/.pi/web-search.json` — see `FIXED_WEB_SEARCH_FILE`; its
+login shell would. NEITHER directory (nor their sibling
+`/var/lib/pi/.pi/web-search.json` — see `FIXED_WEB_SEARCH_FILE`, shared
+by both personas; its
 location is an inference from pi's own default ($HOME/.pi/agent and its
 web-search.json sibling), since `pi`'s own source isn't vendored in this
-checkout) is NEVER deleted by any script in
+checkout) is EVER deleted by any script in
 this stack; every launch only adds/overwrites specific paths inside it
-(see "Idempotent seeding / `--resume`" below). It's granted to the
-sandbox via `--add "$FIXED_PI_HOME"` passed to `gen-profile.sh` (folded
-into `EXTRA_GEN_ARGS`, shared by both the foreground and `--detached`
+(see "Idempotent seeding / `--resume`" below). Both are granted to the
+sandbox via the one `--add "$FIXED_PI_HOME"` passed to `gen-profile.sh`
+(folded into
+`EXTRA_GEN_ARGS`, shared by both the foreground and `--detached`
 code paths — the old equivalent grant, `--add "$RUNS_ROOT"`, used to live
 only in the foreground branch, so `--detached` sessions never actually
 had access to their own agent dir; this has since been fixed).
 
 ```
 /var/lib/pi/.pi/                 <- FIXED_PI_HOME (granted whole, rw)
-  agent/                         <- PI_CODING_AGENT_DIR (FIXED_AGENT_DIR)
+  agent/                         <- work PI_CODING_AGENT_DIR (FIXED_AGENT_DIR)
     extensions/, skills/         <- pi-extra-extensions/pi-extra-skills
-                                     build output
+                                     build output (same bundle as agent-dm)
     settings.json, AGENTS.md, agents/*, extensions/pi-permission-system/
                                  <- config/agent/ layered on top
                                     (extensions/skills first, config/ on
                                     top, never destructively)
-    auth.json                   <- seeded from the shared cross-session
-                                    OAuth store (see "Credentials" below)
-  web-search.json                <- config/web-search.json
+    auth.json                   <- pi's own OAuth file for the work persona
+                                    (see "Credentials" below)
+  agent-dm/                      <- DM PI_CODING_AGENT_DIR (agent_dir_for dm)
+    extensions/, skills/, settings.json, AGENTS.md,
+    extensions/pi-permission-system/
+                                 <- the SAME runtime bundle, then
+                                    config/agent-dm/ layered on top
+    auth.json                    <- SYMLINK to ../auth.json (one shared
+                                    OAuth store across personas)
+  auth.json                      <- the shared OAuth store both personas
+                                    can point at (DM always; work when
+                                    created that way)
+  web-search.json                <- config/web-search.json (both personas)
 ```
 
 **Per-session state layout** (`$SESSIONS_ROOT/<name>-<timestamp>/`,
@@ -380,6 +486,9 @@ shared-paths          <- one realpath per line (workdir first, then
                          sharing" below
 workdir-path          <- the single realpath of this run's live-shared
                          workdir
+profile-flag          <- the profile this run was launched with (`work`
+                         or `dm`) -- how `shell.sh` follows the run's
+                         own profile; absent means `work`
 profile.json          <- the gen-profile.sh output passed to
                          `nono run --profile`
 supervisor.sh, supervisor.log, approval-helper-info.json
@@ -387,15 +496,21 @@ supervisor.sh, supervisor.log, approval-helper-info.json
 ```
 
 **Idempotent seeding / `--resume`**: every launch re-syncs
-`agent/{extensions,skills}/` (under the ONE fixed `FIXED_AGENT_DIR`) and
-layers `config/agent/`+`config/web-search.json` on top again, but NEVER
+`agent/{extensions,skills}/` (under that profile's own agent dir) and
+layers `config/agent/` (work) or `config/agent-dm/` (DM), plus
+`config/web-search.json`, on top again, but NEVER
 deletes that directory first — it only adds/overwrites those specific
-paths. Since this is the same directory for every `--name`, anything
+paths. Since this is the same directory for every `--name` of a
+profile, anything
 `pi` itself writes there (its own session history, included) survives
-across EVERY launch, whatever `--name` is given — that's what makes
+across EVERY launch of that profile, whatever `--name` is given — that's
+what makes
 `--resume` meaningful. `--name` (and its timestamp-suffixed nono session
 name) only selects the transient per-session bookkeeping above and which
 workdir/`--add`/`--clone` paths get re-shared/merged for that name root.
+The work persona's agent dir is never touched by a DM launch (and vice
+versa): the two personas are separate config trees in separate
+directories, sharing only the runtime bundle and the OAuth store.
 
 **Live file sharing** (see "Live-share ACLs" below for the mechanism):
 the workdir and every `--add`/`--clone` extra are shared LIVE and
@@ -530,7 +645,10 @@ config` commands to fix it) instead of letting a later commit fail
 inside the sandbox. Nothing beyond `user.name`/`user.email` is forwarded,
 and no gitconfig (either user's) is ever written.
 
-`start-agent.sh` additionally pins `GOCACHE`/`GOPATH` explicitly — now
+`start-agent.sh` additionally pins `GOCACHE`/`GOPATH` explicitly for the
+WORK profile only (a DM launch neither creates those directories, exports
+these variables, preserves them, nor `--add`s the cache path — its base
+profile has no Go toolchain in `allow_vars` either) — now
 for determinism rather than because `$HOME` is wrong: Go's own defaults
 (`$HOME/Library/Caches/go-build` and `$HOME/go` on macOS) would land
 under the pi-owned home and be readable, but pinning them means a future
@@ -562,7 +680,10 @@ process nono launches in its own minimal command sandbox gets it. See
 from the session), and note that its directory is created `sudo -u pi
 mkdir -p` by `start-agent.sh` next to the other pi-owned dirs, and again
 by `shell.sh` so a `/tmp` sweep can't leave the sandboxed `nix` command
-without a `HOME`.
+without a `HOME`. Both of those creations are WORK-only: a DM launch (and
+a shell attached to one) skips them entirely, since that profile has no
+mediated `nix` command to give a `HOME` to — see "Profiles: work and DM"
+above.
 
 ## Single nono state dir
 
@@ -618,8 +739,16 @@ A small, `source`d-only helper shared by every script
 `SESSIONS_ROOT=/tmp/pi-sessions` (overridable via
 `PI_STACK_SESSIONS_ROOT` — transient, per-session bookkeeping only, see
 "Per-session state layout" above), `FIXED_AGENT_DIR`/`FIXED_PI_HOME`/
-`FIXED_WEB_SEARCH_FILE` (the one shared, persistent agent dir — see
-"Fixed agent dir" above), `PI_USER_HOME` (the `pi` user's actual home,
+`FIXED_WEB_SEARCH_FILE` (the work profile's persistent agent dir, their
+shared parent, and the shared web-search config file — see
+"Fixed agent dir" above), `agent_dir_for` (the single authority on
+per-profile agent dirs: `work` -> `FIXED_AGENT_DIR`, `dm` ->
+`$FIXED_PI_HOME/agent-dm`, anything else a hard error rather than a
+silent fall-back to work), `profile_flag_write`/`profile_flag_read`
+(records/reads `RUN_DIR/profile-flag`, the per-run record of which
+profile a session was launched with — `profile_flag_read` falls back to
+`work` when the file is absent so a pre-existing run keeps behaving
+exactly as it did), `PI_USER_HOME` (the `pi` user's actual home,
 `/var/lib/pi`, assigned to the sandboxed process's `HOME` — see
 "Sandbox `HOME` and the Go toolchain env" above), `validate_run_name`
 (anchors a run name to
@@ -688,6 +817,20 @@ run's recorded workdir/`--add`/`--clone` paths for the shell's lifetime
 and releases them on exit, but never while the run's own main session is
 still live and also shares that path.
 
+**Profile-following**: `shell.sh` reuses the run's own setup, so it reads
+that run's `profile-flag` back (see `scripts/lib-common.sh` above) and
+resolves `PI_CODING_AGENT_DIR` from it via `agent_dir_for` — a shell
+attached to a DM run points at `/var/lib/pi/.pi/agent-dm/`, not work's
+dir. The same flag drives the two DM skips this script shares with the
+launcher: it does NOT create `NIX_COMMAND_HOME` for a DM run (nothing
+would use it), and it runs `git_author_identity_env` with `--optional`
+there, so a campaign-folder shell only warns about a missing git
+identity instead of refusing to start. A run with no `profile-flag` file
+falls back to `work` and behaves exactly as it did before the DM profile
+existed. `stop.sh` needs no profile knowledge at all: nothing in its code
+path (stop, release shares, wipe the shared nono state dir) touches an
+agent dir.
+
 ## Live-share ACLs
 
 `scripts/lib-common.sh`'s `share_grant`/`share_release` share the
@@ -740,7 +883,8 @@ read-write, at their real host path — not a `pi`-owned copy and not an
   `GIT_SAFE_DIR_ENV_VARS` and threaded through the same `sudo
   --preserve-env` list as everything else. A missing identity is a hard,
   early error in `start-agent.sh`/`shell.sh`, not a deferred commit
-  failure.
+  failure — EXCEPT for a DM run, where both scripts pass `--optional`
+  and a missing identity only warns (see "Launcher" above).
 
 ## Credentials
 
@@ -755,29 +899,52 @@ together:
   generated profile (`environment.allow_vars`) so nono's own environment
   filter doesn't strip it — names only, never values.
 - OAuth: there is no separate login flow or flake app. Run
-  `start-agent.sh` normally and trigger `pi`'s own `/login` command
-  inside that session; `auth.json` is written straight into the one
-  fixed, shared `PI_CODING_AGENT_DIR/auth.json`, which persists across
-  every future `start-agent.sh` launch (and every `--name`) since that
+  `start-agent.sh` (or a `start-*-agent` wrapper) normally and trigger
+  `pi`'s own `/login` command
+  inside that session; `auth.json` is written straight into that
+  persona's persistent `PI_CODING_AGENT_DIR/auth.json`, which persists
+  across
+  every future launch of that persona (and every `--name`) since that
   directory is never deleted (see "Fixed agent dir" above). An older,
   now-unused `/var/lib/pi/login`/`/var/lib/pi/auth` cross-session OAuth
   store from a previous design is no longer written to or read from
   anywhere in this stack and can be deleted.
 
+  Sharing one login across the two personas: `/var/lib/pi/.pi/auth.json`
+  is the ONE shared OAuth store. The work agent dir keeps its own
+  `agent/auth.json` exactly as it always has (pi writes it in place), so
+  an existing work login is untouched. On a DM launch,
+  `seed_shared_auth_link` in `start-agent.sh` makes
+  `agent-dm/auth.json` a symlink to that shared file, creating the file
+  first if it doesn't exist (pi-owned, mode 0600, holding an empty JSON
+  object so the first read is valid JSON). If `agent-dm/auth.json`
+  already exists in any form — notably a real file from a login done
+  before the shared store was introduced — it is left alone and no
+  symlink is created: a pre-existing real file always wins.
+
 ## Configuration bundling
 
 `config/` is a 1:1 mirror of `~/.pi/` — `config/agent/` mirrors
 `~/.pi/agent/` (`settings.json`, `AGENTS.md`, `agents/*`, each
-extension's `config.json`). See [config/agent/README.md](config/agent/README.md)
+extension's `config.json`), and `config/agent-dm/` mirrors the same tree
+for the DM persona (minus `agents/` and
+`subagents-worktrees.json`, which that persona does not use). See
+[config/agent/README.md](config/agent/README.md) and
+[config/agent-dm/README.md](config/agent-dm/README.md)
 for the file-by-file breakdown. Every launch of `start-agent.sh`
-layers this directory (via a tar-pipe copy, so it never needs
-to be `pi`-readable in place) onto that run's `PI_CODING_AGENT_DIR`, on
+layers the PROFILE's directory (via a tar-pipe copy, so it never needs
+to be `pi`-readable in place) onto that profile's `PI_CODING_AGENT_DIR`,
+on
 top of the `pi-extra-extensions`/`pi-extra-skills` build outputs already
-copied there. **Config only, never a secret** — edit the SOURCE under
-`config/agent/`, never a deployed copy.
+copied there — the SAME bundle for both personas, since the persona
+difference is configuration-layer only (do not build reduced bundles).
+**Config only, never a secret** — edit the SOURCE under
+`config/agent/` or `config/agent-dm/`, never a deployed copy.
 
-`config/agent/extensions/nono-sandbox/index.ts` and
-`config/agent/skills/nono-sandbox/SKILL.md` detect a nono sandbox denial
+`config/agent/extensions/nono-sandbox/index.ts`,
+`config/agent/skills/nono-sandbox/SKILL.md` (and their identical
+`config/agent-dm/` copies — the denial UX is persona-independent, so the
+DM tree ships the same files byte-for-byte) detect a nono sandbox denial
 (`NONO_CAP_FILE`, tool-result error patterns) and tell the agent to ask
 the user to relaunch with `start-agent.sh --add <path> --name
 <same-session-name>` then `pi --resume` — never to run `nono run --allow`
@@ -787,10 +954,17 @@ applying its own sandbox policy.
 ## Permission model (Pi-level)
 
 `@gotgenes/pi-permission-system`
-(`config/agent/extensions/pi-permission-system/config.json`) provides
+(`config/agent/extensions/pi-permission-system/config.json`, and the DM
+tree's own copy under `config/agent-dm/`) provides
 pattern-based allow/ask/deny rules for `edit`/`write`/`read`/`bash`. This
 is a guardrail on top of the real boundary described above, not a
-substitute for it — see "Threat model" above.
+substitute for it — see "Threat model" above. The DM copy starts from the
+work copy and differs only where the persona does: its Nix-tooling bash
+allows (`statix`, `nixfmt`) and the `nixos-managing` skill allow are
+pruned, and its `path_write` agent-dir entries point at
+`/var/lib/pi/.pi/agent-dm/...` so a DM session can never be granted
+writes into the work persona's agent tree. Keep any other rule change in
+sync between the two unless the difference is itself persona-specific.
 
 ## Extensions build (`extra-extensions.nix`)
 
@@ -833,11 +1007,20 @@ committing, so it has no branch at all).
 - **Changing the work profile**: edit `profiles/work.base.json`
   directly (static content) or
   `scripts/gen-profile.sh` (per-launch composition logic).
+- **Changing the DM profile**: edit `profiles/dm.base.json` (static
+  content) and/or `scripts/start-agent.sh`'s per-profile `case` block /
+  DM skips. The `dm-profile` check pins the reductions that must survive
+  (no socket, no mediated `nix`, six deny-only commands, PF2 egress, no
+  `open_port`, no `GO*` env) — extend it, don't relax it, if a real
+  requirement changes.
 - **Adding a permanent egress domain**: add it to `work.base.json`'s
-  `network.allow_domain`. For a one-off exception, let the approval
+  `network.allow_domain` (and to `dm.base.json`'s if the DM persona needs
+  it too — the two lists are independent on purpose). For a one-off
+  exception, let the approval
   helper prompt instead (see README.md's "Approvals" section) — grants
   from a prompt are session-scoped only.
-- **Changing agent config**: edit the source under `config/agent/` (see
+- **Changing agent config**: edit the source under `config/agent/` (or
+  `config/agent-dm/` for the DM persona) (see
   [config/agent/README.md](config/agent/README.md)) — never a deployed
   copy. Never add a secret here.
 - **Updating pinned extensions**: `nix run .#update-pi-extensions`
@@ -920,6 +1103,21 @@ Fixtures:
     `["--version"]` (see "Nix daemon access" above).
 
   It never invokes `nono`, `sudo`, `agent-validate`, or any host launcher.
+- `dm-profile` — the same treatment for `profiles/dm.base.json` (real
+  profile, `--os darwin`, `jq` assertions). This is the profile whose
+  whole point is having LESS access, so its assertions pin the
+  reductions: `filesystem.unix_socket` is absent/empty; the mediated
+  `nix` command policy is absent entirely; `command_policies.commands`
+  is exactly the six deny-only system commands, each `from.session ==
+  "deny"`; `network.allow_domain` includes `aonprd.com`,
+  `2e.aonprd.com`, `paizo.com` and excludes `github.com`,
+  `proxy.golang.org`, `nix-community.cachix.org`; `network.open_port`
+  does not include 6443; `environment.allow_vars` carries no `GO*` entry;
+  and the `__APPROVAL_WEBHOOK_URL__` placeholder is fully substituted
+  (the dialog URL equals the URL the check passed in). It can NOT assert
+  anything about `config/agent-dm/`, which the launcher (not
+  `gen-profile.sh`) lays down. Like `work-profile`, it never invokes
+  `nono`, `sudo`, `agent-validate`, or any host launcher.
 
 Keep new fixtures in `fixtureChecks`, not in `packages`/`apps`: packages
 and apps must stay lazy and must never depend on `checks`, while

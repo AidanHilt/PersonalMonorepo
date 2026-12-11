@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # lib-common.sh -- shared helpers for the session-wrapper scripts (ps.sh,
 # attach.sh, stop.sh, shell.sh, start-agent.sh): resolve_or_die/
-# resolve_stack_bin/validate_run_name/nono_state_dir/resolve_ca_bundle,
-# plus the live-file-sharing primitives (share_path_check, share_grant,
-# share_release and helpers, git_safe_dir_env/git_author_identity_env, and
-# the RUN_DIR/shared-paths + RUN_DIR/workdir-path bookkeeping helpers) used
-# to share -- and later release -- the invoking user's workdir and every
+# resolve_stack_bin/validate_run_name/nono_state_dir/resolve_ca_bundle/
+# agent_dir_for, plus the live-file-sharing primitives (share_path_check,
+# share_grant, share_release and helpers,
+# git_safe_dir_env/git_author_identity_env, and the
+# RUN_DIR/shared-paths + RUN_DIR/workdir-path + RUN_DIR/profile-flag
+# bookkeeping helpers) used to share -- and later release -- the invoking
+# user's workdir and every
 # --add/--clone extra LIVE at its real host path via ACLs, instead of
 # copying it into a pi-owned location. See each function's own comment
 # below, and IMPLEMENTERS.md's "Live file sharing" section for the full
@@ -74,18 +76,25 @@ PI_USER_HOME="/var/lib/pi"
 # (start-agent.sh, shell.sh), not by this file itself.
 NIX_COMMAND_HOME="/tmp/pi-nix-home"
 
-# FIXED_AGENT_DIR / FIXED_PI_HOME: ONE persistent, shared PI_CODING_AGENT_DIR
-# for every start-agent.sh/shell.sh session -- replaces the old per-run
-# <RUNS_ROOT>/<name>/pi/agent tree. Never deleted by any script in this
-# stack (only ever added/overwritten -- see start-agent.sh's seeding
-# step); this is what makes `pi --resume` keep working across launches
-# now that sessions no longer each get their own state tree. Mirrors pi's
-# own default ($HOME/.pi/agent) under the `pi` user's actual home
-# ($PI_USER_HOME, i.e. /var/lib/pi), on the theory that this is the path
-# pi's own code (e.g. the web-search feature) most likely assumes a
-# sibling web-search.json lives next to -- an inference, since pi's own
-# source isn't vendored in this checkout. NOT overridable via env -- this
-# is a flake-owned, fixed location, not a per-launch choice.
+# FIXED_AGENT_DIR / FIXED_PI_HOME: the persistent, per-profile
+# PI_CODING_AGENT_DIR trees -- replaces the old per-run
+# <RUNS_ROOT>/<name>/pi/agent tree. There is one per PROFILE (see
+# agent_dir_for below): FIXED_AGENT_DIR is the WORK profile's
+# ($FIXED_PI_HOME/agent) and the DM profile gets its own sibling,
+# $FIXED_PI_HOME/agent-dm. Every session of a given profile shares that
+# profile's agent dir, whatever its --name, and NEITHER is ever deleted
+# by any script in this stack (only ever added/overwritten -- see
+# start-agent.sh's seeding step); that is what makes `pi --resume` keep
+# working across launches now that sessions no longer each get their own
+# state tree. Both live under FIXED_PI_HOME so the launcher's single
+# --add "$FIXED_PI_HOME" grant covers either one, and so both profiles
+# share the one web-search.json below. Mirrors pi's own default
+# ($HOME/.pi/agent) under the `pi` user's actual home ($PI_USER_HOME,
+# i.e. /var/lib/pi), on the theory that this is the path pi's own code
+# (e.g. the web-search feature) most likely assumes a sibling
+# web-search.json lives next to -- an inference, since pi's own source
+# isn't vendored in this checkout. NOT overridable via env -- these are
+# flake-owned, fixed locations, not a per-launch choice.
 FIXED_PI_HOME="/var/lib/pi/.pi"
 # shellcheck disable=SC2034 # used by scripts that `source` this file
 # (start-agent.sh, shell.sh), not by this file itself.
@@ -93,6 +102,25 @@ FIXED_AGENT_DIR="$FIXED_PI_HOME/agent"
 # shellcheck disable=SC2034 # used by start-agent.sh, not by this file
 # itself.
 FIXED_WEB_SEARCH_FILE="$FIXED_PI_HOME/web-search.json"
+
+# agent_dir_for PROFILE: prints the PI_CODING_AGENT_DIR belonging to
+# PROFILE -- the work profile's FIXED_AGENT_DIR, or the DM profile's own
+# sibling tree (see FIXED_AGENT_DIR above for why they sit side by side
+# under FIXED_PI_HOME). An unknown profile is a hard error rather than a
+# silent fall back to work: a typo must never point a launch at the wrong
+# persona's agent tree, since that directory is never deleted.
+# shellcheck disable=SC2329 # called from the scripts that `source` this file
+agent_dir_for() {
+  local profile="${1:?agent_dir_for requires a PROFILE}"
+  case "$profile" in
+  work) printf '%s\n' "$FIXED_AGENT_DIR" ;;
+  dm) printf '%s\n' "$FIXED_PI_HOME/agent-dm" ;;
+  *)
+    echo "error: unknown profile '$profile' (expected 'work' or 'dm')" >&2
+    return 1
+    ;;
+  esac
+}
 
 # resolve_or_die: resolves $1 to an absolute, symlink-free path via
 # `command -v`, or exits with an error if it isn't found on PATH.
@@ -779,9 +807,46 @@ share_release() {
   done
 }
 
-# --- RUN_DIR/shared-paths and RUN_DIR/workdir-path bookkeeping --------
-# Both files live inside the pi-owned per-run directory (RUN_DIR itself
-# is created `sudo -u pi mkdir -p ...` by start-agent.sh), so every
+# --- per-run bookkeeping: which profile a run was launched with ------
+# The profile a run was launched with is recorded in
+# RUN_DIR/profile-flag so sibling scripts that REUSE that run's own setup
+# (shell.sh) can resolve the same per-profile agent dir and make the same
+# profile-specific decisions, instead of assuming every run is a work
+# run. Same pi-owned write path as the other per-run files below.
+
+# profile_flag_write RUN_DIR FLAG: records FLAG in RUN_DIR/profile-flag
+# (written as `pi`). Callers pass a flag they have already validated.
+profile_flag_write() {
+  local run_dir="$1" flag="$2"
+  printf '%s\n' "$flag" | sudo -u pi tee "$run_dir/profile-flag" >/dev/null
+}
+
+# profile_flag_read RUN_DIR: prints the profile flag recorded for RUN_DIR,
+# falling back to "work" when RUN_DIR/profile-flag doesn't exist. That
+# fallback is deliberate and is what keeps a run whose bookkeeping
+# directory predates this file (an in-flight session launched by an
+# older start-agent.sh, or any run from before the DM profile existed)
+# behaving exactly as it did instead of failing outright. A recorded
+# value that isn't a known profile IS a hard error (validated through
+# agent_dir_for, so the accepted set is defined in exactly one place).
+profile_flag_read() {
+  local run_dir="$1" flag
+  flag="$(sudo -u pi cat "$run_dir/profile-flag" 2>/dev/null || true)"
+  if [ -z "$flag" ]; then
+    printf 'work\n'
+    return 0
+  fi
+  if ! agent_dir_for "$flag" >/dev/null; then
+    echo "error: $run_dir/profile-flag records an unknown profile: '$flag'" >&2
+    exit 1
+  fi
+  printf '%s\n' "$flag"
+}
+
+# --- RUN_DIR/shared-paths, RUN_DIR/workdir-path and RUN_DIR/profile-flag
+# bookkeeping ----------------------------------------------------------
+# All three files live inside the pi-owned per-run directory (RUN_DIR
+# itself is created `sudo -u pi mkdir -p ...` by start-agent.sh), so every
 # read/write here goes through `sudo -u pi`, same as profile.json
 # elsewhere in this stack.
 
@@ -899,11 +964,11 @@ git_safe_dir_env() {
   done
 }
 
-# git_author_identity_env REPO_PATH: resolves REPO_PATH's EFFECTIVE git
-# author identity (repo-local user.name/user.email first, then the
-# invoking user's global/system config -- which is only readable because
-# this runs as the invoking user, host-side, before sudo/nono) and exports
-# it as the next GIT_CONFIG_KEY_i/VALUE_i pairs, tracked in
+# git_author_identity_env REPO_PATH [--optional]: resolves REPO_PATH's
+# EFFECTIVE git author identity (repo-local user.name/user.email first,
+# then the invoking user's global/system config -- which is only readable
+# because this runs as the invoking user, host-side, before sudo/nono) and
+# exports it as the next GIT_CONFIG_KEY_i/VALUE_i pairs, tracked in
 # GIT_SAFE_DIR_ENV_VARS alongside safe.directory. Must be called AFTER
 # git_safe_dir_env (which resets that array) and after any caller-supplied
 # GIT_CONFIG_* state, so its entries come last and win.
@@ -913,12 +978,29 @@ git_safe_dir_env() {
 # unknown": with the sandbox's HOME being the pi user's own, the invoking
 # user's ~/.gitconfig simply isn't visible there, so an identity that
 # exists only in global config would never reach the sandbox.
+#
+# --optional demotes that hard failure to a warning and exports nothing:
+# the DM profile's workdir is a campaign folder, not a git repository, so
+# commits are not part of that persona's usage and launching must not
+# depend on an identity being configured for it. The work profile keeps
+# the hard fail.
 git_author_identity_env() {
   local repo="${1:?git_author_identity_env requires a REPO_PATH}"
-  local name email
+  local mode="${2:-}" name email
+  case "$mode" in
+  "" | --optional) ;;
+  *)
+    echo "error: git_author_identity_env: unknown argument: $mode" >&2
+    exit 1
+    ;;
+  esac
   name="$(git -C "$repo" config --get user.name 2>/dev/null || true)"
   email="$(git -C "$repo" config --get user.email 2>/dev/null || true)"
   if [ -z "$name" ] || [ -z "$email" ]; then
+    if [ "$mode" = "--optional" ]; then
+      echo "warning: no git author identity could be resolved from $repo (user.name='$name', user.email='$email') -- continuing without forwarding one; a $(git commit) inside this session would fail with 'Author identity unknown' until $repo has a user.name/user.email configured." >&2
+      return 0
+    fi
     echo "error: cannot resolve a git author identity from $repo (user.name='$name', user.email='$email')." >&2
     echo "       The sandboxed 'pi' user runs with its own \$HOME, so your global git config is not visible inside the sandbox -- set the identity this repository should use, e.g.:" >&2
     echo "         git -C '$repo' config user.name 'Your Name'" >&2

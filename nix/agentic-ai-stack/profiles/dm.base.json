@@ -1,0 +1,132 @@
+{
+  "extends": "default",
+  "meta": {
+    "name": "pi-sandbox-nono-dm",
+    "version": "1.0.0",
+    "description": "Flake-owned static base for the nono 'dm' (Pathfinder 2e planning assistant) profile. NOT launch-ready on its own: __APPROVAL_WEBHOOK_URL__ must be substituted, and scripts/gen-profile.sh must merge in the per-launch workdir/add filesystem grants before this is passed to `nono run --profile`. Differs from work.base.json in having no Nix daemon socket, no mediated `nix` command, no Go toolchain environment and no Kubernetes open_port; its only allow-listed egress is the PF2 reference sites plus the model/search providers."
+  },
+  "groups": {
+    "include": [
+      "node_runtime",
+      {
+        "name": "user_caches_macos",
+        "when": "macos"
+      },
+      {
+        "name": "user_caches_linux",
+        "when": "linux"
+      },
+      {
+        "name": "linux_sysfs_read",
+        "when": "linux"
+      },
+      "unlink_protection"
+    ]
+  },
+  "security": {
+    "signal_mode": "isolated",
+    "capability_elevation": false
+  },
+  "workdir": {
+    "access": "readwrite"
+  },
+  "filesystem": {
+    "allow": [
+      "/tmp"
+    ],
+    "read": []
+  },
+  "network": {
+    "block": false,
+    "allow_domain": [
+      "pi.dev",
+      "ollama.com",
+      "auth.openai.com",
+      "api.exa.ai",
+      "aonprd.com",
+      "2e.aonprd.com",
+      "paizo.com"
+    ],
+    "approval_backends": {
+      "dialog": {
+        "type": "webhook",
+        "url": "__APPROVAL_WEBHOOK_URL__",
+        "timeout_secs": 60
+      }
+    },
+    "approval_defaults": {
+      "backend": "dialog"
+    }
+  },
+  "open_urls": {
+    "allow_origins": [
+      "https://auth.openai.com"
+    ],
+    "allow_localhost": true
+  },
+  "allow_launch_services": true,
+  "rollback": {
+    "exclude_patterns": [
+      "node_modules",
+      ".next",
+      "__pycache__",
+      "target",
+      ".pi"
+    ],
+    "exclude_globs": [
+      "*.tmp.[0-9]*.[0-9]*"
+    ]
+  },
+  "environment": {
+    "allow_vars": [
+      "PATH",
+      "HOME",
+      "USER",
+      "TERM",
+      "LANG",
+      "LC_*",
+      "TZ",
+      "PI_*",
+      "SSL_CERT_FILE",
+      "NIX_SSL_CERT_FILE",
+      "NODE_EXTRA_CA_CERTS",
+      "GIT_CONFIG_COUNT",
+      "GIT_CONFIG_KEY_*",
+      "GIT_CONFIG_VALUE_*"
+    ]
+  },
+  "command_policies": {
+    "commands": {
+      "update": {
+        "from": {
+          "session": "deny"
+        }
+      },
+      "nixos-rebuild": {
+        "from": {
+          "session": "deny"
+        }
+      },
+      "darwin-rebuild": {
+        "from": {
+          "session": "deny"
+        }
+      },
+      "home-manager": {
+        "from": {
+          "session": "deny"
+        }
+      },
+      "nix-env": {
+        "from": {
+          "session": "deny"
+        }
+      },
+      "nix-channel": {
+        "from": {
+          "session": "deny"
+        }
+      }
+    }
+  }
+}
