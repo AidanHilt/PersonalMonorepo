@@ -514,6 +514,23 @@ binding:
 - net-istio generates the mapping's ingress `VirtualService` bound to the
   same gateways it routes the derived host through, so routing ownership
   stays net-istio: miura still authors no `VirtualService` and no `Gateway`.
+- The mapping's claim gate is reconciled too. Knative refuses a DomainMapping
+  until a cluster-scoped `ClusterDomainClaim`
+  (`networking.internal.knative.dev/v1alpha1`) named the mapping's fqdn
+  exists — normally the net-istio webhook autocreates it
+  (`AUTOCREATE_CLUSTER_DOMAIN_CLAIMS=true`), but the webhooks this install's
+  knative-operator applies carry no such env (the operator applies its static
+  manifests verbatim), so miura creates the claim itself, before the
+  mapping: named the fqdn verbatim, `spec.namespace`/`spec.name` pointing at
+  the DomainMapping, and carrying the managed labels below. The ensure is
+  create-only: a claim that already exists — whoever wrote it — is never
+  adopted or overwritten, a conflicting create is left alone, and the
+  conflict surfaces through the mapping's own `DomainAlreadyClaimed` as
+  above. Claims are swept like the mappings: managed claims whose name is no
+  longer the effective host are deleted on the next reconcile (a hostname
+  change reaps the old claim and frees the new one). A deleted Function's
+  claims are reaped by the sweep on the next reconcile of any Function — the
+  same no-finalizer caveat as the mappings themselves.
 - Not gated on `--ensure-function-gateway=false`: that flag owns only the
   gateway-namespace objects (the allow rule and, for `Jwt`, the auth pair),
   while a DomainMapping is serving-plane, in the Function's namespace, like

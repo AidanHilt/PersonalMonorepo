@@ -68,6 +68,16 @@ type FunctionReconciler struct {
 // (controller-gen cannot scope a marker to a namespace); miura only ever
 // writes DomainMappings in a Function's own namespace.
 // +kubebuilder:rbac:groups=serving.knative.dev,resources=domainmappings,verbs=get;list;watch;create;update;patch;delete
+// ClusterDomainClaim is the cluster-scoped gate a DomainMapping cannot pass
+// without: net-istio refuses every mapping until a claim named the fqdn
+// exists. This grant exists for the autocreate-absent install — this
+// cluster's net-istio webhook carries no AUTOCREATE_CLUSTER_DOMAIN_CLAIMS
+// (the knative-operator applies its static manifests verbatim), so nothing
+// else ever creates the claim and miura creates it itself, before the
+// mapping (domainmapping.go). The reconcile's ensure is create-only: an
+// existing claim — whoever wrote it — is never adopted or stolen; a
+// conflicting claim surfaces through the mapping's DomainAlreadyClaimed.
+// +kubebuilder:rbac:groups=networking.internal.knative.dev,resources=clusterdomainclaims,verbs=get;list;watch;create;delete
 // AuthorizationPolicy is the edge allow rule from gateway.go (gated on
 // --ensure-function-gateway). controller-gen has no way to scope a marker to a
 // namespace, so this is a cluster-wide grant; the operator only ever writes it in

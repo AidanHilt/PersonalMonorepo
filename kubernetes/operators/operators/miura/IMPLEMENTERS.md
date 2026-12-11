@@ -142,6 +142,14 @@ inherits its built-image gate), is owner-referenced and label-swept like
 the eventing children, and is deliberately NOT gated on
 `--ensure-function-gateway`: that flag owns only gateway-namespace edge
 objects, while a mapping is serving-plane, in the Function's namespace.
+Miura also reconciles the mapping's claim gate — the cluster-scoped
+`ClusterDomainClaim` named the fqdn is ensured (create-only, never-adopt)
+before the mapping and swept after the hostname stops being effective,
+because this install's net-istio webhook carries no
+`AUTOCREATE_CLUSTER_DOMAIN_CLAIMS` (the knative-operator applies its static
+manifests verbatim — the config-br-defaults precedent), so nothing else
+ever creates the claim and every `DomainMapping` would stay
+`DomainAlreadyClaimed`.
 status.go folds the mapping's `Ready` into the existing `Routed` condition
 (both RoutesReady and, when a mapping exists, mapping-Ready must be True;
 same `Configured`/`Failed`/`NotReady` reasons, no new condition type) and

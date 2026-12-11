@@ -2,12 +2,15 @@ package controller
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	miurav1alpha1 "miura/api/v1alpha1"
 	"miura/internal/config"
@@ -273,4 +276,202 @@ func domainMappingWithStatus(t *testing.T, name, namespace, statusJSON string) *
 	}
 	dm.Object["status"] = status
 	return dm
+}
+
+// TestApplyClusterDomainClaim pins the desired claim's shape: the claim is
+// cluster-scoped (no namespace, no owner reference — the Function is
+// namespaced), its labels are the sweep's managed set, and its spec points
+// back at the Function the DomainMapping is about to be named after.
+func TestApplyClusterDomainClaim(t *testing.T) {
+	fn := testFunction("hello", "team-a")
+	fn.Spec.Triggers.HTTP = &miurav1alpha1.HTTPTrigger{Hostname: "hello.api.api.example.internal"}
+
+	// The claim's name is set by the caller, exactly like the DomainMapping's:
+	// it must BE the fqdn it claims.
+	claim := &unstructured.Unstructured{}
+	claim.SetGroupVersionKind(clusterDomainClaimGVK)
+	claim.SetName("hello.api.api.example.internal")
+	applyClusterDomainClaim(claim, fn)
+
+	if got := claim.GetName(); got != "hello.api.api.example.internal" {
+		t.Errorf("claim name = %q, want the fqdn itself", got)
+	}
+	if got := claim.GetNamespace(); got != "" {
+		t.Errorf("claim namespace = %q, want empty (cluster-scoped)", got)
+	}
+	if owner := claim.GetOwnerReferences(); len(owner) != 0 {
+		t.Errorf("claim owner references = %+v, want none (cluster-scoped object, namespaced Function)", owner)
+	}
+
+	labels := claim.GetLabels()
+	if got := labels[labelManaged]; got != labelManagedValue {
+		t.Errorf("label %s = %q, want %q", labelManaged, got, labelManagedValue)
+	}
+	if got := labels[labelFunction]; got != fn.Name {
+		t.Errorf("label %s = %q, want %q", labelFunction, got, fn.Name)
+	}
+	if got := labels[labelFunctionNamespace]; got != fn.Namespace {
+		t.Errorf("label %s = %q, want %q", labelFunctionNamespace, got, fn.Namespace)
+	}
+	ns, _, err := unstructured.NestedString(claim.Object, "spec", "namespace")
+	if err != nil || ns != fn.Namespace {
+		t.Errorf("spec.namespace = %q (err %v), want the Function's namespace %q", ns, err, fn.Namespace)
+	}
+	name, _, err := unstructured.NestedString(claim.Object, "spec", "name")
+	if err != nil || name != fn.Name {
+		t.Errorf("spec.name = %q (err %v), want the Function's name %q", name, err, fn.Name)
+	}
+}
+
+// TestEnsureClusterDomainClaimToleratesExisting pins the ensure's outcome
+// folding: the create is the only mutation ever attempted, so a claim that
+// already exists — this Function's from a previous pass, another Function's,
+// or one a webhook or hand wrote (the ensure never looks at its labels, so
+// managed and unmanaged are indistinguishable, which is the point) — is
+// tolerated and left untouched, and only a real API failure is reported.
+func TestEnsureClusterDomainClaimToleratesExisting(t *testing.T) {
+	gr := schema.ParseGroupResource("clusterdomainclaims.networking.internal.knative.dev")
+	alreadyExists := apierrors.NewAlreadyExists(
+		gr,
+		"hello.api.api.example.internal")
+
+	cases := []struct {
+		name      string
+		err       error
+		errorText string // empty means "tolerated, no error"
+	}{
+		{
+			name: "a claim absent then created is no error",
+		},
+		{
+			name: "a claim that already exists is tolerated and left alone",
+			err:  alreadyExists,
+		},
+		{
+			name:      "a refused create is reported, not tolerated",
+			err:       apierrors.NewForbidden(gr, "hello.api.api.example.internal", errors.New("denied")),
+			errorText: "create clusterdomainclaim hello.api.api.example.internal",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tolerateClusterDomainClaimExists(tc.err, "hello.api.api.example.internal")
+			if tc.errorText == "" {
+				if err != nil {
+					t.Fatalf("tolerateClusterDomainClaimExists(%v) = %v, want nil", tc.err, err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.errorText) {
+				t.Errorf("tolerateClusterDomainClaimExists(%v) = %v, want it to name the claim", tc.err, err)
+			}
+		})
+	}
+}
+
+// TestStaleClusterDomainClaims pins the claim sweep's membership decision:
+// a managed claim is kept while its name is still the effective host, reaped
+// the moment a hostname rename moves the effective host off it, and every
+// claim goes when the Function stops needing a mapping at all.
+func TestStaleClusterDomainClaims(t *testing.T) {
+	cases := []struct {
+		name        string
+		claims      []string // fn's managed claims, as the List sees them
+		desiredHost string   // "" when no mapping is needed
+		wantStale   []string
+	}{
+		{
+			name:        "a claim for the unchanged host is kept",
+			claims:      []string{"hello.api.api.example.internal"},
+			desiredHost: "hello.api.api.example.internal",
+			wantStale:   []string{},
+		},
+		{
+			name:        "the hostname change reaps the old claim",
+			claims:      []string{"hello.api.api.example.internal"},
+			desiredHost: "hello.bru.example.internal",
+			wantStale:   []string{"hello.api.api.example.internal"},
+		},
+		{
+			name:        "every claim is swept when the host is gone",
+			claims:      []string{"hello.api.api.example.internal", "hello.bru.example.internal"},
+			desiredHost: "",
+			wantStale:   []string{"hello.api.api.example.internal", "hello.bru.example.internal"},
+		},
+		{
+			name:        "a Function with no claims reaps nothing",
+			claims:      nil,
+			desiredHost: "hello.api.api.example.internal",
+			wantStale:   []string{},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := staleClusterDomainClaims(tc.claims, tc.desiredHost)
+			if len(got) != len(tc.wantStale) {
+				t.Fatalf("stale = %v, want %v", got, tc.wantStale)
+			}
+			for i := range tc.wantStale {
+				if got[i] != tc.wantStale[i] {
+					t.Errorf("stale = %v, want %v", got, tc.wantStale)
+				}
+			}
+		})
+	}
+}
+
+// TestEnsureThenSweep pins the ONE ordering contract the claim reconcile
+// carries: the ensure for today's host runs before the sweep of stale ones,
+// and a failed ensure short-circuits the sweep. This is the order
+// reconcileClusterDomainClaims implements on the reconciler path; the stubs
+// here record the calls instead of touching a client (this repo has no fake
+// client, and the order is the only thing the wrappers exist to sequence).
+func TestEnsureThenSweep(t *testing.T) {
+	cases := []struct {
+		name       string
+		ensureErr  error
+		wantCalls  []string
+		wantErr    error
+		wantErrSet bool
+	}{
+		{
+			name:      "ensure runs before sweep, and both run",
+			wantCalls: []string{"ensure", "sweep"},
+		},
+		{
+			name:       "a failed ensure short-circuits the sweep",
+			ensureErr:  errors.New("create refused"),
+			wantCalls:  []string{"ensure"},
+			wantErrSet: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []string
+			err := ensureThenSweep(
+				func() error {
+					calls = append(calls, "ensure")
+					return tc.ensureErr
+				},
+				func() error {
+					calls = append(calls, "sweep")
+					return nil
+				},
+			)
+			if tc.wantErrSet && err == nil {
+				t.Fatal("reconcile error = nil, want the ensure's error propagated")
+			}
+			if !tc.wantErrSet && err != nil {
+				t.Fatalf("reconcile error = %v, want none", err)
+			}
+			if len(calls) != len(tc.wantCalls) {
+				t.Fatalf("calls = %v, want %v", calls, tc.wantCalls)
+			}
+			for i := range tc.wantCalls {
+				if calls[i] != tc.wantCalls[i] {
+					t.Errorf("calls = %v, want %v", calls, tc.wantCalls)
+				}
+			}
+		})
+	}
 }

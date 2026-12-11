@@ -44,6 +44,26 @@ var knativeDomainMappingGVK = schema.GroupVersionKind{
 	Kind:    "DomainMapping",
 }
 
+// A DomainMapping cannot be claimed before the domain it
+// wants is claimed cluster-wide: net-istio refuses every mapping until a
+// cluster-scoped ClusterDomainClaim (networking.internal.knative.dev/v1alpha1)
+// named the mapping's fqdn exists. Normal installs get those for free from
+// the net-istio webhook, which ships AUTOCREATE_CLUSTER_DOMAIN_CLAIMS=true —
+// but this cluster's webhook does not carry it (live diagnosis
+// 2026-12-13: hola.api.api.staging-cluster-lb.lan stuck
+// DomainClaimed=False/DomainAlreadyClaimed, the controller logging "no
+// ClusterDomainClaim found for domain", `kubectl get clusterdomainclaims`
+// empty, and the webhook Deployment's env carrying no
+// AUTOCREATE_CLUSTER_DOMAIN_CLAIMS at all). Like config-br-defaults, the
+// knative-operator applies its static manifests verbatim, so hand-patching
+// the Deployment is not durable — the durable fix is to reconcile the claim
+// here, before the mapping it gates.
+var clusterDomainClaimGVK = schema.GroupVersionKind{
+	Group:   "networking.internal.knative.dev",
+	Version: "v1alpha1",
+	Kind:    "ClusterDomainClaim",
+}
+
 // reconcileDomainMappings ensures the DomainMapping fn's effective hostname
 // needs — and deletes fn's managed mappings once it stops needing one — then
 // folds the mapping's own state into the routing picture applyServingStatus
@@ -55,6 +75,15 @@ var knativeDomainMappingGVK = schema.GroupVersionKind{
 // never writes a mapping that points at a Service that does not exist.
 func (r *FunctionReconciler) reconcileDomainMappings(ctx context.Context, fn *miurav1alpha1.Function) error {
 	host, needed := r.domainMappingHost(fn)
+
+	// The claim gate is reconciled before the mapping it gates: a mapping
+	// written for a claimed-less host stays DomainClaimed=False until the next
+	// reconcile, which the ensure-then-sweep order below avoids (a claim
+	// created this pass is in place by the time the mapping is written).
+	if err := r.reconcileClusterDomainClaims(ctx, fn, host, needed); err != nil {
+		return err
+	}
+
 	if needed {
 		dm := &unstructured.Unstructured{}
 		dm.SetGroupVersionKind(knativeDomainMappingGVK)
@@ -185,4 +214,168 @@ func (r *FunctionReconciler) sweepDomainMappings(ctx context.Context, fn *miurav
 			"function", fn.Namespace+"/"+fn.Name)
 	}
 	return nil
+}
+
+// reconcileClusterDomainClaims keeps the claim gate of fn's DomainMapping in
+// step with the mapping itself: the claim for the CURRENT effective host is
+// ensured first, and claims the hostname no longer needs are swept second.
+// The order matters — ensure-before-sweep — because a hostname change must
+// reap the old claim and free the new one with the new claim already in
+// place by the time the mapping for the new host is written, and because a
+// failed ensure short-circuits the sweep: a pass that could not get its
+// create through leaves the labels it already swept alone. The order is
+// written as ensureThenSweep so it is testable without a fake client (which
+// this repo has none of).
+func (r *FunctionReconciler) reconcileClusterDomainClaims(ctx context.Context, fn *miurav1alpha1.Function, host string, needed bool) error {
+	return ensureThenSweep(
+		func() error {
+			if !needed {
+				// No effective host, so no mapping and nothing to claim; the
+				// sweep below reaps whatever leftover claims this Function has.
+				return nil
+			}
+			return r.ensureClusterDomainClaim(ctx, fn, host)
+		},
+		func() error { return r.sweepClusterDomainClaims(ctx, fn, host) },
+	)
+}
+
+// ensureThenSweep runs the claim reconcile's two steps in the only supported
+// order: the create for today's host first, the sweep of stale ones second,
+// with a failed ensure short-circuiting the sweep. It is a two-argument
+// function rather than inline code in reconcileClusterDomainClaims only
+// because the order is the behavioral contract here and the tests pin it
+// with recording stubs — this repo has no fake client, and pure functions
+// are what its test style tests.
+func ensureThenSweep(ensure func() error, sweep func() error) error {
+	if err := ensure(); err != nil {
+		return err
+	}
+	return sweep()
+}
+
+// ensureClusterDomainClaim creates the ClusterDomainClaim that gates fn's
+// DomainMapping for host.
+//
+// The create is deliberately the ONLY mutation ever attempted: a claim for
+// this fqdn that already exists — managed by another Function, or written by
+// a webhook or a hand — is left exactly as it is. Adopting or overwriting a
+// claim would assert miura's entitlement to a domain it might not own, so
+// instead the DomainMapping's own reconcile surfaces the conflict
+// (DomainClaimed=False/DomainAlreadyClaimed) as it does today. The create
+// is naturally idempotent: an AlreadyExists is a tolerated outcome, not an
+// error.
+func (r *FunctionReconciler) ensureClusterDomainClaim(ctx context.Context, fn *miurav1alpha1.Function, host string) error {
+	claim := &unstructured.Unstructured{}
+	claim.SetGroupVersionKind(clusterDomainClaimGVK)
+	// The claim's name IS the fqdn, like the DomainMapping's: a claim names
+	// the exact domain it admits mappings for.
+	claim.SetName(host)
+	applyClusterDomainClaim(claim, fn)
+
+	logger := log.FromContext(ctx)
+	err := r.Create(ctx, claim)
+	toleratedErr := tolerateClusterDomainClaimExists(err, host)
+	if toleratedErr != nil {
+		return toleratedErr
+	}
+	if err != nil {
+		// AlreadyExists: a claim for this fqdn exists and stays untouched.
+		logger.Info("clusterdomainclaim already exists, left untouched",
+			"clusterdomainclaim", host,
+			"function", fn.Namespace+"/"+fn.Name)
+		return nil
+	}
+	logger.Info("created clusterdomainclaim",
+		"clusterdomainclaim", host,
+		"function", fn.Namespace+"/"+fn.Name)
+	return nil
+}
+
+// applyClusterDomainClaim writes the desired claim's shape: the managed
+// labels the sweep selects on and the spec naming the Function the claim
+// serves (mirroring what the DomainMapping is about to point at).
+//
+// The labels are the eventing children's scheme, not the edge objects':
+// like a Trigger there is nothing host-scoped about the claim beyond the
+// name that is one. No owner reference: the claim is cluster-scoped and the
+// Function namespaced, so nothing can reference its owner.
+func applyClusterDomainClaim(claim *unstructured.Unstructured, fn *miurav1alpha1.Function) {
+	setManagedLabels(claim, eventingChildLabels(fn))
+	claim.Object["spec"] = map[string]interface{}{
+		"namespace": fn.Namespace,
+		"name":      fn.Name,
+	}
+}
+
+// tolerateClusterDomainClaimExists is the create's only accepted failure:
+// an existing claim is a tolerated outcome (whoever already holds it keeps
+// it; the DomainMapping's DomainAlreadyClaimed is the surface for the
+// conflict), every other failure is wrapped and reported.
+func tolerateClusterDomainClaimExists(err error, host string) error {
+	if err == nil || apierrors.IsAlreadyExists(err) {
+		return nil
+	}
+	return fmt.Errorf("create clusterdomainclaim %s: %w", host, err)
+}
+
+// sweepClusterDomainClaims deletes fn's managed ClusterDomainClaims whose
+// name is no longer the effective hostname — the claim of a hostname the
+// spec renamed, of an override equal to the derived host again, or of a
+// triggers.http that is gone (desiredHost is then empty, so all of fn's
+// labelled claims go). Freeing a stale claim is the second half of a
+// hostname change: the claim is cluster-wide, so a fqdn this Function no
+// longer claims is domain space it must hand back.
+//
+// The list is label-scoped to this Function, the same selector the other
+// sweeps use — which keeps other Functions' claims (whose fqdn might well be
+// one this Function was refused to claim) out of this delete path. Like the
+// DomainMapping sweep, it runs every reconcile with no finalizer; a claim
+// whose Function was deleted while the operator was down survives until the
+// next reconcile of any Function under the same no-finalizer caveat.
+func (r *FunctionReconciler) sweepClusterDomainClaims(ctx context.Context, fn *miurav1alpha1.Function, desiredHost string) error {
+	list := &unstructured.UnstructuredList{}
+	list.SetGroupVersionKind(clusterDomainClaimGVK.GroupVersion().WithKind("ClusterDomainClaimList"))
+	if err := r.List(ctx, list,
+		client.MatchingLabels{
+			labelManaged:           labelManagedValue,
+			labelFunction:          fn.Name,
+			labelFunctionNamespace: fn.Namespace,
+		},
+	); err != nil {
+		return fmt.Errorf("list managed clusterdomainclaims: %w", err)
+	}
+
+	names := make([]string, 0, len(list.Items))
+	for i := range list.Items {
+		names = append(names, list.Items[i].GetName())
+	}
+	logger := log.FromContext(ctx)
+	for _, name := range staleClusterDomainClaims(names, desiredHost) {
+		claim := &unstructured.Unstructured{}
+		claim.SetGroupVersionKind(clusterDomainClaimGVK)
+		claim.SetName(name)
+		if err := r.Delete(ctx, claim); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete stale clusterdomainclaim %s: %w", name, err)
+		}
+		logger.Info("deleted stale managed clusterdomainclaim",
+			"clusterdomainclaim", name,
+			"function", fn.Namespace+"/"+fn.Name)
+	}
+	return nil
+}
+
+// staleClusterDomainClaims is the sweep's decision: given the names of fn's
+// managed claims and the effective host this reconcile computed ("" when no
+// mapping is needed), which of them no longer belong. It is pure so the
+// membership contract — kept when unchanged, reaped on a hostname change,
+// every claim gone when the host is gone — is testable without a client.
+func staleClusterDomainClaims(names []string, desiredHost string) []string {
+	stale := []string{}
+	for _, name := range names {
+		if name != desiredHost {
+			stale = append(stale, name)
+		}
+	}
+	return stale
 }
