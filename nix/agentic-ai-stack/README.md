@@ -16,7 +16,8 @@ flake.nix               # packages: nono, pi-coding-agent, pi-extra-extensions,
 approval-helper/         # host-side Go process implementing nono's webhook
                          # approval protocol (see "Approvals" below)
 profiles/
-  work.base.json         # flake-owned base nono profile for start-agent.sh
+  work.base.json         # flake-owned base nono profile: coding sessions
+  dm.base.json           # flake-owned base nono profile: DM/PF2e persona
 scripts/
   start-agent.sh, attach.sh, ps.sh, stop.sh, shell.sh
   lib-common.sh          # shared helpers (sourced, not run directly)
@@ -26,10 +27,56 @@ scripts/
   update-pi-extensions.sh
 config/                  # 1:1 mirror of ~/.pi/, layered onto each run's
   agent/                 # PI_CODING_AGENT_DIR at launch -- config only,
-  web-search.json         # never a secret
+  agent-dm/              # never a secret (one tree per persona)
+  web-search.json        # shared by both personas
 extensions/, extra-extensions.nix   # pre-built npm/git extensions pipeline
-extra-skills.nix          # build-time pinned agent skills bundle
+                         # (one bundle, laid into both personas' agent dirs)
+extra-skills.nix          # build-time pinned agent skills bundle (same)
 ```
+
+## Two personas: work and DM
+
+This stack runs two independent, separately-launched personas. They are
+separate **configurations** on top of one shared runtime — same flake, same
+`pi`/`nono` builds, same extension/skill bundle, same `auth.json` — and each
+has its own nono base profile, its own agent config tree, and its own
+persistent agent dir under `/var/lib/pi/.pi/`.
+
+| | work | DM |
+|---|---|---|
+| launcher (`nix/scripts`) | `start-pi-agent` | `start-dm-agent` |
+| `start-agent.sh --profile` | `work` (default) | `dm` |
+| base nono profile | `profiles/work.base.json` | `profiles/dm.base.json` |
+| agent config tree | `config/agent/` | `config/agent-dm/` |
+| agent dir (`PI_CODING_AGENT_DIR`) | `/var/lib/pi/.pi/agent/` | `/var/lib/pi/.pi/agent-dm/` |
+| workdir | your cwd (a repo checkout) | a campaign folder |
+| Nix daemon / mediated `nix` | yes | **no** |
+| Go toolchain env (`GOCACHE`/`GOPATH`) | yes | **no** |
+| Kubernetes API `open_port` | 6443 | **none** |
+| allow-listed egress | Ollama Cloud, GitHub, Go proxy, exa.ai, Nix caches, LAN | Ollama Cloud, exa.ai, `auth.openai.com`, `aonprd.com`, `2e.aonprd.com`, `paizo.com` |
+
+The work persona is unchanged: coding sessions in the monorepo, with the Nix
+daemon, the mediated `nix` command, GitHub/Go egress and the plan/dispatch/
+validate workflow. The DM persona is a Pathfinder 2e planning assistant: its
+workdir is a **campaign folder** (markdown notes, encounters, stat blocks)
+where it may create and organize files, its rules answers come from its own
+PF2 knowledge refreshed against the Archives of Nethys (`aonprd.com`,
+`2e.aonprd.com`) or Paizo (`paizo.com`), and it has no build tooling at all
+— no daemon socket, no mediated `nix`, no Go env, no cluster access.
+
+```sh
+start-dm-agent                         # campaign folder: ~/Documents/Campaigns
+start-dm-agent --campaign ~/Documents/RiseOfTheRunelords
+```
+
+Both launchers accept extra `start-agent.sh` flags after their own (e.g.
+`--dry-run`, `--detached`, `--add`). `start-agent.sh` itself takes
+`--profile work|dm` plus an optional **`--workdir PATH`** that replaces the
+invoking shell's `$PWD` as the session's live-shared workdir — that flag is
+what lets `start-dm-agent` run nix from the stack flake's directory while
+`pi` still opens in the campaign folder. See
+the "Idempotent per-run seeding / --resume" note below for how the two
+agent dirs relate to each other.
 
 ## Quickstart
 
@@ -169,7 +216,8 @@ webhook backend itself 60s before giving up on the helper entirely — the
 and gets logged with a reason.
 
 Unlisted hosts always trigger an approval prompt; the static allowlist
-(`network.allow_domain` in `profiles/work.base.json`) never prompts.
+(`network.allow_domain` in `profiles/work.base.json`, and the shorter
+per-persona list in `profiles/dm.base.json`) never prompts.
 Grants from an approval are session-scoped only — there is no
 persistence of dynamic grants across launches. Metadata/link-local hosts
 are always denied outright, without ever asking the helper.
@@ -227,12 +275,22 @@ that would be allow-listed (values always redacted).
 `.env` has nothing to hold today (see `.env.example`) — secrets are never
 read from it.
 
-OAuth: run `nix run .#start-agent` as normal, then trigger `pi`'s own
+OAuth: run `nix run .#start-agent` (or a `start-*-agent` wrapper) as
+normal, then trigger `pi`'s own
 `/login` command once inside that session — there is no separate login
-flow or flake app. `auth.json` lands straight in the one fixed, shared
-agent dir (`/var/lib/pi/.pi/agent/auth.json`), which persists across
-every future `start-agent.sh` launch (and every `--name`), so OAuth only
+flow or flake app. `auth.json` lands straight in that persona's own
+persistent agent dir (`/var/lib/pi/.pi/agent/auth.json` for work,
+`/var/lib/pi/.pi/agent-dm/auth.json` for DM), which persists across
+every future launch of that persona (and every `--name`), so OAuth only
 needs to be done once.
+
+Both personas share ONE OAuth store: the DM agent dir's `auth.json` is a
+symlink to the shared file at `/var/lib/pi/.pi/auth.json` (created on the
+first DM launch if absent, pi-owned, mode 0600), so logging in once is
+the intent for both. A work-profile `auth.json` that already exists as a
+real file is left exactly where it is — the symlink is never created
+over it, so an existing work login keeps working unchanged (and a DM
+session then needs its own `/login` once).
 
 > **Migration note**: `/var/lib/pi/login` and `/var/lib/pi/auth` are
 > artifacts of an old, separate login flow and are no longer used — they
@@ -249,9 +307,11 @@ directory under `/tmp/pi-sessions/<name>-<timestamp>/` (override the
 root with `PI_STACK_SESSIONS_ROOT`) — nothing in this stack relies on
 that directory surviving a reboot or a `/tmp` cleaner sweep. What
 actually makes `--resume` (forwarded to `pi` itself) meaningful across
-launches is that **every** session, whatever its `--name`, shares the
-SAME fixed, persistent `PI_CODING_AGENT_DIR` at `/var/lib/pi/.pi/agent/`
-— never deleted, only ever added/overwritten on each launch (idempotent
+launches is that **every** session of a given profile, whatever its
+`--name`, shares that profile's own fixed, persistent
+`PI_CODING_AGENT_DIR` — `/var/lib/pi/.pi/agent/` for work,
+`/var/lib/pi/.pi/agent-dm/` for DM — never deleted, only ever
+added/overwritten on each launch (idempotent
 seeding — see IMPLEMENTERS.md).
 
 ```sh

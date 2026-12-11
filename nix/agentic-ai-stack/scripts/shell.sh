@@ -30,6 +30,14 @@
 # the lifetime of this shell session, releasing them again on exit --
 # but never while the run's own main ("<name>") session is still live
 # and also shares that path.
+#
+# Profile-following: this shell reuses the run's own setup, so it reads
+# the profile that run was launched with back out of its bookkeeping
+# directory (lib-common.sh's profile_flag_read, falling back to "work"
+# for a run that predates the file) and uses it for everything
+# profile-dependent here: which PI_CODING_AGENT_DIR to point at, whether
+# the mediated-nix scratch HOME needs creating, and whether the git
+# author-identity lookup is a hard requirement or only a warning.
 set -euo pipefail
 
 print_help() {
@@ -45,6 +53,14 @@ every call -- only its webhook approval URL is rewritten; the run's own
 profile.json is never modified). Starts its own approval helper (as you,
 the invoking user, --ui auto), independent of whether the run's own pi
 session/helper is still alive.
+
+The shell FOLLOWS the profile the run was launched with (recorded in
+$SESSIONS_ROOT/<name>/profile-flag): it points PI_CODING_AGENT_DIR at
+that profile's own agent dir (/var/lib/pi/.pi/agent for work,
+/var/lib/pi/.pi/agent-dm for dm), and makes the same profile-specific
+skips start-agent.sh makes (no mediated-nix scratch HOME creation for
+dm, and a dm run's git author-identity lookup only warns). A run with no
+recorded flag is treated as a work run.
 
 Re-shares (not re-copies) the run's own recorded workdir and every
 --add/--clone extra with `pi` for the lifetime of this shell session
@@ -176,7 +192,9 @@ RUN_DIR="$(require_run_dir "$NAME")"
 SESSION_NAME="${NAME}-shell"
 RUN_PROFILE="$RUN_DIR/profile.json"
 SHELL_PROFILE="$RUN_DIR/shell-profile.json"
-AGENT_DIR="$FIXED_AGENT_DIR"
+# PROFILE_FLAG/AGENT_DIR (which profile this run was launched with, and
+# its agent dir) are resolved below, AFTER the --dry-run early exit:
+# lib-common.sh's profile_flag_read is a `sudo -u pi cat`.
 # WORKDIR/SHARED_PATHS: the run's own live-shared workdir and
 # --add/--clone extras, as recorded by start-agent.sh (lib-common.sh's
 # share_write_workdir_path/share_record_paths) -- both require a
@@ -209,6 +227,8 @@ if [ "$DRY_RUN" = "1" ]; then
   echo "  nono:          $NONO_BIN" >&2
   echo "  bash:          $BASH_BIN" >&2
   echo "  run dir:       $RUN_DIR" >&2
+  echo "  profile:       <recorded in $RUN_DIR/profile-flag -- 'work' if absent>" >&2
+  echo "  agent dir:     <resolved from $RUN_DIR/profile-flag: /var/lib/pi/.pi/agent for work, /var/lib/pi/.pi/agent-dm for dm>" >&2
   echo "  state dir:     $STATE_DIR" >&2
   echo "  nono process HOME:  $HOME (inherited untouched -- nono's own environment is never rewritten)" >&2
   echo "  payload HOME:   $PI_USER_HOME (the 'pi' user's own home; assigned to the bash command nono launches, never to nono itself. The invoking user's HOME=$HOME stays host-side only.)" >&2
@@ -229,6 +249,13 @@ if [ "$DRY_RUN" = "1" ]; then
   exit 0
 fi
 
+# PROFILE_FLAG/AGENT_DIR: follow the run's own recorded profile (see this
+# script's header comment). Read here -- after the --dry-run exit --
+# because it is a `sudo -u pi cat` behind lib-common.sh's
+# profile_flag_read.
+PROFILE_FLAG="$(profile_flag_read "$RUN_DIR")"
+AGENT_DIR="$(agent_dir_for "$PROFILE_FLAG")"
+
 # NIX_COMMAND_HOME: the HOME (and the one exact fs_write grant) of the
 # `nix` command's own mediated sandbox inside a session -- see
 # profiles/work.base.json and IMPLEMENTERS.md's "Nix daemon access".
@@ -237,7 +264,11 @@ fi
 # sandboxed nix command with a HOME that doesn't exist and (worse) a
 # getcwd() it can't resolve. Creating it here keeps a shell session usable
 # on its own; `mkdir -p` is idempotent, so the normal path is a no-op.
-sudo -u pi mkdir -p "$NIX_COMMAND_HOME"
+# Skipped for a run of a profile with no mediated `nix` command at all
+# (dm) -- same skip start-agent.sh makes, keyed off the same flag.
+if [ "$PROFILE_FLAG" != "dm" ]; then
+  sudo -u pi mkdir -p "$NIX_COMMAND_HOME"
+fi
 
 if ! sudo -u pi test -f "$RUN_PROFILE"; then
   echo "error: run '$NAME' has no profile.json -- start it with start-agent first" >&2
@@ -278,9 +309,14 @@ done
 # invoking user, before sudo, and threaded through `sudo --preserve-env`
 # below (GIT_CONFIG_* is already allow-listed in the profile). Deliberately
 # BEFORE the grants below, so a missing identity fails without leaving any
-# ACL entry behind.
+# ACL entry behind -- except under a dm run, where the campaign folder is
+# not a git repository and a missing identity only warns (same --optional
+# demotion start-agent.sh applies).
 git_safe_dir_env "${SHARED_PATHS[@]}"
-git_author_identity_env "$WORKDIR"
+GIT_IDENTITY_MODE=""
+[ "$PROFILE_FLAG" = "dm" ] && GIT_IDENTITY_MODE="--optional"
+# shellcheck disable=SC2086 # intentionally unquoted: empty means "no flag"
+git_author_identity_env "$WORKDIR" $GIT_IDENTITY_MODE
 PRESERVE_LIST="PI_CODING_AGENT_DIR,XDG_STATE_HOME,SSL_CERT_FILE,NIX_SSL_CERT_FILE,NODE_EXTRA_CA_CERTS"
 for git_safe_dir_var in "${GIT_SAFE_DIR_ENV_VARS[@]:-}"; do
   [ -n "$git_safe_dir_var" ] || continue
