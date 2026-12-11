@@ -20,12 +20,7 @@
       "*": "allow"
     },
     "path_write": {
-      "/home/pi/.pi/*": "deny",
-      "/home/pi/.cache": "allow",
-      "/tmp/*": "allow",
-      "/private/tmp/*": "allow",
-      "/var/lib/pi/.pi/agent/agents/*": "allow",
-      "/private/var/lib/pi/.pi/agent/agents/*": "allow"
+      "*": "deny"
     },
     "read": "allow",
     "find": "deny",
@@ -35,7 +30,7 @@
     "ffgrep": "allow",
     "fffind": "allow",
     "fetch_content": "allow",
-    "write": "allow",
+    "write": "deny",
     "python3": "deny",
     "edit": "deny",
     "ask_user_question": "allow",
@@ -75,6 +70,7 @@
       "yq *": "allow",
       "fff *": "allow",
       "agent-plan-create *": "allow",
+      "agent-validate *": "allow",
       "agent-stage *": "allow",
       "echo *": "allow",
       "statix *": "allow",
@@ -122,7 +118,7 @@
       "*": "allow"
     },
     "external_directory_write": {
-      "/tmp/*": "allow"
+      "*": "deny"
     }
   }
 }

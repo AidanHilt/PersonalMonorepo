@@ -37,7 +37,11 @@ const (
 // image is known (fn.Status.Image is set); it is a no-op before the
 // first successful build. It also copies the Service's own routing state onto
 // the Function (see applyServingStatus in status.go): net-istio, not miura,
-// authors the external route since 2026-12-12.
+// authors the external route since 2026-12-12. A custom host that differs
+// from the route host net-istio derives gets a Knative DomainMapping instead
+// (reconcileDomainMappings, domainmapping.go), called from here rather than
+// doReconcile because the mapping binds exactly the Service this function
+// reconciles and inherits its built-image gate.
 func (r *FunctionReconciler) reconcileServing(ctx context.Context, fn *miurav1alpha1.Function) error {
 	if fn.Status.Image == "" {
 		return nil
@@ -61,6 +65,15 @@ func (r *FunctionReconciler) reconcileServing(ctx context.Context, fn *miurav1al
 	// svc is the live object after CreateOrUpdate (its status included), so the
 	// Service's RoutesReady condition and URL are read without a second API call.
 	applyServingStatus(fn, svc)
+
+	// The custom-host half of serving, sharing the gate above: the mapping
+	// points at this Service, so a Function that has not built yet has nothing
+	// for it to land on. applyServingStatus's answer is what applyDomainMapping
+	// (status.go) folds the mapping's state into; with no mapping needed it
+	// stays the whole truth.
+	if err := r.reconcileDomainMappings(ctx, fn); err != nil {
+		return err
+	}
 	return nil
 }
 

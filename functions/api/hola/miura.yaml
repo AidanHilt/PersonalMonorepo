@@ -1,0 +1,8 @@
+# hola — funcrepo coverage of hostname derivation: the function sits one
+# directory deep (`functions/api/hola`), so the generated Function's
+# hostname is `hola.api.<domain>` (leaf-most parent adjacent to the
+# name). Manifest has no hostname and no name: both are derived.
+triggers:
+  http:
+    auth:
+      mode: None

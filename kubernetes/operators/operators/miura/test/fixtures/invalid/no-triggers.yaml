@@ -8,7 +8,7 @@ spec:
   source:
     url: ${FIXTURE_REPO_URL}
     ref: ${FIXTURE_REF}
-    path: kubernetes/operators/operators/miura/test/functions
+    path: functions/hello
   build:
     mainPackage: ./cmd/hello
   triggers: {}

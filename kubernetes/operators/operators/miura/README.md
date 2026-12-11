@@ -1,11 +1,12 @@
 # miura
 
-> **Status:** this README describes miura's *target* API
+> **Status:** this README describes miura's API
 > (`miura.io/v1alpha1`, `Function` / `FunctionRepository`). The `Function`
 > Go types, CRD and reconciler are implemented for the HTTP serving path in
 > both auth modes (`auth.mode: None` and `Jwt`, the latter as a generated
-> `RequestAuthentication` + `DENY` `AuthorizationPolicy`); `FunctionRepository`
-> is not. See
+> `RequestAuthentication` + `DENY` `AuthorizationPolicy`), and
+> `FunctionRepository` is implemented end-to-end (ref resolution, layout
+> listing, validation and apply/prune; public repositories only). See
 > [IMPLEMENTERS.md](IMPLEMENTERS.md) for the design, the decision log and the
 > exact boundary of what reconciles today.
 
@@ -291,11 +292,12 @@ in the `Function` API:
 ## FunctionRepository
 
 `FunctionRepository` (generating `Function` objects from a repo's
-directory layout) is planned but not yet available. See
-[docs/funcrepo.md](docs/funcrepo.md).
+directory layout) is implemented for public repositories — see
+[docs/funcrepo.md](docs/funcrepo.md) for the full field reference, the
+layout contract and the sync mechanics.
 
 ## Further reading
 
 - [docs/function.md](docs/function.md) — full `Function` field reference
-- [docs/funcrepo.md](docs/funcrepo.md) — `FunctionRepository` basics
+- [docs/funcrepo.md](docs/funcrepo.md) — full `FunctionRepository` field reference and layout contract
 - [IMPLEMENTERS.md](IMPLEMENTERS.md) — design rationale and conventions

@@ -1,0 +1,26 @@
+meta {
+  name: hello
+  type: http
+  seq: 9
+}
+
+get {
+  url: {{baseUrl}}/{{functionPathHello}}
+  body: none
+  auth: none
+}
+
+headers {
+  Host: {{hostHeaderHello}}
+}
+
+tests {
+  // The funcrepo-generated `hello` (functions/hello): the same Go source as
+  // `minimal`, but a different build path -- the digest-pinned monorepo image
+  // rather than a source clone. See README.md, "What each request asserts": the
+  // body assertion is what tells a real answer apart from an edge-only 200.
+  test("cmd/hello answers 200 with the server's body", function() {
+    expect(res.getStatus()).to.equal(200);
+    expect(res.getBody()).to.contain("hello from miura");
+  });
+}

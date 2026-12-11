@@ -585,7 +585,13 @@ emit_build_test_phase() {
   if [[ ${#GO_MODULE_DIRS[@]} -gt 0 ]]; then
     collect_non_flake_paths legacy "${GO_MODULE_DIRS[@]+"${GO_MODULE_DIRS[@]}"}"
     for d in "${legacy[@]+"${legacy[@]}"}"; do
-      printf 'run_check BUILD_TEST "go build(%s)" bash -c %s\n' "$d" "$(printf '%q' "cd $(printf '%q' "$d") && go build ./...")"
+      # `go build ./...` discards non-main packages but writes the executable
+      # for a main package into the CURRENT directory, named after the
+      # package's import path -- i.e. straight into the tree being validated
+      # (functions/hello/hello), where it then shows up as an untracked file.
+      # Write any resulting executables into a throwaway temp directory
+      # instead, so BUILD_TEST never mutates the worktree it is checking.
+      printf 'run_check BUILD_TEST "go build(%s)" bash -c %s\n' "$d" "$(printf '%q' "cd $(printf '%q' "$d") && go build -o \"\$(mktemp -d)/\" ./...")"
       printf 'run_check BUILD_TEST "go test(%s)" bash -c %s\n' "$d" "$(printf '%q' "cd $(printf '%q' "$d") && go test ./...")"
     done
   fi

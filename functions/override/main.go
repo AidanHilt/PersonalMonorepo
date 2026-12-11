@@ -1,7 +1,6 @@
-// Command hello is the simplest possible miura test fixture: a plain HTTP
-// server that follows the Knative Serving contract (listen on $PORT) and
-// replies to every request. Used by the "minimal" and "http-jwt" valid
-// Function fixtures, both of which only exercise triggers.http.
+// Command main is the override function: the hello HTTP server, used to
+// prove the funcrepo's defaults cascade (its manifest merges a second
+// build.env key into the layout-wide defaults).
 package main
 
 import (

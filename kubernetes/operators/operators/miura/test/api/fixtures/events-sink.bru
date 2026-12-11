@@ -1,0 +1,28 @@
+meta {
+  name: events-sink
+  type: http
+  seq: 12
+}
+
+get {
+  url: {{internalUrl}}/
+  body: none
+  auth: none
+}
+
+headers {
+  Host: {{hostHeaderEventsSink}}
+}
+
+tests {
+  // The funcrepo-generated `events-sink` (functions/events-sink) shares
+  // cmd/event-sink's source with the `events` fixture; what is new here is that
+  // its trigger comes from the repository manifest, so this request asserts the
+  // *generated* Knative Service is served (delivery itself is the Trigger
+  // child's job). No http trigger means a cluster-local Service: reached
+  // through internalUrl with the Service's own cluster-local Host, exactly like
+  // schedule/events -- see README.md, "What each request asserts".
+  test("cmd/event-sink answers 204 (no content)", function() {
+    expect(res.getStatus()).to.equal(204);
+  });
+}

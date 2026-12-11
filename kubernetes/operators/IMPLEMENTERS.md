@@ -64,11 +64,13 @@ up by a label sweep rather than owner references — and, for
 entry in the `Function`'s namespace. Miura publishes no Istio
 `VirtualService` or `Gateway`: routing is net-istio's, generated from the
 Knative Serving instance miura configures (retired 2026-12-12).
-`FunctionRepository` is not reconciled yet; see
-`operators/miura/IMPLEMENTERS.md` for the design ("Knative platform ownership"
-covers the control plane, "Edge allow policies", "JWT authentication" and
-"Eventing" the object layers), and its
-"Scope of this round" for the exact boundary.
+`FunctionRepository` generates `Function` objects from a repository's
+`miura.yaml`/`miura-defaults.yaml` layout; its reconciler is implemented —
+see `operators/miura/docs/funcrepo.md` for the field reference, layout
+contract and sync mechanics, and `operators/miura/IMPLEMENTERS.md` ("Knative
+platform ownership" covers the control plane, "Edge allow policies", "JWT
+authentication" and "Eventing" the object layers a generated `Function`
+shares with a user-authored one).
 
 ## Directory layout
 
@@ -452,6 +454,10 @@ purpose: `operator-test-reconcile` (`nix/scripts`) `kubectl apply`s every
 regular file under `fixtures/valid/`, so a `.bru` file in there would be
 applied as YAML and break the loop.
 
+- **Funcrepo fixture.** `fixtures/valid/` also contains a
+  `FunctionRepository` fixture (`funcrepo.yaml`, scanning the monorepo-root
+  `functions/` layout), so a live run additionally generates/reconciles its
+  managed Functions in the target namespace.
 - **Manual import only.** Nothing in this repository configures the Bruno
   GUI — open the directory as a collection. The CLI (`bru`, from
   `pkgs.bruno-cli`, installed by the `personal-development` role) runs it
@@ -460,19 +466,22 @@ applied as YAML and break the loop.
 - **Parameterization contract.** No request file carries a host, path or
   credential: every value is a variable, and every environment file under
   `api/environments/` declares exactly the same variable set — `baseUrl`,
-  `internalUrl`, `authentikUrl`, the four tokens, plus a
-  `hostHeader<Fixture>`/`functionPath<Fixture>` pair per request.
+  `internalUrl`, `authentikUrl`, the eight tokens, plus a
+  `hostHeader<Fixture>`/`functionPath<Fixture>` pair per fixture.
   `authentikUrl` is the environment's Authentik base URL: no request sends it, it
-  is what token minting targets. `internalUrl` is the base URL for the three
-  cluster-local requests (`schedule`, `events`, `events-and-schedule`, whose
-  Knative `Service`s are `Visibility: ClusterLocal` and have no external
-  `VirtualService`); empty means `bruno-matrix` provisions it with a
+  is what token minting targets. `internalUrl` is the base URL for the
+  cluster-local requests (`schedule`, `events`, `events-and-schedule`,
+  `events-sink`, `cron-sink`, whose Knative `Service`s are
+  `Visibility: ClusterLocal` and have no external `VirtualService`); empty means
+  `bruno-matrix` provisions it with a
   `socat` + `kubectl exec` forward to the `knative-local-gateway`'s pod endpoint,
   which it starts, injects and trap-kills (mechanism: that script's README, "The
   cluster-local fixtures"), and a set value means the user manages that hop
-  themselves. The tokens are one per `http-jwt` claim variant (`authToken`,
-  `authTokenNoScope`, `authTokenNoGroups`, `authTokenWrongAudience`), so the whole
-  collection passes in a single run. Adding an environment means copying an env
+  themselves. The tokens are one per JWT claim variant — the `http-jwt` quartet
+  (`authToken`, `authTokenNoScope`, `authTokenNoGroups`,
+  `authTokenWrongAudience`) and the same four for the funcrepo-generated
+  `jwt-hello` — so the whole collection passes in a single run. Adding an
+  environment means copying an env
   file and changing *values only*; request files are never edited to retarget.
   Committed env files hold empty placeholders — real values go in an ignored
   `*-private.bru` or the GUI's own environment.
@@ -485,10 +494,10 @@ applied as YAML and break the loop.
   token from the OAuth2 client credentials the `miura-auth` Terraform module
   writes to the `miura-auth` Vault mount (one KV entry per fixture audience,
   read by `--entry`), so the collection itself stays credential-free. Which
-  scopes each of the four tokens needs is in
+  scopes each of the tokens needs is in
   `operators/miura/test/api/README.md`, which is the authoritative contract;
   `operators/miura/IMPLEMENTERS.md` covers how the fixtures are routed.
-  `bruno-matrix` (`nix/scripts`) wraps all four mints plus the `bru run` that
+  `bruno-matrix` (`nix/scripts`) wraps all eight mints plus the `bru run` that
   consumes them into one command.
 
 ## Gotchas
@@ -551,7 +560,8 @@ applied as YAML and break the loop.
   reconciled.** The HTTP serving path is implemented in both auth modes
   (see "Overview" above) and `triggers.events`/`triggers.schedules` are
   delivered as one Knative `Trigger`/`PingSource` per entry;
-  `source.secretRef` (private repos) is ignored, and the
-  `FunctionRepository` kind exists only in `docs/funcrepo.md`. Worth
+  `source.secretRef` (private repos) is ignored — for user-authored
+  `Function`s and for `FunctionRepository`-generated ones alike: the
+  funcrepo's listing Job has no credential wiring either. Worth
   knowing before relying on `miura` as a fully functioning operator — see
   `operators/miura/IMPLEMENTERS.md` "Scope of this round".

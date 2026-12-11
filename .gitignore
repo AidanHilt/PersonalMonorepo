@@ -672,3 +672,14 @@ result
 
 nix/agentic-ai-stack-nono/approval-helper/approval-helper.agent/
 .agent/
+
+### agent-validate build artifacts ###
+# Defensive only: agent-validate's legacy BUILD_TEST phase used to run
+# `go build ./...` inside each non-flake Go module, which wrote a binary next
+# to every compiled main package (the emitter now redirects that output to a
+# temp dir, so the tree is no longer touched). Kept anyway so a stray binary
+# can never be swept into a staged change.
+functions/hello/hello
+functions/override/override
+functions/api/hola/hola
+functions/jwt-hello/jwt-hello

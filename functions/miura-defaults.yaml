@@ -1,0 +1,8 @@
+# Shared defaults for every function in this layout, cascaded root-down
+# over the `miura-defaults.yaml` files on each function's path, then over
+# each `miura.yaml` (which always wins, key-wise for maps). This file
+# exists to prove the cascade: `override`'s manifest adds a second key to
+# this build.env while the other functions inherit it as-is.
+build:
+  env:
+    CGO_ENABLED: "0"

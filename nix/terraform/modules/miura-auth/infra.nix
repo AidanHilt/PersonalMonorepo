@@ -136,6 +136,46 @@ let
     inherit standalone;
   };
 
+  # Groups are FIRST-CLASS per (environment, group): one authentik_group resource
+  # per DISTINCT requiredGroups name across ALL entries, not one per entry that
+  # happens to list it. WHY: an Authentik group is keyed by its NAME, and it
+  # does not reliably accept a second group with the same name -- so the moment
+  # two entries listed the same requiredGroups name (e.g. two fixtures both
+  # listing fixture-admins), the old per-entry generation emitted two resources
+  # (authentik_group.<entry>-<group>-<env>) that both tried to create the ONE
+  # group named `fixture-admins`, and the API answered a misleading
+  # HTTP 405 on POST /api/v3/core/groups/. That 405 is not the real error: on
+  # the deployed authentik server (2026.5.0, pre-patch) the DRF error handlers
+  # subclass TemplateView, so ANY failed write to an error-handling path
+  # answers 405 instead of the intended 400/404/500 (upstream
+  # goauthentik/authentik issue 24902, fixed by PR 24902 and cherry-picked into
+  # the 2026.2/2026.5/2026.8 patch series). Emitting the union once makes
+  # duplicate-name creation structurally impossible: every entry's groupIds
+  # below references this same resource id.
+  groupsByEnvironment = lib.genAttrs environments (
+    environment:
+    lib.unique (lib.concatMap (entry: entry.requiredGroups or [ ]) (lib.attrValues entries))
+  );
+
+  # The environment-wide group resources. Kept separate from mkEntryResources
+  # because they are shared BY DEFINITION, so they must be emitted exactly once
+  # per environment -- defining them inside the per-entry generator would
+  # redefine the same resource address once per entry. The resource name keeps
+  # the safeName flattening (: / . are invalid in a Terraform resource label)
+  # and is keyed on the group name alone, with no entry in it, because the
+  # group is not owned by any single entry.
+  mkGroupResources = environment: {
+    resource.authentik_group = builtins.listToAttrs (
+      map (group: {
+        name = "${safeName group}-${environment}";
+        value = {
+          count = "\${var.${environment} ? 1 : 0}";
+          name = group;
+        };
+      }) groupsByEnvironment.${environment}
+    );
+  };
+
   mkEntryResources =
     key: entry: environment:
     let
@@ -167,17 +207,12 @@ let
       # Membership is managed from the user side (authentik_user.groups), never
       # from the group side: authentik_group.users is generated/read-only, and
       # managing it would clobber human members added by hand.
-      groupResources = builtins.listToAttrs (
-        map (group: {
-          name = "${key}-${group}-${environment}";
-          value = {
-            count = "\${var.${environment} ? 1 : 0}";
-            name = group;
-          };
-        }) requiredGroups
-      );
-
-      groupIds = map (group: "\${authentik_group.${key}-${group}-${environment}[0].id}") requiredGroups;
+      #
+      # These ids point at the environment-wide group resources emitted by
+      # mkGroupResources (see groupsByEnvironment above), NOT at per-entry ones:
+      # two entries listing the same group name share one Authentik group, so
+      # they must also share one Terraform resource.
+      groupIds = map (group: "\${authentik_group.${safeName group}-${environment}[0].id}") requiredGroups;
     in
     {
       variable."${environment}" = {
@@ -188,8 +223,6 @@ let
 
       resource = {
         authentik_property_mapping_provider_scope = scopeMappings;
-
-        authentik_group = groupResources;
 
         # The audience is an Authentik application whose client_credentials
         # grant mints tokens with aud = client_id (and client_id is set to the
@@ -256,9 +289,13 @@ let
       };
     };
 
+  # Per environment: the shared group module once, then one module per entry.
   entryResults = builtins.concatMap (
     environment:
-    builtins.attrValues (builtins.mapAttrs (key: entry: mkEntryResources key entry environment) entries)
+    [ (mkGroupResources environment) ]
+    ++ builtins.attrValues (
+      builtins.mapAttrs (key: entry: mkEntryResources key entry environment) entries
+    )
   ) environments;
 
   # One Vault KV-v2 secret per entry at mount miura-auth, path <entry>, holding

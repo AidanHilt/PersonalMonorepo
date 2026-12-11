@@ -122,3 +122,53 @@ languages.
 Knative contract: listen on `$PORT`). HTTP requests arrive as normal
 HTTP; CloudEvents from `triggers.events`/`triggers.schedules` arrive as
 HTTP POSTs, not through a separate event-handling SDK surface.
+
+**Custom-host routing via `serving.knative.dev/v1beta1` DomainMapping.**
+Since the 2026-12-12 VirtualService retirement, miura authors no route: it
+relies on net-istio's generated ingress for the one host Knative derives
+(`<name>.<--default-domain>`). A `spec.triggers.http.hostname` that differed
+from that was admitted by the edge ALLOW policy and routed by nothing —
+observed live as the funcrepo-generated `hola` answering 404, since
+funcrepo-derived hostnames made overrides load-bearing. domainmapping.go
+fixes it inside the knative object model, not with an Istio object: miura
+reconciles a Knative `DomainMapping` per Function whose effective hostname
+differs from the derived route host (with `--default-domain` empty, any
+hostname), names it the hostname itself (the API requires the mapping's
+name to BE the fqdn it serves), and net-istio generates the mapping's
+ingress from the same gateways — routing ownership stays net-istio, there
+is still no miura-authored VirtualService. It runs inside
+`reconcileServing` (it binds exactly the Service that stage writes, and
+inherits its built-image gate), is owner-referenced and label-swept like
+the eventing children, and is deliberately NOT gated on
+`--ensure-function-gateway`: that flag owns only gateway-namespace edge
+objects, while a mapping is serving-plane, in the Function's namespace.
+Miura also reconciles the mapping's claim gate — the cluster-scoped
+`ClusterDomainClaim` named the fqdn is ensured (create-only, never-adopt)
+before the mapping and swept after the hostname stops being effective,
+because this install's net-istio webhook carries no
+`AUTOCREATE_CLUSTER_DOMAIN_CLAIMS` (the knative-operator applies its static
+manifests verbatim — the config-br-defaults precedent), so nothing else
+ever creates the claim and every `DomainMapping` would stay
+`DomainAlreadyClaimed`.
+status.go folds the mapping's `Ready` into the existing `Routed` condition
+(both RoutesReady and, when a mapping exists, mapping-Ready must be True;
+same `Configured`/`Failed`/`NotReady` reasons, no new condition type) and
+moves `status.url` to the custom host once the mapping is `Ready`.
+TLS stays out: the Function API has no certificate field.
+
+**FunctionRepository.** A `funcrepo` turns a git repository's directory
+layout into managed `Function`s: its reconcile resolves `source.ref`
+in-process with the same `lsRemote` machinery, lists the layout through a
+clone Job (the build Job's ConfigMap handoff, the shared `miura-build`
+identity, `ttlSecondsAfterFinished` and the stale-ConfigMap sweep — the
+bundle rides as ONE ConfigMap data value, since ConfigMap keys forbid `/`),
+validates the whole layout atomically, and applies/prunes the generated
+Functions with no finalizer; the drift trigger is a label-selected watch on
+`Function`s, and the revert is the refreshed `status.functions[]` entry of
+the re-apply. The layout rules — scan root, defaults cascade, field
+ownership, naming, hostname derivation — live in `internal/funcrepo` as
+pure, table-tested logic (the controller only orchestrates it), and
+[docs/funcrepo.md](docs/funcrepo.md) is the authoritative spec: validation
+is the whole layout in one `Synced=False` message, never a partial sync,
+and a funcrepo never adopts a name another funcrepo or a user already
+owns in the namespace.

@@ -1,0 +1,26 @@
+meta {
+  name: override
+  type: http
+  seq: 10
+}
+
+get {
+  url: {{baseUrl}}/{{functionPathOverride}}
+  body: none
+  auth: none
+}
+
+headers {
+  Host: {{hostHeaderOverride}}
+}
+
+tests {
+  // The funcrepo-generated `override` (functions/override): the defaults
+  // cascade's build env is what makes it a separate fixture, not its HTTP
+  // behavior, which is hello's. See README.md, "What each request asserts": the
+  // body assertion is what tells a real answer apart from an edge-only 200.
+  test("cmd/hello answers 200 with the server's body", function() {
+    expect(res.getStatus()).to.equal(200);
+    expect(res.getBody()).to.contain("hello from miura");
+  });
+}
