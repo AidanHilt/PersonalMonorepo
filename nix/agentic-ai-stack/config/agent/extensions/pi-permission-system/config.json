@@ -95,6 +95,7 @@
       "helm upgrade *": "deny",
       "python3": "deny",
       "git *": "deny",
+      "git status": "allow",
       "nix *": "deny",
       "sed *": "deny",
       "xargs *": "deny",

@@ -1030,13 +1030,33 @@ applying its own sandbox policy.
 tree's own copy under `config/agent-dm/`) provides
 pattern-based allow/ask/deny rules for `edit`/`write`/`read`/`bash`. This
 is a guardrail on top of the real boundary described above, not a
-substitute for it — see "Threat model" above. The DM copy starts from the
-work copy and differs only where the persona does: its Nix-tooling bash
-allows (`statix`, `nixfmt`) and the `nixos-managing` skill allow are
-pruned, and its `path_write` agent-dir entries point at
-`/var/lib/pi/.pi/agent-dm/...` so a DM session can never be granted
-writes into the work persona's agent tree. Keep any other rule change in
-sync between the two unless the difference is itself persona-specific.
+substitute for it — see "Threat model" above.
+
+Rules are last-match-wins within a surface (see the extension's own
+`docs/configuration.md`), which is why every exception in the `bash`
+block sits AFTER the broad rule it overrides — e.g. the exact
+`"git status": "allow"` on the work/planning persona follows the
+`"git *": "deny"` catch-all. That one grant exists because the planning
+(and dispatching) session must check whether the tree is clean before
+calling `agent-stage`, which refuses a dirty tree with a generic error;
+`git` is otherwise denied outright there, so the check was
+unreachable-by-design until a failed stage reported it. It is
+DELIBERATELY the exact string `git status` and nothing more: no flags, no
+subcommand variants, so `git status --short` still falls through to the
+`git *` deny. Like everything under `config/`, it reaches the sandbox
+only through the launcher's per-launch seeding, i.e. the change takes
+effect at the NEXT session launch — a running session keeps the config it
+was started with.
+
+The DM copy starts from the work copy and differs only where the persona
+does: its Nix-tooling bash allows (`statix`, `nixfmt`), the `nixos-managing`
+skill allow and the planning persona's `git status` exception are pruned
+(that persona neither evaluates Nix/Helm charts nor dispatches plan
+implementations, so it has no tree to preflight), and its `path_write`
+agent-dir entries point at `/var/lib/pi/.pi/agent-dm/...` so a DM session
+can never be granted writes into the work persona's agent tree. Keep any
+other rule change in sync between the two unless the difference is itself
+persona-specific.
 
 ## Extensions build (`extra-extensions.nix`)
 
