@@ -26,6 +26,24 @@ name: prepare-release
 # — git identity, sync-cog-packages, the sync commit, and the direct-vs-PR
 # push switch all run unconditionally. Only the bump step itself differs.
 #
+# ALL FOUR bump invocations — the scoped `cog bump --auto`, the explicit
+# dispatch bump, and the two force-bump loops — pass `--annotated "Release
+# {{ version }}"`, and that is load-bearing, not cosmetic. cocogitto 7
+# creates LIGHTWEIGHT tags by default: Repository::create_tag delegates to
+# tag_lightweight, and only create_annotated_tag produces an annotated one.
+# The direct push path below relies on `git push --follow-tags`, which
+# pushes ANNOTATED tags only — so a lightweight per-package or monorepo
+# global tag would be written locally, the bump would report success, and
+# the tag would then be silently dropped when the runner goes away: no tag
+# on main, no release-versioned-package.yml run, so no image/chart publish
+# and no GitHub release. `--annotated <template>` routes through
+# create_annotated_tag and expands the template as tera with `latest` and
+# `version` in context, so the literal `Release {{ version }}` on each bump
+# step renders that bump's new version into the tag message. PR mode needs
+# nothing from the flag: it never uses --follow-tags, because
+# release-container-pr-merged.yml pushes the tags itself with an explicit
+# `--tags` once the release PR merges.
+#
 # REQUIRED repository variable: RELEASE_MODE (i.e. vars.RELEASE_MODE), set
 # to `direct` or `pr` in Settings -> Secrets and variables -> Actions ->
 # Variables. It selects HOW the bump is published, and the job now FAILS
@@ -249,7 +267,7 @@ jobs:
           github.event_name == 'push'
           && steps.reason.outputs.images_scaffolding_changed == 'false'
           && steps.reason.outputs.operators_scaffolding_changed == 'false'
-        run: cog bump --auto
+        run: cog bump --auto --annotated "Release {{ version }}"
       # The one step the dispatch trigger really changes: name the package and
       # the level instead of deriving both from the commit log. Inputs go
       # through env so the shell never interpolates them into its own source.
@@ -258,7 +276,8 @@ jobs:
         env:
           PACKAGE: ${{ inputs.package }}
           LEVEL: ${{ inputs.level }}
-        run: cog bump --package "$PACKAGE" "--$LEVEL"
+          TAG_MESSAGE: "Release {{ version }}"
+        run: cog bump --package "$PACKAGE" "--$LEVEL" --annotated "$TAG_MESSAGE"
       - name: Bump — force, every self-versioned image package (custom-images flake path)
         if: >-
           github.event_name == 'push' && steps.reason.outputs.images_scaffolding_changed == 'true'
@@ -268,7 +287,7 @@ jobs:
                            -list=selfVersioned \
                          | jq -r '.[] | select(.source == "images") | .name'); do
             echo "force patch-bumping $name"
-            cog bump --package "$name" --patch
+            cog bump --package "$name" --patch --annotated "Release {{ version }}"
           done
       - name: Bump — force, every operator package (operators scaffolding path)
         if: >-
@@ -279,7 +298,7 @@ jobs:
                            -list=selfVersioned \
                          | jq -r '.[] | select(.source == "operators") | .name'); do
             echo "force patch-bumping $name"
-            cog bump --package "$name" --patch
+            cog bump --package "$name" --patch --annotated "Release {{ version }}"
           done
       # --- direct-vs-PR switch ---
       # RELEASE_MODE (repo variable) is REQUIRED and is validated in the first
