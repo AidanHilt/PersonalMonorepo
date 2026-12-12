@@ -326,12 +326,17 @@ exercises the Darwin tier.
 
   The instance itself has to be reachable at `var.seaweedfs_endpoint` (default
   `http://localhost:8333`) while the apply runs, because the `seaweedfs`
-  provider talks to it directly. The documented transport is a port-forward
-  from the running instance:
-
-  ```
-  kubectl port-forward svc/seaweedfs-s3 -n seaweedfs 8333:8333
-  ```
+  provider talks to it directly. The S3 API is ClusterIP-only (the istio
+  gateway only routes the web UI), so that endpoint is served by a
+  `kubectl port-forward svc/seaweedfs-s3 -n seaweedfs 8333:8333`. The
+  `terragrunt/<cluster>/seaweedfs/terragrunt.hcl` configs manage that forward
+  themselves through a `before_hook`/`after_hook` pair on `plan`/`apply`
+  (inline `sh`, pid file `/tmp/terragrunt-seaweedfs-forward-<context>.pid`,
+  torn down after the run), so no manual forward is needed. Starting your own
+  forward works too: the hooks see port 8333 already open, reuse it, and
+  leave it running — see
+  [terragrunt/IMPLEMENTERS.md](../../terragrunt/IMPLEMENTERS.md) for the exact
+  semantics and gotchas.
 
   The module also needs pre-existing admin `access_key`/`secret_key` supplied as
   its own terraform variables (its own terragrunt inputs — the vault-stored copy
