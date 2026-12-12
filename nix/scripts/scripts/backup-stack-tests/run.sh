@@ -60,7 +60,7 @@ args_example "$(basename "$0") all --timeout-multiplier 3"
 args_example "$(basename "$0") tier3 --destructive --outage-seconds 60"
 args_positional "TIER" TIER "tier0 | tier1 | tier2 | tier3 | all" required
 args_value "-n" "--namespace" NAMESPACE "NAMESPACE" "Namespace for this script's own test fixtures (default: backup-test)"
-args_value "" "--job-group" JOB_GROUP "GROUP" "Longhorn recurring-job group the scratch PVC is labelled with (default: standard)"
+args_value "" "--job-group" JOB_GROUP "GROUP" "Longhorn recurring-job group the scratch PVC is labelled with. The rclone-bridge chart provisions 'standard' (daily, 14 kept) and 'frequent' (4-hourly, 7 kept); a PVC in a group with no enabled RecurringJob is never backed up (default: standard)"
 args_value "" "--longhorn-ns" LONGHORN_NS "NAMESPACE" "Namespace holding Longhorn's CRs (default: longhorn-system)"
 args_value "" "--timeout-multiplier" TIMEOUT_MULTIPLIER "N" "Multiply every built-in wait. Raise it when the Longhorn RecurringJob's cron interval is long or the restore-scanner's 5-minute tick needs more room (default: 1)"
 args_value "" "--outage-seconds" OUTAGE_SECONDS "N" "How long tier3 keeps the data plane scaled to zero (default: 30)"
@@ -102,8 +102,12 @@ readonly RESTORE_SCANNER="restore-scanner"
 readonly RESTORE_SCANNER_SA="restore-scanner"
 readonly SCANNER_CONFIGMAP="restore-mappings"
 readonly AUTO_RESTORE_LABEL="backup.aidanhilt.com/auto-restore"
-readonly RESTORE_ANNOTATION="longhorn.io/from-backup"
 readonly JOB_GROUP_LABEL_PREFIX="recurring-job-group.longhorn.io"
+# How the restore is actually initiated (see functions/restore-scanner): Longhorn
+# 1.8 has no PVC-annotation restore mechanism, so the scanner sets spec.fromBackup
+# on the Longhorn Volume CR named `pvc-<claim uid>` (CSI's external-provisioner
+# naming) before that volume attaches. Nothing below looks at PVC annotations.
+readonly VOLUME_NAME_PREFIX="pvc-"
 
 readonly CNPG_CLUSTER="postgres-cluster"
 readonly CNPG_RECOVERY_CLUSTER="backup-stack-tests-recover"
@@ -855,7 +859,7 @@ recurring_job_for_group() {
   matches="$(kc -n "$LONGHORN_NS" get recurringjobs.longhorn.io -o json 2>/dev/null |
     "$JQ" -r --arg group "$JOB_GROUP" "$query")" || return 1
   if [[ "${matches:-0}" -lt 1 ]]; then
-    print_error "no enabled RecurringJob with task=backup lists '${JOB_GROUP}' in spec.groups, so labelling a PVC with ${JOB_GROUP_LABEL_PREFIX}/${JOB_GROUP} triggers nothing. This script never creates RecurringJobs - one belongs in the stack."
+    print_error "no enabled RecurringJob with task=backup lists '${JOB_GROUP}' in spec.groups, so labelling a PVC with ${JOB_GROUP_LABEL_PREFIX}/${JOB_GROUP} triggers nothing. The rclone-bridge chart provisions these (longhornRecurringJobs: groups standard and frequent); this script never creates them."
     return 1
   fi
   return 0
@@ -887,23 +891,37 @@ completed_backups_at_least() {
   [[ "${count:-0}" -ge "$2" ]]
 }
 
-volume_has_from_backup() {
-  local value
-  value="$(kc -n "$LONGHORN_NS" get volumes.longhorn.io "$1" -o json 2>/dev/null |
-    "$JQ" -r '.spec.fromBackup // ""')" || return 1
-  [[ -n "$value" ]]
-}
-
-# volume_of_pvc_has_from_backup NAMESPACE PVC - resolves the CURRENT volume of
-# the PVC first: a re-created PVC is bound to a brand-new volume, which is the
-# one Longhorn restores into.
-volume_of_pvc_has_from_backup() {
-  local handle
-  handle="$(pvc_volume_handle "$1" "$2")" || return 1
-  if [[ -z "$handle" ]]; then
+# volume_cr_name_for_pvc NAMESPACE PVC - the name of the Longhorn Volume CR a
+# claim's volume is created under: `pvc-<claim uid>`. That is CSI's
+# external-provisioner naming (the CLAIM's uid, not the volume handle this script
+# otherwise tracks), it is what functions/restore-scanner derives when deciding
+# where to patch spec.fromBackup, and unlike a handle it is known before the
+# volume exists or the claim binds.
+volume_cr_name_for_pvc() {
+  local uid
+  uid="$(kc -n "$1" get pvc "$2" -o jsonpath='{.metadata.uid}' 2>/dev/null)" || return 1
+  if [[ -z "$uid" ]]; then
     return 1
   fi
-  volume_has_from_backup "$handle"
+  printf '%s%s' "$VOLUME_NAME_PREFIX" "$uid"
+}
+
+# volume_from_backup VOLUME - spec.fromBackup of one Longhorn Volume CR, or ""
+# when the volume does not exist (yet) or carries no restore reference.
+volume_from_backup() {
+  kc -n "$LONGHORN_NS" get volumes.longhorn.io "$1" -o json 2>/dev/null |
+    "$JQ" -r '.spec.fromBackup // ""'
+}
+
+# volume_of_pvc_has_from_backup NAMESPACE PVC - the assertion every restore drill
+# is built on: the volume a re-created claim will be bound to carries a non-empty
+# spec.fromBackup. It is resolved by the CSI name `pvc-<claim uid>` rather than
+# through the claim's current PV, because the scanner patches the volume while it
+# is still pre-attach - before any PV exists for the claim to point at.
+volume_of_pvc_has_from_backup() {
+  local name
+  name="$(volume_cr_name_for_pvc "$1" "$2")" || return 1
+  [[ -n "$(volume_from_backup "$name")" ]]
 }
 
 #--- CNPG -------------------------------------------------------------------
@@ -1004,6 +1022,13 @@ EOF
 }
 
 #--- Restore-scanner state --------------------------------------------------
+#
+# The scanner's contract with this script has two halves: the ConfigMap it keeps
+# (pvc.<ns>_<claim> for a live claim, deleted.<ns>_<claim> for the volume a vanished
+# one was bound to) and the restore itself, which it performs by setting
+# spec.fromBackup on the Longhorn Volume CR named `pvc-<claim uid>` while that
+# volume is still pre-attach. There is no PVC annotation or PV annotation
+# involved, so the drills assert the Volume CR's own field.
 
 scanner_state() {
   # shellcheck disable=SC2016 # single-quoted on purpose: this is jq syntax, not shell
@@ -1020,22 +1045,18 @@ scanner_deleted_is() {
   [[ "$(scanner_state "deleted.$1_$2")" == "$3" ]]
 }
 
-pvc_annotated_for_restore() {
-  local value
-  # shellcheck disable=SC2016 # single-quoted on purpose: this is jq syntax, not shell
-  local query='.metadata.annotations[$annotation] // ""'
-  value="$(kc -n "$1" get pvc "$2" -o json 2>/dev/null |
-    "$JQ" -r --arg annotation "$RESTORE_ANNOTATION" "$query")" || return 1
-  [[ -n "$value" ]]
-}
-
-# observe_no_annotation NAMESPACE PVC TIMEOUT - fails the moment the annotation
-# appears, succeeds once the whole window has passed without it.
-observe_no_annotation() {
+# observe_no_restore_reference NAMESPACE PVC TIMEOUT - fails the moment the
+# claim's Longhorn Volume CR carries a non-empty spec.fromBackup, and succeeds
+# once the whole window has passed without one. A volume that has not been created
+# yet counts as "no reference": Longhorn creates it with spec.fromBackup empty,
+# and the restore-scanner is the only writer that would ever set one.
+observe_no_restore_reference() {
   local deadline=$((SECONDS + $3))
+  local name
   while [[ "$SECONDS" -lt "$deadline" ]]; do
-    if pvc_annotated_for_restore "$1" "$2"; then
-      print_error "PVC ${1}/${2} was stamped with ${RESTORE_ANNOTATION} when it should have been skipped"
+    if name="$(volume_cr_name_for_pvc "$1" "$2")" &&
+      [[ -n "$(volume_from_backup "$name")" ]]; then
+      print_error "Longhorn volume ${name}, behind PVC ${1}/${2}, was given spec.fromBackup when the claim should have been skipped"
       return 1
     fi
     sleep "$((POLL_INTERVAL * 6))"
@@ -1389,11 +1410,8 @@ tier2_pvc_auto_restore() {
   fi
   create_scratch_pvc "$name" recurring >/dev/null
 
-  step "re-created PVC ${NAMESPACE}/${name} is stamped with ${RESTORE_ANNOTATION} by the restore-scanner" \
-    wait_for "PVC ${NAMESPACE}/${name} to be annotated for restore" "$(scaled "$SCANNER_WAIT")" \
-    "$NAMESPACE" "pvc/${name}" pvc_annotated_for_restore "$NAMESPACE" "$name"
-  step "the restore reference also reached the re-created PVC's Longhorn volume spec.fromBackup" \
-    wait_for "the re-created volume to carry spec.fromBackup" "$(scaled "$RESTORE_WAIT")" \
+  step "re-created PVC ${NAMESPACE}/${name}: the restore-scanner set spec.fromBackup on its Longhorn volume (${VOLUME_NAME_PREFIX}<claim uid>)" \
+    wait_for "the restore-scanner to set spec.fromBackup on the re-created volume of ${NAMESPACE}/${name}" "$(scaled "$RESTORE_WAIT")" \
     "$LONGHORN_NS" "volumes.longhorn.io" volume_of_pvc_has_from_backup "$NAMESPACE" "$name"
   step "re-created PVC ${NAMESPACE}/${name} is bound and byte-identical to the pre-delete data" \
     verify_restored_pvc "$name"
@@ -1439,8 +1457,8 @@ tier2_opt_out_skip() {
   fi
 
   print_status "watching ${NAMESPACE}/${name} for two scanner ticks: ${AUTO_RESTORE_LABEL}=false must prevent any restore"
-  step "a PVC labelled ${AUTO_RESTORE_LABEL}=false is never stamped with ${RESTORE_ANNOTATION}" \
-    observe_no_annotation "$NAMESPACE" "$name" "$(scaled "$SCANNER_QUIET_WAIT")"
+  step "a PVC labelled ${AUTO_RESTORE_LABEL}=false never gets a restore reference (spec.fromBackup) on its Longhorn volume" \
+    observe_no_restore_reference "$NAMESPACE" "$name" "$(scaled "$SCANNER_QUIET_WAIT")"
 }
 
 tier2_no_history_skip() {
@@ -1483,8 +1501,8 @@ tier2_no_history_skip() {
   create_scratch_pvc "$name" plain >/dev/null
 
   print_status "watching ${NAMESPACE}/${name} for two scanner ticks: a volume with no completed backup must be skipped"
-  step "a PVC whose previous volume has no completed backup is skipped instead of restored" \
-    observe_no_annotation "$NAMESPACE" "$name" "$(scaled "$SCANNER_QUIET_WAIT")"
+  step "a PVC whose previous volume has no completed backup is skipped instead of restored (spec.fromBackup stays empty)" \
+    observe_no_restore_reference "$NAMESPACE" "$name" "$(scaled "$SCANNER_QUIET_WAIT")"
 }
 
 cnpg_recovery_ready() {

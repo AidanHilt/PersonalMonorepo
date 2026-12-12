@@ -54,6 +54,48 @@ restoreScanner:
   namespace: miura
   serviceAccountName: restore-scanner
   mappingsConfigMap: restore-mappings
+#--------------------------------------------------------------------------------------------------------------------------------------------
+# Longhorn recurring BACKUP jobs: what actually schedules the backups the restore path above restores from. Also
+# cluster-scoped to `longhorn-system`, not this chart's `backup` namespace.
+#
+# A Longhorn backup target on its own backs nothing up: a volume is only included when a RecurringJob applies to it, and
+# that is decided by the label `recurring-job-group.longhorn.io/<group>: enabled` on the volume (or on the PVC, whose
+# recurring-job labels Longhorn carries onto the volume it provisions). Nothing here labels anything automatically:
+# coverage is opt-in per PVC, so the SeaweedFS bucket-data PVCs stay out of it by default (see the guardrail in
+# kubernetes/argocd/configuration-data/<cluster>/seaweedfs.yaml). A PVC with no such label is never backed up, and the
+# restore-scanner treats "no completed backup of the previous volume" as do-not-restore - opting out of backup is
+# therefore also opting out of restore.
+#
+# One RecurringJob CR per group under `groups`, named `longhorn-backup-<group>`. Disable a group (or the whole feature)
+# without touching the template; change only the cadence/retention here.
+#--------------------------------------------------------------------------------------------------------------------------------------------
+longhornRecurringJobs:
+  enabled: true
+  namespace: longhorn-system
+  groups:
+    # The default group, and the one the backup-stack-tests harness labels its scratch PVCs with by default
+    # (`--job-group standard`): a steady daily incremental backup with two weeks of history.
+    standard:
+      enabled: true
+      # 02:00 every day.
+      cron: "0 2 * * *"
+      # Backups kept per volume (Longhorn prunes the oldest completed one beyond this).
+      retain: 14
+      # Volumes backed up at once, so a tick cannot stampede the cache-less backup plane.
+      concurrency: 1
+      # Longhorn per-job knobs (e.g. `full-backup-interval`); empty means Longhorn defaults, i.e. one full backup then
+      # increments forever.
+      parameters: {}
+    # A second, faster group for volumes where losing up to a day is too much. Opt in per PVC with
+    # `recurring-job-group.longhorn.io/frequent: enabled`; it is deliberately NOT the default, because four-hourly
+    # increments of every volume is a lot of Drive churn.
+    frequent:
+      enabled: true
+      # Every four hours, on the hour.
+      cron: "0 */4 * * *"
+      retain: 7
+      concurrency: 1
+      parameters: {}
 controllers:
   #--------------------------------------------------------------------------------------------------------------------------------------------
   # Data plane: the live SeaweedFS remote mount.

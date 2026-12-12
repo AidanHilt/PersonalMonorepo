@@ -106,6 +106,69 @@ namespace `miura`, a ClusterRole/ClusterRoleBinding granting `get`/`list`/`watch
 decision by patching the Volume CR's `spec.fromBackup`), `patch` on PVCs, and an initially empty `restore-mappings`
 ConfigMap. The restore implementation itself is not part of this chart.
 
+## Longhorn backup coverage (recurring jobs)
+
+A Longhorn backup target is only an endpoint. **Nothing is backed up until a `RecurringJob` applies to the volume**, and
+Longhorn decides that purely by label, so coverage is opt-in per PVC. This chart ships the schedules, in
+`longhorn-system`, from `longhornRecurringJobs`:
+
+| Group | Job | Cron | Retain |
+| --- | --- | --- | --- |
+| `standard` | `longhorn-backup-standard` | `0 2 * * *` (daily, 02:00) | 14 backups |
+| `frequent` | `longhorn-backup-frequent` | `0 */4 * * *` (every 4 hours) | 7 backups |
+
+Both are `task: backup` (incremental: Longhorn takes one full backup of a volume, then increments), `concurrency: 1` so a
+tick cannot stampede the cache-less backup plane, and both write through the backup plane's S3 endpoint
+(`s3://longhorn-backups@local/` in the cluster's Longhorn values). Being `longhorn.io` CRs in `longhorn-system`, they
+require Longhorn's CRDs to exist first; that ordering is what the master-stack sync waves give (Longhorn is wave `-10`,
+this app wave `9`).
+
+### Opting a volume in
+
+Put the group label on the volume - or on the PVC, whose `recurring-job-group.longhorn.io/*` labels Longhorn carries
+onto the volume it provisions:
+
+```yaml
+metadata:
+  labels:
+    recurring-job-group.longhorn.io/standard: enabled
+```
+
+- **No label means no backup, ever.** That is the intended default; nothing in this chart labels PVCs automatically.
+- `recurring-job-group.longhorn.io/<group>: enabled` attaches every job in that group.
+  `recurring-job.longhorn.io/<job-name>: enabled` attaches one specific job by its `RecurringJob` name instead.
+- Label the PVC at creation. A label added to an already-provisioned volume's PVC does not retroactively reach the
+  volume: patch the `longhorn.io` `Volume` CR's labels instead (`kubectl -n longhorn-system label volumes.longhorn.io
+  <volume> ...`), or re-create the claim.
+- **Never** add these labels to the SeaweedFS bucket-data PVCs (`volume.dataDirs`) - a backup of that write-through
+  cache is worthless and re-uploads the whole bucket on every tick. That guardrail is recorded in
+  `kubernetes/argocd/configuration-data/<cluster>/seaweedfs.yaml`.
+
+### Relationship to restore
+
+Opting out of backup is also opting out of restore: `restore-scanner` only restores from a completed backup of the
+volume the claim's name previously held, so a volume with no backup history is skipped rather than restored (see
+`functions/restore-scanner/miura.yaml` and the `backup-stack-tests` harness).
+
+### Overriding
+
+```yaml
+longhornRecurringJobs:
+  enabled: true          # false removes both jobs from the cluster
+  namespace: longhorn-system
+  groups:
+    standard:
+      enabled: false     # drop just this group
+    frequent:
+      cron: "0 */6 * * *"
+      retain: 7
+      parameters:
+        full-backup-interval: "7" # a full backup every 7 increments
+```
+
+Group names are the label values, so renaming one (`standard` -> `daily`) means relabelling every opted-in PVC. Keep
+`standard` as the daily group: `backup-stack-tests` defaults to `--job-group standard`.
+
 ## Runbook notes
 
 - **Killed uploads leave `.rclone_temp_*` objects behind, and they are hidden from listings.** rclone streams a write to a

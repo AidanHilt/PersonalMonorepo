@@ -21,9 +21,12 @@ never deploys, repairs, or reconfigures them:
   ConfigMap) are provisioned by the `miura-funcrepo` and the rclone-bridge
   chart, so a missing one is a FAIL pointing at its owner, not something
   this script fixes;
-- the Longhorn `RecurringJob` is not created either: tier1 labels a scratch
-  PVC with `recurring-job-group.longhorn.io/<group>` and waits for the
-  backup that label triggers.
+- the Longhorn `RecurringJob`s are not created either: they belong to the
+  stack, and the rclone-bridge chart provisions them (`longhornRecurringJobs`,
+  groups `standard` and `frequent`). tier1 only asserts that an enabled
+  `task: backup` job exists for `--job-group`, labels a scratch PVC with
+  `recurring-job-group.longhorn.io/<group>: enabled` and waits for the backup
+  that label triggers.
 
 The only objects it creates are its own fixtures - the `--namespace`
 namespace holding scratch PVCs and marker data, and short-lived canary pods
@@ -34,13 +37,31 @@ be mounted across namespaces, which is why each canary runs in its
 consumer's own namespace (`longhorn-system`, `postgres`, `seaweedfs`)
 rather than in the test namespace.
 
+## Backup opt-in, and what a restore looks like from outside
+
+Longhorn backs a volume up only when a `RecurringJob` applies to it, which it
+decides by label: `recurring-job-group.longhorn.io/<group>: enabled` on the
+volume (or on the PVC, whose recurring-job labels Longhorn carries onto the
+volume it provisions). `recurring-job.longhorn.io/<job name>: enabled` attaches
+one specific job instead of a whole group. No label means no backup, ever - the
+stack never labels anything automatically. The rclone-bridge chart's
+`longhornRecurringJobs` owns the schedules (`standard`: daily, 14 kept;
+`frequent`: 4-hourly, 7 kept).
+
+Opting out of backup is also opting out of restore. `restore-scanner` initiates
+a restore by setting `spec.fromBackup` on the Longhorn Volume CR named
+`pvc-<claim uid>` while that volume is still pre-attach (Longhorn 1.8 has no
+PVC-annotation or PV-annotation restore mechanism), so a claim whose previous
+volume has no *completed* backup is skipped rather than restored - as is a claim
+labelled `backup.aidanhilt.com/auto-restore: "false"`.
+
 ## Tiers
 
 | Tier | Proves |
 | --- | --- |
 | `tier0` | Pipeline plumbing: the four Vault-synced Secrets exist with the keys their consumers read (`rclone.conf` plus both plane auth-key CSV lists; `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` or `ACCESS_KEY_ID`/`ACCESS_SECRET_KEY`, plus `AWS_ENDPOINTS`); both plane Services have ready endpoints; the `restore-scanner` Function is `Ready` with its ServiceAccount and state ConfigMap; and each consumer's own SigV4 pair does a PUT/GET/HEAD/DELETE against the plane its `AWS_ENDPOINTS` names. A final cross-plane read (write through the data plane, read through the backup plane) shows the object reached the Drive remote instead of a pod's local VFS cache - a WARN rather than a FAIL, because the upload happens after rclone acknowledges the write. |
-| `tier1` | Per-consumer happy paths: a Longhorn `RecurringJob` in the `--job-group` group backs up a scratch PVC (Longhorn-backed, asserted) with byte-identical marker data recorded first; the SeaweedFS filer's `/buckets/gdrive` mount answers a live probe from its own sidecar and the data plane round-trips an object; a CNPG on-demand `Backup` reaches `completed` after a marker row is inserted into the primary. |
-| `tier2` | Restore drills: delete the scratch PVC, wait for `restore-scanner` to archive its volume, re-create it, and verify the PVC annotation (`longhorn.io/from-backup`), the re-created volume's `spec.fromBackup`, and byte-identical restored data; a PVC labelled `backup.aidanhilt.com/auto-restore=false` and a PVC whose previous volume has no completed backup are both left untouched across two scanner ticks; a scratch CNPG cluster bootstraps from the backup store (`bootstrap.recovery`) and comes `Ready` containing this run's marker row; with `--destructive`, the filer's metadata PVC is deleted and rebuilt (`remote.meta.sync`) until an object that lives only in Drive is readable through the filer again. |
+| `tier1` | Per-consumer happy paths: an enabled Longhorn `RecurringJob` in the `--job-group` group (the chart ships `standard` and `frequent`) backs up a scratch PVC (Longhorn-backed, asserted) with byte-identical marker data recorded first; the SeaweedFS filer's `/buckets/gdrive` mount answers a live probe from its own sidecar and the data plane round-trips an object; a CNPG on-demand `Backup` reaches `completed` after a marker row is inserted into the primary. |
+| `tier2` | Restore drills: delete the scratch PVC, wait for `restore-scanner` to archive its volume, re-create it, and verify that the re-created Longhorn Volume CR (`pvc-<claim uid>`) carries a restore reference in `spec.fromBackup`, then that the restored data is byte-identical; a PVC labelled `backup.aidanhilt.com/auto-restore=false` and a PVC whose previous volume has no completed backup are both left untouched across two scanner ticks, which for them means their volume's `spec.fromBackup` stays empty; a scratch CNPG cluster bootstraps from the backup store (`bootstrap.recovery`) and comes `Ready` containing this run's marker row; with `--destructive`, the filer's metadata PVC is deleted and rebuilt (`remote.meta.sync`) until an object that lives only in Drive is readable through the filer again. |
 | `tier3` | Failure drills, all requiring `--destructive`: the backup-plane pod is deleted while a Longhorn backup is in flight and the backup still completes; a data-plane pod is deleted mid-write and a retrying canary still writes every object; the data plane is scaled to zero for `--outage-seconds`, clients fail, and they recover once it returns; and a cross-replica read-your-write loop reports the staleness it observes against the data plane's 1m `dir-cache-time` as a WARN, never a FAIL. |
 
 `all` runs tier0 through tier2 (plus tier3 when `--destructive` is given)
@@ -66,10 +87,14 @@ build on it.
 Every built-in wait is multiplied by `--timeout-multiplier`, and two waits
 are dominated by cron rather than by the stack:
 
-- **Longhorn backups are RecurringJob-driven.** A fresh scratch volume is
-  not backed up until that job's next tick, so a `BACKUP_WAIT` of 15
-  minutes (the default) only covers an hourly-or-faster job. Raise
-  `--timeout-multiplier` to match the job's interval.
+- **Longhorn backups are RecurringJob-driven, and the stack's cadence is
+  daily.** The chart's `standard` group (what `--job-group` defaults to) runs
+  at 02:00 daily, so a fresh scratch volume waits up to a day for its first
+  backup and a 15-minute `BACKUP_WAIT` (the default) will not cover it. For a
+  timed run, use `--job-group frequent` (4-hourly) with
+  `--timeout-multiplier` around 17, which stretches every wait enough for one
+  four-hour cycle plus the upload, or run `standard` with a multiplier around
+  the day.
 - **`restore-scanner` ticks every 5 minutes** and its drills need two to
   three ticks each (record the claim, archive the vanished one, then stamp
   the re-created one). A full tier2 therefore takes tens of minutes by
@@ -82,8 +107,9 @@ are dominated by cron rather than by the stack:
   cluster, re-mounting the filer) is a runbook, not a script. It needs
   judgement per workload, and automating it here would make the highest
   blast-radius operation in the stack a one-liner.
-- **No deployment of anything in the stack**, including the `RecurringJob`
-  a cluster needs for Longhorn backups.
+- **No deployment of anything in the stack**, including the `RecurringJob`s
+  a cluster needs for Longhorn backups (the rclone-bridge chart's
+  `longhornRecurringJobs` owns those).
 - **No CI wiring**, and no in-cluster RBAC for the script itself.
 - **`--keep` leaves real state behind**: the test namespace, the CNPG
   `Backup` CR (deleting it later also removes that backup from the object
