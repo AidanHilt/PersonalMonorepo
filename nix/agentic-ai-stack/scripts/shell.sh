@@ -238,6 +238,7 @@ if [ "$DRY_RUN" = "1" ]; then
   echo "  workdir:       <recorded in $RUN_DIR/workdir-path by start-agent.sh -- re-shared (not re-copied) with 'pi' on start, released on exit>" >&2
   echo "  shared paths:  <recorded in $RUN_DIR/shared-paths -- all re-shared with 'pi' on start, released on exit>" >&2
   echo "  CA bundle:     $CA_BUNDLE (parent dir $CA_BUNDLE_DIR read-granted; see PI_STACK_CA_BUNDLE below)" >&2
+  echo "  helm (HELM_*): $HELM_CONFIG_HOME / $HELM_CACHE_HOME / $HELM_DATA_HOME (from the run profile's environment.set_vars), plus $HELM_REPOSITORY_CONFIG seeded from $HELM_CHARTS_DIR's Chart.lock files if absent" >&2
   echo "  extra PATH prefix: ${EXTRA_PATH:-<none>}" >&2
   echo >&2
   echo "Resolved command (would run as the 'pi' user):" >&2
@@ -269,6 +270,16 @@ AGENT_DIR="$(agent_dir_for "$PROFILE_FLAG")"
 if [ "$PROFILE_FLAG" != "dm" ]; then
   sudo -u pi mkdir -p "$NIX_COMMAND_HOME"
 fi
+
+# helm's config/cache/data dirs and (only if absent) the seeded
+# repositories.yaml -- the same helm_seed_repositories call start-agent.sh
+# makes, repeated here for the same /tmp-sweep reason as
+# NIX_COMMAND_HOME above: a shell whose helm has nowhere writable to keep
+# its config (and no repository definition for this repository's charts)
+# can't run `helm dependency build` either. Persona-INDEPENDENT, unlike
+# NIX_COMMAND_HOME above: both base profiles carry the HELM_* set_vars,
+# so there is no dm skip for it.
+helm_seed_repositories "$HELM_CHARTS_DIR"
 
 if ! sudo -u pi test -f "$RUN_PROFILE"; then
   echo "error: run '$NAME' has no profile.json -- start it with start-agent first" >&2

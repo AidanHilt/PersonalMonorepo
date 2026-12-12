@@ -4,7 +4,8 @@
 # resolve_stack_bin/validate_run_name/nono_state_dir/resolve_ca_bundle/
 # agent_dir_for, plus the live-file-sharing primitives (share_path_check,
 # share_grant, share_release and helpers,
-# git_safe_dir_env/git_author_identity_env, and the
+# git_safe_dir_env/git_author_identity_env, the helm config/cache seeding
+# helpers (helm_repositories_yaml/helm_seed_repositories), and the
 # RUN_DIR/shared-paths + RUN_DIR/workdir-path + RUN_DIR/profile-flag
 # bookkeeping helpers) used to share -- and later release -- the invoking
 # user's workdir and every
@@ -75,6 +76,48 @@ PI_USER_HOME="/var/lib/pi"
 # shellcheck disable=SC2034 # used by scripts that `source` this file
 # (start-agent.sh, shell.sh), not by this file itself.
 NIX_COMMAND_HOME="/tmp/pi-nix-home"
+
+# HELM_HOME_ROOT and the HELM_* locations below: helm's config, cache and
+# data directories, plus the repositories.yaml the launcher seeds, for
+# every sandboxed session. helm derives all of them from $HOME by default
+# ($HOME/Library/Preferences/helm, $HOME/Library/Caches/helm and
+# $HOME/Library/helm on macOS; $HOME/.config/helm and friends on Linux),
+# so inside the sandbox they would land under the `pi` user's own home --
+# and helm insists on being able to WRITE its config (repositories.yaml,
+# repositories.lock) and its index cache, which is exactly why `helm
+# dependency build` fails inside the sandbox. It also refuses to resolve
+# an `http(s)://` dependency that has no matching entry in that
+# repositories.yaml ("Error: no repository definition for https://..."),
+# which a fresh session never has -- see helm_repositories_yaml below for
+# how one is derived from this repository's own Chart.lock files.
+#
+# Pinned to one fixed, pi-owned scratch root under /tmp (already granted
+# read-write by both base profiles) rather than anything derived from
+# $HOME, and shared across sessions so the repo index cache is reused.
+# profiles/work.base.json and profiles/dm.base.json carry the SAME four
+# values in `environment.set_vars` (the `work-profile` flake check asserts
+# they match these constants), which is how they reach helm: set_vars is
+# injected into the payload AFTER nono's allow_vars filtering, so --
+# unlike GOCACHE/GOPATH -- nothing here is exported, preserved, or
+# allow-listed by the launcher. NOT overridable via env: flake-owned paths,
+# like PI_USER_HOME/NIX_COMMAND_HOME.
+HELM_HOME_ROOT="/tmp/pi-helm"
+# shellcheck disable=SC2034 # used by the scripts that `source` this file
+# (start-agent.sh, shell.sh) and by the helm_* helpers below, not by this
+# file itself.
+HELM_CONFIG_HOME="$HELM_HOME_ROOT/config"
+HELM_CACHE_HOME="$HELM_HOME_ROOT/cache"
+HELM_DATA_HOME="$HELM_HOME_ROOT/data"
+HELM_REPOSITORY_CONFIG="$HELM_CONFIG_HOME/repositories.yaml"
+
+# HELM_CHARTS_DIR: this repository's helm charts, scanned at launch for
+# Chart.lock files so helm_seed_repositories below can derive the chart
+# repository definitions those charts need (see that function's own
+# comment). Monorepo-relative, but resolved from the same
+# PERSONAL_MONOREPO_LOCATION as STACK_DIR above.
+# shellcheck disable=SC2034 # used by the scripts that `source` this file
+# (start-agent.sh, shell.sh), not by this file itself.
+HELM_CHARTS_DIR="$PERSONAL_MONOREPO_LOCATION/kubernetes/helm-charts"
 
 # FIXED_AGENT_DIR / FIXED_PI_HOME: the persistent, per-profile
 # PI_CODING_AGENT_DIR trees -- replaces the old per-run
@@ -1010,4 +1053,105 @@ git_author_identity_env() {
   fi
   _git_config_env_pair user.name "$name"
   _git_config_env_pair user.email "$email"
+}
+
+# --- helm chart-repository seeding (HELM_*) ----------------------------
+#
+# helm will not build a chart's dependencies unless every http(s)://
+# repository URL its Chart.lock names has a matching entry in helm's
+# repositories.yaml, and a fresh sandbox has none (see the HELM_*
+# constants' own comment above). Leaving that to a remembered `helm repo
+# add` per chart is what broke agent-validate on every applications/ chart
+# whose Chart.lock pulls the bjw-s library chart, so instead the two
+# helpers below derive the needed repo definitions from the repository's
+# OWN Chart.lock files, once per session, at launch: committing a chart
+# with an http(s):// dependency is then all it takes for that chart to
+# resolve in a fresh sandbox.
+
+# helm_repository_slug URL: prints the helm repo NAME used for URL. helm
+# resolves a Chart.lock dependency by URL (`urlutil.Equal`, which
+# normalizes trailing slashes plus host/scheme case), never by repo name,
+# so a name only has to be a stable, unique, CLI-friendly label. Derive it
+# from the URL by collapsing every run of non-alphanumeric characters into
+# one "-": https://bjw-s-labs.github.io/helm-charts/ becomes
+# bjw-s-labs-github-io-helm-charts.
+helm_repository_slug() {
+  local url="${1:?helm_repository_slug requires a URL}"
+  local slug="${url#*://}"
+  slug="${slug%%\?*}"
+  slug="${slug%%#*}"
+  slug="$(printf '%s\n' "$slug" | tr -c 'A-Za-z0-9' '-' | tr -s '-')"
+  slug="${slug#-}"
+  slug="${slug%-}"
+  printf '%s\n' "$slug"
+}
+
+# helm_repositories_yaml CHARTS_DIR: prints a complete helm
+# repositories.yaml document covering every http(s):// chart repository
+# named by a Chart.lock anywhere under CHARTS_DIR. Deduped by URL with
+# trailing slashes normalized (helm's own URL comparison does the same), in
+# first-seen order over a path-sorted Chart.lock scan so the document is
+# stable, and with a fixed `generated` timestamp so repeated runs are
+# byte-identical.
+#
+# `file://` dependencies (this repository's own lib/ charts) and `oci://`
+# ones (e.g. oci://registry-1.docker.io/cloudpirates) are skipped
+# deliberately: helm resolves both directly, and neither has anything to
+# look up in repositories.yaml. A CHARTS_DIR that doesn't exist (a session
+# opened against a checkout with no charts) prints an empty document rather
+# than failing the launch.
+helm_repositories_yaml() {
+  local charts_dir="${1:?helm_repositories_yaml requires a CHARTS_DIR}"
+  local -a urls=()
+  local seen=" " lock_file lock_url url key
+  printf 'apiVersion: ""\n'
+  printf 'generated: "1970-01-01T00:00:00Z"\n'
+  if [ -d "$charts_dir" ]; then
+    while IFS= read -r lock_file; do
+      [ -n "$lock_file" ] || continue
+      while IFS= read -r lock_url; do
+        [ -n "$lock_url" ] || continue
+        lock_url="${lock_url#\"}"
+        lock_url="${lock_url%\"}"
+        case "$lock_url" in
+        http://* | https://*) ;;
+        *) continue ;;
+        esac
+        key="$lock_url"
+        while [ "${key%/}" != "$key" ]; do
+          key="${key%/}"
+        done
+        case "$seen" in
+        *" $key "*) continue ;;
+        esac
+        seen="$seen$key "
+        urls+=("$lock_url")
+      done < <(awk '/^[[:space:]]*repository:/ { print $2 }' "$lock_file")
+    done < <(find "$charts_dir" -type f -name Chart.lock | sort)
+  fi
+  if [ "${#urls[@]}" -eq 0 ]; then
+    printf 'repositories: []\n'
+    return 0
+  fi
+  printf 'repositories:\n'
+  for url in "${urls[@]}"; do
+    printf -- '- name: %s\n  url: %s\n' "$(helm_repository_slug "$url")" "$url"
+  done
+}
+
+# helm_seed_repositories CHARTS_DIR: create helm's pi-owned config/cache/
+# data directories and, if $HELM_REPOSITORY_CONFIG does not exist yet, seed
+# it from helm_repositories_yaml CHARTS_DIR. Both steps are idempotent and
+# neither is destructive: an existing repositories.yaml -- including one
+# the agent itself extended with `helm repo add` -- is left exactly as it
+# is, so a relaunch (or `--resume`) can never clobber it. Every write runs
+# as the `pi` user, like every other write into pi-owned paths.
+helm_seed_repositories() {
+  local charts_dir="${1:?helm_seed_repositories requires a CHARTS_DIR}"
+  sudo -u pi mkdir -p "$HELM_CONFIG_HOME" "$HELM_CACHE_HOME" "$HELM_DATA_HOME"
+  if sudo -u pi test -e "$HELM_REPOSITORY_CONFIG"; then
+    return 0
+  fi
+  helm_repositories_yaml "$charts_dir" | sudo -u pi tee "$HELM_REPOSITORY_CONFIG" >/dev/null
+  echo "==> seeded $HELM_REPOSITORY_CONFIG from $charts_dir (helm repo definitions for this repository's charts)." >&2
 }

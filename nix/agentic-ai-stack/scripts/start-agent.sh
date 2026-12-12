@@ -56,10 +56,11 @@ set -euo pipefail
 # below), so it doesn't need to be `pi`-readable in place either.
 #
 # Sources lib-common.sh for STACK_DIR/SESSIONS_ROOT/FIXED_AGENT_DIR/
-# PI_USER_HOME/NIX_COMMAND_HOME and the resolve_or_die/resolve_stack_bin/
+# PI_USER_HOME/NIX_COMMAND_HOME/HELM_CHARTS_DIR and the
+# resolve_or_die/resolve_stack_bin/
 # validate_run_name/nono_state_dir/nono_state_wipe_preserving_audit/
 # resolve_ca_bundle/agent_dir_for/share_*/profile_flag_write/
-# git_safe_dir_env/git_author_identity_env helpers.
+# git_safe_dir_env/git_author_identity_env/helm_seed_repositories helpers.
 : "${PERSONAL_MONOREPO_LOCATION:?PERSONAL_MONOREPO_LOCATION must point at the monorepo checkout}"
 # shellcheck source=lib-common.sh
 # shellcheck disable=SC1091
@@ -714,6 +715,7 @@ if [ "$DRY_RUN" = "1" ]; then
   echo "  read roots:          ${READ_ROOTS[*]}" >&2
   echo "  CA bundle:           $CA_BUNDLE (parent dir $CA_BUNDLE_DIR read-granted)" >&2
   echo "  extra packages:      ${EXTRA_PKGS:-<none>}" >&2
+  echo "  helm (HELM_*):       config=$HELM_CONFIG_HOME cache=$HELM_CACHE_HOME data=$HELM_DATA_HOME (from the profile's environment.set_vars); $HELM_REPOSITORY_CONFIG seeded from $HELM_CHARTS_DIR's Chart.lock files if it doesn't exist yet" >&2
   echo "  exec dirs (command_policies.executable_dirs): ${EXEC_DIRS[*]:-<none>}" >&2
   echo "  extra PATH prefix:   ${EXTRA_PATH:-<none>}" >&2
   echo "  --add (live-shared): ${ADD_PATHS[*]:-<none>}" >&2
@@ -857,6 +859,19 @@ if [ "$PROFILE_FLAG" != "dm" ]; then
   SEED_DIRS+=("$GO_CACHE_DIR" "$GO_PATH_DIR" "$NIX_COMMAND_HOME")
 fi
 sudo -u pi mkdir -p "${SEED_DIRS[@]}"
+
+# helm's own config/cache/data dirs (the HELM_* set_vars in BOTH base
+# profiles -- see lib-common.sh's constants) plus, on a first launch, the
+# repositories.yaml that gives helm a repository definition for every
+# http(s) repo this repository's Chart.lock files name. Without it, `helm
+# dependency build` (which agent-validate runs for every chart that
+# declares dependencies) fails with "no repository definition for ..." for
+# a chart whose subchart lives on a chart repo, e.g. the bjw-s library
+# chart. Idempotent: an existing repositories.yaml is never rewritten.
+# Persona-independent on purpose -- what breaks without it (helm deriving
+# its config from the sandbox's $HOME) is a property of the sandbox, not
+# of a profile, so there is no dm skip here.
+helm_seed_repositories "$HELM_CHARTS_DIR"
 
 # --- Live file sharing: grant, then record what was granted ---------------
 # Every path in $SHARE_PATHS was already checked (share_path_check, see

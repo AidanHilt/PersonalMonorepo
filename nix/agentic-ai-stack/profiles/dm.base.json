@@ -3,7 +3,7 @@
   "meta": {
     "name": "pi-sandbox-nono-dm",
     "version": "1.0.0",
-    "description": "Flake-owned static base for the nono 'dm' (Pathfinder 2e planning assistant) profile. NOT launch-ready on its own: __APPROVAL_WEBHOOK_URL__ must be substituted, and scripts/gen-profile.sh must merge in the per-launch workdir/add filesystem grants before this is passed to `nono run --profile`. Differs from work.base.json in having no Nix daemon socket, no mediated `nix` command, no Go toolchain environment and no Kubernetes open_port; its only allow-listed egress is the PF2 reference sites plus the model/search providers."
+    "description": "Flake-owned static base for the nono 'dm' (Pathfinder 2e planning assistant) profile. NOT launch-ready on its own: __APPROVAL_WEBHOOK_URL__ must be substituted, and scripts/gen-profile.sh must merge in the per-launch workdir/add filesystem grants before this is passed to `nono run --profile`. Differs from work.base.json in having no Nix daemon socket, no mediated `nix` command, no Go toolchain environment and no Kubernetes open_port; its only allow-listed egress is the PF2 reference sites plus the model/search providers, and the helm chart-repository hosts both profiles carry (see environment.set_vars below) -- helm's config/cache locations and the seeded chart-repo definitions are persona-independent, since what needs fixing there is the sandbox's $HOME, not the persona's tooling."
   },
   "groups": {
     "include": [
@@ -45,7 +45,10 @@
       "api.exa.ai",
       "aonprd.com",
       "2e.aonprd.com",
-      "paizo.com"
+      "paizo.com",
+      "bjw-s-labs.github.io",
+      "valkey.io",
+      "registry-1.docker.io"
     ],
     "approval_backends": {
       "dialog": {
@@ -93,7 +96,13 @@
       "GIT_CONFIG_COUNT",
       "GIT_CONFIG_KEY_*",
       "GIT_CONFIG_VALUE_*"
-    ]
+    ],
+    "set_vars": {
+      "HELM_CONFIG_HOME": "/tmp/pi-helm/config",
+      "HELM_CACHE_HOME": "/tmp/pi-helm/cache",
+      "HELM_DATA_HOME": "/tmp/pi-helm/data",
+      "HELM_REPOSITORY_CONFIG": "/tmp/pi-helm/config/repositories.yaml"
+    }
   },
   "command_policies": {
     "commands": {

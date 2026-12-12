@@ -235,6 +235,103 @@
                 jq -e "$cmds.nix.from.session.invocation_policy.allow | map(select(.argv.prefix == [\"--version\"])) | length == 1" "$profile" >/dev/null ||
                   fail "the nix invocation allow list is missing the exact prefix [\"--version\"]"
 
+                # 6. The helm config/cache/data locations the launcher seeds into
+                #    (lib-common.sh's HELM_* constants) are exactly the ones this
+                #    profile hands helm through environment.set_vars -- the two
+                #    halves of the helm fix can never drift apart, and helm never
+                #    falls back to deriving them from the sandbox's $HOME.
+                export PERSONAL_MONOREPO_LOCATION="$PWD/monorepo"
+                . ${./scripts/lib-common.sh}
+                for helm_var in HELM_CONFIG_HOME HELM_CACHE_HOME HELM_DATA_HOME HELM_REPOSITORY_CONFIG; do
+                  want="''${!helm_var}"
+                  [ -n "$want" ] || fail "lib-common.sh does not define $helm_var"
+                  got="$(jq -r --arg v "$helm_var" '.environment.set_vars[$v] // "<missing>"' "$profile")"
+                  [ "$got" = "$want" ] ||
+                    fail "environment.set_vars.$helm_var is '$got', expected '$want' (lib-common.sh's constant)"
+                done
+
+                touch $out
+              '';
+
+          # scripts/lib-common.sh's helm chart-repository seeding, exercised
+          # hermetically against a fixture chart tree: the repositories.yaml a
+          # directory's Chart.lock files are derived into is pinned
+          # byte-for-byte (first-seen ordering over a path-sorted scan,
+          # dedupe of a trailing-slash variant of the same URL, oci:// and
+          # file:// dependencies skipped, stable URL-derived repo names, and
+          # an empty document for a chart tree with no lock files). Nothing
+          # here touches host state, sudo, a network, or the helm binary --
+          # helm_seed_repositories (the part that writes, as `pi`) is
+          # deliberately not exercised, only the pure derivation it feeds.
+          helm-repositories =
+            pkgs.runCommand "helm-repositories-check"
+              {
+                nativeBuildInputs = [
+                  pkgs.bash
+                  pkgs.coreutils
+                  pkgs.diffutils
+                  pkgs.findutils
+                  pkgs.gawk
+                ];
+              }
+              ''
+                set -eu
+                export PERSONAL_MONOREPO_LOCATION="$PWD/monorepo"
+                . ${./scripts/lib-common.sh}
+
+                mkdir -p charts/a charts/b
+                cat >charts/a/Chart.lock <<'EOF'
+                dependencies:
+                - name: common
+                  repository: https://bjw-s-labs.github.io/helm-charts/
+                  version: 1.5.1
+                - name: redis
+                  repository: oci://registry-1.docker.io/cloudpirates
+                  version: 0.14.0
+                - name: k8s-resources-common
+                  repository: file://../../lib/k8s-resources-common
+                  version: 0.1.0
+                digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+                generated: "2025-01-01T00:00:00Z"
+                EOF
+                cat >charts/b/Chart.lock <<'EOF'
+                dependencies:
+                - name: common
+                  repository: https://bjw-s-labs.github.io/helm-charts
+                  version: 1.5.1
+                - name: valkey
+                  repository: https://valkey.io/valkey-helm/
+                  version: 0.9.3
+                digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+                generated: "2025-01-01T00:00:00Z"
+                EOF
+
+                helm_repositories_yaml "$PWD/charts" >actual.yaml
+                cat >expected.yaml <<'EOF'
+                apiVersion: ""
+                generated: "1970-01-01T00:00:00Z"
+                repositories:
+                - name: bjw-s-labs-github-io-helm-charts
+                  url: https://bjw-s-labs.github.io/helm-charts/
+                - name: valkey-io-valkey-helm
+                  url: https://valkey.io/valkey-helm/
+                EOF
+                if ! diff -u expected.yaml actual.yaml; then
+                  echo "helm-repositories-check FAIL: derived repositories.yaml differs from expected (see diff above)" >&2
+                  exit 1
+                fi
+
+                helm_repositories_yaml "$PWD/no-such-chart-tree" >empty.yaml
+                cat >empty-expected.yaml <<'EOF'
+                apiVersion: ""
+                generated: "1970-01-01T00:00:00Z"
+                repositories: []
+                EOF
+                if ! diff -u empty-expected.yaml empty.yaml; then
+                  echo "helm-repositories-check FAIL: a chart tree with no Chart.lock must derive an empty repositories document (see diff above)" >&2
+                  exit 1
+                fi
+
                 touch $out
               '';
 
@@ -247,7 +344,11 @@
           # future edit to dm.base.json: no Nix daemon socket, no mediated
           # `nix` command policy, only the six deny-only system commands,
           # PF2 reference-domain egress instead of the work allowlist, no
-          # Kubernetes open_port, and no Go toolchain environment.
+          # Kubernetes open_port, and no Go toolchain environment. It also
+          # pins the one thing that is deliberately NOT persona-specific
+          # here: the HELM_* set_vars every profile carries (see
+          # work-profile, which additionally ties them to lib-common.sh's
+          # constants).
           #
           # What it can NOT assert: the DM persona's config tree
           # (config/agent-dm/) is laid down by the launcher, not
@@ -336,6 +437,21 @@
                 got_url="$(jq -r '.network.approval_backends.dialog.url' "$profile")"
                 [ "$got_url" = "$webhook_url" ] ||
                   fail "approval webhook url is '$got_url', expected '$webhook_url'"
+
+                # 7. helm's config/cache/data locations come from the
+                #    persona-independent HELM_* set_vars instead of helm's own
+                #    $HOME-derived defaults (which the sandbox's pi-owned home
+                #    makes unusable). work-profile above pins the same block
+                #    against lib-common.sh's constants; this only has to prove
+                #    the DM profile carries it at all, so a DM session's helm
+                #    doesn't silently regress to the unwritable default.
+                for helm_var in HELM_CONFIG_HOME HELM_CACHE_HOME HELM_DATA_HOME HELM_REPOSITORY_CONFIG; do
+                  got="$(jq -r --arg v "$helm_var" '.environment.set_vars[$v] // "<missing>"' "$profile")"
+                  case "$got" in
+                  /tmp/*) ;;
+                  *) fail "environment.set_vars.$helm_var is '$got', expected a HELM_* path under /tmp" ;;
+                  esac
+                done
 
                 touch $out
               '';

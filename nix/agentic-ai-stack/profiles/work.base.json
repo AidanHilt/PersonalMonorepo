@@ -57,7 +57,10 @@
       "codeload.github.com",
       "api.exa.ai",
       "big-boi-desktop.lan",
-      "192.168.86.40"
+      "192.168.86.40",
+      "bjw-s-labs.github.io",
+      "valkey.io",
+      "registry-1.docker.io"
     ],
     "approval_backends": {
       "dialog": {
@@ -109,7 +112,13 @@
       "GIT_CONFIG_VALUE_*",
       "GOCACHE",
       "GOPATH"
-    ]
+    ],
+    "set_vars": {
+      "HELM_CONFIG_HOME": "/tmp/pi-helm/config",
+      "HELM_CACHE_HOME": "/tmp/pi-helm/cache",
+      "HELM_DATA_HOME": "/tmp/pi-helm/data",
+      "HELM_REPOSITORY_CONFIG": "/tmp/pi-helm/config/repositories.yaml"
+    }
   },
   "command_policies": {
     "commands": {
