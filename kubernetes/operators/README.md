@@ -105,6 +105,36 @@ environment:
 Once both are real, `nix build .#miura-image` / `.#miura-chart` should
 succeed with no further changes.
 
+## Consuming a published operator
+
+Publishing and installing are separate steps: the release workflow pushes
+`oci://ghcr.io/aidanhilt/<name>` and stops there, and ArgoCD is what installs
+it. For `miura` that means:
+
+- `kubernetes/helm-charts/k8s-resources/master-stack/values.yaml` pins the
+  published `miura` chart at `oci://ghcr.io/aidanhilt` and enables it per
+  cluster, together with a `miura-funcrepo` entry (`groupName: miura`) that
+  creates a `FunctionRepository` over this repo's `functions/` tree. The
+  operator installs into namespace `miura`; the `miura-dev` namespace in the
+  local dev loop below is a separate scratch namespace.
+- The published chart's `values.yaml` is the **generic baseline**: no
+  `--default-domain` (so Function ingresses stay cluster-local) and no
+  `--default-jwt-issuer`/`--default-jwt-jwks-uri` (so a `Jwt` Function has to
+  supply its own pair). An environment that wants public function hosts or
+  operator-wide JWT defaults supplies them in
+  `kubernetes/argocd/configuration-data/<cluster>/miura.yaml` — as the **full**
+  `manager.args` list, since a values file replaces a list rather than merging
+  into it.
+- The push credential (`--default-push-secret`, `miura-config-secret`) is not
+  wired here at all: `vault-config` syncs it from Vault into the namespace,
+  and the Vault-side credentials (`miura_username`/`miura_password`, a GHCR
+  username and PAT) are terragrunt inputs. GHCR packages are public, so pulls
+  need no auth; only builds pushing images use that secret.
+- Ordering on a fresh environment: cut a release first (the pinned chart
+  version has to exist), then provision the Vault credentials, then enable
+  `miura` on the cluster. See
+  [IMPLEMENTERS.md](IMPLEMENTERS.md#gitops-installation) for the full picture.
+
 ## Local dev loop
 
 [`operator-reconcile`](../../nix/scripts/scripts/operator-reconcile)

@@ -88,6 +88,56 @@ Only `master-stack` and `istio-ingress-config` currently declare
 `k8s-resources` charts should adopt it rather than reimplementing the
 enablement/override pattern locally.
 
+The one deliberate exception so far is
+[`k8s-resources/miura-funcrepo`](k8s-resources/miura-funcrepo), which is a
+plain single-CR chart with no dependency at all: it creates exactly one
+`miura.io/v1alpha1` `FunctionRepository` from its values, and the only
+question anyone asks of it — should this environment run it? — is answered by
+its *master-stack entry*, not by the chart. Adding the library there would buy
+a second, redundant enablement layer.
+
+### Grouped apps and sync waves: the miura pair
+
+miura is the first app whose enablement is expressed entirely by a group rather
+than a `dependentApps` parent, and the first to rely on an explicit wave order
+that is not just “upstream charts first”.
+
+- **`groupName: miura` on a top-level entry.** `miura` and `miura-funcrepo`
+  are separate top-level `master-stack` entries, and the funcrepo declares
+  `groupName: miura` — so `miura.enabled: true` in a cluster's
+  `configuration-data/<cluster>/master-stack.yaml` enables the operator *and*
+  the `FunctionRepository` that feeds it, from one place. Group enablement is
+  the pattern this repo is moving to and `dependentApps` is on its way out: a
+  dependentApp couples a child's existence (and, unless overridden, its wave,
+  namespace and repo) to its parent's entry, while a group only shares an
+  enablement flag.
+  `miura-funcrepo` therefore lives at the top level even though it is
+  meaningless without miura — the wave ordering below, not nesting, is what
+  expresses that dependency.
+- **Waves `miura: 6`, `miura-funcrepo: 7`, `hashi-vault: 8`** (in
+  `master-stack/values.yaml`), i.e. miura's apps come up *before* Vault, which
+  reads backwards until you look at what each one needs:
+  - 6 — miura is after the `knative` operator (no wave) which it consumes, and
+    after istio's `miura-gateway` dependentApp (wave 4), the workload its
+    generated edge objects are scoped to.
+  - 7 — the funcrepo CR only means anything once miura's CRDs and controller
+    are installed.
+  - 8 — `hashi-vault` is pushed *after* both because its `vault-config`
+    dependentApp (which inherits the wave) renders a `VaultAuth` and a
+    `VaultStaticSecret` into namespace `miura`, bound to that namespace's
+    `default` ServiceAccount; the namespace has to exist first, and ArgoCD
+    creates it with the first app that targets it. The `miura-config-secret`
+    that `VaultStaticSecret` syncs is the push credential miura's function
+    builds use (`--default-push-secret`), so this ordering also keeps a fresh
+    cluster from racing the operator against a Secret it cannot see yet.
+- miura itself is an **upstream OCI chart**, not a `gitPath` chart:
+  `oci://ghcr.io/aidanhilt/miura`, published by the operators flake's release
+  workflow. The chart is synthesized at build time (see
+  [kubernetes/operators/IMPLEMENTERS.md](../operators/IMPLEMENTERS.md),
+  "GitOps installation"), so the `master-stack` entry pins a published version
+  with no local chart directory behind it. Its `defaultValues` only fixes
+  `image.repository`, whose chart default is the bare chart name.
+
 ### Scaffolds and chart creation
 
 `templates/application/` and `templates/k8s-resources/` are plain file

@@ -1,0 +1,47 @@
+# One namespaced miura.io/v1alpha1 FunctionRepository. It makes miura scan a
+# git repository's directory layout and own one Function per directory holding
+# a miura.yaml — see
+# kubernetes/operators/operators/miura/docs/funcrepo.md for the layout contract
+# and the full spec reference.
+#
+# This chart is deliberately generic: it bakes in no environment. The values
+# below point at this monorepo's functions/ tree (whose functions/miura-defaults.yaml
+# anchors the defaults cascade for every function below it), and everything that
+# identifies an environment — the base domain generated hostnames hang off, and
+# which registry/push secret the builds use — is left unset so the operator's own
+# defaults (--default-domain/--default-registry/--default-push-secret) apply. The
+# GitOps install in this repo sets those per cluster, in
+# kubernetes/argocd/configuration-data/<cluster>/miura.yaml.
+#
+# The repository is public, so no source.secretRef is wired (and the operator's
+# clone Job has no credential support yet, which is the same constraint).
+# metadata.name of the FunctionRepository. It is also the default
+# build.imageRepository stem (<funcrepo namespace>/<funcrepo name>), so renaming
+# it changes where the built images land.
+name: monorepo
+# Freeze the funcrepo: no polling, no syncs, no pruning, no drift reverts.
+# Existing generated Functions keep serving.
+paused: false
+source:
+  url: https://github.com/AidanHilt/PersonalMonorepo
+  # A tag or full commit SHA here pins the funcrepo permanently (polling is
+  # disabled), so a branch is what you want.
+  ref: master
+  # Scan root of the layout, relative to the repository root.
+  root: functions
+  # Optional duration; unset means the operator-wide --default-poll-interval
+  # (5m). "0" disables polling, otherwise the minimum is 30s.
+  # pollInterval: 5m
+
+# Uncomment to override the operator-wide defaults for this funcrepo only.
+# build.registry is where ko pushes; pushSecretRef names the dockerconfigjson
+# Secret in the funcrepo's own namespace (miura's GitOps install has
+# `miura-config-secret`, synced from Vault by the vault-config chart).
+# build:
+#   registry: ghcr.io/aidanhilt
+#   pushSecretRef: miura-config-secret
+
+# Base domain for every hostname this funcrepo generates. Unset means the
+# operator-wide --default-domain, which is the normal case: one domain per
+# cluster, not per funcrepo.
+# domain: api.example.internal

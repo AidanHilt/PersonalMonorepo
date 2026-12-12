@@ -119,11 +119,23 @@ lidarr:
     postgresUsername: lidarr
   namespace: music
   mount: music
+# The dockerconfigjson miura's function builds push with. Enabled globally (the
+# cluster's own master-stack.yaml does not have to flip it): the Terraform side
+# reads this same file, so one `enabled` covers both the VSO VaultAuth/
+# VaultStaticSecret rendering here and the Vault-side KV/mount/role provisioning
+# in nix/terraform (lib/helm-value-loader.nix merges this file with each
+# cluster's master-stack.yaml).
+#
+# Destination and bound-identity are namespace `miura` — the GitOps-managed
+# namespace master-stack installs the operator and its FunctionRepository into,
+# deliberately not the local dev loop's `miura-dev` scratch namespace. The
+# secret lands as `miura-config-secret`, which the operator's
+# --default-push-secret names.
 miura:
-  enabled: false
-  secretDestinationNamespace: miura-dev
+  enabled: true
+  secretDestinationNamespace: miura
   mount: miura
-  namespaces: miura-dev
+  namespaces: miura
   serviceAccounts: default
   serviceAccount:
     name: default
