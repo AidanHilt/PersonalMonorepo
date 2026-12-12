@@ -1,9 +1,3 @@
-// config/agent/extensions/nono-sandbox/index.ts
-//
-// Detects a nono sandbox denial (process.env.NONO_CAP_FILE, tool-result
-// error patterns) and tells the agent to ask the user to relaunch with
-// `start-agent.sh --add <path>` then `pi --resume` -- never to edit
-// profiles, profile-drafts, or any nono state itself.
 import { existsSync, readFileSync } from "node:fs";
 import type { ExtensionAPI, ToolResultEvent } from "@earendil-works/pi-coding-agent";
 

@@ -14,25 +14,6 @@ import (
 	miurav1alpha1 "miura/api/v1alpha1"
 )
 
-// The operator owns the edge *allow rule* for its Functions: one ALLOW
-// AuthorizationPolicy per HTTP Function, in the dedicated function gateway's
-// namespace (--default-gateway-namespace). It owns no Gateway object and no
-// VirtualService (both retired
-// 2026-12-12): the ingress route is net-istio's, generated from the
-// KnativeServing instance miura configures in platform.go, and it is bound to
-// the gateway the edge workload implements. Miura therefore only has to say
-// "this host is allowed through the edge", never "route this host to that
-// service".
-//
-// It also does not own the gateway *workload* — the Deployment/Service that
-// terminates connections. A real environment already runs one: since 2026-12-07
-// the stack installs the upstream istio `gateway` chart a second time as a
-// dedicated `miura-gateway` workload (master-stack's `miura-gateway`
-// dependentApp) next to the shared edge, and miura selects it, never deploys or
-// configures it. That dedication is what lets miura's policies coexist with
-// everything else on the shared edge instead of attaching to it. See
-// IMPLEMENTERS.md "Dedicated function gateway" and "Edge allow policies" for
-// the full rationale, and docs/function.md for the user-facing description.
 var (
 	// istioAuthorizationPolicyGVK is managed as unstructured.Unstructured for the
 	// same reason the VirtualService used to be (see IMPLEMENTERS.md's style
@@ -57,15 +38,6 @@ const (
 	labelFunctionHost      = "miura.io/host"
 )
 
-// reconcileIngressPolicies reconciles the operator's edge allow rules for fn:
-// fn's ALLOW AuthorizationPolicy (including deleting it when triggers.http is
-// gone), and the sweep of orphaned policies left by Functions that no longer
-// exist.
-//
-// Everything here is gated on --ensure-function-gateway: with the flag off the
-// operator performs no read or write in the gateway namespace at all, so the
-// behavior of a deployment that supplies its own edge policies is exactly what
-// it was before this feature existed.
 func (r *FunctionReconciler) reconcileIngressPolicies(ctx context.Context, fn *miurav1alpha1.Function) error {
 	if !r.Config.EnsureFunctionGateway {
 		return nil
@@ -100,13 +72,6 @@ func (r *FunctionReconciler) usesManagedGateway(fn *miurav1alpha1.Function) bool
 	return namespace == r.Config.DefaultGatewayNamespace && name == r.Config.DefaultGatewayName
 }
 
-// httpHost returns the external hostname fn's HTTP trigger is served at
-// (spec.triggers.http.hostname when set, else "<name>.<--default-domain>") and
-// whether triggers.http is set at all. It is the host the generated
-// AuthorizationPolicy admits, and it is derived exactly the way net-istio
-// derives a Function's public host from the KnativeServing config miura writes
-// (config-domain plus the "<name>.<domain>" domainTemplate), so the allow rule
-// and the route cannot disagree about the host.
 func (r *FunctionReconciler) httpHost(fn *miurav1alpha1.Function) (string, bool) {
 	http := fn.Spec.Triggers.HTTP
 	if http == nil {
@@ -118,12 +83,6 @@ func (r *FunctionReconciler) httpHost(fn *miurav1alpha1.Function) (string, bool)
 	return fmt.Sprintf("%s.%s", fn.Name, r.Config.DefaultDomain), true
 }
 
-// gatewayRef returns the namespace and name of the Istio Gateway fn is expected
-// to be reached through: the per-Function spec.triggers.http.gateway override
-// where set, else the operator-wide
-// --default-gateway-name/--default-gateway-namespace. Since routing moved to
-// net-istio this no longer feeds a VirtualService — it decides whether miura
-// writes fn's edge allow rule (usesManagedGateway).
 func (r *FunctionReconciler) gatewayRef(fn *miurav1alpha1.Function) (namespace, name string) {
 	namespace = r.Config.DefaultGatewayNamespace
 	name = r.Config.DefaultGatewayName
@@ -171,22 +130,6 @@ func (r *FunctionReconciler) ensureFunctionIngressPolicy(ctx context.Context, fn
 	return nil
 }
 
-// populateAuthorizationPolicy fills ap with an action: ALLOW policy that
-// admits requests for exactly one Function's host on the selected gateway
-// workloads, with no source restriction (anyone the edge lets through). This is
-// additive to whatever else is attached to the same workloads: an Istio
-// deny-by-default edge (an empty-spec AuthorizationPolicy plus a per-service
-// ALLOW, the idiom the repo's istio-ingress-config chart uses) keeps denying
-// everything else, and this policy just adds one more allowed host — see
-// docs/function.md's "Edge allow policies" section.
-//
-// Exactly one host is allowed: the external host httpHost derives. It used to
-// carry a second, cluster-local entry, for the loopback hop a miura-authored
-// VirtualService made into these same pods by rewriting Host to
-// <name>.<namespace>.svc.cluster.local. That hop is gone with the VirtualService
-// (2026-12-12): net-istio's external VirtualService routes the public host
-// straight to the Function's revision Service, so nothing re-enters the gateway
-// pods under the cluster-local host and admitting it would only widen the rule.
 func populateAuthorizationPolicy(ap *unstructured.Unstructured, fn *miurav1alpha1.Function, host string, selector map[string]string) error {
 	setManagedLabels(ap, map[string]string{
 		labelFunction:          fn.Name,
@@ -236,24 +179,6 @@ func (r *FunctionReconciler) deleteIngressPolicy(ctx context.Context, fn *miurav
 	return nil
 }
 
-// sweepFunctionIngressPolicies deletes managed ALLOW policies that no longer
-// describe a live Function's edge access. It runs on every Function
-// reconcile (including the ones that only pass through here after a build
-// poll), which is what replaces a finalizer: the policy is not owned by the
-// Function, so a Function delete enqueues nothing, but the next reconcile of
-// any Function tidies up. A deployment with no Functions left at all can
-// therefore retain stale policies until the next Function is created — the
-// accepted cost of not using finalizers (see IMPLEMENTERS.md).
-//
-// The sweep is label-driven: it only looks at policies carrying
-// miura.io/managed=true in the one namespace miura writes to, and a policy is
-// removed when its Function is gone, has no HTTP trigger any more, is served by
-// a different Gateway, or has a different effective host (the labels are then
-// stale and ensureFunctionIngressPolicy did not produce this object). Policies
-// without the function labels are left alone — they were not created by a
-// version of miura that attributes them. current's own policy is skipped by
-// name: it was just reconciled above, and the cache may not reflect that write
-// yet.
 func (r *FunctionReconciler) sweepFunctionIngressPolicies(ctx context.Context, current *miurav1alpha1.Function) error {
 	namespace := r.Config.DefaultGatewayNamespace
 	list := &unstructured.UnstructuredList{}

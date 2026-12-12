@@ -20,12 +20,6 @@ authentik:
   enabled: false
   repo: https://charts.goauthentik.io
   chart: authentik
-  # 2026.5.7, not the earlier 2026.5.0 pin: it is the first patch in the 2026.5
-  # line with the error-view fix (upstream PR 24902, cherry-picked as 24957) plus
-  # unsupported-HTTP-method handling. Before it, any error raised inside a
-  # POST/PUT -- e.g. the duplicate-name `authentik_group` rejection the
-  # miura-auth module used to hit -- was masked as a spurious HTTP 405, hiding
-  # the real status code and making the failure unreadable.
   version: 2026.5.7
   destinationNamespace: authentik
 bar-assistant:
@@ -82,14 +76,6 @@ hashi-vault:
   chart: vault
   version: 0.32.0
   destinationNamespace: vault
-  # Wave 8, deliberately AFTER miura (6) and miura-funcrepo (7). vault-config (a
-  # dependentApp below, which inherits this wave) renders a VaultAuth and a
-  # VaultStaticSecret into namespace `miura`, bound to that namespace's `default`
-  # ServiceAccount — so the namespace has to exist before those objects are
-  # applied, and ArgoCD only creates it with the first app that targets it. That
-  # ordering is also what makes the funcrepo's `miura-config-secret` (synced from
-  # Vault by that VaultStaticSecret) land in a namespace whose operator is already
-  # running instead of racing it.
   syncWave: "8"
   dependentApps:
     vault-secrets-operator:
@@ -135,94 +121,9 @@ istio:
     istio-gateway:
       chart: gateway
       syncWave: "5"
-      # This workload is the cluster's ingress proxy for everything except
-      # miura's function hosts (which the `miura-gateway` sibling below serves
-      # through a second, dedicated installation of this same chart), and
-      # `istio` is a single-valued label key — so every selector that has to
-      # find it must agree on ONE value. This install uses Knative's standard
-      # `istio: ingressgateway` (the upstream chart's default pod label), because
-      # Knative's own local-gateway objects hardcode it: the ingress-service
-      # default makes each public Knative Service's cluster-local Service an
-      # ExternalName to `istio-system/knative-local-gateway` (selector
-      # `istio=ingressgateway`), and net-istio binds each per-Function
-      # `<name>-ingress` VirtualService to a Gateway with the same selector. With
-      # no workload carrying that label those selectors match nothing, the
-      # Service has no Endpoints, and every request into a Knative Service dies
-      # at that hop with `503 no healthy upstream` — even with the Knative
-      # Service Ready and its revisions serving.
-      #
-      # Consequence, unified on 2026-12-06: repo-owned selectors that used to say
-      # `istio: gateway` now say `app: istio-gateway` (a label these pods also
-      # carry), so they keep working independently of the `istio` value — see
-      # `istio-ingress-config`'s Gateway objects. (Miura's own selectors moved off
-      # this workload onto the dedicated `miura-gateway` below on 2026-12-07.)
-      # ArgoCD must recreate this Deployment once: the `istio` label is part of
-      # its immutable selector, so the value change cannot be applied in place.
-      #
-      # Set on the *pod template* only (podLabels, not the top-level labels block),
-      # so the Deployment's metadata labels are untouched.
       defaultValues: |
         labels:
           istio: ingressgateway
-    # A SECOND installation of the same upstream istio `gateway` chart (repo and
-    # version inherited from the `istio` app above, exactly like `istio-gateway`),
-    # serving only miura's function hosts. It exists because istio can scope a
-    # `RequestAuthentication`/`AuthorizationPolicy` to a *workload* and to nothing
-    # else: there is no host or listener scoping, and the Gateway API `targetRef`
-    # variant needs the Gateway API CRDs this cluster does not install. Attached
-    # to the shared edge instead, miura's token rule parse-rejects every other
-    # host's `Authorization: Bearer` the same proxy terminates — on 2026-12-06 that
-    # took out vault and the IdP on staging. So miura's JWT objects get a proxy of
-    # their own, and istiod programs that envoy only with the servers of Gateways
-    # selecting its labels, which makes the blast radius exactly the function
-    # hosts.
-    #
-    # Off by default: a miura-enabled environment turns it on in its
-    # configuration-data (`kubernetes/argocd/configuration-data/<cluster>/`), and
-    # nothing else pays for a second proxy.
-    #
-    # Pod labels: `app` stays release-derived (`miura-gateway`) — that is the
-    # label every miura selector uses (`--default-gateway-selector
-    # app=miura-gateway`) — while `istio` is pinned to Knative's standard
-    # `ingressgateway` exactly as in the sibling block above, because `istio` is
-    # a single-valued key: the two gateways cannot both own it, and `app` is what
-    # tells them apart.
-    #
-    # The pin is load-bearing, not cosmetic. net-istio's static install manifests
-    # hardcode `selector: {istio: ingressgateway}` on
-    # `miura-serving/knative-ingress-gateway` and on the `knative-local-gateway`
-    # Service hop (both visible in their `last-applied` annotations; live
-    # diagnosis 2026-12-07), while the chart derives this value from the *release
-    # name* (`istio: miura-gateway`). Without the pin neither selector matches
-    # anything: istiod programs this envoy with the servers of the Gateways that
-    # select it, and there are none, so the pod runs healthy with no `*:80`
-    # listener and every function host answers ECONNREFUSED at the MetalLB
-    # address. For plain-HTTP Knative Services net-istio generates no
-    # per-Ingress Gateway of its own (that path exists only for TLS ingresses),
-    # so those static Gateways are the entire external routing path — this label
-    # is what connects them to the workload.
-    #
-    # The cluster-local hop resolves the same selector, so
-    # `knative-local-gateway` will now also have these pods in its endpoints.
-    # Intended: the unified model miura's IMPLEMENTERS.md records under "Knative
-    # platform ownership" (2026-12-06, amended 2026-12-07) — the local hop needs
-    # no JWT enforcement and so does not *depend* on this proxy, it just shares
-    # the label value.
-    #
-    # ArgoCD must recreate this Deployment once, on the sync that adds the pin:
-    # the chart derives the Deployment's `spec.selector` from these labels and a
-    # selector is immutable, so the value cannot be applied in place (ArgoCD
-    # reports the sync error). Delete the Deployment once — `kubectl delete deploy
-    # miura-gateway -n miura-gateway` — and let ArgoCD recreate it with the
-    # correct labels. Same one-time recreate the shared edge needed on
-    # 2026-12-06.
-    #
-    # Same value key and shape as the sibling block above (`labels`, not
-    # `podLabels`).
-    #
-    # Leave the Service's type at the chart default (LoadBalancer): this gateway
-    # needs its own MetalLB address, because the DNS records for function hosts
-    # point at that IP and not at the shared edge's.
     miura-gateway:
       chart: gateway
       enabled: false
@@ -267,13 +168,6 @@ knative:
   chart: knative-operator
   version: 1.24.0
   destinationNamespace: knative
-# The knative-config chart this used to enable was retired on 2026-12-12: miura
-# now owns the KnativeServing/KnativeEventing custom resources itself (see
-# kubernetes/operators/operators/miura/IMPLEMENTERS.md, "Knative platform
-# ownership"). Only the operator above remains an environment prerequisite, and
-# nothing else in this repository may write Knative configuration — a second
-# writer would fight miura's config-domain/config-istio and reintroduce the
-# cluster-local-only ingresses that broke external traffic.
 kyverno:
   enabled: false
   repo: https://kyverno.github.io/kyverno
@@ -325,29 +219,6 @@ metallb:
       repo: https://github.com/AidanHilt/PersonalMonorepo
       gitPath: kubernetes/helm-charts/k8s-resources/metallb-config
       useDefaultGitRevision: true
-# The miura operator. Consumed as the OCI chart its own release workflow
-# publishes (kubernetes/operators/: tag `miura-v<version>` → image
-# ghcr.io/aidanhilt/miura:<version> and Helm chart `oci://ghcr.io/aidanhilt/miura`),
-# NOT as a `gitPath` app: the chart is synthesized at build time by the operators
-# flake (Chart.yaml, CRDs, RBAC and values are all assembled from the operator's
-# source), so there is no chart in this repository for ArgoCD to point at.
-#
-# OCI source, single-URL form: `repo` is the WHOLE chart reference,
-# `oci://ghcr.io/aidanhilt/miura`, with the chart name encoded in the URL, and there
-# is deliberately NO `chart:` field here. For an OCI Helm source ArgoCD resolves the
-# revision against `repoURL` alone and does not compose repoURL+chart the way it does
-# for a classic HTTP Helm repo, so the split entry this started as
-# (`repo: oci://ghcr.io/aidanhilt` + `chart: miura`) resolved the wrong package: the
-# live ComparisonError was `HEAD https://ghcr.io/v2/aidanhilt/manifests/0.1.2` with
-# token scope `repository:aidanhilt:pull` — the chart segment absent → `name invalid`.
-#
-# Pinned to the first published chart version. Until that release exists a cluster
-# enabling this syncs an Application that cannot pull its chart; the pin then is a
-# one-line bump alongside each new release.
-#
-# Off by default: only an environment that wants Functions enables it, and such an
-# environment also enables istio's `miura-gateway` dependentApp above (miura's
-# per-Function edge objects are workload-scoped to that gateway and nothing else).
 miura:
   enabled: false
   repo: oci://ghcr.io/aidanhilt/miura/miura
@@ -360,49 +231,15 @@ miura:
   # net-istio routes function hosts through. Ahead of hashi-vault (wave 8) for the
   # namespace-before-VaultAuth reason recorded there.
   syncWave: "6"
-  # The published chart's image.repository default is still the bare chart name
-  # (`miura`), while the image lives at ghcr.io/aidanhilt/miura — see
-  # kubernetes/operators/IMPLEMENTERS.md, "Areas for improvement". Set it here so a
-  # cluster that enables miura without a per-env values file still pulls the real
-  # image. `configuration.enabled: true` REPLACES this block (main.yaml skips an
-  # app's defaultValues then), so an environment with a per-env values file has to
-  # restate it there.
   defaultValues: |
     image:
       repository: ghcr.io/aidanhilt/miura
-# The FunctionRepository that points miura at this monorepo's `functions/`
-# directory (functions/miura-defaults.yaml anchors the defaults cascade for every
-# function below the scan root). The chart is
-# kubernetes/helm-charts/k8s-resources/miura-funcrepo, which renders exactly one
-# miura.io/v1alpha1 FunctionRepository; miura generates and owns a Function per
-# directory in that layout that holds a miura.yaml.
-#
-# Wired as a TOP-LEVEL entry with `groupName: miura`, not as a dependentApp of the
-# miura entry above: `common.isAppEnabled` (k8s-resources-common) treats an item as
-# enabled when its own `enabled` is true OR the group it names is enabled, so
-# `miura.enabled: true` in a cluster's configuration-data brings the funcrepo along
-# with the operator, in one place, with no ordering coupling to the parent entry.
-# That is the pattern grouped apps are moving to; dependentApps is the older shape.
-#
-# Wave 7, one behind miura: the funcrepo CR is only meaningful once miura's CRDs
-# and controller are installed and running.
 miura-funcrepo:
   enabled: false
   groupName: miura
   gitPath: kubernetes/helm-charts/k8s-resources/miura-funcrepo
   destinationNamespace: miura
   syncWave: "7"
-  # Track the same revision the rest of this cluster reconciles (`gitRevision`)
-  # instead of the chart's own `main` default, which is only right for a
-  # standalone install. main.yaml tpl-renders a top-level `defaultValues` string
-  # against the chart globals, so `$.Values.gitRevision` resolves here, and Helm
-  # merges the resulting `source` map over the chart's values. It has to stay a
-  # BRANCH: funcrepo polls a branch ref, while a tag or SHA pins it permanently
-  # and the generated Functions would stop following new commits. Note
-  # `configuration.enabled: true` REPLACES this block (main.yaml skips an app's
-  # defaultValues then) and this app has no per-cluster values file, so for now
-  # the branch comes from `gitRevision` alone — set per cluster in
-  # configuration-data/<cluster>/master-stack.yaml.
   defaultValues: |
     source:
       ref: "{{ $.Values.gitRevision }}"

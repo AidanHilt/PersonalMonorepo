@@ -1,40 +1,5 @@
 #!/usr/bin/env bash
 # nix run $PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#stop [-- <name>]
-#
-# Stops an existing nono session as the `pi` user, against the single
-# shared nono XDG_STATE_HOME every session in this stack uses (see
-# lib-common.sh's nono_state_dir; scripts/ps.sh/attach.sh/shell.sh use the
-# same path).
-#
-# The approval helper's own lifecycle is NOT this script's job: for a
-# foreground run, start-agent.sh's own launcher process owns it (it dies
-# with the launcher). For a detached run, the invoking-user wrapper
-# started by start-agent.sh owns it, and stops it itself once the
-# pi-owned supervisor it's waiting on (which polls `nono ps` every 5s)
-# returns -- `nono stop` below causes that supervisor to notice and return
-# on its own, so the helper gets stopped either way, just not necessarily
-# instantly. There is deliberately no PID-file plumbing added here to
-# make that teardown immediate (out of scope: approval-helper's Go code
-# is not touched here).
-#
-# After a successful `nono stop`, this script also releases every
-# live-shared path recorded for this run (lib-common.sh's share_release,
-# the counterpart of start-agent.sh's share_grant -- ownership of
-# anything `pi` left behind is normalized back to the invoking user, then
-# the ACL entries share_grant added are removed), then -- ONLY if no
-# other session is live anywhere -- wipes the shared nono state
-# directory's contents, EXCEPT its nono/audit subtree (preserved; nono
-# stores audit records at <XDG_STATE_HOME>/nono/audit). If `nono stop`
-# fails, nothing is deleted or released. Since the state dir is now
-# shared by every session (see "Single nono state dir" in
-# IMPLEMENTERS.md), a still-live sibling session blocks the wipe (but
-# never blocks the stop/release of THIS run).
-#
-# Refuses outright (before stopping, releasing, or deleting anything) if
-# a "<name>-shell" session (scripts/shell.sh, `nix run .#shell --
-# <name>`) is still open for this run -- shell.sh reuses this run's own
-# XDG_STATE_HOME, so tearing it down here out from under an open shell
-# would be surprising. See lib-common.sh's nono_session_running.
 set -euo pipefail
 
 print_help() {
@@ -104,12 +69,6 @@ NONO_BIN="$(resolve_stack_bin PI_STACK_NONO_BIN nono)"
 STATE_DIR="$(nono_state_dir)"
 
 if [ -z "$NAME" ]; then
-  # No name given: build the combined candidate list -- live MAIN
-  # sessions, PLUS leftover $SESSIONS_ROOT/<name> bookkeeping dirs that
-  # have no live session at all (main or shell) -- the recovery path for
-  # a crashed/interrupted launch whose own teardown never ran. Exactly
-  # one candidate overall -> use it; otherwise error, listing every
-  # candidate.
   CANDIDATES=()
   while IFS= read -r live_name; do
     [ -n "$live_name" ] || continue
@@ -150,14 +109,6 @@ else
   validate_run_name "$NAME"
 fi
 
-# require_run_dir's own output (the run dir path) is needed below for the
-# live file-sharing release step (RUN_DIR/shared-paths) -- it's allowed
-# to be missing here (e.g. a leftover-dir candidate that got cleaned up
-# by the OS between discovery and this point, or a --name given for a
-# session whose $SESSIONS_ROOT bookkeeping never existed/was already
-# swept) -- that just means there's nothing recorded to release, not a
-# fatal error, since nothing in this stack is meant to depend on that
-# directory surviving (see SESSIONS_ROOT's own comment in lib-common.sh).
 RUN_DIR="$SESSIONS_ROOT/$NAME"
 if [ ! -d "$RUN_DIR" ]; then
   echo "==> note: no $RUN_DIR bookkeeping directory found -- nothing recorded to release for live-shared paths." >&2
@@ -180,15 +131,6 @@ if ! sudo -u pi env XDG_STATE_HOME="$STATE_DIR" "$NONO_BIN" stop "$NAME"; then
   exit 1
 fi
 
-# Release every live-shared path recorded for this run (its workdir and
-# every --add/--clone extra, lib-common.sh's share_grant counterpart) --
-# ownership of anything `pi` left behind is normalized back to the
-# invoking user and the ACL entries share_grant added are removed,
-# unless some OTHER still-live run also shares that same path.
-# Interactive sudo is fine here (this script is meant to be run
-# attended). Idempotent: running `stop` again after a path has already
-# been released is a no-op for that path. Skipped entirely if $RUN_DIR
-# doesn't exist (nothing was ever recorded, or it's already been swept).
 if [ -n "$RUN_DIR" ]; then
   while IFS= read -r shared_path; do
     [ -n "$shared_path" ] || continue
@@ -196,12 +138,6 @@ if [ -n "$RUN_DIR" ]; then
   done < <(share_read_paths "$RUN_DIR")
 fi
 
-# Clean up the shared nono state dir's contents now that THIS session is
-# confirmed stopped -- but ONLY if no other session is live anywhere
-# (the state dir is shared by every session now, see IMPLEMENTERS.md's
-# "Single nono state dir" section), preserving nono/audit (and the audit
-# record subtree) regardless -- everything else under $STATE_DIR is
-# disposable scratch state.
 if nono_any_session_running "$NONO_BIN" "$STATE_DIR"; then
   echo "==> Other session(s) still live against $STATE_DIR -- not wiping it." >&2
 else

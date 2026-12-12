@@ -136,13 +136,6 @@ is_unusable_registry_ip() {
   return 1
 }
 
-# This machine's LAN IPv4, i.e. the address the registry is served on and the
-# cluster pulls from. Deliberately duplicates cluster-setup's mirror-address
-# discovery (nix/mono-flake/modules/roles/universal/kubernetes-admin.nix):
-# keep the probe shape and the fixed port in sync with that copy, because the
-# containerd hosts.toml is written there from the same discovered address
-# (after the cluster is created). If the two disagree, the push lands on an
-# address the node never looks at.
 discover_registry_ip() {
   local candidate
   while IFS= read -r candidate; do
@@ -167,13 +160,6 @@ discover_registry_ip_or_fail() {
   printf '%s\n' "$ip"
 }
 
-# Stop the registry this process started, if one is running. Called on the
-# success path, from the --sync EXIT trap, and from the loop's cleanup trap; an
-# empty REGISTRY_PID makes it a no-op. That no-op is what keeps a sync cycle
-# from ever killing the loop session's registry: that one was started by a
-# different process (the watchexec parent), whose own trap is the only thing
-# entitled to stop it. So the decision is always "did THIS process start it",
-# never "is --registry-mode on".
 stop_registry() {
   if [[ -n "$REGISTRY_PID" ]]; then
     kill "$REGISTRY_PID" 2>/dev/null || true
@@ -303,12 +289,6 @@ sync_operator_via_kind_load() {
   fi
 }
 
-# --registry-mode delivery: no archive file and no `kind load` at all. An
-# in-memory registry is served from THIS machine (for the whole loop session in
-# --registry-mode, once per cycle for a standalone --sync), the image is pushed
-# to it over the LAN, and the cluster's own kubelet pulls it during the rollout
-# -- the only delivery path that also works when the kind node lives on another
-# host (`cluster-setup --remote`).
 sync_operator_via_registry() {
   local OPERATOR_NAME=$1
   local IMAGE_PATH=$2
@@ -321,18 +301,6 @@ sync_operator_via_registry() {
   fi
   local REGISTRY_ADDR="${REGISTRY_IP}:${REGISTRY_PORT}"
 
-  # Who owns the registry this cycle? A --registry-mode loop starts ONE
-  # registry for the whole session before watchexec (see the bottom of this
-  # file), so a cycle normally finds it already listening here and must simply
-  # reuse it -- starting a second crane would collide on the fixed port, and
-  # stopping it at the end of the cycle would recreate exactly the dead window
-  # (a pod restarting between syncs gets ErrImagePull) that the session
-  # lifetime removes. A standalone --sync has no parent, finds the port closed
-  # and starts its own, which it then stops below. The loopback probe separates
-  # the session registry (bound to the LAN address only) from a squatter on the
-  # fixed port such as AirPlay (bound to every interface): it fails for the
-  # former, so the latter still reaches start_registry's precheck and its
-  # diagnostic.
   local started_registry=false
   if registry_port_open "$REGISTRY_IP" && ! registry_port_open 127.0.0.1; then
     print_debug "Reusing the loop session's registry on ${REGISTRY_ADDR}"
@@ -353,14 +321,6 @@ sync_operator_via_registry() {
   fi
 
   print_debug "Installing ${OPERATOR_NAME} into namespace ${NAMESPACE}"
-  # No --kube-context: same reasoning as the kind-load path (see the comment
-  # there) -- the ambient current-context is the target. In this mode
-  # ${CLUSTER_NAME} is not involved at all: there is no kind load to address,
-  # so the cluster identity is purely "whatever context you are on".
-  # No docker.io/library/ prefix here: the image really does live at
-  # <lan-ip>:5000/<name>, and that is the reference the node pulls. pullPolicy
-  # is Always because every cycle re-pushes the same tag with different
-  # content, so a node must never trust a cached copy.
   if ! helm upgrade --install "$OPERATOR_NAME" "$CHART_PATH" \
     --namespace "$NAMESPACE" \
     --create-namespace \
@@ -398,13 +358,6 @@ sync_operator_via_registry() {
 sync_operator() {
   local OPERATOR_NAME=$1
 
-  # The nix SYSTEM to evaluate packages in: this machine's own platform. The
-  # flake exposes its package set for every system it supports, so this only
-  # has to name the host, not the target -- the target node's architecture is
-  # a separate question, answered from the cluster itself below. All four
-  # mappings match systems the operators flake actually exposes; a darwin host
-  # resolves natively because the image is cross-compiled by the Go toolchain,
-  # not by a Linux builder.
   local ARCH
   ARCH="$(uname -m)"
   local OS
@@ -422,13 +375,6 @@ sync_operator() {
     ;;
   esac
 
-  # The image has to match the architecture of the NODE that will run it, not
-  # the architecture of this machine: an aarch64 laptop talking to an x86_64
-  # node (which is exactly how the 'exec /nix/store/.../bin/cmd: no such file
-  # or directory' failure looked) would otherwise push an image the node can
-  # pull but never execute. So ask the cluster -- the ambient current-context
-  # target, like every other kubectl call here -- and pick the matching image
-  # package. Guessing from `uname -m` is what got this wrong.
   local NODE_ARCH
   if ! NODE_ARCH="$(kubectl get nodes -o jsonpath='{.items[0].status.nodeInfo.architecture}')"; then
     print_error "Could not read the architecture of the cluster's nodes (kubectl get nodes -o jsonpath={.items[0].status.nodeInfo.architecture} failed); the image has to match the node, so there is nothing safe to build"
@@ -470,12 +416,6 @@ sync_operator() {
   local PREVIOUS_CHART_PATH
   PREVIOUS_CHART_PATH=$(cat "$CHART_STATE_FILE" 2>/dev/null || echo "")
 
-  # nix build returns the same store path when nothing relevant changed, so
-  # this only redeploys the operator when it's actually affected by the edit.
-  # The image attribute is architecture-specific, so switching the target
-  # node's architecture changes IMAGE_PATH (the chart itself is
-  # architecture-independent and stays put); the AND below still notices a
-  # new image on its own, and the state-file keys stay per operator.
   if [[ "$IMAGE_PATH" == "$PREVIOUS_IMAGE_PATH" && "$CHART_PATH" == "$PREVIOUS_CHART_PATH" ]]; then
     print_debug "${OPERATOR_NAME} unchanged"
     return 0
@@ -622,16 +562,6 @@ NAMESPACE=$(resolve_namespace "$OPERATOR_NAME")
 
 print_debug "Watching ${OPERATOR_DIR} for changes"
 
-# --registry-mode keeps ONE registry for the whole loop session, started here in
-# the watching process and stopped by cleanup (see its trap) when the loop
-# exits. Per-cycle registries used to be the rule, which left the fixed port
-# dead between syncs and made a pod restarting in that window fail with
-# ErrImagePull until the next edit triggered a sync. Session lifetime keeps the
-# zero-footprint guarantee (nothing listening once the loop is gone; the
-# in-memory contents vanish with the process) while removing that window. The
-# registry is started before watchexec so no cycle can ever race it, and the
-# sync cycles then find it already listening and reuse it (see
-# sync_operator_via_registry).
 if [[ "$REGISTRY_MODE" == true ]]; then
   SESSION_REGISTRY_IP="$(discover_registry_ip_or_fail)" || exit 1
   start_registry "$SESSION_REGISTRY_IP" || exit 1

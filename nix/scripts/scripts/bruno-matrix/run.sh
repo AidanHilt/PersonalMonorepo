@@ -6,44 +6,10 @@
 
 set -euo pipefail
 
-# Mints every token the miura Bruno collection needs -- all eight, in one command
-# -- and then either runs the collection headlessly (`bru run`) or seeds the
-# gitignored private environment file and opens the GUI.
-#
-# It also owns the one hop the collection cannot do without: the cluster-local
-# fixtures are reached through `internalUrl`, and an empty internalUrl in the
-# environment file makes provisioning it this script's job (exec-bridged forward,
-# probe, inject, trap-clean -- see the constants below).
-#
-# Minting itself is deliberately not implemented here: authentik-test-token owns
-# that contract (OAuth2 client credentials read out of Vault KV), and this script
-# only knows which mints the collection's token variables want. The entry names
-# below are test-artifact names owned by the miura-auth Terraform module -- change
-# them there first, not here: the no-manifest fixtures are hand-listed in
-#   nix/terraform/modules/miura-auth/data.yaml
-# and `jwt-hello-fixture` is derived from the audience declared in
-#   functions/jwt-hello/miura.yaml
-# `http-jwt-fixture` serves the four tokens of the user-authored http-jwt fixture,
-# `jwt-hello-fixture` the four of the repository-declared jwt-hello Function (its
-# audience, in functions/jwt-hello/miura.yaml), and the same wrong-audience
-# provider answers for both 401 cases.
 readonly ENTRY_FIXTURE="http-jwt-fixture"
 readonly ENTRY_FIXTURE_JWT_HELLO="jwt-hello-fixture"
 readonly ENTRY_WRONG_AUDIENCE="http-jwt-wrong"
 
-# The eight mints, one per token variable (see the collection's README, "What each
-# request asserts"). The first four belong to http-jwt, the second four to
-# jwt-hello -- same shape, different audience:
-#   authToken                       fixture entry, openid profile fixture:read -> 200
-#   authTokenNoScope                fixture entry, its Vault default_scopes  -> 403
-#   authTokenNoGroups               fixture entry, fixture:read only         -> 403
-#   authTokenWrongAudience          wrong entry, its default_scopes          -> 401
-#   authTokenJwtHello               jwt-hello entry, the same three scopes   -> 200
-#   authTokenJwtHelloNoScope        jwt-hello entry, its default_scopes      -> 403
-#   authTokenJwtHelloNoGroups       jwt-hello entry, fixture:read only       -> 403
-#   authTokenJwtHelloWrongAudience  wrong entry, its default_scopes          -> 401
-# `openid` keeps it an OIDC token, `profile` is what puts a `groups` claim in it,
-# and `fixture:read` is the scope both JWT Functions require.
 readonly SCOPES_FIXTURE_ALL="openid profile fixture:read"
 readonly SCOPES_FIXTURE_ONLY="fixture:read"
 
@@ -53,28 +19,8 @@ readonly COLLECTION_SUBPATH="kubernetes/operators/operators/miura/test/api"
 readonly TOKEN_VARIABLES=(authToken authTokenNoScope authTokenNoGroups authTokenWrongAudience
   authTokenJwtHello authTokenJwtHelloNoScope authTokenJwtHelloNoGroups authTokenJwtHelloWrongAudience)
 
-# The cluster-local fixtures can never answer through an external load balancer:
-# their Knative Service is `Visibility: ClusterLocal`, so net-istio publishes no
-# external VirtualService for it by design. The internal entry point is the
-# knative-local-gateway Service in istio-system (ports 80 and 443; its Gateway listens
-# on 8081 with `hosts: *` and selects the shared edge pods), so the bridge below IS
-# the "internal network" as far as a laptop is concerned -- and this script owns its
-# lifecycle: an empty internalUrl in the environment file means "provision it",
-# which is start the bridge, wait for the port, inject the loopback URL into the
-# run, and kill it on exit (a trap, so Ctrl-C and an exiting `bru` both clean up).
-# A set internalUrl is used as-is and nothing is managed. The JWT and minimal cases
-# route externally and never need the bridge at all.
 readonly LOCAL_GATEWAY_SERVICE="knative-local-gateway"
 readonly LOCAL_GATEWAY_NAMESPACE="istio-system"
-# 8081 is both the local listener and the port the bridge dials, but for two different
-# reasons: locally it is what internalUrl names, remotely it is the envoy LISTENER the
-# Gateway binds -- never a Service port. 2026-12-08 live check: the Service declares
-# only 80/TCP and 443/TCP (`kubectl get svc -n istio-system knative-local-gateway`),
-# while its endpoint (an edge pod) answers 8081, so the remote side is resolved from
-# the Service's EndpointSlice at start-up, by port name (the constant below) rather than
-# declared here (an earlier
-# `8081:8081` port-forward spec answered `error: Service knative-local-gateway does
-# not have a service port 8081` for exactly that reason).
 readonly LOCAL_GATEWAY_PORT="8081"
 # The container that serves the edge's envoy listeners (the gateway chart's container),
 # resolved against the endpoint's pod and refused if absent.
@@ -168,26 +114,6 @@ stop_local_gateway_forward() {
 
 trap stop_local_gateway_forward EXIT
 
-# Starts the exec-bridged forward to the cluster-local gateway and waits for the port
-# to accept (~15s: long enough for a cold apiserver round-trip, short enough not to
-# hang). Returns 1 with the failed step's own message printed when it cannot come up --
-# the caller warns and continues rather than failing the run, because the external cases
-# still assert and the exit code is what reflects reality.
-#
-# The transport is an exec bridge, not `kubectl port-forward`, and the difference is
-# what the edge's authorization layer sees (live, staging, 2026-12-08): a port-forward is
-# served by containerd, which makes the terminating connection inside the edge pod's own
-# network namespace, so envoy's accepted socket peer is 127.0.0.1 (observed in the pod's
-# TCP table during an active forward: 127.0.0.1:33678 -> 127.0.0.1:8081). No ALLOW tier of
-# the deny-by-default edge admits a loopback source, so all cluster-local fixtures
-# answered `403 RBAC: access denied`. The bridge dials the endpoint's pod IP from inside
-# the pod instead: socat listens on the loopback port bruno already uses, and hands each
-# accepted connection to `kubectl exec -i ... nc <podIP> <port>`, whose source is the
-# pod's own address -- the pod-CIDR tier admits that (204). No loopback tier was added to
-# the edge policy instead: a port-forward bypasses envoy's authorization layer by
-# construction (anyone with pods/portforward can dial any pod directly, whatever the
-# policy says), so the bridge changes nothing adversarially and the policy keeps its
-# tiers.
 start_local_gateway_forward() {
   local attempts=0
   local line ready
@@ -201,13 +127,6 @@ start_local_gateway_forward() {
     return 1
   fi
 
-  # The dial target: the first ready endpoint of the Service's EndpointSlice, and the
-  # slice port named `$LOCAL_GATEWAY_PORT_NAME` (resolved in its own step below).
-  # EndpointSlice rather than the deprecated v1 Endpoints API (a 1.33+ apiserver keeps
-  # slices authoritative), and the port comes from the slice because the endpoint listens
-  # on 8081 while the Service's 80 is only a mapping onto it. Readiness is printed as
-  # text and filtered here rather than with a jsonpath filter expression, which has no
-  # reliable form for a boolean field.
   if ! slices="$(kubectl get endpointslice --namespace "$LOCAL_GATEWAY_NAMESPACE" \
     -l "kubernetes.io/service-name=${LOCAL_GATEWAY_SERVICE}" \
     -o jsonpath='{range .items[*]}{range .endpoints[*]}{.conditions.ready}{"|"}{.addresses[0]}{"\n"}{end}{end}')"; then
@@ -272,14 +191,6 @@ start_local_gateway_forward() {
 
   forward_log="$(mktemp "${TMPDIR:-/tmp}/bruno-matrix-forward.XXXXXX")"
   print_status "bridging the cluster-local gateway: ${LOCAL_GATEWAY_URL} -> kubectl exec -n ${LOCAL_GATEWAY_NAMESPACE} ${endpoint_pod} -c ${LOCAL_GATEWAY_CONTAINER} -- nc ${endpoint_ip} ${endpoint_port}"
-  # `EXEC` (not `EXECUTE`, no `pty`) hands the accepted socket to the child's
-  # stdin/stdout, and that two-way pipe through `kubectl exec -i` is the whole bridge.
-  # `fork` gives every connection its own exec child so concurrent requests do not share
-  # one; `reuseaddr` keeps a re-run from tripping over the previous run's TIME_WAIT. The
-  # dial target is the endpoint's pod IP, never `localhost` inside the pod's netns -- a
-  # loopback source is exactly what the edge denies. Killing socat closes the pipe, the
-  # remote `nc` sees EOF and the exec child exits, so the trap below leaves no orphaned
-  # kubectl behind.
   socat "TCP-LISTEN:${LOCAL_GATEWAY_PORT},fork,reuseaddr" \
     "EXEC:kubectl exec -i -n ${LOCAL_GATEWAY_NAMESPACE} ${endpoint_pod} -c ${LOCAL_GATEWAY_CONTAINER} -- nc ${endpoint_ip} ${endpoint_port}" \
     >"$forward_log" 2>&1 &
@@ -381,12 +292,6 @@ seeded_value() {
   esac
 }
 
-# Writes environments/<name>-private.bru: the committed environment's variables,
-# with authentikUrl and the token values seeded. Bruno layers a
-# `<env>-private.bru` over the committed `<env>.bru`, which is the only reliable
-# way to hand the GUI fresh tokens on every platform -- an --env/--env-var pair is
-# a CLI-only mechanism. The file is gitignored and re-seeded on every run by
-# design, because the tokens it carries are short-lived.
 write_private_env() {
   local committed="$1"
   local target="$2"

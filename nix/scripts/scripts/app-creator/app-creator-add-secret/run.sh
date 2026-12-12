@@ -17,13 +17,6 @@ service_account_namespace=""
 #destination_config=""
 #postgres_secret=""
 
-# --postgres-secret was never wired up as a real option (kept here, still
-# unused/commented, exactly as in the hand-rolled parser this replaced):
-#   --postgres-secret)
-#     postgres_secret="$2"
-#     shift 2
-#     ;;
-
 args_description "Add a new secret to the vault-config chart"
 args_value "" "--secret-name" secret_name "NAME" "The name of the secret"
 args_value "" "--destination-namespace" destination_namespace "NAMESPACE" "The destination namespace for the secret"

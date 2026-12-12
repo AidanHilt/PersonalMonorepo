@@ -139,12 +139,6 @@ func newToken() (string, error) {
 	return hex.EncodeToString(buf), nil
 }
 
-// watchParent polls --parent-pid for liveness (signal 0 is a pure
-// existence/permission check -- no signal is actually delivered) and
-// cancels ctx once it's gone, so a `--detached` launcher's helper process
-// exits along with the launcher that started it, instead of outliving it
-// as an orphan. On other platforms where this doesn't apply in the same
-// way, --parent-pid simply isn't passed by the launcher.
 func watchParent(ctx context.Context, pid int, cancel context.CancelFunc, logger *log.Logger) {
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()

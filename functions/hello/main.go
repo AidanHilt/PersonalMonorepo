@@ -1,10 +1,3 @@
-// Command main is the hello function: a plain HTTP server that follows
-// the Knative Serving contract (listen on $PORT) and replies to every
-// request. Originally the test/functions/cmd/hello fixture; it moved
-// here as part of restructuring functions/ into miura's funcrepo layout
-// (each function directory is its own module root), and now backs both
-// the user-authored `minimal`/`http-jwt` fixtures and the funcrepo-managed
-// `hello` Function.
 package main
 
 import (

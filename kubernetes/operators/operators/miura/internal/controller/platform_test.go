@@ -77,14 +77,6 @@ func TestDesiredKnativeServing(t *testing.T) {
 		t.Errorf("spec.config.network.domainTemplate = %q, want %q", template, want)
 	}
 
-	// config-istio: one external-gateways entry, which net-istio parses into the
-	// single ingress Gateway it creates in the instance's OWN namespace (see
-	// istioGatewayConfig). The value is a JSON string because config-istio's
-	// data — like every other KnativeServing spec.config value — is the raw data
-	// of a ConfigMap, so it can only hold strings. An entry carries only
-	// name/namespace/service: net-istio 1.21 rejects a selector there and derives
-	// the Gateway's from the backing Service, so a labelSelector key appearing at
-	// all is an install failure, not a stylistic slip.
 	externalGateways, found, err := unstructured.NestedString(cr.Object, "spec", "config", "istio", "external-gateways")
 	if err != nil || !found {
 		t.Fatalf("read spec.config.istio.external-gateways: found=%v err=%v", found, err)
@@ -121,12 +113,6 @@ func TestDesiredKnativeServing(t *testing.T) {
 			"net-istio derives the Gateway's selector from the backing Service", externalGateways)
 	}
 
-	// local-gateways is deliberately not written: net-istio's default local
-	// gateway already lands on the shared edge workload (whose pod template
-	// carries istio=ingressgateway), so a custom entry would only be a second
-	// thing to keep in sync. The external gateway above is a different workload
-	// since 2026-12-07 — the dedicated miura gateway — which is what keeps
-	// miura's JWT objects off the edge that serves everything else.
 	if localGateways, found, err := unstructured.NestedString(cr.Object, "spec", "config", "istio", "local-gateways"); err != nil || found {
 		t.Errorf("spec.config.istio.local-gateways = %q (found=%v err=%v), want it omitted",
 			localGateways, found, err)
@@ -191,13 +177,6 @@ func TestDesiredKnativeEventing(t *testing.T) {
 		t.Errorf("spec.version = %q, want 1.21.1", version)
 	}
 
-	// config-sugar: the namespace selector that makes the
-	// eventing.knative.dev/injection: enabled label something the sugar controller
-	// acts on. The shipped ConfigMap has no selector at all, and an absent selector
-	// matches NO namespace — so this entry is what a labelled namespace needs in
-	// order to get a Broker (live finding on staging, 2026-12-08). The value is a
-	// string for the same reason every serving spec.config value is: it is written
-	// verbatim as ConfigMap data.
 	selector, found, err := unstructured.NestedString(cr.Object, "spec", "config", "sugar", "namespace-selector")
 	if err != nil || !found {
 		t.Fatalf("read spec.config.sugar.namespace-selector: found=%v err=%v", found, err)

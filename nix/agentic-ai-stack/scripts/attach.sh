@@ -1,17 +1,5 @@
 #!/usr/bin/env bash
 # nix run $PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#attach [-- <name>]
-#
-# Attaches to an existing nono session as the `pi` user, against the
-# single shared nono XDG_STATE_HOME (see lib-common.sh's nono_state_dir
-# and IMPLEMENTERS.md's "Single nono state dir" section -- there is no
-# cross-run session registry beyond `nono ps` itself, see scripts/ps.sh).
-#
-# <name> is optional: when exactly one MAIN session (i.e. not a
-# "<name>-shell") is live, it's auto-selected -- pass a name explicitly
-# when zero or several are live. Deliberately does NOT require a
-# /tmp/pi-sessions/<name> bookkeeping directory to exist: that directory
-# is transient scratch (see SESSIONS_ROOT), and a live session must stay
-# attachable even if it's been cleaned up by the OS.
 set -euo pipefail
 
 print_help() {

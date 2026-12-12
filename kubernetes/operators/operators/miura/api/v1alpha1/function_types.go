@@ -5,14 +5,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// Condition types set on Function.status.conditions.
-//
-// Routed, AuthConfigured and EventingReady are only present when applicable:
-// Routed is only set when spec.triggers.http is configured, AuthConfigured is
-// only set when spec.triggers.http.auth.mode is Jwt, and EventingReady is only
-// set when spec.triggers has events or schedules. PlatformReady is always
-// present once reconciliation has run past the paused check. Ready is the
-// logical AND of whichever of the others are present for the current spec.
 const (
 	// ConditionSourceResolved tracks whether spec.source.ref has been
 	// resolved to a commit.
@@ -518,9 +510,6 @@ type FunctionBuildStatus struct {
 	// +optional
 	Result string `json:"result,omitempty"`
 
-	// JobName is the name of the backing build Job. The build Job is
-	// cleaned up automatically via ttlSecondsAfterFinished; JobName may
-	// therefore reference a Job that no longer exists.
 	// +optional
 	JobName string `json:"jobName,omitempty"`
 }

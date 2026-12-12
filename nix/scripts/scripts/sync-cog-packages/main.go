@@ -1,27 +1,3 @@
-// Command sync-cog-packages discovers releasable packages under this
-// repository's two package roots and keeps cog.toml in sync with them.
-//
-// Root 1, the container images directory (default nix/custom-images/images):
-//
-// self-versioned packages (values.nix has a literal `tag` field) have
-// their [monorepo.packages.*] entries synced into the generated section of
-// cog.toml, leaving the hand-maintained fixed section untouched.
-//
-// package-versioned packages (values.nix has a literal `versionPackage`
-// field instead) are never written to cog.toml — they're excluded
-// from cocogitto entirely, since their version tracks a nixpkgs
-// attribute rather than conventional-commit history.
-//
-// Root 2, the Kubernetes operators directory (default
-// kubernetes/operators/operators): every directory holding a go.mod is an
-// operator, and every operator is self-versioned. Its version lives in the
-// operator's VERSION file, which the generated per-package bump hook
-// rewrites; that same file is what the operators flake reads as its
-// chart/app/image version. Both roots share one namespace of package names,
-// and a collision across them is a hard error.
-//
-// -list=selfVersioned / -list=packageVersioned print the discovered packages of
-// that category as JSON, for consumption by a GH Actions build matrix.
 package main
 
 import (
@@ -65,18 +41,6 @@ func run(root, imagesDir, operatorsDir, cogTomlRel string, check bool, list stri
 	return syncCogToml(root, cogTomlRel, selfVersioned, check)
 }
 
-// listEntry is the JSON shape emitted by -list. Fields irrelevant to
-// a given category are simply omitted (empty string) rather than
-// having two separate types, to keep consumption on the Actions side
-// (fromJson(...)) straightforward regardless of category. `source` is
-// always set: CI uses it to scope a change in one flake's scaffolding to
-// that root's packages only.
-//
-// tagPrefix is the package's full cocogitto 7 tag prefix — package name +
-// monorepo version separator + the global tag_prefix from cog.toml, e.g.
-// "miura-v" — so tagPrefix+tag is the real git tag ("miura-v0.1.0"). It is
-// computed from the package name, not read out of cog.toml: the 7.x schema
-// has no per-package tag_prefix field at all.
 type listEntry struct {
 	Name            string `json:"name"`
 	Dir             string `json:"dir"`

@@ -152,12 +152,6 @@ record_flake_ownership() {
   return 1
 }
 
-# True (0) when <path> lies at or below one of the affected flake roots. Both
-# sides are expected in the same form: relativize_paths() normalizes
-# AFFECTED_FLAKE_DIRS and the profile arrays in place before any emitter (or
-# required_tools_for_profiles) runs, so the prefix comparison is on
-# repo-relative paths -- absolute ones would compare correctly too, as long
-# as they were recorded the same way.
 #shellcheck disable=SC2329
 path_is_flake_owned() {
   local path="$1" root
@@ -193,11 +187,6 @@ collect_non_flake_paths() {
   done
 }
 
-# Prints the nearest chart root (the directory holding Chart.yaml, found by
-# walking up from the file's own directory) when the file is a Helm template
-# source -- i.e. it sits below that root's templates/ directory. Chart layout
-# is the sole rule: Chart.yaml, values files, crds/ and anything else outside
-# templates/ is plain YAML, never a template source. Returns 1 otherwise.
 #shellcheck disable=SC2329
 find_chart_template_root() {
   local f="$1" repo_root="$2" chart_root
@@ -309,15 +298,6 @@ classify_dir() {
     \) -print0)
 }
 
-# classify_paths <repo_root> <path>...
-#
-# Each path argument is a file or directory, taken verbatim -- never a
-# comma/whitespace-joined string, so filenames containing spaces, tabs, or
-# newlines survive. Directories are expanded recursively, and an explicit
-# directory override makes its own enclosing flake affected even when none of
-# the files found below it are flake-owned by extension rules -- and registers
-# every nested flake root beneath it too, regardless of what those flakes
-# contain.
 #shellcheck disable=SC2329
 classify_paths() {
   local repo_root="$1"
@@ -369,12 +349,6 @@ relativize_paths() {
 
 # --- required tool computation ---------------------------------------------
 
-# Terraform-or-OpenTofu resolution. `.tf` directories need the Terraform CLI
-# for both `fmt` (FORMAT) and `validate` (LINT), and OpenTofu's `tofu` binary
-# is a drop-in replacement for either invocation. Prefer `terraform` when it
-# is installed and fall back to `tofu`; when neither is present, still print
-# `terraform` so a caller's preflight failure names the familiar binary
-# instead of a tool the user never heard of.
 #shellcheck disable=SC2329
 tf_binary() {
   if command -v terraform >/dev/null 2>&1; then
@@ -428,15 +402,6 @@ required_tools_for_profiles() {
   printf '%s\n' "${tools[@]+"${tools[@]}"}"
 }
 
-# --- check-emission -----------------------------------------------------
-#
-# Emits a concrete, path-scoped series of `run_check PHASE "name" cmd...`
-# lines, one phase at a time, meant to be `eval`'d by a caller that defines
-# `run_check` (see agent-validate/run.sh). Every command below is a literal
-# invocation over the specific files/dirs classify_paths found, not a
-# runtime re-scan -- callers that want checks to cover newly created files
-# must re-run classify_paths/relativize_paths first.
-
 #shellcheck disable=SC2329
 quote_list() {
   # Shell-quotes each argument and joins them with single spaces, with no
@@ -448,26 +413,6 @@ quote_list() {
   printf '%s' "${out% }"
 }
 
-# True (0) when a chart has to have its dependencies resolved before it can be
-# linted: its Chart.yaml declares a non-empty `dependencies:` list, and a
-# Chart.lock is present for `helm dependency build` to build that list from.
-#
-# Why this exists: a dispatch runs in a detached git worktree, which never
-# contains untracked (gitignored) build artifacts -- including the
-# `charts/*.tgz` subcharts that dependency resolution writes. Linting such a
-# checkout reports "chart directory is missing these dependencies" and then
-# fails on the first `include` of a subchart template (e.g. "no template
-# common.mergeGroupOverrides associated with template gotpl"), blocking an
-# entire dispatch over an artifact of worktree isolation, however unrelated
-# the change. Resolving first makes the lint reproducible in any checkout.
-#
-# `helm dependency build`, deliberately not `update`: build reads the tracked
-# Chart.lock and writes only `charts/*.tgz` (gitignored, and confined to the
-# chart's own charts/ directory), whereas update would rewrite Chart.lock and
-# dirty the tree agent-stage compares its tree_sha against. A chart with no
-# Chart.lock is skipped because build refuses to run without one (its error
-# says to run `helm dependency update`), so the gate keeps such charts' lint
-# behavior unchanged instead of turning a missing lock into a hard failure.
 #shellcheck disable=SC2329
 chart_needs_dependency_build() {
   local chart_dir="$1" chart_yaml="$1/Chart.yaml"
@@ -525,12 +470,6 @@ emit_lint_phase() {
   if [[ ${#HELM_CHART_DIRS[@]} -gt 0 ]]; then
     collect_non_flake_paths legacy "${HELM_CHART_DIRS[@]+"${HELM_CHART_DIRS[@]}"}"
     for d in "${legacy[@]+"${legacy[@]}"}"; do
-      # Resolve subchart dependencies first when the chart declares any: a
-      # dispatch worktree never sees the gitignored charts/*.tgz artifacts, so
-      # linting straight away fails on a missing subchart template instead of
-      # on something in the change. It is its own check entry so a resolution
-      # failure is attributed to the resolution, not reported as a confusing
-      # lint error.
       if chart_needs_dependency_build "$d"; then
         printf 'run_check LINT "helm dependency build(%s)" helm dependency build %s\n' "$d" "$(quote_list "$d")"
       fi
@@ -585,24 +524,12 @@ emit_build_test_phase() {
   if [[ ${#GO_MODULE_DIRS[@]} -gt 0 ]]; then
     collect_non_flake_paths legacy "${GO_MODULE_DIRS[@]+"${GO_MODULE_DIRS[@]}"}"
     for d in "${legacy[@]+"${legacy[@]}"}"; do
-      # `go build ./...` discards non-main packages but writes the executable
-      # for a main package into the CURRENT directory, named after the
-      # package's import path -- i.e. straight into the tree being validated
-      # (functions/hello/hello), where it then shows up as an untracked file.
-      # Write any resulting executables into a throwaway temp directory
-      # instead, so BUILD_TEST never mutates the worktree it is checking.
       printf 'run_check BUILD_TEST "go build(%s)" bash -c %s\n' "$d" "$(printf '%q' "cd $(printf '%q' "$d") && go build -o \"\$(mktemp -d)/\" ./...")"
       printf 'run_check BUILD_TEST "go test(%s)" bash -c %s\n' "$d" "$(printf '%q' "cd $(printf '%q' "$d") && go test ./...")"
     done
   fi
 }
 
-# Emits one BUILD_TEST check per affected flake whose aggregate exists:
-# exactly `nix build <local-flake-dir>#checks.<system>.agent-validate`, with an
-# explicit `./` for relative local paths. There is deliberately no generic
-# `nix flake check` fallback -- a flake that doesn't expose the contract is
-# either reported (exit 24) or, under --warn-missing-flake-checks, simply not
-# built, which is why the caller narrows FLAKE_CHECK_DIRS before emitting.
 #shellcheck disable=SC2329
 emit_flake_build_phase() {
   local d flake_path

@@ -210,18 +210,6 @@ run_create() {
     exit 1
   fi
 
-  # --paths entries are resolved relative to the CURRENT WORKING DIRECTORY
-  # (or taken as-is if absolute) -- see resolve_path -- NOT relative to the
-  # repo root. A planner invoking this from somewhere other than the repo
-  # root can easily pass a path that doesn't actually exist once resolved;
-  # that used to only produce a classify_paths "not found on disk" warning,
-  # which let a broken tool preflight get generated and dispatched anyway.
-  # Treat it as a hard error instead, before anything (including a dispatch
-  # slot) gets allocated.
-  #
-  # --paths is a planning-time CLI list, so it is split exactly once here,
-  # into an array, and passed to classify_paths verbatim from then on:
-  # classification never rejoins paths into a string and never re-splits one.
   local -a path_args=()
   read -r -a path_args <<<"${paths//,/ }"
   local missing_paths=() p resolved
@@ -277,14 +265,6 @@ run_create() {
   fi
 
   print_status "Required tools: ${all_tools[*]+"${all_tools[*]}"}"
-
-  # --- repo-relative path metadata recorded in the plan --------------------
-  #
-  # These lists are planning metadata only. They selected the required-tool
-  # preflight above and are written into the plan so the dispatch states where
-  # the work is expected to happen; they are NOT turned into agent-validate
-  # arguments. The dispatched subagent runs plain `agent-validate`, which asks
-  # Git for the actual changed files (including ones created during the work).
 
   local ordered_paths=() rel
   for p in "${path_args[@]+"${path_args[@]}"}"; do
@@ -555,16 +535,6 @@ run_frontmatter() {
       cmd="$2"
       print_debug "Allowing bash command '$cmd'"
 
-      # go-yaml's emitter (mikefarah/yq v4) switches to YAML's explicit-key
-      # form ('? key' / ': allow') for any mapping key longer than 128
-      # chars, which the pi permission system does not parse, silently
-      # falling through to deny. agent-validate's --path ... invocation is
-      # routinely longer than that, so we can't let yq write the long key
-      # directly: set a short placeholder key instead (short keys keep
-      # yq's plain one-line form), then hand-rewrite that one line into a
-      # single-line double-quoted key via awk, with the real command value
-      # passed through the environment (never interpolated into the awk
-      # program text).
       echo "YQ COMMAND: yq eval -i .permission.bash[\"${placeholder_key}\"] = \"allow\" \"$frontmatter_file\"" >/tmp/command-out.txt
       yq eval -i ".permission.bash[\"${placeholder_key}\"] = \"allow\"" "$frontmatter_file"
 

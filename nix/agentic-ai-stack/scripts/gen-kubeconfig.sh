@@ -176,13 +176,6 @@ fi
 kubectl --context "$CONTEXT" -n "$NAMESPACE" create serviceaccount "$SA_NAME" \
   --dry-run=client -o yaml | kubectl --context "$CONTEXT" apply -f -
 
-# CONVENTION: the YAML below is an UNQUOTED heredoc body, so the shell still
-# performs parameter expansion, command substitution and arithmetic expansion
-# on it. Any comment text inside it must therefore be shell-inert: no
-# backticks, no dollar signs, no backslashes and no quote characters. A
-# backtick-quoted fragment here is EXECUTED as a command and its stdout is
-# spliced into the manifest, which silently produces invalid YAML (this
-# happened on 2026-12-12 and cost the ClusterRole apply).
 cat <<EOF | kubectl --context "$CONTEXT" apply -f -
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -286,12 +279,6 @@ users:
     user:
       token: ${TOKEN}
 EOF
-# World-readable, not owner-only: the granted directory keeps these files'
-# host owner/mode, and the sandbox's `pi` user (UID 10001) is never that
-# owner. Safe to widen because the token inside cannot write API objects
-# (its only `create` verbs are the pods/portforward + pods/exec diagnostic
-# tunnels) and is short-lived (1h) — though note it does read Secrets
-# cluster-wide.
 chmod 644 "$OUT_TMP"
 mv -f "$OUT_TMP" "$OUT_FILE"
 

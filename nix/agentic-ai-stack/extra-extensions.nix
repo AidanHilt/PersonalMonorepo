@@ -1,29 +1,3 @@
-# extra-extensions.nix
-#
-# Builds the `pi-extra-extensions` package: pre-built pi extensions sourced
-# directly from npm (extensions/package.json + package-lock.json, via
-# pkgs.buildNpmPackage's fixed-output npm cache) and/or git
-# (extensions/git-extensions.nix, pinned-by-rev fetchFromGitHub). The
-# launcher copies the result into each run's PI_CODING_AGENT_DIR/extensions/
-# at launch (see extensions/README.md for the add-an-extension workflow).
-#
-# Native binaries: npm packages may ship prebuilt ELF binaries that fail to
-# load under Nix (missing libgcc_s/libstdc++ or ELF interpreter). Patching
-# is OPT-IN per extension via `autoPatchExtensions`, which runs autoPatchelf
-# over that extension's directory and its transitive node_modules closure;
-# see `nativeRuntimeLibs` to supply extra libraries it needs.
-#
-# Closure size: the output must never reference the full `nodejs` wrapper
-# (which drags in npm + corepack) -- npmExtensions repoints node_modules
-# scripts at nodejs-slim after the npm-requiring build step, and
-# disallowedReferences makes any regression a build failure.
-#
-# Source patches: an npm-published extension's shipped TypeScript can need a
-# small build-time fix, applied to the resolved package in npmExtensions'
-# installPhase ("Source patches" there). Each patch runs post-cache -- no
-# npmDepsHash/lockfile impact -- and carries a grep assertion so an extension
-# version bump fails the build loudly rather than silently dropping it.
-
 {
   pkgs,
   # Extensions to run autoPatchelf on (see "Native binaries" above). Names are
@@ -41,69 +15,17 @@ let
   # darwin prebuilds, so the whole patching step is skipped.
   isLinux = pkgs.stdenv.hostPlatform.isLinux;
 
-  # ---- npm dependency FOD hash -------------------------------------------
-  # Fixed-output hash of the offline npm cache that fetchNpmDeps builds from
-  # ./extensions/package-lock.json (consumed by buildNpmPackage below).
-  #
-  # REGENERATED AUTOMATICALLY by `nix run .#update-pi-extensions` (step 1c)
-  # -- do not hand-edit. It's the fixed-output hash of the npm cache, and it
-  # is tied to npmDepsFetcherVersion below (change the fetcher version and
-  # this must be regenerated). If it ever goes stale the build fails with a
-  # fixed-output hash mismatch that prints the correct `got:` value to paste
-  # in (or just re-run update-pi-extensions).
   npmDepsHash = "sha256-VmLuek6zOZq82Q/mkADUOfcoDHvyu8gfBR9qpO51nPg=";
 
-  # ---- shared libraries for prebuilt native binaries ----------------------
-  # Libraries autoPatchelf may point prebuilt binaries at. glibc itself is
-  # resolved automatically by the hook; what prebuilt Rust/C++ addons usually
-  # also need is the GCC runtime (libgcc_s.so.1, libstdc++.so.6), which lives in
-  # stdenv.cc.cc.lib.
-  #
-  # If the build fails with "auto-patchelf could not satisfy dependency
-  # libfoo.so.N wanted by <file>", add the package providing libfoo here
-  # (e.g. pkgs.openssl, pkgs.zlib) rather than silencing the error.
   nativeRuntimeLibs = [
     pkgs.stdenv.cc.cc.lib
   ];
 
-  # Sonames autoPatchelf should NOT fail on. npm ships both -gnu and -musl
-  # variants of platform packages (e.g. @ff-labs/fff-bin-linux-arm64-musl,
-  # @yuuang/ffi-rs-linux-arm64-musl); the musl builds want a musl libc that
-  # doesn't exist here. Loaders on a glibc system never select them, so we leave
-  # them in place (keeps the package layout intact for loaders that probe for
-  # them) and just tell autoPatchelf not to fail on their missing libc.
   ignoreMissingNativeDeps = [
     "libc.musl-aarch64.so.1"
     "libc.musl-x86_64.so.1"
   ];
 
-  # ---- npm-sourced extensions --------------------------------------------
-  # ./extensions/package.json + ./extensions/package-lock.json are a plain
-  # npm project declaring the npm-sourced extensions to pull in.
-  #
-  # We resolve them with pkgs.buildNpmPackage, whose fetchNpmDeps builds a
-  # fixed-output, offline npm cache from package-lock.json and then runs a
-  # normal `npm ci` against it. The BUILD uses the full pkgs.nodejs_24 (npm is
-  # required); the OUTPUT is repointed at pkgs.nodejs-slim_24 in postFixup
-  # below so npm/corepack never enter the runtime closure.
-  #
-  # Why NOT pkgs.importNpmLock (the more obvious "build node_modules from a
-  # lockfile" helper, and what this used to use): importNpmLock rewrites
-  # every lockfile `resolved` field to a file:<store-path>. That breaks for
-  # any dependency shipping its own npm-shrinkwrap.json -- here
-  # @earendil-works/pi-coding-agent has "hasShrinkwrap": true. npm honors
-  # that inner lockfile when reifying pi-coding-agent's subtree, and its
-  # entries still name registry URLs (https://registry.npmjs.org/...) that
-  # importNpmLock never rewrote. With the cache in only-if-cached mode those
-  # URLs resolve to no store path, so the offline `npm ci` reaches for the
-  # network and dies with `npm error code ENOTCACHED`.
-  #
-  # fetchNpmDeps sidesteps this entirely: it pre-populates the offline cache
-  # keyed by the *same registry URLs* the shrinkwrap names (every one of
-  # them also appears in the top-level package-lock.json, which is what
-  # fetchNpmDeps reads), so the shrinkwrap's lookups hit the cache and the
-  # build stays offline. This is why it doesn't require knowing anything
-  # about a given dependency's internal packaging.
   npmExtensions = pkgs.buildNpmPackage {
     pname = "pi-extra-extensions-node-modules";
     version = "0.0.0";
@@ -111,52 +33,10 @@ let
     inherit npmDepsHash;
     nodejs = pkgs.nodejs_24;
 
-    # ./extensions is a manifest, not a buildable package -- there's no
-    # build step and nothing to compile, we only want the resolved
-    # node_modules/ tree. So skip `npm run build` and the default
-    # `npm pack`-based install, and copy node_modules straight to $out,
-    # preserving the ${npmExtensions}/node_modules/<name> layout the rest of
-    # this file consumes below.
     dontNpmBuild = true;
 
-    # fetchNpmDeps' v1 prefetcher builds the offline cacache in a way whose
-    # keys don't always match npm's only-if-cached lookups -- transitive/
-    # peer/scoped entries (e.g. @earendil-works/pi-tui) can end up missing,
-    # which surfaces as `npm error code ENOTCACHED` at `npm ci` time even
-    # though the tarball was fetched. v2 rewrote that keying to match npm, so
-    # the lookups hit. (This is buildNpmPackage's own first suggested remedy
-    # for that ENOTCACHED failure.) Changing this changes npmDepsHash above,
-    # which is why update-pi-extensions regenerates the hash by driving this
-    # very fetcher rather than a standalone tool.
     npmDepsFetcherVersion = 2;
 
-    # Install-time filters passed to `npm ci`. None of these change what
-    # fetchNpmDeps prefetches into the offline cache (that's keyed off the
-    # whole lockfile), so npmDepsHash above does NOT need to be regenerated.
-    #
-    # --omit=peer: omit peerDependencies from the actual install (npm >=8.3).
-    #   The main beneficiary is @earendil-works/pi-coding-agent
-    #   (package-lock.json's only top-level "peer": true dependency, pulled in
-    #   solely to satisfy peerDependencies ranges declared by
-    #   @gotgenes/pi-permission-system, pi-lens, etc.) and its entire duplicate
-    #   AWS/Google/OpenAI SDK transitive tree -- the real `pi` binary that
-    #   extensions run inside of is supplied natively (flake.nix's `pi` package),
-    #   not via this npm copy, so no extension should ever require() this
-    #   package at runtime. Verified by inspecting a running agent's
-    #   ~/.pi/agent/extensions/node_modules/ tree: @earendil-works,
-    #   @anthropic-ai, @aws, @aws-sdk, and @google all exist there as empty
-    #   directories, confirming @earendil-works/pi-coding-agent and
-    #   @earendil-works/pi-ai (and their SDK trees) are correctly omitted.
-    #
-    # --omit=dev: extensions are declared under `dependencies`, so devDependencies
-    #   (of the manifest and, for packages with them listed, of nothing else --
-    #   npm never installs a dependency's devDependencies) are never needed at
-    #   runtime.
-    #
-    # --libc=glibc: tell npm (>=10.4) to skip optionalDependencies whose
-    #   package.json `libc` field says musl, so the -musl platform variants are
-    #   never installed. Older npm ignores unknown config with a warning; the
-    #   musl cleanup loop in extraExtensions remains as a fallback either way.
     npmFlags = [
       "--omit=peer"
       "--omit=dev"
@@ -220,13 +100,6 @@ let
       runHook postInstall
     '';
 
-    # patchShebangs (fixup) rewrites every `#!/usr/bin/env node` under $out to
-    # the full ${pkgs.nodejs_24}/bin/node, whose closure includes npm and
-    # corepack. Those files get copied into the image via extraExtensions, so
-    # without this the full nodejs wrapper leaks into the runtime closure.
-    # Repoint to nodejs-slim (same version, no npm/corepack). Text files only
-    # (-I) so ELF binaries are never rewritten; grep -r doesn't follow
-    # symlinks, so .bin links are fine (they point at the rewritten targets).
     postFixup = ''
       grep -rIlZ "${pkgs.nodejs_24}" "$out" \
         | xargs -0 -r sed -i "s|${pkgs.nodejs_24}|${pkgs.nodejs-slim_24}|g"
@@ -236,12 +109,6 @@ let
     # nodejs survives, so this can't silently regress after a lockfile bump.
     disallowedReferences = [ pkgs.nodejs_24 ];
 
-    # If a dependency's postinstall script fails in the build sandbox (most
-    # commonly because it wants network, which the sandbox denies), add
-    # "--ignore-scripts" to npmFlags above.
-    # The extensions here are JS; native pieces (e.g. @ff-labs/fff-bin-*,
-    # @yuuang/ffi-rs-*) arrive as prebuilt optionalDependencies rather than via
-    # a postinstall build, and are patched for Nix in `extraExtensions` below.
   };
 
   # Parsed manifest -- the single source of truth for which packages are
@@ -249,25 +116,8 @@ let
   # npm's own bookkeeping that also live under node_modules/).
   npmPackageJson = builtins.fromJSON (builtins.readFile ./extensions/package.json);
 
-  # The extensions we actually declared, straight from package.json's
-  # `dependencies` keys -- NOT readDir of node_modules/. node_modules also
-  # holds npm bookkeeping (.package-lock.json, .bin/) and the whole flattened
-  # transitive dependency tree; only the declared deps are extensions. A
-  # scoped name like "@earendil-works/pi-coding-agent" is one extension at
-  # node_modules/@earendil-works/pi-coding-agent, not the "@earendil-works"
-  # scope directory a naive readDir would surface.
   npmExtensionNames = builtins.attrNames (npmPackageJson.dependencies or { });
 
-  # Directory name each npm extension is surfaced under: the package basename
-  # with any npm scope stripped (@scope/name -> name). pi discovers extensions
-  # by flat directory basename -- the git extensions already rely on this via
-  # gitExtensionDirName, and they load -- so a scoped package must be flattened
-  # or it lands nested at $out/@scope/name/ where pi won't find it (which is
-  # why previously only the unscoped pi-web-access surfaced). The full scoped
-  # copy still lives inside the shared node_modules for dependency resolution;
-  # only this surfaced copy is flattened. NOTE: two scoped packages sharing a
-  # basename (@a/foo and @b/foo) would collide here -- add disambiguation if
-  # that ever comes up.
   npmExtensionDirName = name: lib.last (lib.splitString "/" name);
 
   # The npm specs a user needs to merge into their own settings.json
@@ -335,29 +185,9 @@ let
     n: ''-path "$out/node_modules/${n}" -prune -o''
   ) npmExtensionNames;
 
-  # ---- combined output -----------------------------------------------------
-  # Layout: a shared $out/node_modules/ (the full hoisted dependency tree)
-  # plus $out/<name>/ for every extension, npm or git alike. The shared
-  # node_modules is what makes each extension's runtime `require(...)` resolve
-  # (see the builder comment). This differs from the sketch this was based on,
-  # which used $out/node_modules/<name> + $out/git/github.com/<name> plus a
-  # $out/node_modules/.pi-package-installed/<name> marker-file scheme. The
-  # marker files are dropped here on purpose: it's unverified whether pi's
-  # actual extension loader needs/expects that marker convention, and the flat
-  # <name>/ layout matches how the launcher copies this derivation's output
-  # into PI_CODING_AGENT_DIR/extensions/<name>/ directly.
   extraExtensions =
     pkgs.runCommand "pi-extra-extensions"
       {
-        # autoPatchelfHook is used here as a *function provider*: runCommand has
-        # no fixup phase, so the hook doesn't run by itself. Sourcing it via
-        # nativeBuildInputs makes the `autoPatchelf` shell function available,
-        # which the builder calls explicitly at the end. (If a future nixpkgs
-        # stops exposing `autoPatchelf` this way, convert this to
-        # stdenv.mkDerivation with dontUnpack = true and let the hook run in
-        # fixupPhase; add dontStrip/dontPatchShebangs to keep it from touching
-        # node_modules contents.)
-        # jq is used to walk each target's dependency closure.
         nativeBuildInputs = [
           pkgs.jq
         ]
@@ -508,13 +338,6 @@ let
         ''}
       '';
 
-  # The full list of spec strings a user needs to merge by hand into their
-  # own settings.json's `packages` array (see module header comment).
-  # Exposed here as a plain Nix list, inspectable via:
-  #   nix eval .#pi-extra-extensions.packagesListFragment
-  # (a `pkgs.writeText` JSON dump is deliberately NOT produced -- the
-  # sketch's full settings.json step was out of scope; a plain Nix list is
-  # enough to inspect/copy from by hand.)
   packagesListFragment =
     map (spec: "npm:${spec}") npmExtensionSpecs ++ builtins.attrNames gitExtensions;
 

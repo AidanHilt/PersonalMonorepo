@@ -14,13 +14,6 @@
     "d /var/lib/pi 0750 pi pi - -"
   ];
 
-  # Let machine-config.username launch the agent as `pi` without a
-  # password, and without sudo stripping the PI_SANDBOX__SECRET__* env
-  # vars the launcher passes through: the SETENV tag permits env vars
-  # supplied on the sudo command line (or via `sudo -E`) through this
-  # rule regardless of the usual `env_reset`/`env_keep` sudoers
-  # defaults. No polkit path is added alongside this -- see
-  # nix/agentic-ai-stack-nono/PLAN.md.
   security.sudo.extraRules = [
     {
       users = [ machine-config.username ];

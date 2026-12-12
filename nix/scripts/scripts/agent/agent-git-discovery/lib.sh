@@ -70,16 +70,6 @@ git_discovery_path_exists() {
   [[ -e "$repo_root/$path" || -L "$repo_root/$path" ]]
 }
 
-# Appends the NUL-delimited output of `git -C <repo_root> <args>` to the
-# named array. Returns non-zero, setting GIT_DISCOVERY_ERROR and printing
-# it to stderr, when git itself fails; git's own stderr is left untouched
-# so the real cause stays visible instead of collapsing into an empty
-# selection.
-#
-# Git's output goes to a temporary file rather than a process substitution
-# because `< <(git ...)` discards git's exit status: reading the file back
-# afterwards is what lets a genuine failure be distinguished from "no
-# changes".
 #shellcheck disable=SC2329
 git_discovery_collect() {
   # git_discovery_collect <array-name> <repo_root> <git args...>

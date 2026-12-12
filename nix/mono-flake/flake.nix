@@ -130,14 +130,7 @@
         inherit platformOverlays;
       };
 
-      # ---- checks -------------------------------------------------------
-      # `checks.<system>.agent-validate` is the attribute name agent-validate's
-      # flake contract requires for any path at or below this flake's root; the
-      # derivation it points at is deliberately named `aggregate-check` (same
-      # convention as nix/scripts and nix/agentic-ai-stack) so it is never
-      # confused with the `agent-validate` script package from the scripts
-      # flake. See the "Checks" section of IMPLEMENTERS.md.
-
+<<<<<<< HEAD
       # Every host this flake defines, NixOS and Darwin alike, keyed by
       # hostname. Reading `config.system.build.toplevel.name` for each one is
       # what forces that host's complete module evaluation (option fixpoint,
@@ -146,6 +139,16 @@
       # is a plain string, not a store path, so this report carries no build
       # dependency on any toplevel output: this check evaluates every host, it
       # never builds one.
+=======
+      # ---- checks -------------------------------------------------------
+      # `checks.<system>.agent-validate` is the attribute name agent-validate's
+      # flake contract requires for any path at or below this flake's root; the
+      # derivation it points at is deliberately named `aggregate-check` (same
+      # convention as nix/scripts and nix/agentic-ai-stack) so it is never
+      # confused with the `agent-validate` script package from the scripts
+      # flake. See the "Checks" section of IMPLEMENTERS.md.
+
+>>>>>>> pi-agent-ee944046-865d-42b
       hostReport = builtins.toJSON (
         lib.mapAttrs (_hostname: hostConfig: hostConfig.config.system.build.toplevel.name) (
           allConfigs.nixosConfigurations // allConfigs.darwinConfigurations
@@ -162,12 +165,6 @@
           # test-discovery framework. Every check the aggregate covers is
           # named here.
           fixtureChecks = {
-            # All-host evaluation, never a fleet build: the report is computed
-            # at evaluation time from `hostReport` above, so this derivation's
-            # only job is to write it out once every host evaluated. The output
-            # is a DIRECTORY containing the report, not the report itself: a
-            # file-valued build input is sourced by stdenv as a setup hook, and
-            # this file is JSON, not shell.
             host-evaluation = pkgs.runCommand "host-evaluation" { } ''
               mkdir -p $out
               echo ${lib.escapeShellArg hostReport} > $out/hosts.json
@@ -189,14 +186,6 @@
                   touch $out
                 '';
 
-            # `darwin-install.sh` has no other automated coverage. It is a zsh
-            # script and shellcheck has no zsh dialect, so this checks it in
-            # bash dialect at error severity only, excluding the codes that are
-            # artifacts of the zsh-only syntax it actually uses (`${(f)...}`
-            # splitting, `"$array[@]"` loops, `${array[@]:0:1}`): SC2296,
-            # SC2066, SC1087. Style/warning-level bash advice is deliberately
-            # not enforced -- that would mean rewriting the script for bash
-            # (see IMPROVEMENTS.md).
             darwin-install-sh =
               pkgs.runCommand "darwin-install-sh-check"
                 {
@@ -211,15 +200,6 @@
                   touch $out
                 '';
 
-            # home-manager/config-files/*.lua (currently just the Hammerspoon
-            # config) has no other automated coverage. `stylua --check` is
-            # deliberately read-only: the lua FORMAT profile in nix/scripts'
-            # agent-format is what actually reformats an unformatted file, so
-            # this fixture only fails when one is left unformatted. luacheck
-            # covers the flake-owned LINT side of that profile (agent-validate
-            # suppresses legacy luacheck for flake-owned paths) and reads
-            # .luacheckrc from this directory, which is where `hs` -- the
-            # global the Hammerspoon host injects -- is declared.
             lua-config =
               pkgs.runCommand "lua-config-check"
                 {

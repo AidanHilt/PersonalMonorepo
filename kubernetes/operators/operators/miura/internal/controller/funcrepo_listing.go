@@ -1,15 +1,3 @@
-// Listing mechanics for the FunctionRepository reconciler: the clone Job
-// that checks the repository out at the resolved commit, collects every
-// miura.yaml/miura-defaults.yaml under the scan root, and records the
-// bundle — as ONE ConfigMap data value, named after the Job — for the
-// reconciler to read back. It mirrors build.go's build Job wholesale: the
-// same ConfigMap handoff, the same per-namespace ServiceAccount/Role/
-// RoleBinding (the shared miura-build set — same grants, same names), the
-// same ttlSecondsAfterFinished, and the same sweep of stale result
-// ConfigMaps. See docs/funcrepo.md, "Sync mechanics" step 2, and
-// IMPLEMENTERS.md, "Build Job design" (the principle — a Job's status plus
-// a persisted object it names is the source of truth — is the same one
-// here).
 package controller
 
 import (
@@ -43,12 +31,6 @@ const (
 	// the Owns(&batchv1.Job{}) watch, which fires the moment it finishes.
 	requeueListingPoll = requeueBuildPoll
 
-	// listingResultRetryInitial/listingResultRetryMax bound the backoff a
-	// succeeded listing Job whose bundle is not recorded yet is re-checked
-	// on — the same 30s..5m ladder as the build handoff's
-	// buildResultRetryInitial/Max, for the same reasons: the delay is
-	// derived from the condition's own timestamp so a restart continues it,
-	// and a missing record is usually a moment's lag.
 	listingResultRetryInitial = 30 * time.Second
 	listingResultRetryMax     = 5 * time.Minute
 
@@ -79,14 +61,6 @@ const (
 	listingContainerName = "list"
 )
 
-// funcrepoListingJobName returns the deterministic listing Job name:
-// "<funcrepo name>-list-<hash10>", the content-hash identity pattern from
-// build.go's buildJobName and eventing.go's children. The hash input is
-// exactly what the Job's content depends on — url, ref, root, resolved
-// commit — so a change in any of them produces a different Job name, and a
-// stale clone/list run cannot be mistaken for today's. ref/root are
-// defaulted the way the controller resolves them before the list side runs,
-// so the hash cannot disagree with itself across reconciles.
 func funcrepoListingJobName(fr *miurav1alpha1.FunctionRepository, commit string) string {
 	type hashInput struct {
 		URL    string `json:"url"`
@@ -107,24 +81,6 @@ func funcrepoListingJobName(fr *miurav1alpha1.FunctionRepository, commit string)
 	return fmt.Sprintf("%s-list-%s", fr.Name, hex.EncodeToString(sum[:])[:10])
 }
 
-// reconcileListing ensures a listing Job and its bundle ConfigMap exist for
-// the resolved commit and that the bundle is readable, returning the parsed
-// bundle (nil when the listing is not usable yet) plus a requeue duration.
-//
-// The skip rule of docs/funcrepo.md's "Sync mechanics" step 2: when
-// status.syncedCommit already equals the resolved commit AND the bundle
-// ConfigMap named after the last listing Job still exists, the Job is
-// skipped entirely and each drift re-apply reuses the stored bundle. The
-// Job's TTL will eventually garbage-collect job and ConfigMap together
-// (owner reference); a vanished one after that TTL simply re-lists the same
-// commit.
-//
-// Failure semantics mirror the build stage's: a succeeded-but-unrecorded
-// Job is a wait on a backoff (the record container may still be writing —
-// the same ResultNotRecorded logic), a failed Job is terminal until
-// something the hash depends on changes (children keep serving the previous
-// synced commit meanwhile), and a recorded-but-unparseable bundle is a
-// record-side defect named loudly rather than treated as a layout problem.
 func (r *FunctionRepositoryReconciler) reconcileListing(ctx context.Context, fr *miurav1alpha1.FunctionRepository, commit string) (*[]funcrepo.BundleEntry, time.Duration, error) {
 	logger := log.FromContext(ctx)
 	jobName := funcrepoListingJobName(fr, commit)
@@ -219,12 +175,6 @@ func (r *FunctionRepositoryReconciler) reconcileListing(ctx context.Context, fr 
 	}
 }
 
-// bundleOf parses the bundle ConfigMap the record container wrote. An empty
-// bundle is the valid "no files found" empty layout (the apply degenerates
-// into a pure sweep), not an unrecorded result — the record container
-// always writes the data key. A bundle that does not parse is the record
-// side's defect, reported on Synced=False/Listing and retried on the
-// ladder.
 func (r *FunctionRepositoryReconciler) bundleOf(_ context.Context, fr *miurav1alpha1.FunctionRepository, cm *corev1.ConfigMap, jobName string) (*[]funcrepo.BundleEntry, time.Duration, error) {
 	entries, problems := funcrepo.ParseBundle(cm.Data[listingBundleDataKey])
 	if len(problems) > 0 {
@@ -248,15 +198,6 @@ func jobFailureMessage(job *batchv1.Job) string {
 	return "no failure detail reported"
 }
 
-// blockFuncrepoSyncedOnBackoff sets Synced=False with reason/message and
-// returns how soon to re-check whatever the block is waiting for. It is
-// blockBuiltOnBackoff's stateless ladder repeated for the Synced
-// condition: the delay is twice the elapsed time since the condition's
-// LastTransitionTime, clamped to [initial, max], derived statelessly so a
-// controller restart continues the ladder instead of resetting it.
-// meta.SetStatusCondition only advances LastTransitionTime when Status
-// changes, so a fresh block sets it explicitly here — the condition clock
-// is the only state the ladder has.
 func blockFuncrepoSyncedOnBackoff(fr *miurav1alpha1.FunctionRepository, reason, message string, initial, max time.Duration) time.Duration {
 	previous := meta.FindStatusCondition(fr.Status.Conditions, miurav1alpha1.ConditionSynced)
 	// The ladder's key is the block's identity, not just the reason: two
@@ -293,12 +234,6 @@ func blockFuncrepoSyncedOnBackoff(fr *miurav1alpha1.FunctionRepository, reason, 
 	return delay
 }
 
-// desiredListingJob builds the batch/v1 Job that clones the funcrepo's
-// repository at the resolved commit and records the layout bundle. Shape
-// mirrors desiredBuildJob: clone init container (git image), the
-// collecting container, and the record container (kubectl image) whose one
-// API write is the Job's result ConfigMap — each granted by the shared
-// miura-build set below.
 func (r *FunctionRepositoryReconciler) desiredListingJob(fr *miurav1alpha1.FunctionRepository, jobName, commit string) *batchv1.Job {
 	root := fr.Spec.Source.Root
 	if root == "" {
@@ -322,13 +257,7 @@ func (r *FunctionRepositoryReconciler) desiredListingJob(fr *miurav1alpha1.Funct
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: labels},
 				Spec: corev1.PodSpec{
-					RestartPolicy: corev1.RestartPolicyNever,
-					// One shared, minimal identity per namespace, the same
-					// set every build Pod runs as: the record container's
-					// only API write is creating this Job's bundle ConfigMap,
-					// and reading its own Job for the owner-UID/labels it
-					// attributes it with. build.go's Role grants exactly
-					// create on configmaps and get on jobs — identical needs.
+					RestartPolicy:      corev1.RestartPolicyNever,
 					ServiceAccountName: buildServiceAccountName,
 					Volumes: []corev1.Volume{
 						{
@@ -355,19 +284,6 @@ func (r *FunctionRepositoryReconciler) desiredListingJob(fr *miurav1alpha1.Funct
 					},
 					Containers: []corev1.Container{
 						{
-							// The list container walks the checkout and writes
-							// one bundle document: a flat list of {path,
-							// content} entries keyed by repository-root-
-							// relative path. The find is deliberately simple —
-							// every file matching the two layout file names
-							// under the scan root; the scan-root filter, the
-							// hidden/underscore skips, and the stop-descending
-							// rule are all applied in Go with one authority
-							// (internal/funcrepo.Scan), so the Job cannot and
-							// must not reimplement them. A ConfigMap over
-							// ~1 MiB makes kubectl create fail loudly, which
-							// is the documented "fix is splitting the
-							// repository" behavior.
 							Name:    listingContainerName,
 							Image:   r.Config.GitImage,
 							Command: []string{"sh", "-c", listingScript()},
@@ -381,14 +297,6 @@ func (r *FunctionRepositoryReconciler) desiredListingJob(fr *miurav1alpha1.Funct
 							},
 						},
 						{
-							// The record container is the shared handoff
-							// pattern (buildResultWriter): it waits for the
-							// bundle file the list container wrote, then
-							// persists it as one ConfigMap data value named
-							// after the Job — value, not path-keyed map,
-							// because ConfigMap data keys forbid "/". Its
-							// output is therefore parse-failure-loud never
-							// truncate-silent.
 							Name:    recordContainerName,
 							Image:   r.Config.BuildResultImage,
 							Command: []string{"sh", "-c", listingRecordScript()},
@@ -408,13 +316,6 @@ func (r *FunctionRepositoryReconciler) desiredListingJob(fr *miurav1alpha1.Funct
 	}
 }
 
-// listingCloneScript is the clone init container's script: a shallow clone
-// of the recorded URL, then a fetch of the exact resolved SHA (the URL and
-// SHA arrive as environment variables, never interpolated into the script,
-// so repository-side characters cannot inject into the shell) and a
-// checkout of the fetched commit into the shared workspace. A server that
-// rejects fetching a SHA fails the Job, which the reconciler reports as
-// Synced=False/Listing — there is no fallback logic, per the plan's note.
 func listingCloneScript() string {
 	return fmt.Sprintf(`set -eu
 git clone --no-checkout --depth 1 "$FUNCREPO_URL" %q
@@ -423,30 +324,6 @@ git -C %q checkout FETCH_HEAD
 `, checkoutDir, checkoutDir, checkoutDir)
 }
 
-// listingScript is the list container's script: from inside the checkout,
-// find every layout file under the scan root and emit ONE YAML bundle — a
-// flat list of {path, content} entries, paths repository-root-relative,
-// contents as block scalars. The Go side (funcrepo.ParseBundle) re-derives
-// every boundary; this script only collects.
-//
-// A failed find fails the Job (set -e; the loop consumes find's output
-// from a file, never a pipe, so find's status is not swallowed): a mistyped
-// scan root must not silently produce an empty bundle, whose "empty
-// layout" sync would prune every existing child. The bundle is written to
-// a sibling temp path and renamed into place — an atomic rename within the
-// workspace emptyDir — so the concurrently running record container can
-// only ever observe a complete document (it treats the bundle's existence
-// as completeness; the pre-rename file is named .tmp and never mistaken
-// for an empty layout).
-//
-// Shell constraints this is shaped around (dash/busybox sh, like every
-// miura Job container): no NUL-delimited read loops, so paths are newline-
-// separated — a repository path containing a literal newline would be
-// split (harmless-by-design: the Go scan filters it out or reports it, and
-// never silently misapplies it). A path's YAML scalar is single-quoted
-// with doubled quotes. Content block scalars are indented by four; an
-// empty file's content is emitted as the empty string, since a block
-// scalar with no lines to anchor to would not parse.
 func listingScript() string {
 	return `set -eu
 cd "$CHECKOUT_DIR"
@@ -474,17 +351,6 @@ mv -f "$BUNDLE_FILE.tmp" "$BUNDLE_FILE"
 `
 }
 
-// listingRecordScript is the record container's script: read the Job's own
-// metadata for everything the ConfigMap is attributed with (the UID for
-// the owner reference, so ttlSecondsAfterFinished garbage-collects the
-// ConfigMap with the Job, and the funcrepo labels the sweep selects on),
-// then `kubectl create` the ConfigMap with the whole bundle as one
-// `bundle` data value. `create`, not `apply`, on purpose (create-only
-// RBAC), with AlreadyExists tolerated so a rerun is idempotent — the same
-// contract as recordScript in build.go, minus the build-specifics.
-//
-// The empty-bundle case is emitted as `bundle: ""` rather than as a block
-// scalar: a block scalar with no content lines would not parse.
 func listingRecordScript() string {
 	return fmt.Sprintf(`set -eu
 i=0
@@ -539,19 +405,6 @@ fi
 `, int(recordWaitTimeout/recordPollInterval))
 }
 
-// ensureListingResultWriter makes sure the listing Pod's identity exists —
-// the SAME namespace-scoped miura-build ServiceAccount/Role/RoleBinding the
-// build stage ensures (ensureBuildResultWriter): the two Pod shapes have
-// identical minimal needs (create on the Job's result ConfigMap, get on
-// their own Job), so minting a second set per namespace would duplicate a
-// grant for nothing, and reusing the names means one of the two stages
-// always finds the objects already ensured. This is a deliberate duplicate
-// of build.go's ensure logic, not a shared refactor: build.go is not to be
-// modified this round, and the funcrepo stays purely additive.
-//
-// Like ensureBuildResultWriter, nothing here carries an owner reference:
-// the three objects are shared by every build- and listing-Pod in the
-// namespace.
 func (r *FunctionRepositoryReconciler) ensureListingResultWriter(ctx context.Context, namespace string) error {
 	logger := log.FromContext(ctx)
 
@@ -621,15 +474,6 @@ func (r *FunctionRepositoryReconciler) ensureListingResultWriter(ctx context.Con
 	return nil
 }
 
-// sweepFuncrepoListingConfigMaps deletes the listing-result ConfigMaps of
-// earlier listings that nothing will collect on their own — the same
-// safety-net the build stage's sweep is (sweepBuildResultConfigMaps),
-// keyed on the funcrepo label pair instead of the function label. The
-// record container owner-references every ConfigMap it writes to its Job,
-// so ttlSecondsAfterFinished normally collects them; only a stray without
-// a Job owner reference (one created by hand, or by a listing that could
-// not write one) can outlive its usefulness, and only once it is not
-// today's listing.
 func (r *FunctionRepositoryReconciler) sweepFuncrepoListingConfigMaps(ctx context.Context, fr *miurav1alpha1.FunctionRepository) error {
 	if fr.Status.ResolvedCommit == "" {
 		return nil

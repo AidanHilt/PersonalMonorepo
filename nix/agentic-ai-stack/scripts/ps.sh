@@ -1,11 +1,5 @@
 #!/usr/bin/env bash
 # nix run $PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#ps
-#
-# A `ps`-equivalent wrapper over nono's own session listing. Every session
-# in this stack (every start-agent.sh run, and every shell.sh "<name>-shell")
-# now shares ONE nono XDG_STATE_HOME (see lib-common.sh's nono_state_dir),
-# so this is just a single `nono ps` call against it, run as the `pi`
-# user -- no more looping over per-run state directories.
 set -euo pipefail
 
 print_help() {

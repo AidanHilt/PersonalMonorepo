@@ -120,16 +120,6 @@ type Package struct {
 	VersionPackage string
 }
 
-// Cocogitto 7 builds a package tag out of exactly three pieces: the package
-// name, the monorepo version separator, and the *global* tag_prefix from
-// cog.toml. There is no per-package tag_prefix field, so these two constants
-// mirror the hand-owned section of cog.toml and must be changed together with
-// it (see monorepoVersionSeparator/tagPrefix there):
-//
-//   - cog.toml leaves monorepo_version_separator unset, so cocogitto's default
-//     "-" applies.
-//   - cog.toml sets tag_prefix = "v" in its fixed section, which applies to
-//     package tags and the monorepo's own tags alike.
 const (
 	monorepoVersionSeparator = "-"
 	globalTagPrefix          = "v"
@@ -291,12 +281,6 @@ func Discover(root, imagesDir string) ([]Package, error) {
 	return pkgs, nil
 }
 
-// bareVersionRe matches the bare literal semver an operator's VERSION file
-// must contain. Deliberately as strict as the values.nix literal rule: the
-// operators flake embeds this string verbatim in the chart's
-// version/appVersion and in the image tag, and the release workflow derives
-// registry tags from it, so a non-semver (or interpolated) value has to fail
-// here rather than in a half-published release.
 var bareVersionRe = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
 
 // MissingVersionFileError is returned when an operator directory has a
