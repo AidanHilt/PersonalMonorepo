@@ -353,6 +353,7 @@ miura:
   repo: oci://ghcr.io/aidanhilt/miura
   version: 0.1.2
   destinationNamespace: miura
+  chart: miura
   # After the knative-operator (no wave, i.e. 0) because miura consumes it, and
   # after istio's `miura-gateway` (wave 4) because the gateway is what miura's
   # generated RequestAuthentication/AuthorizationPolicy objects attach to and what
