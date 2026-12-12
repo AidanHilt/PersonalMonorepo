@@ -14,14 +14,6 @@ guidelines.
 
 - - -
 
-## miura-v0.1.1 - 2026-12-12
-#### Bug Fixes
-- (**miura**) correct inaccurate information; force release (#321) - (c9257f8) - Aidan Hilt
-#### Continuous Integration
-- (**ci**) fix error handling for manual dispatch (#320) - (0d3c299) - Aidan Hilt
-
-- - -
-
 ## miura-v0.1.0 - 2026-12-12
 #### Features
 - (**miura**) generate first-pass spec for funcrepo (#303) - (b2fbbf8) - Aidan Hilt
@@ -36,21 +28,6 @@ guidelines.
 - (**miura**) revert previous change to force rebuild (#309) - (ac56828) - Aidan Hilt
 #### Miscellaneous Chores
 - (**version**) miura-v0.1.0 - (3168626) - github-actions[bot]
-
-- - -
-
-## miura-v0.1.0 - 2026-12-12
-#### Features
-- (**miura**) generate first-pass spec for funcrepo (#303) - (b2fbbf8) - Aidan Hilt
-#### Bug Fixes
-- (**operators**) fix issues with cog syntax (#308) - (bc6a0f5) - Aidan Hilt
-- (**scripts**) call start-agent from cwd (#307) - (3eb5843) - Aidan Hilt
-- ignore merge commits on merges (#313) - (afb0df7) - Aidan Hilt
-- correct release process identity (#312) - (7929d0f) - Aidan Hilt
-#### Documentation
-- (**miura**) update docs to mention Go requirement (#316) - (8ade7bb) - Aidan Hilt
-- (**miura**) correct changelog pattern (#311) - (4b87fdc) - Aidan Hilt
-- (**miura**) revert previous change to force rebuild (#309) - (ac56828) - Aidan Hilt
 
 - - -
 
