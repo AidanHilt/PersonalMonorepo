@@ -39,5 +39,5 @@ authors = []
 path = "kubernetes/operators/operators/miura"
 changelog_path = "kubernetes/operators/operators/miura/CHANGELOG.md"
 public_api = false
-post_bump_hooks = ["sed -i 's/^.*$/{{version}}/' VERSION"]
+post_bump_hooks = ["sed -i 's/^.*$/{{version}}/' kubernetes/operators/operators/miura/VERSION"]
 
