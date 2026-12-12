@@ -24,6 +24,14 @@ authentik:
       tfVar:
         name: email
         type: string
+    # Mandatory for authentik 2026.11+: the Base URL is now required, and an automated install that leaves it unset
+    # fails to boot rather than falling back to a guess. It is per-cluster, so it has no default here -- each cluster
+    # that enables authentik supplies `authentik_base_url` through its vault terragrunt input.
+    AUTHENTIK_WEB__BASE_URL:
+      tfVar:
+        name: authentik_base_url
+        type: string
+        sensitive: false
   namespace: authentik
   mount: authentik
 bar-assistant:

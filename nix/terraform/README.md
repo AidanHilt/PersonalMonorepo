@@ -254,6 +254,21 @@ rxresu:
     merge into one `random_password` per environment, so the resource name
     carries that key plus the environment.
 
+The one `data` value that is required rather than optional is `authentik`'s
+`AUTHENTIK_WEB__BASE_URL`:
+
+- It is written as a `tfVar` (`tfVar.name: authentik_base_url`, `type:
+  string`, no `default`), so the module declares it as a required Terraform
+  variable and terraform fails at plan time for any environment that enables
+  `authentik` without supplying a value.
+- It is required because authentik 2026.11 made the Base URL mandatory: an
+  automated install that leaves it unset fails to boot (the server pod crash
+  loops on `ImproperlyConfigured`).
+- The value is per cluster, so it lives in that cluster's own `vault`
+  terragrunt input — `authentik_base_url` in
+  `terragrunt/<cluster>/vault/terragrunt.hcl`. Environments that do not
+  enable `authentik` never see the variable, so they need no input.
+
 One more key is read by Terraform only (the chart ignores it):
 
 - `groupName` — the entry counts as enabled when the entry named here is

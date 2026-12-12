@@ -8,6 +8,7 @@ include "root" {
 inputs = {
   basename(dirname(get_terragrunt_dir())) = true
   email                                   = get_env("EMAIL_ADDR")
+  authentik_base_url                      = "https://iam.staging-cluster-lb.lan"
   vpn_auth                                = get_env("VPN_AUTH")
   vpn_config                              = get_env("VPN_CONFIG")
   vault_url                               = get_env("VAULT_ADDR")
