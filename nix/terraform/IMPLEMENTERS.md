@@ -291,10 +291,17 @@ exercises the Darwin tier.
   `2026.2.0` — proxy-grant support deliberately deferred) and `miura-auth`
   (`goauthentik/authentik`, pinned `2026.5.2` — needs the writable
   `grant_types` field, which authentik 2026.5.0+ servers require for M2M
-  providers), along with `seaweedfs` (`JonasKop/seaweedfs`, pinned
-  `0.2.0`), declare `terraform.required_providers`; `vault`, `kubernetes`,
-  and `random` do not appear anywhere in this directory, so their provider
-  versions are whatever Terraform/terragrunt resolves unpinned.
+  providers), along with `seaweedfs`
+  (`registry.terraform.io/JonasKop/seaweedfs`, pinned `0.2.0`), declare
+  `terraform.required_providers`; `vault`, `kubernetes`, and `random` do not
+  appear anywhere in this directory, so their provider versions are whatever
+  Terraform/terragrunt resolves unpinned. `seaweedfs` spells out the registry
+  hostname because that provider is published only on
+  `registry.terraform.io`, not on `registry.opentofu.org` (a bare
+  `JonasKop/seaweedfs` source fails `tofu init` with "provider not found");
+  naming the host explicitly makes `tofu init` print a warning about it on
+  every run — a trade-off the repo accepted, see
+  [IMPROVEMENTS.md](IMPROVEMENTS.md).
 - **`vault` module needs a pre-existing `vault-sa-token` secret.**
   `vault-provider.nix`'s `standalone = true` path reads a Kubernetes secret
   named by `var.auth_secret_name` (default `vault-sa-token`) in

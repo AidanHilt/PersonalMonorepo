@@ -76,8 +76,11 @@ let
       };
     };
 
+    # JonasKop/seaweedfs is published only on the Terraform registry, not
+    # registry.opentofu.org, so the hostname is spelled out explicitly; tofu
+    # init warns about the explicitly named registry (accepted trade-off).
     terraform.required_providers.seaweedfs = {
-      source = "JonasKop/seaweedfs";
+      source = "registry.terraform.io/JonasKop/seaweedfs";
       version = "0.2.0";
     };
 

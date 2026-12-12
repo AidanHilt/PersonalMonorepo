@@ -58,9 +58,29 @@ why `vault-pki`/`authentik` don't need to.
 
 `terraform.required_providers` is declared for `authentik` and `miura-auth`
 (both `goauthentik/authentik`, pinned per module: `authentik` at `2026.2.0`,
-`miura-auth` at `2026.5.2`) and `seaweedfs` (`JonasKop/seaweedfs`, pinned
-`0.2.0`), but not for `vault`, `kubernetes`, or `random` anywhere in this
-directory — those resolve to whatever Terraform/terragrunt picks unpinned.
+`miura-auth` at `2026.5.2`) and `seaweedfs`
+(`registry.terraform.io/JonasKop/seaweedfs`, pinned `0.2.0`), but not for
+`vault`, `kubernetes`, or `random` anywhere in this directory — those
+resolve to whatever Terraform/terragrunt picks unpinned.
+
+### `seaweedfs` provider comes from the Terraform registry
+
+`JonasKop/seaweedfs` is published only on `registry.terraform.io`;
+`registry.opentofu.org` does not have it, so the short source
+`JonasKop/seaweedfs` fails `tofu init` with a "provider not found" error.
+`modules/seaweedfs/infra.nix` therefore spells out the full source address,
+`registry.terraform.io/JonasKop/seaweedfs`. Accepted trade-offs of doing
+that:
+
+- Every `tofu init` prints a warning about the explicitly named Terraform
+  registry.
+- OpenTofu's maintainers describe accessing the Terraform Registry from
+  OpenTofu as against that registry's ToS and an officially unsupported
+  edge case (opentofu/opentofu#2791 discussion).
+
+A filesystem or Nix-built provider mirror (via `.tofurc`/
+`TF_CLI_CONFIG_FILE`) would remove both the warning and the ToS question;
+that stays a future option rather than something scheduled here.
 
 ## `personalMonorepo` pin
 
