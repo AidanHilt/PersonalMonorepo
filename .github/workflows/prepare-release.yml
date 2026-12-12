@@ -26,6 +26,25 @@ name: prepare-release
 # — git identity, sync-cog-packages, the sync commit, and the direct-vs-PR
 # push switch all run unconditionally. Only the bump step itself differs.
 #
+# REQUIRED repository variable: RELEASE_MODE (i.e. vars.RELEASE_MODE), set
+# to `direct` or `pr` in Settings -> Secrets and variables -> Actions ->
+# Variables. It selects HOW the bump is published, and the job now FAILS
+# FAST when it is unset or holds any other value — see the first step of
+# the prepare job, and do not drop that guard. Historically the push steps
+# were gated on this variable and nothing else, so an unset RELEASE_MODE
+# ran a full sync/bump/commit/tag and then silently skipped BOTH push
+# steps: the bump looked successful and the runner took the result with it.
+#
+#   direct -> `git push --follow-tags origin main`: the bump commits and
+#             their tags land straight on main, and the tag push fires
+#             release-versioned-package.yml, which publishes the package's
+#             images and helm chart and cuts the GitHub release.
+#   pr     -> the bump is pushed to a `release/auto` branch (tags are NOT
+#             pushed at this point) and a release PR is opened against
+#             main. Once that PR merges, release-container-pr-merged.yml
+#             pushes the tags, which then triggers
+#             release-versioned-package.yml as in direct mode.
+#
 # There is deliberately NO `cog check -l` full-history gate here. Two
 # properties of this repo make one structurally unpassable: `cog check -l`
 # scans everything since the latest GLOBAL tag, with no per-package scoping
@@ -138,6 +157,27 @@ jobs:
     permissions:
       contents: write
     steps:
+      # Guard rail first, before any runner time is spent: both push steps at
+      # the bottom of this job are gated on vars.RELEASE_MODE, and an unset
+      # variable makes BOTH of those conditions false. That is exactly how
+      # bumps used to disappear — the full sync, commit and tag ran, nothing
+      # was pushed, and the runner took the result with it. Failing here names
+      # the missing setting instead of reporting a green run that published
+      # nothing. The `if` is the sole gate on purpose: no shell-side check, so
+      # the silent-skip failure mode cannot creep back in behind a condition
+      # that happens to evaluate false.
+      - name: Require the RELEASE_MODE repository variable
+        if: |
+          vars.RELEASE_MODE != 'direct' && vars.RELEASE_MODE != 'pr'
+        run: |
+          msg="RELEASE_MODE repository variable must be set to 'direct' or 'pr'."
+          msg="$msg Without it, both push steps below are skipped, so every bump commit"
+          msg="$msg and tag this job produces is dropped when the runner goes away."
+          msg="$msg Set it in the repository settings under Settings -> Secrets and"
+          msg="$msg variables -> Actions -> Variables (a variable, NOT a secret),"
+          msg="$msg then re-run this workflow."
+          echo "::error::$msg"
+          exit 1
       - name: Checkout
         uses: actions/checkout@v5
         with:
@@ -242,7 +282,9 @@ jobs:
             cog bump --package "$name" --patch
           done
       # --- direct-vs-PR switch ---
-      # Set repo variable RELEASE_MODE to "direct" or "pr".
+      # RELEASE_MODE (repo variable) is REQUIRED and is validated in the first
+      # step above: unset or unrecognised values fail the job instead of
+      # skipping both pushes after a bump has already been produced.
       - name: Push directly to main
         if: vars.RELEASE_MODE == 'direct'
         run: git push --follow-tags origin main
