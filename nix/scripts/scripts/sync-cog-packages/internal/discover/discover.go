@@ -8,7 +8,7 @@
 //
 //   - tag ("self-versioned"): version comes from cocogitto, via
 //     conventional-commit-driven semver bumps. This tool syncs these
-//     into cog.toml's generated [packages.*] section.
+//     into cog.toml's generated [monorepo.packages.*] section.
 //
 //   - versionPackage ("package-versioned"): version instead tracks a
 //     nixpkgs attribute path (the resolution mechanism for that is
@@ -120,10 +120,30 @@ type Package struct {
 	VersionPackage string
 }
 
-// TagPrefix returns the cocogitto tag prefix this package would use
-// (self-versioned only, but harmless to compute for either).
+// Cocogitto 7 builds a package tag out of exactly three pieces: the package
+// name, the monorepo version separator, and the *global* tag_prefix from
+// cog.toml. There is no per-package tag_prefix field, so these two constants
+// mirror the hand-owned section of cog.toml and must be changed together with
+// it (see monorepoVersionSeparator/tagPrefix there):
+//
+//   - cog.toml leaves monorepo_version_separator unset, so cocogitto's default
+//     "-" applies.
+//   - cog.toml sets tag_prefix = "v" in its fixed section, which applies to
+//     package tags and the monorepo's own tags alike.
+const (
+	monorepoVersionSeparator = "-"
+	globalTagPrefix          = "v"
+)
+
+// TagPrefix returns the full cocogitto 7 tag prefix for this package:
+// package name + monorepo version separator + global tag_prefix. Appending
+// the version literal (values.nix `tag` or VERSION file) yields the real git
+// tag, e.g. miura + "-" + "v" + 0.1.0 -> miura-v0.1.0. This is computed, not
+// read back from cog.toml, because cog.toml no longer carries a per-package
+// tag_prefix — CI consumes it (via -list) to reconstruct the tags cocogitto
+// would create.
 func (p Package) TagPrefix() string {
-	return p.Name + "-"
+	return p.Name + monorepoVersionSeparator + globalTagPrefix
 }
 
 // ChangelogPath is where cocogitto writes this package's changelog, as

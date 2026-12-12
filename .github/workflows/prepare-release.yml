@@ -39,6 +39,12 @@ on:
       - "nix/custom-images/flake.lock"
       - "nix/custom-images/flake.nix"
       - "kubernetes/operators/**"
+      # cog.toml itself is a trigger too: a change to its hand-owned cocogitto
+      # config/schema, or to the generated package section (e.g. a fix to
+      # sync-cog-packages' emission), has to re-run sync + cog bump against the
+      # packages — otherwise the correction only lands on the next unrelated
+      # package-directory push, and cog never gets a chance to parse it.
+      - "cog.toml"
 concurrency:
   group: prepare-release-main
   cancel-in-progress: false

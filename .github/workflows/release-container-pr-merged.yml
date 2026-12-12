@@ -1,5 +1,4 @@
 name: release-container-pr-merged
-
 # Only relevant when RELEASE_MODE = "pr". prepare-release.yml pushes
 # the bump commit (and cog-computed tags, held locally on the runner —
 # not pushed) to release/auto and opens a PR without pushing tags. This
@@ -8,17 +7,20 @@ name: release-container-pr-merged
 # before the bump commit is actually on main.
 #
 # Since tags aren't retained between workflow runs, this recomputes
-# them from cog.toml + values.nix state on the merged commit rather
+# them from cog.toml + the packages' version files (values.nix `tag` for
+# container images, VERSION for operators) on the merged commit rather
 # than trying to pass state between workflows.
-
+#
+# Both package roots are passed to sync-cog-packages: without
+# -operators-dir the listing covers only container images, and an
+# operator bumped in PR mode would never get its tag pushed.
 on:
   pull_request:
     types: [closed]
     branches: [main]
-
 env:
   IMAGES_DIR: nix/custom-images/images
-
+  OPERATORS_DIR: kubernetes/operators/operators
 jobs:
   push-tags:
     if: github.event.pull_request.merged == true && github.event.pull_request.head.ref == 'release/auto'
@@ -32,20 +34,27 @@ jobs:
           fetch-depth: 0
           ref: main
           token: ${{ secrets.RELEASE_BOT_TOKEN }}
-
       - name: Install Nix
         uses: cachix/install-nix-action@v27
-
-      - name: Tag each package at its current values.nix version
+      - name: Tag each package at its current version
         run: |
           # NOTE: this re-derives tags directly from the already-bumped
-          # `tag` fields in values.nix (source of truth per our design)
-          # rather than re-running `cog bump`, since cocogitto doesn't
-          # have a clean "re-tag an already-bumped commit without
-          # bumping again" mode. This keeps the two workflows honest:
-          # prepare-release computes and writes versions; this one only
-          # tags a commit that's now confirmed to be on main.
-          nix run "path:nix/scripts#sync-cog-packages" -- -images-dir "$IMAGES_DIR" -list=selfVersioned \
+          # version source of truth per our design — values.nix `tag` for
+          # container images, the VERSION file for operators — rather than
+          # re-running `cog bump`, since cocogitto doesn't have a clean
+          # "re-tag an already-bumped commit without bumping again" mode.
+          # This keeps the two workflows honest: prepare-release computes and
+          # writes versions; this one only tags a commit that's now confirmed
+          # to be on main.
+          #
+          # tagPrefix is the computed cocogitto 7 package tag prefix
+          # (<name>-v: package name + monorepo version separator + the global
+          # tag_prefix from cog.toml), so tagPrefix+tag is the real git tag,
+          # e.g. miura-v0.1.0.
+          nix run "path:nix/scripts#sync-cog-packages" -- \
+            -images-dir "$IMAGES_DIR" \
+            -operators-dir "$OPERATORS_DIR" \
+            -list=selfVersioned \
             | jq -r '.[] | "\(.tagPrefix)\(.tag)"' \
             | while read -r tagname; do
                 if git rev-parse "$tagname" >/dev/null 2>&1; then

@@ -1,7 +1,8 @@
 # sync-cog-packages
 
 Discovers releasable packages under this repository's **two** package roots and
-syncs their `[packages.*]` entries into the generated section of `cog.toml`.
+syncs their `[monorepo.packages.*]` entries into the generated section of
+`cog.toml`.
 
 - **container images** — the *images root* (default
   `nix/custom-images/images`).
@@ -25,7 +26,7 @@ field — never both.
   tag = "0.1.4";
 }
 ```
-Syncs into `cog.toml`'s generated `[packages.*]` section. Version comes
+Syncs into `cog.toml`'s generated `[monorepo.packages.*]` section. Version comes
 from conventional-commit-driven semver bumps.
 
 **package-versioned** — tracks a nixpkgs attribute, independent of cocogitto:
@@ -96,10 +97,17 @@ consumption via `fromJson(...)` in a GitHub Actions matrix:
 
 ```sh
 sync-cog-packages -list=packageVersioned
-# [{"name":"foo","dir":"...","source":"images","valuesNixPath":"...","tagPrefix":"foo-","versionPackage":"nodePackages.foo"}]
+# [{"name":"foo","dir":"...","source":"images","valuesNixPath":"...","tagPrefix":"foo-v","versionPackage":"nodePackages.foo"}]
 sync-cog-packages -list=selfVersioned
-# [{"name":"miura","dir":"kubernetes/operators/operators/miura","source":"operators","versionFilePath":"kubernetes/operators/operators/miura/VERSION","tagPrefix":"miura-","tag":"0.1.0"}]
+# [{"name":"miura","dir":"kubernetes/operators/operators/miura","source":"operators","versionFilePath":"kubernetes/operators/operators/miura/VERSION","tagPrefix":"miura-v","tag":"0.1.0"}]
 ```
+
+`tagPrefix` is the **computed** full package tag prefix — package name +
+monorepo version separator + the global `tag_prefix` — so `tagPrefix + tag` is
+the real git tag (`miura` + `-` + `v` + `0.1.0` = `miura-v0.1.0`). It is not a
+`cog.toml` field: cocogitto 7 has no per-package `tag_prefix` at all, so the
+`-v` half of that prefix is mirrored in this tool (see "Tags" below) and must
+be kept in step with `cog.toml`'s fixed section by hand.
 
 `source` is `images` or `operators`. CI uses it to scope a change in one root's
 shared scaffolding (a flake file, or the operators' shared builder) to **that
@@ -121,16 +129,18 @@ Everything **above** the marker is opaque, hand-owned text — global
 cocogitto config, commit type definitions, bump profiles, etc. This tool
 never reads or modifies it beyond leaving it byte-for-byte as-is.
 
-Everything **below** the marker is `[packages.*]` tables, fully
+Everything **below** the marker is `[monorepo.packages.*]` tables, fully
 recomputed on every run from the discovered directories of **both** roots:
 
 - Added: a new directory meeting either root's standard.
 - Removed: a directory that no longer exists, no longer has a literal
   `tag`, or no longer has a `VERSION`.
-- `path`, `changelog_path`, `tag_prefix`, and `bump_hooks` are always
+- `path`, `changelog_path`, `public_api`, and `post_bump_hooks` are always
   overwritten — these are fully derived from the directory name and
-  path, so there's nothing to preserve.
-- Any **other** key you hand-add to a `[packages.<name>]` table (e.g. a
+  path, so there's nothing to preserve. (`tag_prefix` and `bump_hooks` are
+  dropped if an older generated section still carries them: they are not
+  fields of a cocogitto 7 package table.)
+- Any **other** key you hand-add to a `[monorepo.packages.<name>]` table (e.g. a
   package-specific override) is preserved across regeneration, as long
   as the package still exists. Supported value types: strings, bools,
   numbers, and arrays of those. Nested inline tables aren't supported —
@@ -141,34 +151,84 @@ The first run requires the marker to already be present in `cog.toml`
 (add it once, by hand, at the point where the generated section should
 start).
 
+## The emitted schema (cocogitto 7)
+
+One package renders as exactly this:
+
+```toml
+[monorepo.packages.miura]
+path = "kubernetes/operators/operators/miura"
+changelog_path = "kubernetes/operators/operators/miura/CHANGELOG.md"
+public_api = false
+post_bump_hooks = ["sed -i 's/^.*$/{{version}}/' kubernetes/operators/operators/miura/VERSION"]
+```
+
+- `[monorepo.packages.<name>]`, **not** `[packages.<name>]`. Cocogitto 7 moved
+  monorepo packages under `[monorepo]`; a top-level `[packages.x]` table is
+  rejected outright ("unknown field `packages`, expected one of ...").
+- `public_api = false` is explicit and deliberate. It defaults to `true` in
+  cocogitto, which would make every package bump a public-API change — under
+  `cog bump --auto` each package bump would then also move the global monorepo
+  version. These packages are not the repository's public API, so they opt
+  out.
+- `post_bump_hooks`, not `bump_hooks` — there is no `bump_hooks` field in 7.x.
+  See below.
+- No `tag_prefix`: it is not a per-package field any more. See "Tags".
+
 ## Per-package bump hooks
 
 Per your monorepo having other package types with different release
 behavior, this tool does **not** write a global `pre_bump_hooks` /
 `post_bump_hooks` entry in the fixed section. Instead, every package
-gets its own `bump_hooks` array in its generated table, whose command
+gets its own `post_bump_hooks` array in its generated table, whose command
 rewrites the one version literal that package standard defines:
 
 ```toml
 # container image
-bump_hooks = ["sed -i 's/tag = \".*\";/tag = \"{{version}}\";/' <path>/values.nix"]
+post_bump_hooks = ["sed -i 's/tag = \".*\";/tag = \"{{version}}\";/' <path>/values.nix"]
 
 # operator
-bump_hooks = ["sed -i 's/^.*$/{{version}}/' <path>/VERSION"]
+post_bump_hooks = ["sed -i 's/^.*$/{{version}}/' <path>/VERSION"]
 ```
 
-**Note:** double check the `bump_hooks` key name against the cocogitto
-version you're pinning to before relying on this in CI — cocogitto's
-per-package hook config key has moved around across versions, and this
-was written from best recollection rather than a version-pinned docs
-check. `cog bump --help` / the cocogitto config schema for your version
-is the source of truth.
+They are **post**-bump hooks because the commands embed `{{version}}` — the
+version cocogitto has just computed for the package — so they can only run
+after the bump. A package-level `post_bump_hooks` list also overrides the
+global `post_package_bump_hooks` for that package, which is exactly the
+isolation wanted here.
 
-**This matters more now than it used to.** Before operators were added, the
-generated section was empty (no image qualified as self-versioned), so a wrong
-key name was never actually parsed by `cog`. Operators are the first packages
-that will appear there, so the first operator bump is the first time cocogitto
-sees this table — verify the key before that run.
+Verified against **cocogitto 7.0.0** (the version nixpkgs installs in the
+release workflows): `MonoRepoPackage`'s hook fields are `pre_bump_hooks` /
+`post_bump_hooks`, and the `{{version}}` hook template still exists. If the
+pinned cocogitto major version changes, re-check the field names against its
+config schema (`cog bump --help`, docs.rs `cocogitto::settings`) — they have
+moved across majors before.
+
+## Tags
+
+Cocogitto 7 builds a package tag out of three pieces only: the package name,
+`monorepo_version_separator` (default `-`, deliberately unset here), and the
+**global** `tag_prefix` from `cog.toml`'s fixed section (`v` here). There is no
+per-package `tag_prefix`. So a package's tags are:
+
+```
+<name>-v<version>        # e.g. miura-v0.1.0
+```
+
+which is exactly the `<package>-v<semver>` pattern the `release-*.yml`
+workflows trigger on, and `cog bump` parses `miura-v1.2.3` back as package
+`miura`, version `1.2.3`.
+
+Two consequences worth knowing:
+
+- `cog.toml`'s fixed section must keep `tag_prefix = "v"`. This tool mirrors
+  that value when it computes the `tagPrefix` reported by `-list`
+  (`discover.Package.TagPrefix`), because PR release mode reconstructs the
+  real tag as `tagPrefix + tag`. Change one without the other and the pushed
+  tags disagree with what cocogitto creates.
+- The global `tag_prefix` prefixes the monorepo's own generated tag too
+  (`generate_mono_repository_global_tag`), so global tags are `v`-prefixed as
+  well as package tags.
 
 ## Usage
 
