@@ -1127,6 +1127,76 @@ committing, so it has no branch at all).
   `config/agent/AGENTS.md`'s "Worktrees" section for how dispatch/
   validate/stage fits together.
 
+## Composing plan arguments (`agent-plan-create`)
+
+`agent-plan-create` takes long, multi-paragraph prose (`--context`,
+`--steps`, `--out-of-scope`, and optionally `--research`, `--notes`,
+`--style-guide`). Passing that inline is where dispatch most often
+breaks: a single unguarded `(`/`)` or apostrophe inside plan prose ends
+the shell word early and bash fails with `unexpected EOF while looking
+for matching ...` before the script runs at all, and embedded newlines
+are fragile even when the quoting survives. Quoting the whole value as
+one inline `"..."` argument works only if nothing inside it needs
+escaping.
+
+The pattern that works — proven across several full multi-paragraph
+dispatches in this repo — is heredoc-to-variable, one heredoc block per
+argument, then each variable double-quoted at use:
+
+```bash
+read -r -d '' CTX <<'EOF'
+Document a discovered shell-ergonomics pattern for dispatch workflows.
+When agents invoke agent-plan-create with long --context/--steps prose,
+inline quoting breaks easily; newlines are fragile too.
+EOF
+
+read -r -d '' STEPS <<'EOF'
+1. Read nix/agentic-ai-stack/IMPLEMENTERS.md to find the section(s)
+   covering the planning/dispatch workflow.
+2. Add a documented pattern entry there (behaviour notes included).
+3. Keep the addition prose-style and structure consistent.
+EOF
+
+read -r -d '' OUT <<'EOF'
+No changes to config/agent/AGENTS.md, no script changes, no new docs
+files, no code changes of any kind.
+EOF
+
+agent-plan-create \
+  --paths nix/agentic-ai-stack/IMPLEMENTERS.md \
+  --context "$CTX" \
+  --steps "$STEPS" \
+  --out-of-scope "$OUT"
+```
+
+What each piece is doing, and why it matters:
+
+- **`<<'EOF'` (quoted delimiter)** makes the heredoc body fully literal:
+  no `$VAR` expansion, no command substitution, no backslash processing.
+  Plan prose routinely contains `$`, backticks and `$(...)`; an unquoted
+  `<<EOF` would try to expand those before `read` ever sees them.
+- **`read -r -d '' VAR`** slurps the ENTIRE heredoc into the variable:
+  `-d ''` sets the delimiter to the empty string, i.e. read to EOF, so
+  newlines are kept verbatim instead of stopping at the first line. `-r`
+  stops `read` interpreting backslashes, so a literal `\` or `\n` in
+  plan prose survives exactly as typed.
+- **`"$VAR"` at use** is what keeps the embedded newlines as ONE
+  argument. An unquoted `$VAR` would word-split on the newlines and glob
+  the result — the plan file would arrive truncated or mangled.
+- **`read -r -d '' VAR` exits 1 by design** once it hits EOF (it reports
+  the missing delimiter rather than a clean success), so this idiom is
+  incompatible with `set -e` at the top of a dispatch script unless the
+  call is guarded: `read -r -d '' CTX <<'EOF' || true`.
+
+Per-argument heredoc blocks (rather than one giant block split apart)
+keep each plan section readable and independently copy-pasteable, which
+is what makes revising one section of a plan cheap. Short, single-
+paragraph values (`--out-of-scope 'No code changes.'`) are fine inline;
+the heredoc discipline is for the multi-paragraph ones.
+
+The script itself is unchanged by all of this — this is purely how to
+invoke it from bash without the shell eating the plan.
+
 ## Checks (`checks.<system>.agent-validate`)
 
 `agent-validate` preflights every affected flake for
