@@ -251,9 +251,13 @@ persistence:
   # (`/cache/$(POD_NAME)`): rclone's VFS cache is not safe to share between processes. That also means a cache directory
   # outlives the pod that wrote it, so a cache directory orphaned by a rollout stays behind - see the chart README's
   # runbook notes before pruning one by hand.
+  #
+  # `type` must be the bjw-s common v1 spelling `pvc` - this chart pins common 1.5.1, whose only valid spellings are
+  # pvc/emptyDir/hostPath/secret/configMap/custom/nfs. `persistentVolumeClaim` is the v2+ spelling and fails 1.5.1
+  # validation with "Not a valid persistence.type". Do not "fix" this while the library stays pinned at 1.5.1.
   cache:
     enabled: true
-    type: persistentVolumeClaim
+    type: pvc
     accessMode: ReadWriteMany
     size: 50Gi
     # Defaults to the cluster's default StorageClass (Longhorn in each of our clusters). Longhorn serves RWX through its
