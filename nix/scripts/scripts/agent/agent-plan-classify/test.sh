@@ -33,6 +33,7 @@ reset_state() {
   NIX_FILES=()
   LUA_FILES=()
   TF_DIRS=()
+  HCL_FILES=()
   DOCKERFILES=()
   AFFECTED_FLAKE_DIRS=()
   FLAKE_CHECK_DIRS=()
@@ -265,6 +266,11 @@ mkfile "$PLAIN/tool.nix"
 mkfile "$PLAIN/lua/config.lua"
 mkfile "$FLAKED/home/lua/flake-owned.lua"
 
+# Terragrunt HCL, both outside and inside a flake root. The repository's real
+# *.hcl files are all terragrunt configs, so the fixture mirrors that layout.
+mkfile "$PLAIN/terragrunt/qa-cluster/vault/terragrunt.hcl"
+mkfile "$FLAKED/home/hcl/flake-owned.hcl"
+
 # Filenames with a space and with a newline.
 mkfile "$PLAIN/spaces/with space.yaml"
 mkfile "$PLAIN/spaces/$NEWLINE_YAML_NAME"
@@ -457,6 +463,61 @@ scenario_lua_tools() {
   assert_tool_required "$tool_list" stylua "lua-tools: stylua still runs for a flake-owned lua file"
   assert_tool_required "$tool_list" nix "lua-tools: an affected flake requires nix"
   assert_tool_not_required "$tool_list" luacheck "lua-tools: flake-owned lua files never require legacy luacheck"
+}
+
+# Terragrunt HCL: *.hcl is its own profile, gated per file. Each changed
+# config gets exactly one read-only `terragrunt hcl fmt --file <path> --check`
+# LINT check. Deliberately neither `terragrunt hcl validate` (an
+# evaluation-time check: get_env, run_cmd, `generate` nix builds) nor a
+# whole-tree `hcl fmt --check` (terragrunt reports every heredoc file as
+# unformatted whatever its layout -- terragrunt/root.hcl is the case here -- so
+# a whole-tree run could never be green).
+scenario_hcl_per_file_lint() {
+  reset_state
+
+  local module="$PLAIN/terragrunt/qa-cluster/vault/terragrunt.hcl"
+  classify_paths "$ROOT" "$module" "$PLAIN/script.sh"
+
+  assert_contains HCL_FILES "$module" "hcl: a terragrunt config is classified"
+  assert_empty UNKNOWN_PATHS "hcl: a recognized .hcl file must not be reported as unknown"
+  assert_not_contains BASH_FILES "$module" "hcl: a .hcl file is not classified as bash"
+  assert_empty GO_MODULE_DIRS "hcl: a .hcl file is not classified as a Go package"
+  assert_contains BASH_FILES "$PLAIN/script.sh" "hcl: a shell file still classifies as bash"
+
+  local lint
+  lint="$(emit_lint_phase)"
+  assert_output_contains "$lint" "terragrunt hcl fmt($module)" \
+    "hcl: the LINT label names the file it covers"
+  assert_output_contains "$lint" "terragrunt hcl fmt --file $module --check" \
+    "hcl: the check is read-only and per file"
+  assert_output_not_contains "$lint" "hcl validate" "hcl: hcl validate is deliberately not a gate"
+  assert_output_contains "$lint" 'run_check LINT "shellcheck"' "hcl: a shell file keeps its legacy shellcheck"
+}
+
+# The HCL profile's one tool is terragrunt, required only when a non-flake
+# `.hcl` file will actually reach the check.
+scenario_hcl_tools() {
+  reset_state
+
+  classify_paths "$ROOT" "$PLAIN/terragrunt/qa-cluster/vault/terragrunt.hcl"
+
+  local tool_list
+  tool_list="$(required_tools_for_profiles)"
+  assert_tool_required "$tool_list" terragrunt "hcl-tools: terragrunt for a non-flake .hcl file"
+  assert_tool_not_required "$tool_list" nix "hcl-tools: no affected flake, so no nix"
+  assert_tool_not_required "$tool_list" shellcheck "hcl-tools: a .hcl file needs no shellcheck"
+
+  reset_state
+  classify_paths "$ROOT" "$FLAKED/home/hcl"
+
+  tool_list="$(required_tools_for_profiles)"
+  assert_tool_required "$tool_list" nix "hcl-tools: an affected flake requires nix"
+  assert_tool_not_required "$tool_list" terragrunt "hcl-tools: flake-owned .hcl files never require terragrunt"
+
+  local lint
+  lint="$(emit_lint_phase)"
+  assert_output_not_contains "$lint" "terragrunt hcl fmt(" \
+    "hcl-tools: a flake-owned .hcl file must not reach the legacy LINT check"
 }
 
 # Terraform directories: terraform-or-OpenTofu. tf_binary picks whichever
@@ -658,6 +719,8 @@ scenario_format_and_legacy_split
 scenario_tf_or_tofu
 scenario_lua_profiles
 scenario_lua_tools
+scenario_hcl_per_file_lint
+scenario_hcl_tools
 scenario_tools_non_flake
 scenario_tools_flake_owned
 scenario_tools_mixed

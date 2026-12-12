@@ -427,7 +427,7 @@ change (`agent-plan-create`), implements it in an isolated worktree
   directory overrides). Any path at or below one of those roots is
   "flake-owned": its legacy `LINT`/`BUILD_TEST` checks (shellcheck,
   `bash -n`, go vet/build/test, yamllint, statix, luacheck,
-  `terraform validate`, hadolint, helm lint) are suppressed, because the
+  `terraform validate`, hadolint, helm lint, `terragrunt hcl fmt`) are suppressed, because the
   flake's own `checks.<system>.agent-validate` aggregate covers them. `FORMAT`
   checks are never suppressed. `required_tools_for_profiles` mirrors that
   split: formatters are required for flake-owned files too,
@@ -444,6 +444,31 @@ change (`agent-plan-create`), implements it in an isolated worktree
   binary). `required_tools_for_profiles` requires the resolved binary, and
   the `terraform fmt`/`terraform validate` checks invoke it -- the check
   labels keep naming terraform because they name the check, not the binary.
+- **Terragrunt HCL.** `*.hcl` is its own profile (`HCL_FILES`), gated by one
+  read-only `terragrunt hcl fmt --file <path> --check` `LINT` check per file
+  (label `terragrunt hcl fmt(<path>)`), with `terragrunt` in
+  `required_tools_for_profiles` whenever a non-flake `.hcl` file will actually
+  reach it. Every `.hcl` file in this repo is a terragrunt config
+  (`terragrunt/root.hcl`, `<cluster>/env.hcl`,
+  `<cluster>/<module>/terragrunt.hcl`) and `terragrunt/` sits outside any
+  flake, so the check always runs for a terragrunt change. Two constraints
+  explain why the gate looks like this:
+  - **`hcl fmt --check` is scoped per file, never whole-tree.** Without
+    `--file` it walks the whole tree, and terragrunt reports *every* file
+    containing a heredoc as unformatted regardless of layout — verified on
+    `terragrunt/root.hcl` with five different layouts (`<<-EOF` with the body
+    at 4, 2 and 0 columns, plain `<<EOF` at 0, and the heredoc moved into
+    `locals`), while the same file without the heredoc passes. A whole-tree
+    run can therefore never be green, and it would mask real drift in the one
+    file a change actually touched.
+  - **`terragrunt hcl validate` is deliberately not a gate.** It is an
+    evaluation-time check, not a parse check: it runs `get_env`, `run_cmd`
+    (keepass) and each `generate` block, i.e. real `nix build`s. Running it
+    over `terragrunt/` reports no HCL parse errors at all — only
+    environmental failures (missing `EMAIL_ADDR`/`VPN_AUTH`/`VAULT_ADDR`/
+    `VAULT_TOKEN`, no keepass environment, one `nix/terraform` module
+    evaluation failure) — so it cannot pass in a sandbox or CI. A parse error
+    still surfaces: `hcl fmt` has to parse the file before it can format it.
 - **Preflight, exit 24, and `--warn-missing-flake-checks`.** Before any
   formatting, `agent-validate` resolves the current system with
   `nix eval --raw --impure --expr builtins.currentSystem` and checks each

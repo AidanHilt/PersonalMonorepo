@@ -114,6 +114,28 @@ mechanics and gotchas.
   the machine/checkout that ran `apply`, and isn't shared across machines
   or checkouts.
 
+## Validation and formatting
+
+- **Formatting is enforced per file, by `agent-validate`.** A changed
+  `*.hcl` file gets one read-only check,
+  `terragrunt hcl fmt --file <path> --check` (see
+  [nix/scripts/IMPLEMENTERS.md](../nix/scripts/IMPLEMENTERS.md)'s "Terragrunt
+  HCL" bullet). To fix drift by hand, run `terragrunt hcl fmt --file <path>`
+  from the repo root and review the diff.
+- **`terragrunt hcl fmt --check` cannot be run whole-tree.** Without `--file`
+  it reports *every* file containing a heredoc as needing formatting, whatever
+  its layout — that is why `root.hcl` (whose `generate` block holds a
+  `<<-EOF` script) is permanently flagged and why the gate is per file. It is
+  a terragrunt formatting limitation, not repo debt: do not "fix" `root.hcl`
+  by re-indenting the heredoc, and do not switch the gate to a whole-tree
+  invocation.
+- **`terragrunt hcl validate` is not a parse check.** It evaluates configs —
+  `get_env(...)`, `run_cmd(...)` (keepass secrets) and the `generate` block's
+  `nix build` all execute — so it only passes in a fully configured
+  environment (context active, secrets reachable, `aarch64-linux` builder
+  available). Run it manually when you want an end-to-end config check; in a
+  sandbox expect environmental errors only, no HCL syntax errors.
+
 ## Making changes
 
 - **Adding a module to an existing cluster**: see README.md's "Add a new

@@ -3,11 +3,10 @@
 # (pre-dispatch required-tools check and planning metadata) and agent-validate
 # (actual runtime check execution). Classifies a list of files/directories
 # into file-type "profiles" (bash, go, plain yaml, helm chart templates, helm
-# charts, nix, lua, terraform, dockerfiles), derives the tools each profile
-# needs,
-# and emits the concrete per-profile LINT/BUILD_TEST commands as
-# `run_check PHASE "name" cmd...` lines of shell text that a caller defining
-# `run_check` can `eval`.
+# charts, nix, lua, terraform, dockerfiles, terragrunt HCL), derives the tools
+# each profile needs, and emits the concrete per-profile LINT/BUILD_TEST
+# commands as `run_check PHASE "name" cmd...` lines of shell text that a
+# caller defining `run_check` can `eval`.
 #
 # YAML_FILES holds plain YAML only -- it is exactly what yamlfmt/yamllint are
 # handed, so Helm template sources (.yaml/.yml/.tpl/.gotmpl below a chart's
@@ -64,6 +63,7 @@ HELM_CHART_DIRS=()
 NIX_FILES=()
 LUA_FILES=()
 TF_DIRS=()
+HCL_FILES=()
 DOCKERFILES=()
 AFFECTED_FLAKE_DIRS=()
 FLAKE_CHECK_DIRS=()
@@ -279,6 +279,14 @@ classify_file() {
     add_unique TF_DIRS "$dir"
     return
     ;;
+  *.hcl)
+    # Terragrunt configs (root.hcl/env.hcl/terragrunt.hcl) are the only *.hcl
+    # files in this repo. HCL_FILES drives the per-file terragrunt LINT check
+    # (see emit_lint_phase); there is deliberately no FORMAT entry, because
+    # `terragrunt hcl fmt --file <path> --check` is itself a read-only check.
+    add_unique HCL_FILES "$f"
+    return
+    ;;
   Dockerfile | Dockerfile.* | *.dockerfile)
     add_unique DOCKERFILES "$f"
     return
@@ -304,6 +312,7 @@ classify_dir() {
   done < <(find "$d" -type f \( \
     -name '*.sh' -o -name '*.go' -o -name '*.yaml' -o -name '*.yml' \
     -o -name 'Chart.yaml' -o -name '*.nix' -o -name '*.lua' -o -name '*.tf' \
+    -o -name '*.hcl' \
     -o -name 'Dockerfile' -o -name 'Dockerfile.*' -o -name '*.dockerfile' \
     -o -path '*/templates/*.tpl' -o -path '*/templates/*.gotmpl' \
     \) -print0)
@@ -362,7 +371,7 @@ relativize_array() {
 #shellcheck disable=SC2329
 relativize_paths() {
   local repo_root="$1" name
-  for name in BASH_FILES GO_MODULE_DIRS YAML_FILES HELM_TEMPLATE_FILES HELM_CHART_DIRS NIX_FILES LUA_FILES AFFECTED_FLAKE_DIRS TF_DIRS DOCKERFILES; do
+  for name in BASH_FILES GO_MODULE_DIRS YAML_FILES HELM_TEMPLATE_FILES HELM_CHART_DIRS NIX_FILES LUA_FILES AFFECTED_FLAKE_DIRS TF_DIRS HCL_FILES DOCKERFILES; do
     relativize_array "$name" "$repo_root"
   done
 }
@@ -420,6 +429,11 @@ required_tools_for_profiles() {
   fi
   if any_non_flake_paths "${DOCKERFILES[@]+"${DOCKERFILES[@]}"}"; then
     tools+=(hadolint)
+  fi
+  # terragrunt is the one tool behind the HCL profile's LINT check, so it is
+  # required only when a non-flake `.hcl` file will actually reach it.
+  if any_non_flake_paths "${HCL_FILES[@]+"${HCL_FILES[@]}"}"; then
+    tools+=(terragrunt)
   fi
   # `nix` is required for every affected flake, not just for .nix files:
   # agent-validate preflights each checks.<system>.agent-validate contract
@@ -577,6 +591,26 @@ emit_lint_phase() {
       printf 'run_check LINT "hadolint(%s)" hadolint %s\n' "$f" "$(quote_list "$f")"
     done
   fi
+  if [[ ${#HCL_FILES[@]} -gt 0 ]]; then
+    # One read-only `terragrunt hcl fmt --file <f> --check` per file: the file
+    # is parsed and compared against terragrunt's formatting, so a parse error
+    # and formatting drift both surface, while nothing is rewritten (`--check`
+    # is the read-only mode; unlike the FORMAT-phase tools this never writes).
+    #
+    # Deliberately per file, not whole-tree, and deliberately not
+    # `terragrunt hcl validate`:
+    #   * `hcl fmt --check` without `--file` walks the whole tree, and
+    #     terragrunt reports ANY file containing a heredoc as unformatted no
+    #     matter its layout (terragrunt/root.hcl is the case here), so a
+    #     whole-tree run can never be green and would drown out real drift.
+    #   * `hcl validate` is an evaluation-time check: it runs get_env, run_cmd
+    #     and `generate` blocks (i.e. real `nix build`s), so it cannot pass in
+    #     a sandbox or CI without the whole runtime environment.
+    collect_non_flake_paths legacy "${HCL_FILES[@]+"${HCL_FILES[@]}"}"
+    for f in "${legacy[@]+"${legacy[@]}"}"; do
+      printf 'run_check LINT "terragrunt hcl fmt(%s)" terragrunt hcl fmt --file %s --check\n' "$f" "$(quote_list "$f")"
+    done
+  fi
 }
 
 #shellcheck disable=SC2329
@@ -631,5 +665,6 @@ any_checks_emitted() {
     ${#HELM_TEMPLATE_FILES[@]} -gt 0 || ${#HELM_CHART_DIRS[@]} -gt 0 ||
     ${#NIX_FILES[@]} -gt 0 || ${#LUA_FILES[@]} -gt 0 ||
     ${#AFFECTED_FLAKE_DIRS[@]} -gt 0 ||
-    ${#TF_DIRS[@]} -gt 0 || ${#DOCKERFILES[@]} -gt 0 ]]
+    ${#TF_DIRS[@]} -gt 0 || ${#HCL_FILES[@]} -gt 0 ||
+    ${#DOCKERFILES[@]} -gt 0 ]]
 }
