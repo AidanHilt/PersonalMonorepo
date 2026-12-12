@@ -65,7 +65,7 @@ kube-apiserver and that TLS stream does not survive an injected sidecar.
 `istio-system` (notably the `knative-local-gateway` Service), so two
 concurrent net-istio-based KnativeServing instances in one cluster collide.
 Miura's isolation therefore holds only while it is the sole net-istio
-consumer in the cluster.
+consumer in the cluster. This is an area for future research.
 
 After a fresh cluster sync expect: namespace `miura-serving` and the
 `miura-serving` KnativeServing CR; `config-domain` containing your
