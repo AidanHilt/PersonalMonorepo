@@ -11,7 +11,7 @@
 > exact boundary of what reconciles today.
 
 Miura turns a small spec into a running Knative function, fronted by
-Istio with optional JWT authentication. Miura handles building code, 
+Istio with optional JWT authentication. Miura handles building Go code,
 in addition to deploying knative functions.
 
 ## Prerequisites (the operator's contract)
