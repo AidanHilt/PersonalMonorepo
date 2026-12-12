@@ -1,6 +1,13 @@
 // Command main is the restore-scanner function: a miura funcrepo function that
-// runs on a 5-minute schedule (see miura.yaml) and repopulates PVCs whose names
-// were previously bound to a Longhorn volume that has since been deleted.
+// runs once a minute (see miura.yaml) and repopulates PVCs whose names were
+// previously bound to a Longhorn volume that has since been deleted.
+//
+// Repopulation works by setting spec.fromBackup on the Longhorn Volume CR the
+// recreated claim's volume will carry, because that is what Longhorn 1.8
+// initiates a restore from at attach time (the backup URL is used verbatim).
+// The volume has to still be pre-attach for the patch to be honored, which is
+// why the schedule is a minute and why a volume that got away is logged with
+// manual-intervention guidance instead of being patched late.
 //
 // One Knative PingSource delivery is one scan; the HTTP server exists only to
 // receive those deliveries, exactly like the other schedule-triggered functions

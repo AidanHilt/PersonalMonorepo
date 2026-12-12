@@ -1,7 +1,9 @@
 // Package scanner implements the restore-scanner function's body: it keeps a
 // last-known map of PersistentVolumeClaims to the Longhorn volume handle each
 // one is bound through, and repopulates a freshly created PVC from the newest
-// Longhorn backup of the volume that PVC's name used to hold.
+// Longhorn backup of the volume that PVC's name used to hold — by setting
+// spec.fromBackup on the Longhorn Volume CR the recreated claim's volume will
+// carry, before that volume attaches.
 //
 // The state lives in a ConfigMap that the function does not own (it is
 // provisioned alongside the function's ServiceAccount and RBAC), so the
@@ -126,4 +128,34 @@ func diffIDs(current, known map[string]string) (appeared, vanished []string) {
 	sort.Strings(appeared)
 	sort.Strings(vanished)
 	return appeared, vanished
+}
+
+// pendingRestoreIDs returns the claims whose restore is still outstanding and
+// worth looking at again this tick: they have an archived volume mapping, they
+// exist, this tick did not already handle them, and they are not bound to a
+// Longhorn volume yet — so their replacement volume simply has not been
+// provisioned when the scanner last looked.
+//
+// A claim that is already bound is deliberately left out: its volume exists, so
+// looking again would either be a no-op or, worse, point a volume that has been
+// in use at an old backup. The mapping is still kept for a later re-creation.
+func pendingRestoreIDs(
+	deleted map[string]string, claims map[string]*claimState, handled map[string]struct{},
+) []string {
+	ids := make([]string, 0, len(deleted))
+	for id, handle := range deleted {
+		if handle == "" {
+			continue
+		}
+		claim, exists := claims[id]
+		if !exists || claim.handle != "" {
+			continue
+		}
+		if _, done := handled[id]; done {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
 }

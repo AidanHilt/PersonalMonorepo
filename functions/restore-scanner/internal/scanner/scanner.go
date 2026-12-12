@@ -2,7 +2,6 @@ package scanner
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -11,6 +10,7 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -25,14 +25,15 @@ const (
 	// AutoRestoreLabel opts a PVC out of automatic repopulation when it is set
 	// to "false". Any other value (including absent) means "restore me".
 	AutoRestoreLabel = "backup.aidanhilt.com/auto-restore"
-	// RestoreAnnotation is the Longhorn restore-from-backup reference stamped on
-	// a PVC that is being repopulated from a backup.
-	RestoreAnnotation = "longhorn.io/from-backup"
 	// LonghornDriver is the CSI driver of a Longhorn-backed PersistentVolume.
 	LonghornDriver = "driver.longhorn.io"
 
 	// longhornGroup is the API group of Longhorn's own CRs.
 	longhornGroup = "longhorn.io"
+	// volumesResource is the resource Longhorn's Volume CRs live under. A
+	// restore is initiated by setting spec.fromBackup on the volume a claim's
+	// volume will be, before it attaches.
+	volumesResource = "volumes"
 	// backupVolumeLabel and backupNameLabel are the labels Longhorn's backup
 	// controller writes onto every Backup CR.
 	backupVolumeLabel = "backup-volume"
@@ -95,10 +96,17 @@ type Report struct {
 	// and how many it noticed are gone.
 	Appeared int
 	Vanished int
-	// Restored is how many PVCs were annotated with a restore reference.
+	// Restored is how many PVCs had a restore reference applied to their new
+	// Longhorn volume (or already carried it).
 	Restored int
-	// Skipped is how many appeared PVCs had nothing to do (opted out, or no
-	// completed backup of the mapped volume).
+	// Pending is how many PVCs have restore work outstanding: their Longhorn
+	// volume does not exist yet (looked at again next tick), or it is already past
+	// the point where a restore can be initiated (warning logged, mapping kept so
+	// a later re-creation still gets its chance).
+	Pending int
+	// Skipped is how many appeared PVCs had nothing to do (opted out, no
+	// completed backup of the mapped volume, or a restore reference the scanner
+	// will not overwrite).
 	Skipped int
 	// Failed is how many appeared PVCs hit an error and will be retried on the
 	// next tick.
@@ -108,8 +116,8 @@ type Report struct {
 // String renders the report for logging.
 func (r Report) String() string {
 	return fmt.Sprintf(
-		"pvc=%d appeared=%d vanished=%d restored=%d skipped=%d failed=%d",
-		r.Known, r.Appeared, r.Vanished, r.Restored, r.Skipped, r.Failed,
+		"pvc=%d appeared=%d vanished=%d restored=%d pending=%d skipped=%d failed=%d",
+		r.Known, r.Appeared, r.Vanished, r.Restored, r.Pending, r.Skipped, r.Failed,
 	)
 }
 
@@ -228,6 +236,18 @@ func (s *Scanner) Run(ctx context.Context) (Report, error) {
 		next.current[id] = handle
 	}
 
+	// A restore that could not be finished this tick keeps its mapping, and the
+	// claim is already recorded, so it would never count as appeared again. Retry
+	// those explicitly: the claim exists, has a mapping to restore from, and has
+	// no Longhorn volume bound yet (so its volume has not been provisioned).
+	for _, id := range pendingRestoreIDs(next.deleted, claims, appearedSet) {
+		claim := claims[id]
+		if err := s.repopulate(ctx, claim, &next, &report); err != nil {
+			report.Failed++
+			errs = append(errs, fmt.Errorf("%s: %w", id, err))
+		}
+	}
+
 	if err := s.save(ctx, next); err != nil {
 		errs = append(errs, err)
 	}
@@ -272,8 +292,15 @@ func (s *Scanner) snapshot(ctx context.Context) (map[string]*claimState, error) 
 	return out, nil
 }
 
-// repopulate stamps a restore reference on one appeared PVC, when its name was
-// previously bound to a volume and that volume has a completed backup.
+// repopulate points one appeared PVC's new Longhorn volume at the newest
+// completed backup of the volume the PVC's name used to be bound to.
+//
+// Longhorn 1.8 initiates a restore from the Volume CR's spec.fromBackup at
+// attach time (there is no PVC-annotation mechanism), so the patch has to land
+// while the volume is still pre-attach. A volume that does not exist yet, or one
+// that has already moved past that window, keeps its mapping and is looked at
+// again on a later tick — only a volume that is genuinely past the point of no
+// return needs a human.
 func (s *Scanner) repopulate(ctx context.Context, claim *claimState, next *state, report *Report) error {
 	id := pvcID(claim.pvc.Namespace, claim.pvc.Name)
 	handle := next.deleted[id]
@@ -305,40 +332,114 @@ func (s *Scanner) repopulate(ctx context.Context, claim *claimState, next *state
 	if err != nil {
 		return err
 	}
-	if claim.pvc.Annotations[RestoreAnnotation] == reference {
-		report.Skipped++
+
+	volumeName, err := volumeNameForClaim(claim.pvc)
+	if err != nil {
+		return err
+	}
+	gvr, volume, found, err := s.findVolume(ctx, volumeName)
+	if err != nil {
+		return err
+	}
+	if !found {
+		// CSI has not provisioned the volume yet. That is not a failure: the
+		// mapping stays pending and the next tick looks again.
+		report.Pending++
+		s.logf("claim %s: waiting for longhorn volume %s to be created", id, volumeName)
 		return nil
 	}
-	if err := s.annotate(ctx, claim.pvc, reference); err != nil {
+
+	state := volumeStateOf(volume)
+	if label := claimNameMismatch(state, claim.pvc); label != "" {
+		// Advisory only: the derived name decides where the patch goes, and it is
+		// unique to this claim, but a contradicting label is worth a log line.
+		s.logf(
+			"claim %s: WARNING volume %s carries %s=%q, contradicting the derived volume name; continuing on the name",
+			id, volumeName, claimNameLabel, label,
+		)
+	}
+
+	switch decideRestore(state, reference) {
+	case actionAlreadySet:
+		delete(next.deleted, id)
+		report.Restored++
+		s.logf("claim %s: volume %s already restores from backup %s", id, volumeName, latest.Name)
+		return nil
+	case actionConflict:
+		// Someone (or an earlier tick) pointed this volume at a different backup.
+		// Overwriting that is not this scanner's call, and the mapping is kept so
+		// a later delete/recreate cycle still gets its chance.
+		report.Skipped++
+		s.logf(
+			"claim %s: WARNING volume %s already has spec.fromBackup=%q, expected %q; leaving it alone",
+			id, volumeName, state.FromBackup, reference,
+		)
+		return nil
+	case actionTooLate:
+		// Attaching/attached with no fromBackup: Longhorn will never initiate the
+		// restore for this volume, and a late patch would only be ignored.
+		report.Pending++
+		s.logf(
+			"claim %s: WARNING volume %s is %q with no spec.fromBackup, so backup %s cannot be restored automatically; delete the claim and volume %s to retry on a fresh volume, or restore by hand",
+			id, volumeName, state.State, latest.Name, volumeName,
+		)
+		return nil
+	}
+
+	// Only a pre-attach volume with no restore reference reaches this point.
+	if err := s.patchFromBackup(ctx, gvr, volumeName, reference); err != nil {
 		return err
 	}
 
-	// Consumed: this name has been repopulated, so a later tick must not stamp
-	// the same reference again (or mistake the new PVC for a repopulation).
+	// Consumed: this name has been repopulated, so a later tick must not point a
+	// volume at the same backup again (or mistake the new PVC for a repopulation).
 	delete(next.deleted, id)
 	report.Restored++
-	s.logf("claim %s: restoring volume %s from backup %s", id, handle, latest.Name)
+	s.logf("claim %s: restoring longhorn volume %s from backup %s", id, volumeName, latest.Name)
 	return nil
 }
 
-// annotate merges the restore reference into the PVC's annotations.
-//
-// A merge patch carries no resourceVersion, so it cannot conflict with a
-// concurrent writer, and applying it twice is a no-op.
-func (s *Scanner) annotate(ctx context.Context, pvc *corev1.PersistentVolumeClaim, reference string) error {
-	patch, err := json.Marshal(map[string]any{
-		"metadata": map[string]any{
-			"annotations": map[string]string{RestoreAnnotation: reference},
-		},
-	})
-	if err != nil {
-		return fmt.Errorf("building annotation patch: %w", err)
+// findVolume reads the Volume CR a claim's volume will carry, trying the
+// configured API versions in order so a CRD served under only one of them still
+// works. found is false when no version serves a volume of that name, which is
+// the normal state until CSI has provisioned one.
+func (s *Scanner) findVolume(
+	ctx context.Context, name string,
+) (schema.GroupVersionResource, *unstructured.Unstructured, bool, error) {
+	var lastErr error
+	for _, version := range s.cfg.LonghornAPIVersions {
+		gvr := schema.GroupVersionResource{Group: longhornGroup, Version: version, Resource: volumesResource}
+		volume, err := s.dynamic.Resource(gvr).Namespace(s.cfg.LonghornNamespace).
+			Get(ctx, name, metav1.GetOptions{})
+		if err == nil {
+			return gvr, volume, true, nil
+		}
+		if apierrors.IsNotFound(err) {
+			// Either the volume does not exist (yet), or the CRD is not served under
+			// this version; the next version tells the two apart.
+			continue
+		}
+		lastErr = err
 	}
-	_, err = s.core.PersistentVolumeClaims(pvc.Namespace).Patch(
-		ctx, pvc.Name, types.MergePatchType, patch, metav1.PatchOptions{},
-	)
+	if lastErr != nil {
+		return schema.GroupVersionResource{}, nil, false,
+			fmt.Errorf("reading longhorn volume %s: %w", name, lastErr)
+	}
+	return schema.GroupVersionResource{}, nil, false, nil
+}
+
+// patchFromBackup sets spec.fromBackup on one Volume CR.
+func (s *Scanner) patchFromBackup(
+	ctx context.Context, gvr schema.GroupVersionResource, volumeName, reference string,
+) error {
+	patch, err := fromBackupPatch(reference)
 	if err != nil {
-		return fmt.Errorf("annotating claim %s/%s: %w", pvc.Namespace, pvc.Name, err)
+		return err
+	}
+	_, err = s.dynamic.Resource(gvr).Namespace(s.cfg.LonghornNamespace).
+		Patch(ctx, volumeName, types.MergePatchType, patch, metav1.PatchOptions{})
+	if err != nil {
+		return fmt.Errorf("patching longhorn volume %s: %w", volumeName, err)
 	}
 	return nil
 }
@@ -391,8 +492,9 @@ func backupRecordOf(backup *unstructured.Unstructured) backupRecord {
 	return record
 }
 
-// restoreReference is the value of the restore-from-backup annotation: the
-// backup's own URL, which is what Longhorn's fromBackup expects.
+// restoreReference is the value of the Volume CR's spec.fromBackup: the
+// backup's own URL, used verbatim because it is exactly the URL Longhorn's
+// backupstore decoder expects.
 func (s *Scanner) restoreReference(ctx context.Context, backup backupRecord, volumeName string) (string, error) {
 	if backup.URL != "" {
 		return backup.URL, nil

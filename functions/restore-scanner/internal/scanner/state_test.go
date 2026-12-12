@@ -123,6 +123,35 @@ func TestDiffIDs(t *testing.T) {
 	}
 }
 
+func TestPendingRestoreIDs(t *testing.T) {
+	deleted := map[string]string{
+		// Unbound claim: its replacement volume has not been provisioned yet, so
+		// this is the retry case.
+		"media/awaiting": "pvc-old-1",
+		// Already bound: not a retry (and not safe to look at again).
+		"media/bound": "pvc-old-2",
+		// Handled earlier this tick as an appeared claim.
+		"media/handled": "pvc-old-3",
+		// No such claim any more: stays archived for a future re-creation.
+		"media/gone": "pvc-old-4",
+		// An empty mapping is not a restore source.
+		"media/empty": "",
+	}
+	claims := map[string]*claimState{
+		"media/awaiting": {handle: ""},
+		"media/bound":    {handle: "pvc-new"},
+		"media/handled":  {handle: ""},
+		"media/empty":    {handle: ""},
+	}
+	handled := map[string]struct{}{"media/handled": {}}
+
+	got := pendingRestoreIDs(deleted, claims, handled)
+	want := []string{"media/awaiting"}
+	if !slices.Equal(got, want) {
+		t.Errorf("pendingRestoreIDs() = %v, want %v", got, want)
+	}
+}
+
 func TestOptedOut(t *testing.T) {
 	tests := []struct {
 		name   string
