@@ -70,6 +70,39 @@ qa-cluster:
     authentik:
       owner: authentik
   storage: 1Gi
+  # CNPG-owned Postgres backups: daily base backups plus a continuous WAL
+  # archive, both written to the rclone BACKUP-PLANE bridge's S3 bucket (Postgres
+  # backup data deliberately does NOT go through Longhorn). OFF everywhere by
+  # default -- an environment opts in from its configuration-data
+  # master-stack.yaml:
+  #
+  #   postgres:
+  #     dependentApps:
+  #       postgres-cluster:
+  #         defaultValues: |
+  #           {{ $.Values.env }}:
+  #             enabled: true
+  #             backup:
+  #               enabled: true
+  #
+  # templates/main.yaml hardcodes what is a contract with that bridge and not a
+  # per-environment knob: the endpoint URL
+  # (http://rclone-bridge-backup.backup.svc.cluster.local:8080), the destination
+  # (s3://cnpg-backups@local/), the credentials Secret and its two keys
+  # (`postgres-backup-credentials` in namespace postgres, keys ACCESS_KEY_ID and
+  # ACCESS_SECRET_KEY). That Secret is created outside this chart and is only
+  # referenced here, so a cluster with backup disabled needs nothing extra.
+  # Encryption is off on both sides: no `wal.encryption` (the CNPG default of
+  # AES256 is explicitly cleared) and no bucket-side encryption, because the
+  # bridge is plain HTTP onto a local bucket.
+  backup:
+    enabled: false
+    # Six-field cron (seconds first, as CNPG's ScheduledBackup expects), so
+    # "0 30 2 * * *" means 02:30 daily.
+    schedule: "0 30 2 * * *"
+    # Recovery window kept for the base backups (`retentionPolicy`) and for the
+    # WAL archive (`wal.retention`), in Barman's <n><unit> form (14d, 4w, ...).
+    retention: "14d"
 staging-cluster:
   enabled: false
   roles:
@@ -130,6 +163,13 @@ staging-cluster:
     authentik:
       owner: authentik
   storage: 1Gi
+  # Off in the chart defaults; staging enables this from
+  # configuration-data/staging-cluster/master-stack.yaml. See qa-cluster above
+  # for the full description of the block.
+  backup:
+    enabled: false
+    schedule: "0 30 2 * * *"
+    retention: "14d"
 prod-cluster:
   enabled: false
   replicas: 2
@@ -191,3 +231,9 @@ prod-cluster:
     authentik:
       owner: authentik
   storage: 50Gi
+  # Off in the chart defaults; see qa-cluster above for the full description of
+  # the block.
+  backup:
+    enabled: false
+    schedule: "0 30 2 * * *"
+    retention: "14d"

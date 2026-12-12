@@ -63,6 +63,22 @@ kyverno:
     enabled: true
 postgres:
   enabled: true
+  # CNPG backups are OFF in the postgres-config chart's defaults; this cluster
+  # opts in here. The endpoint, destination and credentials Secret
+  # (`postgres-backup-credentials`, created by the rclone BACKUP-PLANE bridge
+  # dispatch) are fixed in that chart's templates/main.yaml; the schedule and
+  # retention here fall back to the chart's values defaults (daily, 14d).
+  #
+  # `defaultValues` is a STRING, so Helm replaces the chart's
+  # `{{ $.Values.env }}: enabled: true` default wholesale instead of merging
+  # into it -- which is why `enabled` is restated below.
+  dependentApps:
+    postgres-cluster:
+      defaultValues: |
+        {{ $.Values.env }}:
+          enabled: true
+          backup:
+            enabled: true
 # The miura operator and, through `groupName: miura` on its master-stack entry,
 # the miura-funcrepo FunctionRepository that scans this repo's functions/ tree.
 miura:
