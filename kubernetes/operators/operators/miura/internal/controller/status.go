@@ -90,24 +90,6 @@ func setPaused(fn *miurav1alpha1.Function) {
 	})
 }
 
-// applyServingStatus copies the generated Knative Service's own routing state
-// onto fn: the Routed condition from the Service's RoutesReady condition, and
-// status.url from the Service's status.url.
-//
-// Miura stopped authoring the external route on 2026-12-12 (net-istio does it
-// from the Knative Serving instance's configuration — see IMPLEMENTERS.md,
-// "Knative platform ownership"), so reporting the Knative Service's status is
-// both the only honest answer and the one that cannot drift from what is
-// actually routable. status.url therefore mirrors the Service's URL exactly: no
-// path suffix, because the Function's pathPrefix is no longer part of any route.
-//
-// This is the base layer of the routing picture, not the whole of it: when
-// reconcileDomainMappings (domainmapping.go) reconciles a DomainMapping for a
-// custom host, applyDomainMappingStatus below folds the mapping's own state
-// into what this wrote. With no mapping needed this answer is the whole truth.
-//
-// With no triggers.http the Service is cluster-local, so it has no external URL
-// and no Routed condition, exactly as before.
 func applyServingStatus(fn *miurav1alpha1.Function, svc *unstructured.Unstructured) {
 	if fn.Spec.Triggers.HTTP == nil {
 		fn.Status.URL = ""

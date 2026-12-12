@@ -9,13 +9,6 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-// The label scheme every generated Function carries. They are what backs
-// the controller's sweep List selector and its child watch (an owner
-// reference cannot back either) — the same label-sweep, no-finalizer
-// contract as every other miura-owned child. The constants live here rather
-// than in the controller package so the pure package can stamp the labels
-// without an import cycle; the controller references these, and does not
-// declare its own. (The listing Job's bundle ConfigMap carries them too.)
 const (
 	// LabelManaged marks every object miura generated.
 	LabelManaged = "miura.io/managed"

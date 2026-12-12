@@ -203,16 +203,6 @@ fi
 PROFILE_FLAG="$(profile_flag_read "$RUN_DIR")"
 AGENT_DIR="$(agent_dir_for "$PROFILE_FLAG")"
 
-# NIX_COMMAND_HOME: the HOME (and the one exact fs_write grant) of the
-# `nix` command's own mediated sandbox inside a session -- see
-# profiles/work.base.json and IMPLEMENTERS.md's "Nix daemon access".
-# start-agent.sh creates it too, but its location is under /tmp, so a
-# tmp-cleaner sweep between the main launch and this shell would leave the
-# sandboxed nix command with a HOME that doesn't exist and (worse) a
-# getcwd() it can't resolve. Creating it here keeps a shell session usable
-# on its own; `mkdir -p` is idempotent, so the normal path is a no-op.
-# Skipped for a run of a profile with no mediated `nix` command at all
-# (dm) -- same skip start-agent.sh makes, keyed off the same flag.
 if [ "$PROFILE_FLAG" != "dm" ]; then
   sudo -u pi mkdir -p "$NIX_COMMAND_HOME"
 fi

@@ -21,20 +21,6 @@ import (
 	"miura/internal/funcrepo"
 )
 
-// applyFuncrepoLayout applies every generated Function of the validated
-// layout (spec replaced wholesale), prunes the ones the layout no longer
-// names, and refreshes fr.Status.Functions from what was applied. It
-// returns "" on success, or the NameConflict message when the apply was
-// aborted.
-//
-// The ownership check runs over the WHOLE layout before anything is
-// written: a funcrepo never adopts an object it does not own, and —
-// consistent with validate-then-apply atomicity — one conflicting object
-// aborts the whole apply, leaving every child (conflicted or not)
-// untouched. The check reads the funcrepo label pair AND the controller
-// owner reference: labels alone would accept a user-created object that
-// happened to carry them, an owner reference alone cannot be selected in
-// the sweep.
 func (r *FunctionRepositoryReconciler) applyFuncrepoLayout(ctx context.Context, fr *miurav1alpha1.FunctionRepository, commit string, functions []*miurav1alpha1.Function) (string, error) {
 	logger := log.FromContext(ctx)
 

@@ -72,13 +72,6 @@ func (r *FunctionReconciler) usesManagedGateway(fn *miurav1alpha1.Function) bool
 	return namespace == r.Config.DefaultGatewayNamespace && name == r.Config.DefaultGatewayName
 }
 
-// httpHost returns the external hostname fn's HTTP trigger is served at
-// (spec.triggers.http.hostname when set, else "<name>.<--default-domain>") and
-// whether triggers.http is set at all. It is the host the generated
-// AuthorizationPolicy admits, and it is derived exactly the way net-istio
-// derives a Function's public host from the KnativeServing config miura writes
-// (config-domain plus the "<name>.<domain>" domainTemplate), so the allow rule
-// and the route cannot disagree about the host.
 func (r *FunctionReconciler) httpHost(fn *miurav1alpha1.Function) (string, bool) {
 	http := fn.Spec.Triggers.HTTP
 	if http == nil {

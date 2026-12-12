@@ -44,15 +44,6 @@ const (
 	knativeEventingNamespace = "miura-eventing"
 	knativeEventingName      = "miura-eventing"
 
-	// sugarNamespaceSelectorKey is the config-sugar data key the eventing "sugar"
-	// controllers read their namespace filter from. It is what turns the
-	// eventing.knative.dev/injection label eventing.go writes into a Broker: with
-	// no selector configured (the shipped config-sugar holds only an `_example`
-	// block) the parsed selector is nil and matches *nothing* —
-	// metav1.LabelSelectorAsSelector(nil) is labels.Nothing(), not
-	// labels.Everything() — so every labelled namespace is skipped silently and no
-	// Broker is ever created (live finding on staging, eventing 1.21.1,
-	// 2026-12-08).
 	sugarNamespaceSelectorKey = "namespace-selector"
 
 	brDefaultConfigKey = "default-br-config"
@@ -298,29 +289,6 @@ func desiredKnativeEventing(cfg *config.Config) (*unstructured.Unstructured, err
 	return cr, nil
 }
 
-// knativeEventingConfig assembles the eventing instance's spec.config: the two
-// Knative ConfigMaps miura is the single writer of (config-sugar and
-// config-br-defaults), in the shape the knative-operator applies them.
-//
-// The map keys are ConfigMap names, not ConfigMap data keys: the operator writes
-// spec.config[key] as the data of the ConfigMap named "config-<key>", so the key
-// for config-br-defaults is "br-defaults", and "br" — which looked for a
-// config-br no manifest ships — silently did nothing (live failure on staging,
-// 2026-12-08: config-br-defaults kept the operator's own wrong data and every
-// Broker failed ChannelTemplateFailed).
-//
-// Why every leaf here is a string: exactly as on the serving instance, the
-// operator writes each key's value verbatim as the *data* of the ConfigMap named
-// "config-<key>", and ConfigMap data is map[string]string — see the long comment
-// on knativeServingConfig. A nested map under spec.config is rejected by the CRD
-// schema.
-//
-// Only these two keys are asserted. The operator's other eventing ConfigMaps
-// (config-features, config-br-default-channel itself, ...) stay operator-managed.
-//
-// Unlike the serving instance's config, none of this is derived from a flag: the
-// eventing namespace is a constant of the install (knativeEventingNamespace), and
-// both values are fixed statements about how miura asks for brokers.
 func knativeEventingConfig() (map[string]interface{}, error) {
 	namespaceSelector, err := sugarNamespaceSelector()
 	if err != nil {
@@ -330,19 +298,6 @@ func knativeEventingConfig() (map[string]interface{}, error) {
 		"sugar": map[string]interface{}{
 			sugarNamespaceSelectorKey: namespaceSelector,
 		},
-		// config-br-defaults: what a Broker with no template of its own gets.
-		//
-		// The key is the ConfigMap's own name minus the "config-" prefix, because
-		// that is the operator's rule: spec.config[key] is written as the data of
-		// the ConfigMap named "config-<key>". Anything else is silently
-		// swallowed — with "br" the operator looked for a config-br no manifest
-		// ships, left config-br-defaults at the operator's own wrong default, and
-		// every Broker created since failed Ready=False with
-		// ChannelTemplateFailed (live on staging, 2026-12-08). The sugar entry
-		// above works for precisely this reason: "sugar" -> config-sugar.
-		//
-		// Under it, brDefaultConfigKey is the *data* key inside that ConfigMap,
-		// which is a different string by the operator's design.
 		"br-defaults": map[string]interface{}{
 			brDefaultConfigKey: brDefaultConfig(),
 		},
@@ -390,15 +345,6 @@ func brDefaultConfig() string {
 `, brDefaultChannelConfigMapName, knativeEventingNamespace)
 }
 
-// reconcilePlatform ensures miura's Knative Serving instance exists and is
-// configured the way miura needs it, records the result on fn's PlatformReady
-// condition, installs Knative Eventing when (and only when) fn needs it, and
-// reports whether the serving pipeline may run.
-//
-// A false return is not an error: the platform simply is not Ready yet, and the
-// caller must not apply a Knative Service (builds keep running). The one
-// returned error is miura's own failure to write the namespace or the CR, which
-// is a real reconcile error.
 func (r *FunctionReconciler) reconcilePlatform(ctx context.Context, fn *miurav1alpha1.Function) (bool, error) {
 	cr, err := r.ensureKnativeServing(ctx)
 	if err != nil {
@@ -546,12 +492,6 @@ func applyKnativeEventing(cr, desired *unstructured.Unstructured) error {
 	return unstructured.SetNestedMap(cr.Object, specConfig, "spec", "config")
 }
 
-// reconcileEventing installs Knative Eventing because fn asks for it, and
-// records the outcome on EventingReady. It deliberately returns no error and its
-// caller ignores it: a Function whose events/schedules cannot be delivered yet
-// has a condition saying so, but its build and its HTTP serving must keep
-// working — an eventing install failure (knative 1.21.1's missing manifests, for
-// one) is not a reason to fail every Function reconcile.
 func (r *FunctionReconciler) reconcileEventing(ctx context.Context, fn *miurav1alpha1.Function) {
 	logger := log.FromContext(ctx)
 

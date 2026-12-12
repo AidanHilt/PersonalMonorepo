@@ -73,28 +73,11 @@ const (
 	buildResultRetryInitial = 30 * time.Second
 	buildResultRetryMax     = 5 * time.Minute
 
-	// recordWaitTimeout bounds how long the record container waits for the build
-	// container's result file before failing. A failing `ko build` exits the
-	// build container nonzero and fails the Pod regardless, so this only guards
-	// the record side (an API server it cannot reach); it exists so that case
-	// fails the Job fast instead of hanging it forever. A record container that
-	// exits nonzero fails the Job through backoffLimit (1), which feeds the
-	// existing Failed path — the Function never sits at Building forever.
 	recordWaitTimeout = 5 * time.Minute
 	// recordPollInterval is how often the record container looks for that file.
 	recordPollInterval = 2 * time.Second
 )
 
-// effectivePushSecret returns the name of the Secret the build Job
-// projects into $DOCKER_CONFIG: spec.build.pushSecretRef.name when set,
-// otherwise the operator-wide --default-push-secret, otherwise "" (no
-// push Secret configured at all). Both the push-secret preflight below
-// and desiredBuildJob call it, so the Secret that is checked and the
-// Secret that is mounted can't drift apart. serving.go calls it too, to
-// attach the same Secret as the Knative Service's imagePullSecrets — the
-// credential that can push can pull, and a private registry package is
-// otherwise unpullable by the runtime Pods even though the build Job
-// pushed it successfully.
 func (r *FunctionReconciler) effectivePushSecret(fn *miurav1alpha1.Function) string {
 	if fn.Spec.Build.PushSecretRef != nil && fn.Spec.Build.PushSecretRef.Name != "" {
 		return fn.Spec.Build.PushSecretRef.Name
@@ -396,18 +379,6 @@ func buildResultNeedsOwner(cm *corev1.ConfigMap) bool {
 	return metav1.GetControllerOf(cm) == nil
 }
 
-// RBAC for the build result handoff. The "record" container of every build Pod
-// creates its Job's result ConfigMap, which is what the reconciler reads back —
-// and build.go itself reads them, sweeps strays, and ensures the three objects
-// that grant the Pod that write. controller-gen cannot scope a marker to a
-// namespace, so these are cluster-wide grants; the operator only ever writes
-// ConfigMaps in a Function's own namespace, and the ServiceAccount/Role/
-// RoleBinding it ensures there are the same three fixed names.
-//
-// The Pod's own grant lives in the Role this creates (create on configmaps, get
-// on the one Job it belongs to), not here: the operator's grant is what reads and
-// sweeps, the Role's is what the record container gets.
-//
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=roles,verbs=get;list;watch;create;update;patch
@@ -691,45 +662,6 @@ func (r *FunctionReconciler) desiredBuildJob(fn *miurav1alpha1.Function, jobName
 	}
 }
 
-// recordScriptTemplate is the record container's script: %s is the result file's
-// path in the shared workspace, %d the wait bound in recordPollInterval ticks.
-// It is a template rather than a literal so the file it waits for and the path
-// the build container writes through cannot drift apart, and so the contract is
-// testable as data (build_test.go). Any other percent sign in the script must be
-// written %%: fmt.Sprintf is what renders this.
-//
-// What it does, in order:
-//
-//   - waits for the build container's result file, bounded (see
-//     recordWaitTimeout). A failing `ko build` exits that container nonzero and
-//     fails the whole Pod already, so the bound only guards a record-side
-//     inability to reach the API server: it fails the Job (backoffLimit 1, then
-//     the existing Failed path) instead of hanging it forever.
-//   - reads the Job's own metadata for everything the ConfigMap is attributed
-//     with: the UID for the owner reference, so ttlSecondsAfterFinished
-//     garbage-collects the ConfigMap with the Job, and the miura.io/function
-//     label the sweep selects on. One object, which is why the container's env
-//     carries nothing but JOB_NAME/JOB_NAMESPACE. Reading it is the `get` on
-//     batch/jobs in the Role ensureBuildResultWriter creates; the downward API
-//     could not do this, since it exposes the Pod's own UID and not its owner's.
-//   - `kubectl create`s the ConfigMap, treating AlreadyExists as success so a
-//     rerun is idempotent and an earlier successful record is never overwritten.
-//     `create` and not `apply` on purpose: it needs only the create verb, while
-//     apply would also need get and patch on ConfigMaps.
-//
-// The manifest is assembled into a shell variable and piped in, rather than
-// written out to the workspace first: a heredoc may not be attached to the
-// command being command-substituted — `if ! out=$(kubectl create -f - <<EOF` —
-// because dash/busybox sh, which is what the record container runs (`sh -c`),
-// fails to parse it (live failure on staging: "syntax error near unexpected
-// token `then' while looking for matching `)'", every record container exiting
-// 2 and failing every build Job, 2026-12-08). A heredoc feeding `cat` *inside*
-// the substitution is valid POSIX and parses everywhere, and it is what keeps
-// the read-only workspace mount and the create-only RBAC intact: the manifest
-// is a shell variable, so nothing is written to any volume and the container's
-// only write stays the API call. The body below is the same manifest, with the
-// same unquoted delimiter so $JOB_NAME/$job_uid/$function_name/$image expand
-// when `cat` reads it.
 const recordScriptTemplate = `set -eu
 result=%s
 i=0

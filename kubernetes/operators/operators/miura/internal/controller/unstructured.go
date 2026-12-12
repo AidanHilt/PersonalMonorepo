@@ -170,12 +170,6 @@ var knativeWebhookDefaults = []webhookDefault{
 	// serving.go).
 	{path: []string{"spec", "containers", "*", "resources"}, value: map[string]interface{}{}},
 
-	// The webhook's "no probe configured" probe: a tcpSocket on port 0 with
-	// successThreshold 1. This shape MUST NOT be rendered by
-	// populateKnativeService — an explicitly-set probe on port 0 fails API
-	// validation and is only legal because the webhook injects it *after*
-	// validation — which is why this entry exists on the comparison side
-	// instead of the rendering side.
 	{path: []string{"spec", "containers", "*", "readinessProbe"}, value: map[string]interface{}{
 		"successThreshold": int64(1),
 		"tcpSocket":        map[string]interface{}{"port": int64(0)},
@@ -190,22 +184,6 @@ type webhookDefault struct {
 	value interface{}
 }
 
-// stripWebhookDefaults removes Knative's webhook-defaulted fields from live —
-// the copy of the live template about to be compared — where all of the
-// following hold: the field's path is in knativeWebhookDefaults, the value
-// found there is *exactly* the defaulted value, and the desired template has no
-// counterpart for it at all.
-//
-// Value equality is the load-bearing part. A field whose live value is not the
-// webhook's default was written by something with an opinion — most tellingly
-// the user, e.g. spec.runtime.timeout removed now but 600s live from an earlier
-// spec — and hiding it from the comparison would hide a removal miura must
-// write. Only what the webhook defaulted into a template miura would otherwise
-// leave alone is invisible.
-//
-// live is pruned in place. serving.go passes the map it read with
-// unstructured.NestedMap, which returns a deep copy, so the live object itself
-// is untouched.
 func stripWebhookDefaults(desired, live map[string]interface{}) {
 	stripDefaultedFields(nil, desired, live)
 }

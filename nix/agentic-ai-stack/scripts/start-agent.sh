@@ -16,24 +16,6 @@ GEN_PROFILE_SH="$STACK_DIR/scripts/gen-profile.sh"
 # base profile, agent config tree, agent dir, and the DM-specific skips
 # further down) are all keyed off one validated flag.
 CONFIG_WEB_SEARCH="$STACK_DIR/config/web-search.json"
-# GOCACHE/GOPATH: kept EXPLICIT (rather than left to Go's own
-# $HOME-relative defaults) so cache/module locations stay deterministic
-# and independent of $HOME -- the sandboxed `pi` process's HOME is always
-# the pi-owned $PI_USER_HOME (lib-common.sh; assigned to the PAYLOAD nono
-# launches -- see the foreground launch and the --detached supervisor
-# below -- never to the nono process itself, which deliberately keeps
-# inheriting the invoking user's HOME), which keeps Nix from warning
-# about a home directory it doesn't own and makes Go's defaults
-# pi-readable too, but pinning them anyway means a future HOME change can
-# never silently relocate the build cache or module cache out from under
-# an existing grant. GOCACHE lives under a
-# dedicated, explicitly-granted path (not under $FIXED_PI_HOME, so it
-# needs its own --add, see EXTRA_GEN_ARGS below), GOPATH (and so
-# GOMODCACHE, which defaults to $GOPATH/pkg/mod) under $FIXED_PI_HOME,
-# which is already granted whole. Host-side work in this script keeps
-# using the INVOKING user's $HOME (clone cache, share_path_check's own
-# "entire $HOME" guard) -- only the sandboxed process gets
-# $PI_USER_HOME.
 GO_CACHE_DIR="/var/lib/pi/Library/Caches"
 GO_PATH_DIR="$FIXED_PI_HOME/go"
 
@@ -430,28 +412,6 @@ for clone_path in "${CLONE_PATHS[@]:-}"; do
   SHARE_PATHS+=("$clone_path")
 done
 
-# git_safe_dir_env: registers every shared path as a git safe.directory
-# for both the invoking user and `pi` (harmless for paths that aren't
-# git repos at all -- git simply never consults an irrelevant
-# safe.directory entry). git_author_identity_env then forwards this
-# repo's effective author identity (user.name/user.email) the same way,
-# because the sandboxed process runs with the pi user's own $HOME and so
-# cannot see the invoking user's global git config -- without it, a
-# worktree commit inside the sandbox fails with "Author identity
-# unknown". Both fail early here, host-side and before any sudo/nono, if
-# the identity can't be resolved -- except under --profile dm, where the
-# identity is only WARNED about (git_author_identity_env --optional): a
-# campaign folder is not a git repository, commits are not part of that
-# persona's usage, and launching must not depend on an identity being
-# configured for it. safe.directory stays registered either way (it is
-# env-only and a no-op without a repo). The resulting GIT_CONFIG_* vars are
-# threaded through `sudo --preserve-env` below so they reach the `pi`
-# process sudo starts (foreground and --detached alike), and
-# profiles/work.base.json allow-lists GIT_CONFIG_COUNT/GIT_CONFIG_KEY_*/
-# GIT_CONFIG_VALUE_* (top-level environment.allow_vars and the nix
-# command's sandboxed environment.allow_vars) so they also reach the
-# sandboxed `pi` process itself -- as does profiles/dm.base.json at the
-# top level (it has no nix command sandbox to thread them through).
 git_safe_dir_env "${SHARE_PATHS[@]}"
 GIT_IDENTITY_MODE=""
 [ "$PROFILE_FLAG" = "dm" ] && GIT_IDENTITY_MODE="--optional"
@@ -497,19 +457,6 @@ for git_safe_dir_var in "${GIT_SAFE_DIR_ENV_VARS[@]:-}"; do
   PRESERVE_LIST="$PRESERVE_LIST,$git_safe_dir_var"
 done
 
-# --- Resolve tool paths, once -----------------------------------------
-# This stack's own flake wrapper (flake.nix's apps.start-agent) provisions
-# `nono` and `pi` itself (from nixpkgs-unstable, no overlay -- see
-# flake.nix's `nono`/`pi-coding-agent` packages) and exports their
-# absolute store paths as PI_STACK_*_BIN env vars before this script runs,
-# so the normal `nix run .#start-agent` path never touches `command -v`
-# for these at all. `resolve_stack_bin` falls back to `command -v` (with a
-# warning) only if this script is somehow invoked directly, outside the
-# flake wrapper. Resolved to absolute, symlink-free paths and referenced
-# that way everywhere below -- both so `nix-store -qR` (inside
-# gen-profile.sh) gets real store paths, and so the final `sudo -u pi`
-# invocation never depends on whatever (possibly minimal) PATH sudo's
-# `secure_path` gives `pi`.
 NONO_BIN="$(resolve_stack_bin PI_STACK_NONO_BIN nono)"
 PI_BIN="$(resolve_stack_bin PI_STACK_PI_BIN pi)"
 JQ_BIN="$(resolve_stack_bin PI_STACK_JQ_BIN jq)"
@@ -544,23 +491,6 @@ for root in "${READ_ROOTS[@]}"; do
   READ_ROOT_ARGS+=(--read "$root")
 done
 
-# --- exec-dir candidates for command_policies.executable_dirs -----------
-# nono's tool sandbox (active here because both profiles/*.base.json
-# declare command_policies.commands) builds the session's EXECUTE grant
-# from every trusted directory on PATH: a binary that lives outside PATH
-# is denied
-# unless it is reachable through PATH or listed in
-# command_policies.executable_dirs. Multi-call tools re-exec their own
-# helpers by ABSOLUTE path -- git runs <pkg>/libexec/git-core/git -- so
-# those libexec directories have to be granted explicitly. Without this,
-# `git worktree add` fails with "fatal: cannot exec reset: Permission
-# denied", which is exactly what the IMPLEMENT subagents' worktree
-# isolation needs. Resolved fresh at every launch (the store paths churn
-# on `update`), and only appended when the directory actually exists, so a
-# minimal context (or a future git layout change) degrades to no exec-dir
-# entry instead of a broken launch. git may be absent entirely -- tolerate
-# an empty list. The mechanism generalizes to other multi-call tools if one
-# ever needs it; see IMPLEMENTERS.md's "Exec ceiling (Linux)" section.
 EXEC_DIRS=()
 if GIT_BIN="$(command -v git 2>/dev/null)"; then
   GIT_BIN="$(readlink -f "$GIT_BIN")"
@@ -841,58 +771,6 @@ if [ "$DETACHED_FLAG" != "1" ]; then
   exit $?
 fi
 
-# --- Detached mode: option A -- the approval helper runs as the INVOKING
-# user, not as `pi` ----------------------------------------------------
-# Why: the helper needs to inherit the invoking user's $TMUX (and run as
-# the user who actually owns that tmux server) for its `--ui auto`
-# tmux-prompter fallback to reach a real terminal at all -- a helper
-# started as `pi` (e.g. a supervisor run entirely via `sudo -u pi`, how
-# this used to work) can never see or reach the invoking user's tmux
-# server, which is exactly why approvals were silently impossible in
-# detached mode before this fix.
-#
-# Lifecycle, three pieces:
-#   1. supervisor.sh (pi-owned, runs as `pi`): unchanged in spirit from
-#      before, EXCEPT it no longer starts or stops the approval helper
-#      itself -- it now takes the already-running helper's webhook URL as
-#      its one argument, generates the profile, runs `nono run
-#      --detached`, and polls `nono ps` until the session is gone. Its own
-#      log still lands at $RUN_DIR/supervisor.log, written as `pi` (the
-#      invoking user still has no write access into the pi-owned run
-#      directory, so that redirect still has to happen INSIDE the sudo'd
-#      process, same as before).
-#   2. wrapper.sh (owned and run by the INVOKING user, detached from this
-#      launcher's terminal via `setsid`): starts the approval helper
-#      itself (inheriting this launcher's environment, including $TMUX),
-#      verifies it came up, then runs `sudo -u pi -- supervisor.sh
-#      <webhook-url>` IN THE FOREGROUND, and once that returns, kills the
-#      helper. The helper's `--parent-pid` points at the wrapper's own
-#      $$ (the wrapper runs as the invoking user throughout its life, so
-#      the helper's liveness poll -- a plain signal-0 check -- actually
-#      works here, unlike pointing it at a `pi`-owned process).
-#   3. This launcher (synchronous, still attached to the terminal):
-#      starts the wrapper (setsid, backgrounded, disowned) and BLOCKS
-#      briefly to confirm the helper actually came up (its info file was
-#      written, and the wrapper/helper processes are still alive) before
-#      returning control to the user -- i.e. before "detaching" in the
-#      user-visible sense. On failure, it prints a clear error (pointing
-#      at the wrapper's own log) and exits non-zero, rather than silently
-#      leaving a broken detached session behind.
-#
-# The helper's --info-file (it contains the bearer token) is written
-# under a small invoking-user-owned, invoking-user-writable scratch
-# directory -- NOT under $RUN_DIR, which is pi-owned and not writable by
-# the invoking user -- and removed by the wrapper once the supervisor
-# returns and the helper has been stopped.
-#
-# Sudo note: the wrapper calls `sudo -u pi` AFTER this launcher has
-# already detached -- if sudo needed an interactive password prompt at
-# that point, it would simply fail (no terminal to prompt on). This
-# relies on the same NOPASSWD+SETENV sudo rule IMPLEMENTERS.md already
-# documents for every other `sudo -u pi` call in this script; the `sudo
-# -v` below is a defensive extra (primes/validates the credential cache
-# while we're still attached) documenting that assumption, not something
-# this flow depends on to function.
 sudo -v
 
 # --- 1. supervisor.sh (pi-owned, runs as `pi`) -------------------------

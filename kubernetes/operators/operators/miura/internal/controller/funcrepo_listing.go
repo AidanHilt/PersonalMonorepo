@@ -61,14 +61,6 @@ const (
 	listingContainerName = "list"
 )
 
-// funcrepoListingJobName returns the deterministic listing Job name:
-// "<funcrepo name>-list-<hash10>", the content-hash identity pattern from
-// build.go's buildJobName and eventing.go's children. The hash input is
-// exactly what the Job's content depends on — url, ref, root, resolved
-// commit — so a change in any of them produces a different Job name, and a
-// stale clone/list run cannot be mistaken for today's. ref/root are
-// defaulted the way the controller resolves them before the list side runs,
-// so the hash cannot disagree with itself across reconciles.
 func funcrepoListingJobName(fr *miurav1alpha1.FunctionRepository, commit string) string {
 	type hashInput struct {
 		URL    string `json:"url"`
@@ -292,19 +284,6 @@ func (r *FunctionRepositoryReconciler) desiredListingJob(fr *miurav1alpha1.Funct
 					},
 					Containers: []corev1.Container{
 						{
-							// The list container walks the checkout and writes
-							// one bundle document: a flat list of {path,
-							// content} entries keyed by repository-root-
-							// relative path. The find is deliberately simple —
-							// every file matching the two layout file names
-							// under the scan root; the scan-root filter, the
-							// hidden/underscore skips, and the stop-descending
-							// rule are all applied in Go with one authority
-							// (internal/funcrepo.Scan), so the Job cannot and
-							// must not reimplement them. A ConfigMap over
-							// ~1 MiB makes kubectl create fail loudly, which
-							// is the documented "fix is splitting the
-							// repository" behavior.
 							Name:    listingContainerName,
 							Image:   r.Config.GitImage,
 							Command: []string{"sh", "-c", listingScript()},
@@ -337,13 +316,6 @@ func (r *FunctionRepositoryReconciler) desiredListingJob(fr *miurav1alpha1.Funct
 	}
 }
 
-// listingCloneScript is the clone init container's script: a shallow clone
-// of the recorded URL, then a fetch of the exact resolved SHA (the URL and
-// SHA arrive as environment variables, never interpolated into the script,
-// so repository-side characters cannot inject into the shell) and a
-// checkout of the fetched commit into the shared workspace. A server that
-// rejects fetching a SHA fails the Job, which the reconciler reports as
-// Synced=False/Listing — there is no fallback logic, per the plan's note.
 func listingCloneScript() string {
 	return fmt.Sprintf(`set -eu
 git clone --no-checkout --depth 1 "$FUNCREPO_URL" %q
@@ -352,30 +324,6 @@ git -C %q checkout FETCH_HEAD
 `, checkoutDir, checkoutDir, checkoutDir)
 }
 
-// listingScript is the list container's script: from inside the checkout,
-// find every layout file under the scan root and emit ONE YAML bundle — a
-// flat list of {path, content} entries, paths repository-root-relative,
-// contents as block scalars. The Go side (funcrepo.ParseBundle) re-derives
-// every boundary; this script only collects.
-//
-// A failed find fails the Job (set -e; the loop consumes find's output
-// from a file, never a pipe, so find's status is not swallowed): a mistyped
-// scan root must not silently produce an empty bundle, whose "empty
-// layout" sync would prune every existing child. The bundle is written to
-// a sibling temp path and renamed into place — an atomic rename within the
-// workspace emptyDir — so the concurrently running record container can
-// only ever observe a complete document (it treats the bundle's existence
-// as completeness; the pre-rename file is named .tmp and never mistaken
-// for an empty layout).
-//
-// Shell constraints this is shaped around (dash/busybox sh, like every
-// miura Job container): no NUL-delimited read loops, so paths are newline-
-// separated — a repository path containing a literal newline would be
-// split (harmless-by-design: the Go scan filters it out or reports it, and
-// never silently misapplies it). A path's YAML scalar is single-quoted
-// with doubled quotes. Content block scalars are indented by four; an
-// empty file's content is emitted as the empty string, since a block
-// scalar with no lines to anchor to would not parse.
 func listingScript() string {
 	return `set -eu
 cd "$CHECKOUT_DIR"

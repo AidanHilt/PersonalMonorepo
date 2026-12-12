@@ -21,43 +21,6 @@ import (
 	miurav1alpha1 "miura/api/v1alpha1"
 )
 
-// The operator delivers events for its Functions: one Knative Trigger per
-// `triggers.events[]` entry and one Knative PingSource per
-// `triggers.schedules[]` entry, both in the Function's own namespace,
-// owner-referenced to it, and labelled with the miura.io/* scheme a label sweep
-// uses to remove entries the spec no longer asks for.
-//
-// This is the delivery half of eventing. The platform half — installing the
-// KnativeEventing instance and deriving EventingReady — stays in platform.go,
-// and the split is deliberate: the two halves have different failure modes. An
-// eventing install that never completes must not fail every Function's
-// reconcile (platform.go records it on EventingReady and returns quietly),
-// while a Trigger or PingSource the API server rejects *is* a real reconcile
-// error, but only once the eventing CRDs are actually being served. The
-// EventingReady gate below is what keeps this stage off those APIs until then.
-//
-// What miura does NOT do here, all of it settled by the user before this round:
-//
-//   - No new watches. Trigger and PingSource CRDs are installed lazily by the
-//     platform stage, so an informer for them would have to start before
-//     manager.Start() — which is exactly the controller-runtime "no matches for
-//     kind" startup deadlock BootstrapPlatform (platform.go) exists to avoid.
-//     Repair is driven by the existing Function watch and its requeues instead.
-//   - No new status conditions, and no mirror of a child's readiness onto the
-//     Function. EventingReady stays platform-derived for the same reason
-//     PlatformReady is; a Trigger's or PingSource's own Ready condition is
-//     visible on the object itself.
-//   - No broker of its own beyond Knative's namespace injection. Miura labels
-//     the Function's namespace so the eventing controller mints the *default*
-//     broker; any other `broker:` name is the user's to provision. See
-//     ensureBrokerInjection.
-//   - Any API failure here is a reconcile error (requeue via the caller), and
-//     never a status write: EventingReady belongs to the platform stage.
-//
-// Everything is unstructured.Unstructured with an explicit GVK, for the reason
-// IMPLEMENTERS.md's style guide gives: importing knative.dev/eventing's Go types
-// would add another large dependency tree for what is, from miura's side, two
-// small, mostly-static object shapes.
 var (
 	knativeTriggerGVK = schema.GroupVersionKind{
 		Group:   "eventing.knative.dev",
@@ -87,16 +50,6 @@ const (
 	eventingNameHashLength = 8
 )
 
-// RBAC for the two eventing kinds this stage writes, plus the namespace label
-// patch in ensureBrokerInjection. controller-gen cannot scope a marker to a
-// namespace, so — like every other grant miura carries — these are cluster-wide;
-// miura only ever writes Triggers/PingSources in a Function's own namespace and
-// labels that same namespace.
-//
-// The namespace grant's update/patch half lives with the platform reconciler's
-// namespace marker in platform.go, since that is the file that owns miura's
-// namespace handling.
-//
 // +kubebuilder:rbac:groups=eventing.knative.dev,resources=triggers,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=sources.knative.dev,resources=pingsources,verbs=get;list;watch;create;update;patch;delete
 
@@ -161,27 +114,6 @@ const (
 	brokerInjectionOverridden
 )
 
-// brokerInjectionDecision reads a namespace's labels and reports what miura has
-// to do about the broker-injection label, plus the value it found (for the log
-// line that says an existing setting was overridden).
-//
-// The rule is "assert enabled unless it already is":
-//
-//   - absent → set it. This is the whole mechanism by which `broker: default`
-//     exists at all.
-//   - already enabled → nothing (the steady state; one GET per reconcile).
-//   - anything else → overwrite with enabled, and log the previous value. The
-//     alternatives are worse: honouring `disabled` (or a typo like `Enabled`)
-//     leaves every Trigger on that Function pointing at a Broker nobody created,
-//     and a Trigger whose broker is missing simply never becomes ready, silently,
-//     because miura does not mirror that readiness onto the Function. A loud
-//     override with a log line is the failure mode that can be diagnosed from
-//     `kubectl describe`.
-//
-// The label is never removed, in any case: removing it makes the eventing
-// controller delete the injected Broker, which would break every Trigger already
-// consuming from it. A Function that stops asking for events therefore leaves its
-// namespace labelled — and the Broker there — alone.
 func brokerInjectionDecision(labels map[string]string) (previous string, change brokerInjectionChange) {
 	value, found := labels[knativeBrokerInjectionLabel]
 	switch {
@@ -225,16 +157,6 @@ func (r *FunctionReconciler) ensureBrokerInjection(ctx context.Context, fn *miur
 	return nil
 }
 
-// eventingChildLabels is the metadata every delivered child carries: the same
-// managed-label scheme the gateway/auth objects use, minus `miura.io/host` (a
-// Trigger has a broker, not a Function host).
-//
-// The children live in the Function's own namespace, so they can and do carry an
-// owner reference — but an owner reference cannot back a List selector, and the
-// sweep is a List: it has to find children whose spec entry is gone, and their
-// names are content hashes of an entry that no longer exists anywhere. Labels are
-// what makes that possible; the owner reference is only what cleans up a deleted
-// Function.
 func eventingChildLabels(fn *miurav1alpha1.Function) map[string]string {
 	return map[string]string{
 		labelFunction:          fn.Name,
@@ -294,15 +216,6 @@ func eventingNameHash(v interface{}) string {
 	return hex.EncodeToString(sum[:])[:eventingNameHashLength]
 }
 
-// desiredEventTrigger builds the Knative Trigger delivering one
-// triggers.events[] entry to fn's Knative Service.
-//
-// spec.filter.attributes is omitted entirely when the entry has no filter: an
-// empty attributes map means "match nothing" to a reader and is rejected by some
-// versions of the webhook, while an absent filter is the documented "every event
-// from the broker". The subscriber is fn's own Knative Service — the same object
-// serving.go reconciles — by reference in fn's namespace, so no address is copied
-// and the Trigger cannot point at a stale URL.
 func desiredEventTrigger(fn *miurav1alpha1.Function, entry miurav1alpha1.EventTrigger) (*unstructured.Unstructured, error) {
 	obj := &unstructured.Unstructured{Object: map[string]interface{}{}}
 	obj.SetGroupVersionKind(knativeTriggerGVK)
@@ -330,16 +243,6 @@ func desiredEventTrigger(fn *miurav1alpha1.Function, entry miurav1alpha1.EventTr
 	return obj, nil
 }
 
-// desiredEventPingSource builds the Knative PingSource delivering one
-// triggers.schedules[] entry to fn's Knative Service.
-//
-// Optional fields are omitted when unset rather than written with a default:
-// contentType in particular must not be rendered with "application/json" here,
-// because it is the API's own default (the CRD defaults it, so the value arrives
-// back in the spec anyway when it applies) and a Knative that changes its default
-// should not have to have miura's copy edited to match. `spec.sink` names the
-// Function's Knative Service by reference, exactly as the Trigger's subscriber
-// does.
 func desiredEventPingSource(fn *miurav1alpha1.Function, entry miurav1alpha1.ScheduleTrigger) (*unstructured.Unstructured, error) {
 	obj := &unstructured.Unstructured{Object: map[string]interface{}{}}
 	obj.SetGroupVersionKind(knativePingSourceGVK)

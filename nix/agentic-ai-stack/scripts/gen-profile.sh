@@ -261,13 +261,6 @@ build_profile() {
   exec_dirs_profile="$(mktemp)"
   trap 'rm -f "${tmp_profile:-}" "${reads_file:-}" "${merged_file:-}" "${cp_file:-}" "${allow_vars_file:-}" "${exec_dirs_file:-}" "${exec_dirs_profile:-}"; trap - RETURN' RETURN
 
-  # process_read_arg: prints the grant(s) for one --read argument.
-  #   - /nix/store/* paths: closure-expand via closure_of; on failure,
-  #     fall back to granting just that path itself (today's behaviour
-  #     silently swallowed closure failures with `|| true` and granted
-  #     nothing at all for that root -- this now degrades to a narrower,
-  #     but still-granted, single-path fallback instead).
-  #   - any other path: granted as-is, no closure lookup at all.
   process_read_arg() {
     local rp="$1" closure_out
     if [[ "$rp" == /nix/store/* ]]; then
@@ -355,26 +348,6 @@ build_profile() {
     else . end
   ' "$cp_file" >"$allow_vars_file"
 
-  # Step 7: --exec-dir paths land in the top-level
-  # command_policies.executable_dirs array. nono's tool sandbox builds the
-  # session's EXECUTE grant from the directories on PATH: a binary that
-  # lives outside PATH is denied unless it is reachable through PATH or
-  # listed in command_policies.executable_dirs. Multi-call tools re-exec
-  # their own helpers by ABSOLUTE path (git runs
-  # <pkg>/libexec/git-core/git), so those libexec directories have to be
-  # granted here explicitly -- without it, `git worktree add` fails with
-  # "fatal: cannot exec reset: Permission denied" whenever nono command
-  # mediation is active (it always is for this stack: work.base.json
-  # declares command_policies.commands). The directories are resolved by
-  # start-agent.sh at every launch, since store paths churn on `update`.
-  #
-  # Any executable_dirs the base profile already lists are kept, in order,
-  # and the new paths are appended after them -- the whole merged list goes
-  # through the same order-preserving dedupe as the store-path closure
-  # above, so re-listing an existing entry never duplicates it. Guarded on
-  # a non-empty --exec-dir list so a base profile WITHOUT the field never
-  # grows an empty `executable_dirs: []` (the base profile's own value, if
-  # any, is passed through untouched).
   if [[ "${#exec_dir_paths[@]}" -gt 0 ]]; then
     {
       jq -r '(.command_policies.executable_dirs // []) | .[]' "$allow_vars_file"

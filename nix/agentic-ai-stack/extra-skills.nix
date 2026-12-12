@@ -11,18 +11,6 @@ let
 
   agentLib = agentSkills.lib.agent-skills;
 
-  # ---- sources ------------------------------------------------------------
-  # UNVERIFIED: idPrefix is deliberately omitted for every source below,
-  # per explicit instruction: prefer dropping it, since (a) the skill ids
-  # pulled from cc-skills-golang (golang-code-style, golang-testing, ...)
-  # already carry a `golang-` prefix in their own SKILL.md frontmatter
-  # `name`, so they're unique without any added namespacing, and (b) pi
-  # warns when a skill's bundled directory name doesn't equal its SKILL.md
-  # frontmatter `name` -- if idPrefix nests/renames the output directory
-  # (e.g. golang/golang-xxx instead of a flat golang-xxx/), that mismatch
-  # would trip the warning. Re-verify directory names after `nix build`
-  # and flatten/adjust here if idPrefix (or its absence) doesn't produce
-  # the flat layout assumed below.
   sources = {
     golang = {
       path = skillsGolang;

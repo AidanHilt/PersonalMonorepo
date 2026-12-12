@@ -137,29 +137,6 @@
               touch $out
             '';
 
-        # An empty-output marker derivation: the real work happens in
-        # buildInputs, so `nix build .#checks.<system>.agent-validate`
-        # builds — and therefore validates — every per-operator package
-        # (binaries, generated CRDs/RBAC, all three images, the chart), every
-        # per-operator `go vet` check, and statix. `default`
-        # (the image+chart linkFarm) is deliberately NOT a build input: it
-        # only links outputs already covered above, so including it would
-        # add no coverage. The graph stays lazy and acyclic — nothing above
-        # ever references `checks` or this aggregate.
-        #
-        # This is ONE tier covering all four systems. Nothing in it is
-        # Linux-only any more (images are cross-compiled, see the eachSystem
-        # note above), so a darwin host gets real coverage of that
-        # cross-compiled image build instead of a statix-only stand-in — and
-        # `agent-validate`'s preflight of exactly this attribute is satisfied
-        # on a Mac the same way it is on a Linux box.
-        #
-        # That ATTRIBUTE name is fixed by agent-validate's flake contract and
-        # must stay `agent-validate`. The derivation it points at is
-        # deliberately named `aggregate-check` instead, so it is never
-        # confused with the `agent-validate` SCRIPT package from the
-        # nix/scripts flake (the same convention as nix/mono-flake,
-        # nix/scripts, and nix/agentic-ai-stack).
         aggregateCheck =
           pkgs.runCommand "aggregate-check"
             {

@@ -108,15 +108,6 @@
                 touch $out
               '';
 
-          # A REAL profile generated from profiles/work.base.json through
-          # scripts/gen-profile.sh in its Darwin/no-closure mode. That mode is
-          # host-independent (no `nix-store -qR`, no host system profile) and
-          # cheap, while the Linux closure-merge path is already covered by
-          # gen-profile.sh's own --self-test above. The assertions below are
-          # the security-sensitive invariants that must survive any future
-          # edit to the base profile: they are what makes the
-          # `nix --version` allow rule and the existing environment
-          # protections meaningful fixture coverage instead of documentation.
           work-profile =
             pkgs.runCommand "work-profile-check"
               {
@@ -310,16 +301,6 @@
             skillsNixos = skills-nixos;
           };
 
-          # nix build .#approval-helper -> the host-side process
-          # scripts/start-agent.sh starts before each `nono run`. Stdlib-only
-          # Go (no go.sum), so vendorHash is null -- there is nothing to vendor.
-          #
-          # Its own `go test ./...` suite (approval-helper/main_test.go) runs
-          # as part of the package build. The module is stdlib-only, so the
-          # tests need no network. fixtureChecks below exposes this tested
-          # package under its own check name so the
-          # checks.<system>.agent-validate aggregate cannot silently drop the
-          # test coverage if this package is ever removed from `packages`.
           approval-helper = pkgs.buildGoModule {
             pname = "approval-helper";
             version = "0.1.0";
@@ -424,17 +405,6 @@
             };
           };
 
-          # nix run .#shell [-- <name>] -> scripts/shell.sh: opens a
-          # separate, interactive bash shell inside a nono sandbox for an
-          # existing (or not-yet-started) run, with its own approval helper
-          # (`nix run .#attach` attaches to pi's own TUI PTY instead, which
-          # can't serve this purpose -- see shell.sh's header comment).
-          # <name> is optional when exactly one MAIN session is live (not
-          # available under --dry-run -- see shell.sh --help). Modelled on
-          # apps.start-agent's wrapper shape, minus pi itself (this app never
-          # runs `pi`, only a plain bash). PI_STACK_BASH_BIN comes from this
-          # flake's own nixpkgs (pkgs.bashInteractive, NOT nixpkgs-unstable's
-          # pi-coding-agent closure) -- see shell.sh's "bash path fallback" note.
           shell = mkAppWithDrv {
             drv = pkgs.writeShellApplication {
               name = "pi-sandbox-shell";

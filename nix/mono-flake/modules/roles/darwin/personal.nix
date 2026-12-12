@@ -103,17 +103,6 @@ in
     };
   };
 
-  # `ephemeral = false` above means the linux-builder VM keeps its disk image
-  # (/var/lib/linux-builder/nixos.qcow2) across restarts, so its Nix store
-  # grows without bound. Collect the VM's garbage weekly.
-  #
-  # This is a SYSTEM daemon rather than a per-user agent because the builder's
-  # ssh key (/etc/nix/builder_ed25519) is root-only, so `ssh linux-builder`
-  # only works as root -- which is exactly the identity a system daemon runs
-  # as. Weekly is deliberate: the image grows over weeks, and an in-VM full
-  # garbage collection is expensive enough that more often would be churn.
-  # Resetting the VM is left to a manual `sudo linux-builder-clean --reset`,
-  # since it discards everything inside it.
   launchd.daemons.linux-builder-gc = {
     # A plain string (not an attrset path) so nix-darwin's `wait4path` wrapper
     # applies: the daemon must not exec anything from /nix before the store is

@@ -114,17 +114,6 @@ print_git_output() {
   return 0
 }
 
-# Computes the "source-only" tree_sha for an arbitrary commit-ish, excluding
-# only the repository-root .agent/ directory, via a temporary index -- never
-# touching the real index. Mirrors the same exclusion logic agent-validate
-# itself uses to produce the tree_sha it records in the artifact, except that
-# it hashes a committed tree rather than the current working tree.
-#
-# Every git call runs against $REPO_ROOT (so .agent/ is always the root
-# bookkeeping directory) and every failure is propagated with its captured
-# diagnostics: silently continuing past a failed `git rm` used to leave
-# .agent/ in the temporary index, so `git write-tree` returned the full
-# branch tree and perfectly valid branches were rejected.
 compute_branch_tree_sha() {
   local commitish="$1"
   local tmp_index out rc=0

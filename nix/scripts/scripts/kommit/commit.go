@@ -156,12 +156,6 @@ func buildEditorTemplate(commitType, scope, description string, breaking bool, f
 	return b.String()
 }
 
-// splitEditedMessage separates the (possibly user-edited) head line from
-// the rest of the body, since editorPrompt returns the whole stripped
-// file. Unlike the previous implementation, an empty head line is
-// returned as-is (empty) rather than silently falling back to a
-// reconstructed default -- callers are expected to abort on an empty
-// head, per plan step 4.
 func splitEditedMessage(edited string) (head, body string) {
 	lines := strings.SplitN(edited, "\n", 2)
 	head = strings.TrimSpace(lines[0])

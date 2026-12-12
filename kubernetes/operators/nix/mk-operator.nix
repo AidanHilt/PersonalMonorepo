@@ -31,37 +31,6 @@ let
       inherit vendorHash;
       subPackages = [ "cmd" ];
 
-      # The image rootfs (see section 4) deliberately carries no libc and no
-      # ELF interpreter, only a CA bundle — so the manager binary has to be
-      # statically linked. CGO is on by default whenever a C toolchain is
-      # present, and a cgo-enabled Go binary is dynamically linked: it needs
-      # its PT_INTERP loader (e.g. /lib64/ld-linux-x86-64.so.2) plus libc at
-      # runtime, which that rootfs does not have — execve then fails with the
-      # misleading "no such file or directory", pointing at a binary that is
-      # plainly there. CGO_ENABLED=0 emits a static binary instead. Nothing
-      # here needs cgo: controller-runtime and the go-git/client-go stack the
-      # operators pull in are pure Go, and Go's own DNS resolver is what a
-      # container wants anyway. This is also how kubebuilder-style controller
-      # images are built (static binary on a distroless-like rootfs). It is
-      # also what makes the GOOS/GOARCH cross-build below possible at all:
-      # cgo would need a real cross toolchain.
-      #
-      # WHY GOOS/GOARCH are NOT set here (they are exported in preBuild
-      # instead, see below): buildGoModule rebuilds `env` right-biased on top
-      # of whatever `env` this expression provides, i.e.
-      #   env = args.env or { } // { inherit (go) GOOS GOARCH; ... }
-      # (pinned nixpkgs, pkgs/build-support/go/module.nix:218-220), and the
-      # `go` derivation's own env holds the *builder's* platform:
-      #   inherit (stdenv.targetPlatform.go) GOOS GOARCH GOARM;
-      # (same pin, pkgs/development/compilers/go/1.26.nix:69). Those entries
-      # win, so GOOS/GOARCH placed here are silently replaced with the host's
-      # — an aarch64-darwin Mac produced a Mach-O arm64 binary inside an image
-      # whose manifest said amd64, and the pod died with ENOEXEC.
-      # CGO_ENABLED survives the same merge only because it is read back out
-      # of *this* env with `args.env.CGO_ENABLED or go.CGO_ENABLED`
-      # (module.nix:225), which is why the static-link half of the pair did
-      # apply. Nothing in env is safe to cross-compile with; the export point
-      # has to be a shell hook, not a derivation attribute.
       env = {
         CGO_ENABLED = "0";
       };
@@ -117,51 +86,6 @@ let
 
   binary = makeOperatorBinary pkgs null;
 
-  ##############################################################################
-  # 3. CRD + RBAC generation
-  #
-  # Depends on annotation discipline in the Go source: controller-gen reads
-  # +kubebuilder:object:root / validation markers from
-  # api/v1alpha1/*_types.go, and +kubebuilder:rbac:groups=...,verbs=...
-  # markers directly on reconciler methods in
-  # internal/controller/*_controller.go. If a reconciler starts touching a
-  # new resource type without a corresponding marker, the generated RBAC is
-  # silently incomplete — this is the one place "generation" depends on
-  # someone remembering to annotate, not something Nix can catch on its own.
-  #
-  # The paths (./api/..., ./internal/controller/...) are a convention this
-  # function hard-codes: every operator under operators/ must follow this
-  # layout for generation to find anything.
-  #
-  # Unlike the `binary` derivation, these are plain stdenv.mkDerivations, not
-  # buildGoModule — but controller-gen still needs to `go list`/load the
-  # operator's packages to inspect types (e.g. to confirm the Function API
-  # type satisfies runtime.Object once its generated DeepCopyObject method is
-  # accounted for), which means a `go` binary *and* resolvable module
-  # dependencies on GOPATH, not just the controller-gen binary. So each of
-  # these derivations also:
-  #   - carries `pkgs.go` in nativeBuildInputs (alongside controller-gen);
-  #   - copies `binary.goModules` (the same vendor directory buildGoModule
-  #     produces for the `binary` derivation above, keyed off the same
-  #     go.sum/vendor-hash.nix) into ./vendor and makes it writable;
-  #   - sets GOFLAGS=-mod=vendor and GOPROXY=off so `go` resolves
-  #     dependencies from that vendor directory instead of trying (and
-  #     failing, sandboxed) to hit the network;
-  #   - sets HOME/GOCACHE under $TMPDIR, since the build sandbox has no
-  #     writable $HOME for `go` to use otherwise.
-  # This all depends on operators/${name}/vendor-hash.nix and go.sum being
-  # correct and in sync with go.mod — if they're stale or placeholders, the
-  # `binary` derivation (and so `binary.goModules`, and so these) fail
-  # before getting anywhere near controller-gen.
-  #
-  # The `crds` derivation additionally runs `controller-gen object` (the
-  # same deepcopy generation the `binary` derivation's preBuild does) before
-  # `controller-gen crd`: controller-gen loads the whole package graph to
-  # resolve CRD schemas, and the Function API type only satisfies
-  # runtime.Object (and so type-checks) once its generated
-  # DeepCopyObject method exists — without it, package loading itself fails
-  # before `crd` generation ever runs.
-  ##############################################################################
   crds = pkgs.stdenv.mkDerivation {
     name = "${name}-crds";
     inherit src;
@@ -246,12 +170,6 @@ let
     else
       self.shortRev or self.dirtyShortRev; # tree has uncommitted changes
 
-  # Chart.yaml's `version` has to be valid semver or Helm refuses to package at
-  # all, so unlike `appVersion` and the image tag it cannot fall back to a
-  # revision hash. A tree with no VERSION therefore reports 0.0.0 ("nothing
-  # released yet") while appVersion still carries the revision for provenance.
-  # Any operator that is meant to be released has a VERSION — sync-cog-packages
-  # hard-errors without one — so this only affects pre-release scaffolding.
   chartMetadataVersion = if hasVersionFile then chartVersion else "0.0.0";
 
   imageName = "ghcr.io/aidanhilt/${name}";

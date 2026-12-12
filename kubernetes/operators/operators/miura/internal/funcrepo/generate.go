@@ -121,43 +121,6 @@ func Resolve(entries []BundleEntry, in Inputs) ([]*miurav1alpha1.Function, []str
 	return functions, nil
 }
 
-// resolveHostname resolves one function's triggers.http.hostname per the
-// precedence order of docs/funcrepo.md's "Hostnames": a literal set in the
-// cascade (manifest, then defaults — both already merged into the cascade)
-// wins; otherwise the hostname is derived from the directory path and the
-// base domain. A function without triggers.http takes no hostname at all
-// and is left untouched by hostname logic — its generated Knative Service
-// is cluster-local, exactly as a user-authored one would be.
-//
-// Two base-domain rules, settled in planning (the "optional + derived-host
-// error" hybrid, matching docs/funcrepo.md rule 4 as written):
-//
-//   - a function whose hostname would be DERIVED from directory labels is
-//     a validation error when no base resolves — "<labels>.<base>"
-//     without a base is meaningless, and a hostname silently dropped
-//     would surface only as a Knative Service that receives no host
-//     traffic, which is not something to find out in a browser. The error
-//     names the missing configuration; it is one Synced=False/Invalid
-//     problem in the atomic validation set (docs/funcrepo.md, "Sync
-//     mechanics" step 3).
-//   - a function directly at the scan root (no directory contribution) has
-//     the bare "<name>.<base>" as its host when a base resolves, and NO
-//     hostname at all when one does not (spec.domain and the operator-wide
-//     --default-domain both empty): its Knative Service simply stays
-//     cluster-local, exactly like a user-authored Function in a deployment
-//     with an empty --default-domain. Never an error.
-//
-// Manifest-provided and defaults-template hostnames never need the base
-// — they are full hostnames (the {name} template's base is baked in) —
-// so base-domain resolution never affects them.
-//
-// Note the deliberate asymmetry the two resolution rules produce, which the
-// plan records explicitly: a function at the scan root (no directory
-// contribution) uses the bare "<name>.<base>" with its EFFECTIVE name,
-// while a nested function's derivation is purely path-based (the example
-// being `user/alice/hello -> hello.alice.user.<base>`), so a manifest
-// `name` override changes only the bare case. Hostname derivation is also
-// suppressed entirely once the cascade resolves a hostname.
 func resolveHostname(function *resolvedFunction, root string, in Inputs) (string, string) {
 	http := function.cascade.Triggers.HTTP
 	if http == nil {

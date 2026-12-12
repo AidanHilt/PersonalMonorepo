@@ -13,14 +13,6 @@
 }:
 
 let
-  # Whether this host is a NixOS one. lib-internal/builders.nix builds
-  # `aarch64-darwin` with darwinSystem and everything else with nixosSystem,
-  # and machineDir is "<system>/<name>", so this is equivalent to asking
-  # "is stdenv darwin?" without the two things that cannot be consulted here:
-  # `pkgs` and `config` are both infinite-recursion traps when a module's
-  # `config` shape depends on them (nix/mono-flake/IMPLEMENTERS.md), and this
-  # has to be a shape question -- see the kubernetesAdmin.lbReconciler option
-  # below, whose unit may not even be *defined* on a host without systemd.
   isNixOS = !(lib.hasPrefix "aarch64-darwin/" machineDir);
 
   clear-namespace = pkgs.writeShellScriptBin "clear-namespace" ''
@@ -550,12 +542,6 @@ let
         fi
       fi
 
-      # Caller-side fallback, only when neither --remote-ip nor the SSH-side
-      # enumeration yielded anything usable.
-      # getent where it exists (NixOS), dig elsewhere (Darwin); either may be
-      # absent. Loopback/unspecified answers are IGNORED rather than trusted:
-      # getaddrinfo synthesizes 127.0.0.2 for a name it cannot resolve, which
-      # is exactly the unreachable address that must not reach a kubeconfig.
       if [ -z "$RESOLVED_IP" ]; then
         if command -v getent >/dev/null 2>&1; then
           RESOLVED_IP="$(getent ahostsv4 "$REMOTE_HOSTNAME" 2>/dev/null | awk 'NR == 1 { print $1 }' || true)"
@@ -842,12 +828,6 @@ let
         exit 1
       fi
 
-      # `kind create cluster` with networking.apiServerAddress 0.0.0.0 bakes
-      # https://0.0.0.0:6443 into the remote admin kubeconfig, and away from
-      # the remote host 0.0.0.0 is loopback -- so a caller-side kubectl would
-      # silently hit its OWN local API server (or fail certificate
-      # validation) instead of the remote cluster. Repoint the cluster entry
-      # at the LAN address the caller actually reaches before importing it.
       kubectl --kubeconfig "$FETCHED_KUBECONFIG" config set-cluster "kind-$CLUSTER_NAME" --server "$SERVER_URL"
 
       # Same kind- prefix strip as local mode: the fetched cluster/user/
@@ -1247,16 +1227,6 @@ let
         fi
       done
 
-      # Nothing asks for routing and nothing is installed: skip the whole pass,
-      # sysctls and docker inspect included.
-      #
-      # The "and nothing is installed" half is not redundant: with the last
-      # intent file gone (cluster-teardown deletes it) the pass still has to
-      # run to withdraw the routes, which is what makes teardown automatic. The
-      # check combines the intent files with the recorded state, so a host that
-      # has never been asked to route anything idles silently instead of doing a
-      # pass every 15s. The rule record counts as installed state for the same
-      # reason: rules it still lists have to be withdrawable after teardown.
       if [ "$has_intent" -eq 0 ] && [ -z "$old_state" ] && [ -z "$old_rules" ]; then
         return 0
       fi
@@ -1289,18 +1259,6 @@ let
           continue
         fi
 
-        # The next hop for every pool address is the cluster's control-plane
-        # container: the metallb speakers run inside it and answer on its
-        # bridge address. Running as root means the docker socket is reachable
-        # without sudo, and the address is re-read on every pass, so a cluster
-        # recreated with a new bridge address converges instead of
-        # black-holing. A missing container (cluster deleted, or not created
-        # yet) leaves its addresses out of desired_state below, which is what
-        # marks them stale and withdraws them.
-        #
-        # Both lookups are by way of helpers that keep docker's own error text,
-        # so a container that cannot be found says whether it is gone or
-        # whether docker could not be asked at all.
         node_ip=""
         if ! resolve_node_container "$cluster"; then
           stale="$stale $cluster"
@@ -1386,34 +1344,6 @@ let
         fi
       done <<<"$desired_state"
 
-      # Ensure the DOCKER-USER rule for every address that got a node IP this
-      # pass. Modern docker ends its own DOCKER-FORWARD chain with a
-      # conntrack-gapped DROP, so a packet that enters a docker bridge without
-      # matching a published-port DNAT is discarded even though the FORWARD
-      # policy reads ACCEPT -- the host's own traffic reaches the cluster
-      # through OUTPUT and never sees that chain, which is why the same request
-      # works from this host and times out from another machine on the LAN.
-      # DOCKER-USER is docker's sanctioned user hook: it is evaluated ahead of
-      # docker's rules and survives a daemon restart, so the single rule
-      #
-      #   iptables -I DOCKER-USER -i <lan-if> -d <pool-address>/32 -j ACCEPT
-      #
-      # lives there. Nothing else about docker's chains or the FORWARD policy is
-      # touched.
-      #
-      # Idempotent the same way the routes are: -C asks the chain whether an
-      # identical rule is already there, and only a missing one is inserted, so
-      # a steady-state pass changes nothing. A rule recorded against an earlier
-      # interface is still probed (and kept in the record) when no default route
-      # can be derived this pass, but a missing rule is only ever inserted on
-      # the current LAN interface: one inserted on a segment the host has left
-      # would allow nothing.
-      #
-      # A failure here is a warning naming the manual command, never a reason to
-      # stop: the routes are converged independently, and a rule that cannot be
-      # installed (a docker running nftables where the shim is unavailable, or a
-      # DOCKER-USER chain docker has not created yet) is retried on the next
-      # pass.
       rules_added=0
       desired_rules=""
       rules_failed=0
@@ -1570,20 +1500,6 @@ let
 in
 
 {
-  # The privileged half of cluster-setup --remote's LoadBalancer routing (see
-  # the kind-lb-reconciler script above and "LAN routing for the LoadBalancer
-  # pool" in cluster-setup). Opt-in, and only a host that kinds clusters FROM
-  # another machine wants it: enabling it makes this host a LAN router for
-  # those clusters' pools.
-  #
-  # Putting the whole privileged half here is the point of the design: the unit
-  # runs as root, so cluster-setup and cluster-teardown never need sudo (over
-  # ssh, without a tty, a sudo password cannot even be supplied) and the remote
-  # host's sudo policy stays exactly as it is. Those two scripts only write or
-  # delete ~/.local/state/kind-<cluster>-lb.yaml, and this service converges
-  # whatever intent files exist into sysctls and /32 routes every 15s -- which
-  # also means teardown, a reboot, or a recreated cluster all converge without
-  # anyone running anything privileged by hand.
   options.kubernetesAdmin.lbReconciler.enable = lib.mkEnableOption "the kind-lb-reconciler service, which routes the LoadBalancer pools of kind clusters managed from another machine (cluster-setup --remote) onto this host's LAN; NixOS hosts only, and only a host that serves clusters to another machine wants it";
 
   config = lib.mkMerge [

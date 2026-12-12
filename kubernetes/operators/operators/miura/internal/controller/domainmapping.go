@@ -15,49 +15,12 @@ import (
 	miurav1alpha1 "miura/api/v1alpha1"
 )
 
-// The operator routes the one host net-istio derives from the Knative Service
-// (name dot --default-domain) for free: net-istio generates that external
-// route from the instance's own configuration, and miura authors no route of
-// its own (the VirtualService was retired 2026-12-12, see IMPLEMENTERS.md).
-// A Function whose spec.triggers.http.hostname names a different host was
-// "admitted but unrouted" before this file existed: the edge ALLOW policy let
-// the host through and nothing sent it anywhere — the funcrepo-derived
-// hostnames made that load-bearing, observed live as the hola Function's 404.
-//
-// The fix is serving.knative.dev's own custom-host-to-Service binding, a
-// DomainMapping: net-istio generates the mapping's ingress from the same
-// gateways it routes the Service's host through, so routing ownership stays
-// net-istio and miura still authors no VirtualService. Miura reconciles one
-// per Function whose effective hostname differs from the derived route host,
-// names it the hostname itself (a DomainMapping's name must BE the fqdn it
-// serves), and sweeps the mappings its hostname no longer matches. TLS stays
-// out of this on purpose: the Function API has no certificate field.
-//
-// This is serving-plane state in the Function's own namespace,
-// owner-referenced like the Knative Service — deliberately NOT gated on
-// --ensure-function-gateway, which owns only the gateway-namespace edge
-// objects (docs/function.md, "Routing ownership"). Unstructured, like every
-// knative object here, per the style guide's no-knative-client rule.
 var knativeDomainMappingGVK = schema.GroupVersionKind{
 	Group:   "serving.knative.dev",
 	Version: "v1beta1",
 	Kind:    "DomainMapping",
 }
 
-// A DomainMapping cannot be claimed before the domain it
-// wants is claimed cluster-wide: net-istio refuses every mapping until a
-// cluster-scoped ClusterDomainClaim (networking.internal.knative.dev/v1alpha1)
-// named the mapping's fqdn exists. Normal installs get those for free from
-// the net-istio webhook, which ships AUTOCREATE_CLUSTER_DOMAIN_CLAIMS=true —
-// but this cluster's webhook does not carry it (live diagnosis
-// 2026-12-13: hola.api.api.staging-cluster-lb.lan stuck
-// DomainClaimed=False/DomainAlreadyClaimed, the controller logging "no
-// ClusterDomainClaim found for domain", `kubectl get clusterdomainclaims`
-// empty, and the webhook Deployment's env carrying no
-// AUTOCREATE_CLUSTER_DOMAIN_CLAIMS at all). Like config-br-defaults, the
-// knative-operator applies its static manifests verbatim, so hand-patching
-// the Deployment is not durable — the durable fix is to reconcile the claim
-// here, before the mapping it gates.
 var clusterDomainClaimGVK = schema.GroupVersionKind{
 	Group:   "networking.internal.knative.dev",
 	Version: "v1alpha1",
@@ -138,22 +101,6 @@ func populateDomainMapping(dm *unstructured.Unstructured, fn *miurav1alpha1.Func
 	}, "spec")
 }
 
-// sweepDomainMappings deletes fn's managed DomainMappings in fn's namespace
-// whose name is no longer the effective hostname — the mapping of a hostname
-// the spec renamed, of an override equal to the derived host again, or of a
-// triggers.http that is gone (desiredHost is then empty, so all of fn's
-// labelled mappings go).
-//
-// The names here (unlike the eventing children's) are derivable, which makes
-// the sweep belt-and-braces rather than the only delete mechanism: the
-// Function's normal requeues would re-derive today's name either way. It
-// exists because a hostname rename must not leave the OLD host mapped and
-// routed — the derived host's route only exists when the spec does not
-// override it, so the stale mapping is the only thing still serving it.
-//
-// The list is label-scoped to this Function in its namespace, the same
-// selector the eventing sweep uses, which keeps other Functions' mappings out
-// of this delete path.
 func (r *FunctionReconciler) sweepDomainMappings(ctx context.Context, fn *miurav1alpha1.Function, desiredHost string) error {
 	list := &unstructured.UnstructuredList{}
 	list.SetGroupVersionKind(knativeDomainMappingGVK.GroupVersion().WithKind("DomainMappingList"))
