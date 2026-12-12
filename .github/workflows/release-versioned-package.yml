@@ -161,7 +161,7 @@ jobs:
       - name: Extract changelog excerpt
         run: |
           pkg="${{ needs.parse-tag.outputs.package }}"
-          changelog_path=$(git grep -A1 "^\[packages.${pkg}\]" cog.toml \
+          changelog_path=$(git grep -A1 "^\[monorepo\.packages\.${pkg}\]" cog.toml \
             | grep changelog_path | sed -E 's/.*"(.*)".*/\1/')
           awk '/^## /{c++} c==1{print} c==2{exit}' "$changelog_path" \
             > /tmp/release-notes.md
@@ -263,7 +263,7 @@ jobs:
       - name: Extract changelog excerpt
         run: |
           pkg="${{ needs.parse-tag.outputs.package }}"
-          changelog_path=$(git grep -A1 "^\[packages.${pkg}\]" cog.toml \
+          changelog_path=$(git grep -A1 "^\[monorepo\.packages\.${pkg}\]" cog.toml \
             | grep changelog_path | sed -E 's/.*"(.*)".*/\1/')
           awk '/^## /{c++} c==1{print} c==2{exit}' "$changelog_path" \
             > /tmp/release-notes.md

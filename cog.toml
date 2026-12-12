@@ -5,6 +5,13 @@ disable_changelog = false
 disable_bump_commit = false
 generate_mono_repository_global_tag = true
 generate_mono_repository_package_tags = true
+# Global tag prefix, applied to package tags AND the monorepo's own tags:
+# cocogitto 7 has no per-package tag_prefix, so package tags are
+# <name>-v<version> (e.g. miura-v0.1.0) — the <package>-v<semver> pattern the
+# release workflows trigger on. sync-cog-packages mirrors this value when it
+# computes the tagPrefix it reports to CI (-list), so change it in both
+# places or PR-mode tag pushing will drift.
+tag_prefix = "v"
 branch_whitelist = []
 pre = "alpha.*"
 skip_ci = "[skip ci]"

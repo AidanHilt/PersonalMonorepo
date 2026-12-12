@@ -4,7 +4,7 @@
 // Root 1, the container images directory (default nix/custom-images/images):
 //
 // self-versioned packages (values.nix has a literal `tag` field) have
-// their [packages.*] entries synced into the generated section of
+// their [monorepo.packages.*] entries synced into the generated section of
 // cog.toml, leaving the hand-maintained fixed section untouched.
 //
 // package-versioned packages (values.nix has a literal `versionPackage`
@@ -71,6 +71,12 @@ func run(root, imagesDir, operatorsDir, cogTomlRel string, check bool, list stri
 // (fromJson(...)) straightforward regardless of category. `source` is
 // always set: CI uses it to scope a change in one flake's scaffolding to
 // that root's packages only.
+//
+// tagPrefix is the package's full cocogitto 7 tag prefix — package name +
+// monorepo version separator + the global tag_prefix from cog.toml, e.g.
+// "miura-v" — so tagPrefix+tag is the real git tag ("miura-v0.1.0"). It is
+// computed from the package name, not read out of cog.toml: the 7.x schema
+// has no per-package tag_prefix field at all.
 type listEntry struct {
 	Name            string `json:"name"`
 	Dir             string `json:"dir"`
@@ -165,7 +171,7 @@ func syncCogToml(root, cogTomlRel string, selfVersioned []discover.Package, chec
 
 	fmt.Printf("sync-cog-packages: wrote %d self-versioned package(s) to %s\n", len(newPkgs), cogTomlRel)
 	for _, p := range newPkgs {
-		fmt.Printf("  - %s (tag_prefix=%s)\n", p.Name, p.TagPrefix)
+		fmt.Printf("  - %s\n", p.Name)
 	}
 	return nil
 }
