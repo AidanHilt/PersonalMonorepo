@@ -22,7 +22,7 @@ but both kinds are supported.
 - `images/` — per-image package definitions, tracked by `cog.toml` via
   `sync-cog-packages` (see `nix/scripts`).
 - `flake.nix`, `flake.lock` — changes here trigger whole-fleet
-  bump/release behavior in `.github/workflows/prepare-container-release.yml`
+  bump/release behavior in `.github/workflows/prepare-release.yml`
   and `.github/workflows/release-pkg-versioned-images.yml`.
 
 ## How it works
@@ -74,12 +74,13 @@ back to the first image if `all` is somehow absent).
 Self-versioned and package-versioned images are released by different
 workflows:
 
-- **Self-versioned**: `.github/workflows/prepare-container-release.yml`
-  runs `sync-cog-packages` to sync `cog.toml`, then `cog bump` (scoped
-  to packages with qualifying commits, or force-bumping every
-  self-versioned package when `flake.nix`/`flake.lock` changed) to
+- **Self-versioned**: `.github/workflows/prepare-release.yml`
+  runs `sync-cog-packages` (for this root *and* the Kubernetes operators
+  root — one `cog.toml`, one bump flow) to sync `cog.toml`, then `cog bump`
+  (scoped to packages with qualifying commits, or force-bumping every
+  self-versioned image when `flake.nix`/`flake.lock` changed) to
   produce `<name>-v<version>` tags. Those tags trigger
-  `.github/workflows/release-internal-versioned-image.yml`, which
+  `.github/workflows/release-versioned-package.yml`, which
   builds and pushes a per-arch image for `x86_64-linux` and
   `aarch64-linux`, assembles a multi-arch index under the arch-less
   tag, tags it `latest`, and cuts a GitHub Release.
@@ -179,8 +180,10 @@ build inside NixOS (e.g. a VM) instead.
 Editing `flake.nix` or `flake.lock` is treated as potentially affecting
 every image, not just the one you're working on:
 
-- `prepare-container-release.yml` force-bumps **every** self-versioned
-  image (an unconditional patch bump, bypassing commit-log analysis).
+- `prepare-release.yml` force-bumps **every** self-versioned image in this
+  root (an unconditional patch bump, bypassing commit-log analysis). The
+  operators root has its own, independent force-bump on its own shared
+  scaffolding — this flake's files never bump an operator.
 - `release-pkg-versioned-images.yml` rebuilds and re-releases every
   package-versioned image.
 

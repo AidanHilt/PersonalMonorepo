@@ -23,18 +23,22 @@ repos:
   - repo: local
     hooks:
       - id: sync-cog-packages
-        name: Sync cog.toml with container image directories
-        entry: sync-cog-packages
+        name: Sync cog.toml with container image and operator directories
+        entry: >-
+          sync-cog-packages -images-dir nix/custom-images/images -operators-dir kubernetes/operators/operators
         language: system
         pass_filenames: false
         files: >-
-          ^nix/custom-images/(images/.*|flake\.(nix|lock))$
+          ^(nix/custom-images/(images/.*|flake\.(nix|lock))|kubernetes/operators/(operators/.*|flake\.(nix|lock)|nix/.*))$
       - id: sync-pi-extensions
         name: Sync pi pre-built extensions lockfile/hashes
-        entry: >-
+        # A literal block, not a folded one: yamlfmt joins a `>-` block onto a
+        # single line, which then exceeds yamllint's 160-column limit. Newlines
+        # inside the quoted script are command separators, so this is the same
+        # argv either way.
+        entry: |
           bash -c 'nix run path:nix/agentic-ai-stack#update-pi-extensions --
-          && git add nix/agentic-ai-stack/extensions/package-lock.json
-          nix/agentic-ai-stack/extensions/git-extensions.nix'
+          && git add nix/agentic-ai-stack/extensions/package-lock.json nix/agentic-ai-stack/extensions/git-extensions.nix'
         language: system
         pass_filenames: false
         files: >-

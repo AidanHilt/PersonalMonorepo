@@ -1,0 +1,157 @@
+name: prepare-release
+# Two distinct triggers, both landing in the same job:
+#
+#   1. A push touching self-versioned package directories -> normal
+#      cocogitto flow: sync-cog-packages, then `cog bump --auto`,
+#      which scopes bumps to whichever packages have qualifying
+#      conventional commits since their last tag.
+#
+#   2. A push touching one package root's shared scaffolding ->
+#      force-bump EVERY self-versioned package in THAT root,
+#      unconditionally, bypassing commit-log analysis. A lockfile or
+#      shared-builder change has no natural per-package scope, so it is
+#      treated as an unconditional patch release across that root's fleet
+#      rather than trying to infer which packages were actually affected
+#      transitively.
+#
+# sync-cog-packages manages TWO package roots, and one run of this workflow
+# keeps both in sync — one cog.toml, one bump flow, one release PR:
+#
+#   - container images: nix/custom-images/images
+#     scaffolding: nix/custom-images/flake.lock, nix/custom-images/flake.nix
+#   - Kubernetes operators: kubernetes/operators/operators
+#     scaffolding: kubernetes/operators/flake.lock,
+#     kubernetes/operators/flake.nix, kubernetes/operators/nix/mk-operator.nix,
+#     kubernetes/operators/nix/templates/**
+#
+# The two roots are force-bumped INDEPENDENTLY: the container-images flake's
+# files never bump an operator, and vice versa. `-list=selfVersioned` carries
+# a `source` field per package precisely so each force-bump loop can be
+# scoped to its own root.
+#
+# package-versioned packages are never touched here — they don't go through
+# cocogitto at all. See release-pkg-versioned-images.yml.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "nix/custom-images/images/**"
+      - "nix/custom-images/flake.lock"
+      - "nix/custom-images/flake.nix"
+      - "kubernetes/operators/**"
+concurrency:
+  group: prepare-release-main
+  cancel-in-progress: false
+env:
+  IMAGES_DIR: nix/custom-images/images
+  OPERATORS_DIR: kubernetes/operators/operators
+  SYNC_TOOL: path:nix/scripts#sync-cog-packages
+jobs:
+  prepare:
+    # Bail on our own bump commits, so pushing the bump commit doesn't
+    # re-trigger this workflow.
+    if: >
+      !startsWith(github.event.head_commit.message, 'chore(release):')
+
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # full history: cog needs prior tags
+      - name: Install Nix
+        uses: cachix/install-nix-action@v27
+      - name: Install cocogitto
+        run: nix profile install nixpkgs#cocogitto
+      # Built once and reused below, since this job calls the tool
+      # twice (sync, then -list=selfVersioned for the force-bump paths).
+      # A single `nix run` per call is simpler and is what every
+      # other workflow does, but isn't worth two flake-ref
+      # resolutions in the same job.
+      - name: Build sync-cog-packages
+        run: nix build "${{ env.SYNC_TOOL }}" -o /tmp/sync-cog-packages-out
+      - name: Sync cog.toml (self-versioned packages, both roots)
+        run: >-
+          /tmp/sync-cog-packages-out/bin/sync-cog-packages -images-dir "$IMAGES_DIR" -operators-dir "$OPERATORS_DIR"
+      - name: Determine trigger reason
+        id: reason
+        run: |
+          changed=$(git diff --name-only "${{ github.event.before }}" "${{ github.sha }}")
+
+          if grep -qE '^nix/custom-images/flake\.(lock|nix)$' <<<"$changed"; then
+            echo "images_scaffolding_changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "images_scaffolding_changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          # Shared operators scaffolding: the flake itself, its lock, the
+          # single per-operator builder, and the chart templates every
+          # operator's chart is assembled from. Any of those changes the
+          # build of EVERY operator, so every operator package is bumped.
+          # An individual operator's own source (operators/<name>/**) is
+          # deliberately NOT here — that is the scoped, commit-log path.
+          if grep -qE '^kubernetes/operators/(flake\.(lock|nix)|nix/mk-operator\.nix|nix/templates/)' <<<"$changed"; then
+            echo "operators_scaffolding_changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "operators_scaffolding_changed=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Validate conventional commits since last tags
+        if: >-
+          steps.reason.outputs.images_scaffolding_changed == 'false' && steps.reason.outputs.operators_scaffolding_changed == 'false'
+        run: cog check -l
+      - name: Bump — scoped (normal path)
+        if: >-
+          steps.reason.outputs.images_scaffolding_changed == 'false' && steps.reason.outputs.operators_scaffolding_changed == 'false'
+        run: cog bump --auto
+      - name: Bump — force, every self-versioned image package (custom-images flake path)
+        if: steps.reason.outputs.images_scaffolding_changed == 'true'
+        run: |
+          for name in $(/tmp/sync-cog-packages-out/bin/sync-cog-packages \
+                           -images-dir "$IMAGES_DIR" -operators-dir "$OPERATORS_DIR" \
+                           -list=selfVersioned \
+                         | jq -r '.[] | select(.source == "images") | .name'); do
+            echo "force patch-bumping $name"
+            cog bump --package "$name" --patch
+          done
+      - name: Bump — force, every operator package (operators scaffolding path)
+        if: steps.reason.outputs.operators_scaffolding_changed == 'true'
+        run: |
+          for name in $(/tmp/sync-cog-packages-out/bin/sync-cog-packages \
+                           -images-dir "$IMAGES_DIR" -operators-dir "$OPERATORS_DIR" \
+                           -list=selfVersioned \
+                         | jq -r '.[] | select(.source == "operators") | .name'); do
+            echo "force patch-bumping $name"
+            cog bump --package "$name" --patch
+          done
+      # --- direct-vs-PR switch ---
+      # Set repo variable RELEASE_MODE to "direct" or "pr".
+      - name: Push directly to main
+        if: vars.RELEASE_MODE == 'direct'
+        run: git push --follow-tags origin main
+      - name: Push to release branch (PR mode)
+        if: vars.RELEASE_MODE == 'pr'
+        run: |
+          git push origin HEAD:refs/heads/release/auto --force
+          # Tags are intentionally NOT pushed yet in PR mode — see
+          # release-container-pr-merged.yml, which pushes them only after the
+          # PR actually merges, so the tag-triggered release workflow
+          # doesn't fire before main has the commit.
+      - name: Open / update release PR
+        if: vars.RELEASE_MODE == 'pr'
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_BOT_TOKEN }}
+        run: |
+          gh pr create \
+            --title "chore(release): automated version bump" \
+            --body "Automated bump from sync-cog-packages + cog bump. Merging this will push tags and trigger releases." \
+            --base main \
+            --head release/auto \
+            || echo "PR already exists, skipping create"
+          # If you want this fully hands-off rather than
+          # human-reviewed, uncomment the next line. Note: if branch
+          # protection requires an approver different from the PR
+          # author, the bot identity can't self-approve — you'd need
+          # a second bot/app identity or a protection-rule bypass.
+          # gh pr merge release/auto --auto --squash

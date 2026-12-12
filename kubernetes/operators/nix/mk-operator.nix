@@ -340,19 +340,82 @@ let
   ##############################################################################
   # 4. Image
   #
-  # imageTag is an interim placeholder equal to chartVersion (see "Chart
-  # assembly" below): every build gets a tag equal to its own chart
-  # version for now. This is meant to be replaced by an auto-incrementing
-  # semver scheme once charts are actually published; for now it just
-  # needs to be a stable, resolvable tag.
+  # Publishing contract, mirroring the one nix/custom-images exposes (so the
+  # release workflow's tag parsing, per-arch push and multi-arch index
+  # assembly are the same machinery for both flake roots):
+  #
+  #   imageName  the GHCR repository this operator publishes to. Hardcoded
+  #              to the same ghcr.io/aidanhilt/ namespace nix/custom-images
+  #              uses; there is no per-operator override.
+  #   imageTag   `<VERSION contents>-<system>`, e.g. 0.1.0-x86_64-linux for
+  #              the amd64 image and 0.1.0-aarch64-linux for the arm64 one
+  #              (see `tagForArch`/`systemForArch` below). The release
+  #              workflow strips that known "-<system>" suffix to get the
+  #              arch-less `<version>` tag the multi-arch index is published
+  #              under, and refuses to publish if the two arches disagree.
+  #   copyToRegistry
+  #              provided by nix2container's own buildImage output, so CI
+  #              needs no manually constructed push destination: skopeo copies
+  #              the image JSON out of the store straight to imageName:imageTag.
   ##############################################################################
+
+  # The chart's own version, and the base version every published artefact
+  # derives from. `VERSION` (one bare semver literal, bumped by the operator's
+  # cocogitto package bump hook — see sync-cog-packages) wins; without one the
+  # tree's revision stands in, which keeps local builds working before an
+  # operator has ever been released.
+  #
+  # VERSION is read as its first non-empty line rather than via fileContents:
+  # a committed text file almost always ends with a newline, and carrying that
+  # newline into `Chart.yaml`'s appVersion and into the image tag would produce
+  # a tag no registry client can reference.
+  versionFileContents =
+    file:
+    let
+      lines = lib.filter (line: line != "") (lib.splitString "\n" (lib.fileContents file));
+    in
+    if lines == [ ] then
+      throw "operators/${name}: ${toString file} is empty — it must hold a bare semver literal (e.g. 0.1.0)"
+    else
+      lib.head lines;
+
+  hasVersionFile = builtins.pathExists (src + "/VERSION");
+
   chartVersion =
-    if builtins.pathExists (src + "/VERSION") then
-      lib.fileContents (src + "/VERSION")
+    if hasVersionFile then
+      versionFileContents (src + "/VERSION")
     else
       self.shortRev or self.dirtyShortRev; # tree has uncommitted changes
 
-  imageTag = chartVersion;
+  # Chart.yaml's `version` has to be valid semver or Helm refuses to package at
+  # all, so unlike `appVersion` and the image tag it cannot fall back to a
+  # revision hash. A tree with no VERSION therefore reports 0.0.0 ("nothing
+  # released yet") while appVersion still carries the revision for provenance.
+  # Any operator that is meant to be released has a VERSION — sync-cog-packages
+  # hard-errors without one — so this only affects pre-release scaffolding.
+  chartMetadataVersion = if hasVersionFile then chartVersion else "0.0.0";
+
+  imageName = "ghcr.io/aidanhilt/${name}";
+
+  # The `<system>` half of the per-arch tag convention. Keyed by the image's
+  # TARGET architecture, deliberately not by the system it is evaluated in: an
+  # operator image's value is host-independent (`makeOperatorBinary`
+  # cross-compiles it with the Go toolchain, section 2), so
+  # `packages.x86_64-linux.miura-image-arm64` and
+  # `packages.aarch64-darwin.miura-image-arm64` are the same arm64 image and
+  # must resolve to the same tag. That equality is what lets the release
+  # workflow push both arches from a single x86_64 runner.
+  systemForArch = {
+    amd64 = "x86_64-linux";
+    arm64 = "aarch64-linux";
+  };
+
+  tagForArch =
+    goarch:
+    if builtins.hasAttr goarch systemForArch then
+      "${chartVersion}-${systemForArch.${goarch}}"
+    else
+      throw "operators/${name}: no release tag convention for GOARCH '${goarch}' (known: ${lib.concatStringsSep ", " (builtins.attrNames systemForArch)})";
 
   # One image per target architecture. Everything here is per-image because
   # the binary inside it is architecture-specific: GOOS is forced to linux
@@ -387,9 +450,14 @@ let
     goarch:
     let
       imageBinary = makeOperatorBinary pkgs goarch;
+      imageTag = tagForArch goarch;
     in
     n2c.buildImage {
-      inherit name;
+      name = imageName;
+      # `name` is the registry repository, and `tag` the per-arch tag; the two
+      # together are what nix2container turns into its copyToRegistry
+      # destination (docker://<name>:<tag>), which is the whole publishing
+      # interface CI uses.
       tag = imageTag;
       layers = [
         (n2c.buildLayer { deps = [ imageBinary ]; })
@@ -401,6 +469,9 @@ let
         entrypoint = [ "${imageBinary}/bin/cmd" ];
         env = [ "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt" ];
       };
+    }
+    // {
+      inherit imageName imageTag;
     };
 
   # `image` is this host's own architecture — on a Linux host that is the
@@ -420,10 +491,17 @@ let
   # Keys here are *owned* by the generated side (see the ownership note
   # below) — chart/values.yaml must never declare image.tag or
   # chart.version.
+  #
+  # image.tag defaults to the arch-less `chartVersion`, not to a per-arch
+  # `imageTag`: the published per-arch manifests carry `-<system>`-suffixed
+  # tags, and the `<version>` tag they are folded into (the multi-arch index
+  # the release workflow assembles) is what a consumer should pull. This is
+  # only a default — `--set-string` or an operator's own chart/values.yaml
+  # overrides it.
   generatedValues = pkgs.writeText "${name}-generated-values.yaml" (
     builtins.toJSON {
       image = {
-        tag = imageTag;
+        tag = chartVersion;
       };
       chart = {
         version = chartVersion;
@@ -466,10 +544,16 @@ let
 
       # Chart.yaml is never read from operators/${name}/chart/ — always
       # synthesized here. No per-operator Chart.yaml to maintain.
+      #
+      # `version` comes from VERSION (the same literal that sets appVersion,
+      # the image tag and the pushed OCI chart tag), because the release
+      # workflow helm-pushes this packaged chart to
+      # oci://ghcr.io/aidanhilt/<name> and a chart whose version never moves
+      # would collide with itself on the second release.
       cat > $out/Chart.yaml <<EOF
       apiVersion: v2
       name: ${name}
-      version: 0.0.1
+      version: ${chartMetadataVersion}
       appVersion: "${chartVersion}"
       EOF
 
@@ -504,5 +588,6 @@ in
     imageAmd64
     imageArm64
     chart
+    imageName
     ;
 }

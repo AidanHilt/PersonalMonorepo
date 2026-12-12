@@ -70,33 +70,62 @@ nearest component `IMPLEMENTERS.md` to the code you're touching.
   - `check-jsonschema` — validates `.atils_jobconfig.json` against
     schemas in `json-schemas/`.
   - `sync-cog-packages` (local) — keeps `cog.toml`'s generated section in
-    sync with `nix/custom-images/images/`.
+    sync with both package roots (see "Releasable packages" below).
   - `sync-pi-extensions` (local) — keeps
     `nix/agentic-ai-stack/extensions/package-lock.json` and
     `git-extensions.nix` in sync via
     `nix/agentic-ai-stack#update-pi-extensions`.
 - **GitHub workflows** (`.github/workflows/`):
-  - `check-cog-sync.yml` — on PRs touching `nix/custom-images/images/**`,
-    checks that `cog.toml` is in sync with the image directories.
+  - `check-cog-sync.yml` — on PRs touching either package root's package
+    directories, checks that `cog.toml` is in sync with them.
   - `helm-charts-on-merge.yml` — builds and pushes changed Helm charts to
     an OCI registry; currently `workflow_dispatch`-only (manually
     triggered; marked TODO/not-ready-to-delete in the workflow itself).
-  - `prepare-container-release.yml` — on pushes touching
-    `nix/custom-images/images/**` or its flake files, syncs `cog.toml`
-    and runs `cog bump` (scoped per-package normally, or force-bumping
-    every self-versioned package when the images flake's lock/nix files
-    changed) to prepare container image releases.
+  - `prepare-release.yml` — on pushes touching either package root's
+    package directories or that root's shared flake/scaffolding files,
+    syncs `cog.toml` for both roots and runs `cog bump` (scoped per-package
+    normally, or force-bumping every self-versioned package *of the root
+    whose scaffolding changed*) to prepare releases.
   - `release-container-pr-merged.yml` — once a `release/auto` PR from
-    `prepare-container-release.yml` merges (PR release mode only), pushes
-    the computed tags so tag-triggered release workflows can fire.
-  - `release-internal-versioned-image.yml` — on `<package>-v<semver>`
-    tags, builds and pushes per-arch images for cocogitto-managed
-    ("self-versioned") packages and assembles/publishes a multi-arch
-    index plus a GitHub Release.
+    `prepare-release.yml` merges (PR release mode only), pushes the
+    computed tags so tag-triggered release workflows can fire.
+  - `release-versioned-package.yml` — on `<package>-v<semver>` tags,
+    resolves which flake owns the package and publishes it: for container
+    images, per-arch images plus a multi-arch index and a GitHub Release;
+    for operators, the same images and index plus the packaged Helm chart
+    pushed to `oci://ghcr.io/aidanhilt/<name>`, and a GitHub Release.
   - `release-pkg-versioned-images.yml` — on pushes touching
     `nix/custom-images/images/**` or its flake files, builds, tags and
     releases packages whose version tracks an upstream nixpkgs package
     ("package-versioned") rather than being cocogitto-managed.
+  - `prepare-container-release.yml` and `release-internal-versioned-image.yml`
+    are inert tombstones — they were renamed to `prepare-release.yml` and
+    `release-versioned-package.yml` respectively and must be deleted (their
+    triggers are disabled so they cannot double-fire releases).
+
+## Releasable packages
+
+`cog.toml`'s generated section is driven by `sync-cog-packages`, which
+knows about **two** package roots and treats their names as one namespace
+(a name appearing under both roots is a hard error, because the name
+becomes a cocogitto package key and a `<name>-v<version>` tag):
+
+| Root | Default dir | "Is a package" signal | Version source |
+| --- | --- | --- | --- |
+| container images | `nix/custom-images/images` | `values.nix` with a literal `tag` (self-versioned) or `versionPackage` (package-versioned) | `tag`, or the tracked nixpkgs attribute |
+| operators | `kubernetes/operators/operators` | `go.mod` present | `VERSION` file (bare semver literal) |
+
+Operators are always self-versioned and always registered under their plain
+directory name (tag `miura-v1.2.3`). Their `VERSION` file is the single
+source of truth for the chart's `version`/`appVersion`, the image tag and
+the published OCI chart tag — the per-package cocogitto bump hook rewrites
+that one line, so nothing else has to be kept in step by hand. See
+[kubernetes/operators/IMPLEMENTERS.md](kubernetes/operators/IMPLEMENTERS.md)
+"Release flow".
+
+Only self-versioned packages ever reach `cog.toml`;
+package-versioned ones are rebuilt on content changes instead (see
+`release-pkg-versioned-images.yml`).
 
 ## Legacy
 

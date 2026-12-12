@@ -1,7 +1,10 @@
-// Package discover walks the custom-images directory tree looking for
-// packages that meet the project's "releasable container" standard. A
-// direct subdirectory of the images root containing a values.nix is a
-// package if that file has exactly one of two literal-string fields:
+// Package discover walks the project's two releasable-package roots
+// looking for directories that meet the corresponding "releasable
+// package" standard.
+//
+// Root 1 — the container images root (default nix/custom-images/images).
+// A direct subdirectory containing a values.nix is a package if that
+// file has exactly one of two literal-string fields:
 //
 //   - tag ("self-versioned"): version comes from cocogitto, via
 //     conventional-commit-driven semver bumps. This tool syncs these
@@ -18,6 +21,20 @@
 // string literal, is a hard error — the standard requires both
 // fields to be literals so tooling can read and (for tag) rewrite
 // them safely.
+//
+// Root 2 — the Kubernetes operators root (default
+// kubernetes/operators/operators). A direct subdirectory containing a
+// go.mod is an operator (the same signal the operators flake uses to
+// discover them), and every operator is self-versioned: its version
+// lives in a committed VERSION file holding a bare semver literal,
+// which the per-package cocogitto bump hook rewrites on release. A
+// missing or non-semver VERSION file is a hard error — an operator
+// without one has no releasable version, and the operators flake reads
+// that same file as its chart/app/image version.
+//
+// The two roots share one namespace: names become cocogitto package
+// keys (and therefore `<name>-v<version>` tags), so a name that appears
+// in both roots is a hard error rather than a silent collision.
 package discover
 
 import (
@@ -52,18 +69,51 @@ func (c Category) String() string {
 	}
 }
 
-// Package represents one discovered releasable image.
+// Source identifies which discovery root a package came from. It exists
+// because the two roots store their version differently (values.nix
+// `tag` vs a VERSION file) and CI needs to scope a force-bump to one root
+// at a time — a change confined to one flake's scaffolding must never
+// bump the other root's packages.
+type Source int
+
+const (
+	// SourceImages packages live under the container images root.
+	SourceImages Source = iota
+	// SourceOperators packages live under the operators root.
+	SourceOperators
+)
+
+func (s Source) String() string {
+	switch s {
+	case SourceImages:
+		return "images"
+	case SourceOperators:
+		return "operators"
+	default:
+		return "unknown"
+	}
+}
+
+// Package represents one discovered releasable package.
 type Package struct {
 	// Name is the directory basename, used as the cog.toml package key
 	// (self-versioned) or matrix identifier (both categories).
 	Name string
 	// Dir is the path to the package directory, relative to repo root.
 	Dir string
-	// ValuesNixPath is the path to values.nix, relative to repo root.
+	// Source says which discovery root the package came from.
+	Source Source
+	// ValuesNixPath is the path to values.nix, relative to repo root
+	// (container image packages only). This is both the version source
+	// and the file the bump hook rewrites.
 	ValuesNixPath string
+	// VersionFilePath is the path to the package's VERSION file, relative
+	// to repo root (operator packages only). Same double duty as
+	// ValuesNixPath: version source and bump-hook target.
+	VersionFilePath string
 	// Category indicates which of Tag / VersionPackage is populated.
 	Category Category
-	// Tag is the current literal tag value (self-versioned only).
+	// Tag is the current literal tag/version value (self-versioned only).
 	Tag string
 	// VersionPackage is the nixpkgs attribute path this package tracks
 	// (package-versioned only).
@@ -74,6 +124,13 @@ type Package struct {
 // (self-versioned only, but harmless to compute for either).
 func (p Package) TagPrefix() string {
 	return p.Name + "-"
+}
+
+// ChangelogPath is where cocogitto writes this package's changelog, as
+// recorded in cog.toml's generated section. Both roots keep the changelog
+// at the package root.
+func (p Package) ChangelogPath() string {
+	return filepath.Join(p.Dir, "CHANGELOG.md")
 }
 
 // bareStringLiteralRe matches a bare double-quoted string literal with
@@ -212,6 +269,151 @@ func Discover(root, imagesDir string) ([]Package, error) {
 
 	sort.Slice(pkgs, func(i, j int) bool { return pkgs[i].Name < pkgs[j].Name })
 	return pkgs, nil
+}
+
+// bareVersionRe matches the bare literal semver an operator's VERSION file
+// must contain. Deliberately as strict as the values.nix literal rule: the
+// operators flake embeds this string verbatim in the chart's
+// version/appVersion and in the image tag, and the release workflow derives
+// registry tags from it, so a non-semver (or interpolated) value has to fail
+// here rather than in a half-published release.
+var bareVersionRe = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
+
+// MissingVersionFileError is returned when an operator directory has a
+// go.mod (so it IS an operator) but no VERSION file.
+type MissingVersionFileError struct {
+	Dir string
+}
+
+func (e *MissingVersionFileError) Error() string {
+	return fmt.Sprintf(
+		"%s: operator directory has a go.mod but no VERSION file — every operator is a "+
+			"self-versioned release package, so it needs a VERSION file containing a bare "+
+			"semver literal (e.g. 0.1.0)",
+		e.Dir,
+	)
+}
+
+// InvalidVersionFileError is returned when an operator's VERSION file does
+// not hold a single bare semver literal.
+type InvalidVersionFileError struct {
+	VersionFilePath string
+	Contents        string
+}
+
+func (e *InvalidVersionFileError) Error() string {
+	return fmt.Sprintf(
+		"%s: must contain a bare semver literal on a single line (e.g. 0.1.0), found: %q — "+
+			"the operators flake uses this string verbatim as the chart version, the chart "+
+			"appVersion and the image tag",
+		e.VersionFilePath, e.Contents,
+	)
+}
+
+// DuplicateNameError is returned when the same package name is discovered
+// under more than one root. Names become cocogitto package keys and
+// `<name>-v<version>` tags, which live in one global namespace.
+type DuplicateNameError struct {
+	Name      string
+	FirstDir  string
+	SecondDir string
+}
+
+func (e *DuplicateNameError) Error() string {
+	return fmt.Sprintf(
+		"package name %q is used by both %s and %s — names must be unique across every "+
+			"discovery root, because they become cocogitto package keys and <name>-v<version> tags",
+		e.Name, e.FirstDir, e.SecondDir,
+	)
+}
+
+// DiscoverOperators walks operatorsDir (relative to root) one level deep
+// and returns every discovered operator as a self-versioned package. go.mod
+// presence is the signal, matching the operators flake's own discovery rule,
+// so there is no second marker file that could drift out of sync with
+// reality. The version comes from <dir>/VERSION and must be a bare semver
+// literal; both a missing file and a malformed one are hard errors.
+func DiscoverOperators(root, operatorsDir string) ([]Package, error) {
+	absOperatorsDir := filepath.Join(root, operatorsDir)
+
+	entries, err := os.ReadDir(absOperatorsDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("operators directory %s does not exist", absOperatorsDir)
+		}
+		return nil, fmt.Errorf("reading operators directory %s: %w", absOperatorsDir, err)
+	}
+
+	var pkgs []Package
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		dirRel := filepath.Join(operatorsDir, name)
+
+		if _, err := os.Stat(filepath.Join(root, dirRel, "go.mod")); err != nil {
+			if os.IsNotExist(err) {
+				// No go.mod -> not an operator under the standard, skip.
+				continue
+			}
+			return nil, fmt.Errorf("reading %s: %w", filepath.Join(dirRel, "go.mod"), err)
+		}
+
+		versionRel := filepath.Join(dirRel, "VERSION")
+		content, err := os.ReadFile(filepath.Join(root, versionRel))
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil, &MissingVersionFileError{Dir: dirRel}
+			}
+			return nil, fmt.Errorf("reading %s: %w", versionRel, err)
+		}
+
+		version := strings.TrimSpace(string(content))
+		if !bareVersionRe.MatchString(version) {
+			return nil, &InvalidVersionFileError{VersionFilePath: versionRel, Contents: string(content)}
+		}
+
+		pkgs = append(pkgs, Package{
+			Name:            name,
+			Dir:             dirRel,
+			Source:          SourceOperators,
+			VersionFilePath: versionRel,
+			Category:        SelfVersioned,
+			Tag:             version,
+		})
+	}
+
+	sort.Slice(pkgs, func(i, j int) bool { return pkgs[i].Name < pkgs[j].Name })
+	return pkgs, nil
+}
+
+// DiscoverAll runs both roots and merges the results into one package list,
+// enforcing that no name appears twice across them. The returned slice is
+// sorted by name so cog.toml generation is deterministic regardless of which
+// root a package came from.
+func DiscoverAll(root, imagesDir, operatorsDir string) ([]Package, error) {
+	images, err := Discover(root, imagesDir)
+	if err != nil {
+		return nil, err
+	}
+	operators, err := DiscoverOperators(root, operatorsDir)
+	if err != nil {
+		return nil, err
+	}
+
+	seen := make(map[string]string, len(images)+len(operators))
+	all := make([]Package, 0, len(images)+len(operators))
+	for _, p := range append(images, operators...) {
+		if firstDir, ok := seen[p.Name]; ok {
+			return nil, &DuplicateNameError{Name: p.Name, FirstDir: firstDir, SecondDir: p.Dir}
+		}
+		seen[p.Name] = p.Dir
+		all = append(all, p)
+	}
+
+	sort.Slice(all, func(i, j int) bool { return all[i].Name < all[j].Name })
+	return all, nil
 }
 
 // FilterCategory returns the subset of pkgs matching the given category.

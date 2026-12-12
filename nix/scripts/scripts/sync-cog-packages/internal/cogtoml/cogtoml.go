@@ -1,10 +1,11 @@
 // Package cogtoml implements the hybrid fixed/generated cog.toml
 // strategy: everything above a marker comment is opaque, hand-owned
 // text that this tool never touches. Everything below the marker is
-// the [packages.*] tables, fully recomputed from the discovered image
-// directories on every run, with the exception of a small set of
-// "extra" keys a human may have added to a package table by hand —
-// those are preserved across regeneration.
+// the [packages.*] tables, fully recomputed from the discovered package
+// directories (both the container-images root and the operators root) on
+// every run, with the exception of a small set of "extra" keys a human may
+// have added to a package table by hand — those are preserved across
+// regeneration.
 package cogtoml
 
 import (
@@ -158,7 +159,19 @@ func renderTomlValue(v interface{}) (string, error) {
 // intentionally package-scoped rather than a global cog.toml hook,
 // since this monorepo has non-container package types that don't
 // share this bump behavior.
+//
+// Both roots are versioned by the same cocogitto bump flow, but each keeps its
+// version in a different file, and each hook is a plain text rewrite of the
+// one literal the package standard requires:
+//
+//   - container images: the `tag = "...";` line in values.nix.
+//   - operators: the single line of the operator's VERSION file.
 func BuildBumpHooks(pkg discover.Package) []string {
+	if pkg.Source == discover.SourceOperators {
+		return []string{
+			fmt.Sprintf(`sed -i 's/^.*$/{{version}}/' %s`, pkg.VersionFilePath),
+		}
+	}
 	return []string{
 		fmt.Sprintf(`sed -i 's/tag = ".*";/tag = "{{version}}";/' %s`, pkg.ValuesNixPath),
 	}
@@ -172,7 +185,7 @@ func Build(pkgs []discover.Package, extras map[string]map[string]string) []Gener
 		out = append(out, GeneratedPackage{
 			Name:          p.Name,
 			Path:          p.Dir,
-			ChangelogPath: p.ValuesNixPath[:len(p.ValuesNixPath)-len("values.nix")] + "CHANGELOG.md",
+			ChangelogPath: p.ChangelogPath(),
 			TagPrefix:     p.Name + "-",
 			BumpHooks:     BuildBumpHooks(p),
 			Extra:         extras[p.Name],

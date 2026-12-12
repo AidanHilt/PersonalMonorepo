@@ -68,6 +68,25 @@
 
         operators = lib.genAttrs operatorNames mkOperator;
 
+        # `perOperatorPackages` is also this flake's publishing surface. Each
+        # image package carries the attributes
+        # `.github/workflows/release-versioned-package.yml` consumes, mirroring
+        # the contract `nix/custom-images` already exposes (see
+        # `nix/mk-operator.nix` section 4):
+        #
+        #   <name>-image-amd64.imageName   ghcr.io/aidanhilt/<name>
+        #   <name>-image-amd64.imageTag    <VERSION contents>-x86_64-linux
+        #   <name>-image-arm64.imageTag    <VERSION contents>-aarch64-linux
+        #   <name>-image-<arch>.copyToRegistry
+        #                                  nix2container's own push wrapper, so
+        #                                  CI never constructs a destination
+        #                                  by hand
+        #
+        # Because the images are host-independent in value (cross-compiled by
+        # the Go toolchain, see `nix/mk-operator.nix` section 2) and the tag
+        # suffix is derived from the image's target architecture rather than
+        # from `system`, both arches can be pushed from one x86_64 runner by
+        # evaluating them out of the same `packages.x86_64-linux` set.
         perOperatorPackages = lib.foldl' (
           acc: name:
           acc
@@ -157,6 +176,33 @@
               touch $out
             '';
 
+        # Publishing-interface fixture. `.github/workflows/release-versioned-package.yml`
+        # reads `imageName`/`imageTag` off each image package and runs the
+        # image's own `copyToRegistry` wrapper (the same interface
+        # nix/custom-images exposes). Nothing else in this flake would notice
+        # if one of those attributes disappeared, so this forces their
+        # evaluation — and builds the two wrapper scripts — as part of
+        # `agent-validate`. It pushes nothing: copyToRegistry is a wrapper
+        # script, and building it only writes that script into the store.
+        publishInterfaceCheck =
+          pkgs.runCommand "operator-publish-interface"
+            {
+              buildInputs = lib.concatMap (name: [
+                operators.${name}.imageAmd64.copyToRegistry
+                operators.${name}.imageArm64.copyToRegistry
+              ]) operatorNames;
+              imageNames = lib.concatMapStringsSep " " (name: operators.${name}.imageName) operatorNames;
+              imageTags = lib.concatMapStringsSep " " (
+                name: "${operators.${name}.imageAmd64.imageTag} ${operators.${name}.imageArm64.imageTag}"
+              ) operatorNames;
+            }
+            ''
+              echo "operator publishing interface OK"
+              echo "  imageName: $imageNames"
+              echo "  imageTag:  $imageTags"
+              touch $out
+            '';
+
         # An empty-output marker derivation: the real work happens in
         # buildInputs, so `nix build .#checks.<system>.agent-validate`
         # builds — and therefore validates — every per-operator package
@@ -189,6 +235,7 @@
                 ++ [
                   imagesCheck
                   statixCheck
+                  publishInterfaceCheck
                 ];
             }
             ''

@@ -1,10 +1,19 @@
 # sync-cog-packages
 
-Discovers releasable container packages under a Nix images directory and
-syncs their `[packages.*]` entries into the generated section of
-`cog.toml`.
+Discovers releasable packages under this repository's **two** package roots and
+syncs their `[packages.*]` entries into the generated section of `cog.toml`.
+
+- **container images** — the *images root* (default
+  `nix/custom-images/images`).
+- **Kubernetes operators** — the *operators root* (default
+  `kubernetes/operators/operators`).
+
+One run covers both, so the repository has one `cog.toml`, one bump flow and
+one release PR regardless of which root a package lives in.
 
 ## The standard
+
+### Container images (images root)
 
 A directory under `<images-dir>/` is a releasable package if it contains a
 `values.nix` with a top-level, literal-string `tag` **or** `versionPackage`
@@ -40,6 +49,45 @@ Other cases:
   matrix construction for either) can read/rewrite them with simple text
   tools rather than a real Nix evaluator.
 
+### Operators (operators root)
+
+`go.mod` presence is the *only* signal — the same rule the operators flake
+itself uses, so there is no separate marker file that could drift out of sync
+with reality. Every operator is **self-versioned** (operators have no upstream
+nixpkgs version to track).
+
+The version lives in the operator's own `VERSION` file, holding nothing but a
+bare semver literal:
+
+```
+0.1.0
+```
+
+That one literal is what the operators flake reads as the chart's `version`
+and `appVersion`, the per-arch image tag and the published OCI chart tag — so
+this file is the single source of truth for a release, which is why the
+discipline is as strict as `values.nix`'s:
+
+- **no `VERSION` file** in a directory that has a `go.mod` → **hard error**.
+- `VERSION` that is not a bare `MAJOR.MINOR.PATCH` literal (a `v` prefix,
+  a prerelease suffix, an interpolation, more than one line) → **hard
+  error, nonzero exit**.
+
+The generated package table records the operator's own directory as `path`
+and `<dir>/CHANGELOG.md` as `changelog_path`, and its bump hook rewrites the
+`VERSION` line in place, so `cog bump` moves the version and nothing else has
+to be edited by hand.
+
+### One namespace across both roots
+
+Names are directory basenames, and they become cocogitto package keys and
+`<name>-v<version>` tags — one global namespace. A name discovered under both
+roots (e.g. `images/miura/` and `operators/miura/`) is a **hard error** rather
+than a silent collision, naming both directories.
+
+Operators are registered under their plain name, so an operator's tags are
+`miura-v1.2.3`.
+
 ## Listing packages for CI matrices
 
 `-list=selfVersioned` / `-list=packageVersioned` print the discovered packages of
@@ -48,8 +96,18 @@ consumption via `fromJson(...)` in a GitHub Actions matrix:
 
 ```sh
 sync-cog-packages -list=packageVersioned
-# [{"name":"foo","dir":"...","valuesNixPath":"...","tagPrefix":"foo-","versionPackage":"nodePackages.foo"}]
+# [{"name":"foo","dir":"...","source":"images","valuesNixPath":"...","tagPrefix":"foo-","versionPackage":"nodePackages.foo"}]
+sync-cog-packages -list=selfVersioned
+# [{"name":"miura","dir":"kubernetes/operators/operators/miura","source":"operators","versionFilePath":"kubernetes/operators/operators/miura/VERSION","tagPrefix":"miura-","tag":"0.1.0"}]
 ```
+
+`source` is `images` or `operators`. CI uses it to scope a change in one root's
+shared scaffolding (a flake file, or the operators' shared builder) to **that
+root's** packages only — a `nix/custom-images/flake.lock` bump must never
+force-bump an operator, and vice versa.
+
+`valuesNixPath` is set for image packages only, `versionFilePath` for operator
+packages only.
 
 ## cog.toml: fixed vs. generated
 
@@ -64,11 +122,11 @@ cocogitto config, commit type definitions, bump profiles, etc. This tool
 never reads or modifies it beyond leaving it byte-for-byte as-is.
 
 Everything **below** the marker is `[packages.*]` tables, fully
-recomputed on every run from the discovered directories:
+recomputed on every run from the discovered directories of **both** roots:
 
-- Added: a new directory meeting the standard.
-- Removed: a directory that no longer exists or no longer has a literal
-  `tag`.
+- Added: a new directory meeting either root's standard.
+- Removed: a directory that no longer exists, no longer has a literal
+  `tag`, or no longer has a `VERSION`.
 - `path`, `changelog_path`, `tag_prefix`, and `bump_hooks` are always
   overwritten — these are fully derived from the directory name and
   path, so there's nothing to preserve.
@@ -88,10 +146,15 @@ start).
 Per your monorepo having other package types with different release
 behavior, this tool does **not** write a global `pre_bump_hooks` /
 `post_bump_hooks` entry in the fixed section. Instead, every package
-gets its own `bump_hooks` array in its generated table:
+gets its own `bump_hooks` array in its generated table, whose command
+rewrites the one version literal that package standard defines:
 
 ```toml
+# container image
 bump_hooks = ["sed -i 's/tag = \".*\";/tag = \"{{version}}\";/' <path>/values.nix"]
+
+# operator
+bump_hooks = ["sed -i 's/^.*$/{{version}}/' <path>/VERSION"]
 ```
 
 **Note:** double check the `bump_hooks` key name against the cocogitto
@@ -100,6 +163,12 @@ per-package hook config key has moved around across versions, and this
 was written from best recollection rather than a version-pinned docs
 check. `cog bump --help` / the cocogitto config schema for your version
 is the source of truth.
+
+**This matters more now than it used to.** Before operators were added, the
+generated section was empty (no image qualified as self-versioned), so a wrong
+key name was never actually parsed by `cog`. Operators are the first packages
+that will appear there, so the first operator bump is the first time cocogitto
+sees this table — verify the key before that run.
 
 ## Usage
 
@@ -110,12 +179,16 @@ Flags:
   -root string
         repo root (default ".")
   -images-dir string
-        images directory, relative to root (default "nix/custom-images/images")
+        container images root, relative to root (default "nix/custom-images/images")
+  -operators-dir string
+        operators root, relative to root (default "kubernetes/operators/operators")
   -cog-toml string
         path to cog.toml, relative to root (default "cog.toml")
   -check
         report whether changes are needed without writing; exit 1 if so
 ```
+
+Both roots are always discovered; passing one flag does not disable the other.
 
 - Plain run: rewrites `cog.toml`'s generated section in place, prints a
   summary of packages written.
@@ -126,9 +199,13 @@ Flags:
 
 ## Suggested CI wiring
 
-- **prepare-release workflow**: run plain (no `-check`) as the first step,
-  before `cog bump`, so cocogitto sees the current package set.
-- **PR check workflow**: run with `-check` on `pull_request`, fail the PR
-  if a new/removed image directory wasn't reflected in `cog.toml`.
-- **local pre-commit hook** (optional convenience, not authoritative):
-  run plain, scoped to changes under the images directory.
+- **prepare-release workflow** (`prepare-release.yml`): run plain (no `-check`)
+  as the first step, before `cog bump`, so cocogitto sees the current package
+  set. Pass both roots explicitly; use `-list=selfVersioned` +
+  `select(.source == ...)` to scope a force-bump to one root.
+- **PR check workflow** (`check-cog-sync.yml`): run with `-check` on
+  `pull_request` for both roots, fail the PR if a new or removed package
+  directory wasn't reflected in `cog.toml`.
+- **local pre-commit hook**: run plain with both roots passed explicitly (the
+  `files` pattern covers either root's package directories and shared flake
+  files).
