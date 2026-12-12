@@ -350,7 +350,7 @@ metallb:
 # per-Function edge objects are workload-scoped to that gateway and nothing else).
 miura:
   enabled: false
-  repo: oci://ghcr.io/aidanhilt/miura
+  repo: oci://ghcr.io/aidanhilt/miura/miura
   version: 0.1.2
   destinationNamespace: miura
   chart: miura
