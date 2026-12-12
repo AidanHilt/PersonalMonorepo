@@ -1,5 +1,5 @@
 from_latest_tag = false
-ignore_merge_commits = false
+ignore_merge_commits = true
 ignore_fixup_commits = false
 disable_changelog = false
 disable_bump_commit = false
@@ -36,5 +36,6 @@ authors = []
 path = "kubernetes/operators/operators/miura"
 changelog_path = "kubernetes/operators/operators/miura/CHANGELOG.md"
 public_api = false
-post_bump_hooks = ["sed -i 's/^.*$/{{version}}/' kubernetes/operators/operators/miura/VERSION"]
-
+post_bump_hooks = [
+  "sed -i 's/^.*$/{{version}}/' kubernetes/operators/operators/miura/VERSION",
+]
