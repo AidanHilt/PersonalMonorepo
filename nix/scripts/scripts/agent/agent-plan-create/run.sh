@@ -278,14 +278,6 @@ run_create() {
 
   print_status "Required tools: ${all_tools[*]+"${all_tools[*]}"}"
 
-  # --- repo-relative path metadata recorded in the plan --------------------
-  #
-  # These lists are planning metadata only. They selected the required-tool
-  # preflight above and are written into the plan so the dispatch states where
-  # the work is expected to happen; they are NOT turned into agent-validate
-  # arguments. The dispatched subagent runs plain `agent-validate`, which asks
-  # Git for the actual changed files (including ones created during the work).
-
   local ordered_paths=() rel
   for p in "${path_args[@]+"${path_args[@]}"}"; do
     [[ -z "$p" ]] && continue

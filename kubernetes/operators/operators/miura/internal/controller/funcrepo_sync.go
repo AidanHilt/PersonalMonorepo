@@ -98,12 +98,6 @@ func (r *FunctionRepositoryReconciler) applyFuncrepoLayout(ctx context.Context, 
 	sort.Slice(summaries, func(i, j int) bool { return summaries[i].Name < summaries[j].Name })
 	fr.Status.Functions = summaries
 
-	// The drift revert "recorded in status" is this refresh: every apply
-	// pass rewrites lastReconciled (and the summary with it), so a
-	// reverted user edit is visible as a fresh lastReconciled on the
-	// affected child's summary entry. There is no drift counter or
-	// condition: the re-apply that follows a drift event resolves Synced
-	// back to True, which is the doc's whole story.
 	return "", nil
 }
 
@@ -138,13 +132,6 @@ func funcrepoOwnershipDetail(obj *miurav1alpha1.Function, frName, frNamespace st
 	return detail + " (owner reference missing; re-apply would repair it)"
 }
 
-// sweepFuncrepoChildren deletes generated Functions of fr whose name the
-// current layout no longer lists — the prune half of the apply, by LABEL
-// sweep over the funcrepo's label pair, with no finalizer (the same
-// label-sweep, no-finalizer contract as every other miura-owned child;
-// docs/funcrepo.md, "Lifecycle and finalizers"). Objects outside the
-// selector are never touched, whatever they are — a broken or missing
-// label can only make the sweep less able to delete, never more.
 func (r *FunctionRepositoryReconciler) sweepFuncrepoChildren(ctx context.Context, fr *miurav1alpha1.FunctionRepository, desired map[string]struct{}) error {
 	list := &miurav1alpha1.FunctionList{}
 	if err := r.List(ctx, list,

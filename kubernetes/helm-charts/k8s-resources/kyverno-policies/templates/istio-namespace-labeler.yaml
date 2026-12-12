@@ -48,8 +48,6 @@ spec:
           - nvidia
           - miura-serving
           - miura-eventing
-          # Vestigial: the retired knative-config chart's namespaces, kept so a
-          # rollback to that chart still works.
           - knative
           - knative-serving
           - knative-eventing

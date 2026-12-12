@@ -13,14 +13,6 @@
 
 #include printing-and-output
 
-# Both functions print ONLY the generated temp-dir path to stdout (with
-# no trailing newline) on success -- this is deliberate, since callers
-# capture it via $(...). All diagnostics are written to stderr so they
-# never corrupt the captured path. Because these functions run inside a
-# $(...) subshell, they never call `exit` -- callers must check the exit
-# status themselves (e.g. with `|| { ...; exit 1; }` under `set -euo
-# pipefail`).
-
 # Internal: generates an ed25519 ssh host key under "$1/etc/ssh". Returns
 # non-zero (and leaves nothing behind) if ssh-keygen is missing or fails.
 #shellcheck disable=SC2329
@@ -62,14 +54,6 @@ generate_desktop_files() {
   printf '%s' "$root"
 }
 
-# generate_homelab_node_files <cluster-name>
-#
-# Creates a temp dir containing a generated ed25519 ssh host key and an
-# rke2 config decrypted from the personal monorepo's age-encrypted
-# secrets, and prints its path to stdout (no trailing newline). Requires
-# PERSONAL_MONOREPO_LOCATION to be set and the `age` tool on PATH. The
-# age identity file defaults to "$HOME/.ssh/id_ed25519" and can be
-# overridden with NODE_FILES_AGE_IDENTITY.
 #shellcheck disable=SC2329
 generate_homelab_node_files() {
   local cluster_name="$1"

@@ -1,18 +1,3 @@
-// Package controller implements miura's Function reconciler: resolving
-// spec.source.ref to a commit, building it with ko in a batch/v1 Job (and reading
-// the image it produced back from the Job's result ConfigMap), reconciling the
-// Knative Serving instance miura owns, and reconciling the
-// generated Knative Service plus its edge allow rule — see docs/function.md
-// (authoritative spec) and IMPLEMENTERS.md (design rationale) for the full
-// picture. Reconciliation logic is split by concern: source.go (ref
-// resolution/polling), build.go (the build Job), serving.go (the Knative
-// Service), gateway.go (the per-Function edge ALLOW AuthorizationPolicy),
-// auth.go (the per-Function RequestAuthentication plus DENY
-// AuthorizationPolicy behind triggers.http.auth.mode: Jwt), eventing.go (the
-// Trigger/PingSource delivery behind triggers.events/triggers.schedules),
-// status.go (Routed/AuthConfigured/Ready from the generated objects' own status)
-// and platform.go (the Knative control plane miura owns). This file holds the
-// top-level Reconcile orchestration and manager wiring.
 package controller
 
 import (
@@ -206,15 +191,6 @@ func (r *FunctionReconciler) doReconcile(ctx context.Context, fn *miurav1alpha1.
 		return ctrl.Result{}, fmt.Errorf("reconcile jwt auth: %w", err)
 	}
 
-	// Eventing delivery comes last because it depends on both halves above: the
-	// Knative Service it delivers to (reconcileServing) and the platform's verdict
-	// on Knative Eventing (reconcilePlatform, via EventingReady). Its own gate
-	// returns before touching any Trigger/PingSource API while eventing is still
-	// installing, so this is a no-op for a Function that asks for events on a
-	// cluster whose eventing never came up. A failure is an ordinary reconcile
-	// error (the serving stage's pattern): there is no condition to report it on —
-	// EventingReady belongs to the platform stage, and miura deliberately does not
-	// mirror a child's readiness onto the Function.
 	if err := r.reconcileEventingDelivery(ctx, fn); err != nil {
 		computeReady(fn)
 		return ctrl.Result{}, fmt.Errorf("reconcile eventing delivery: %w", err)

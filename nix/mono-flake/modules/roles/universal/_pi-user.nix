@@ -34,13 +34,6 @@ in
 {
   users.groups.pi = {
     gid = 10001;
-    # `members` (rather than per-user `extraGroups`, which is what the
-    # two hosts that predated this module used) so this one definition
-    # of "machine-config.username can act as pi" works the same on both
-    # platforms, instead of hardcoding a username per host. UNVERIFIED
-    # on macOS: nix-darwin's `users.groups.<name>.members` is assumed to
-    # mirror the nixpkgs/NixOS option of the same name, but this has not
-    # been built or tested on a Darwin host.
     members = [ machine-config.username ];
   };
 
@@ -48,13 +41,6 @@ in
     uid = 10001;
     home = "/var/lib/pi";
     description = "Sandboxed agent user (nono isolation; see nix/agentic-ai-stack-nono)";
-    # Needed so `sudo -u pi <command>` (see the sudo rules in
-    # ../nixos/_pi-user-linux.nix / ../darwin/_pi-user-darwin.nix) can
-    # actually exec a command for this user. No password is set and
-    # there is no interactive login path (no SSH keys, no wheel/sudo
-    # membership, not in `nix.settings.trusted-users`), so this does
-    # not grant pi any shell *access* -- only lets commands run *as*
-    # pi once machine-config.username has already authenticated.
     shell = pkgs.bash;
   };
 

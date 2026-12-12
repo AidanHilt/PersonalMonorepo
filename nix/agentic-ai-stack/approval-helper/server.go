@@ -29,12 +29,6 @@ type inflightPrompt struct {
 	result decision
 }
 
-// approvalServer implements nono's unsigned webhook v1 approval protocol
-// over loopback HTTP.
-//
-// Never logs the token: expectedPath() embeds it, but logf is only ever
-// called after a request has already matched expectedPath(), and its
-// arguments never include the token or the raw request path.
 type approvalServer struct {
 	token         string
 	prompter      prompter

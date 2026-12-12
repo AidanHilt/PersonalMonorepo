@@ -37,14 +37,6 @@ source:
   # (5m). "0" disables polling, otherwise the minimum is 30s.
   # pollInterval: 5m
 
-# Uncomment to override the operator-wide defaults for this funcrepo only.
-# build.registry is where ko pushes; pushSecretRef names the dockerconfigjson
-# Secret in the funcrepo's own namespace (miura's GitOps install has
-# `miura-config-secret`, synced from Vault by the vault-config chart).
-# build:
-#   registry: ghcr.io/aidanhilt
-#   pushSecretRef: miura-config-secret
-
 # Base domain for every hostname this funcrepo generates. Unset means the
 # operator-wide --default-domain, which is the normal case: one domain per
 # cluster, not per funcrepo.

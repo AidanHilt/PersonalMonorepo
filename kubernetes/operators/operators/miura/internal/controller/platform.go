@@ -23,27 +23,6 @@ import (
 	"miura/internal/config"
 )
 
-// --- Platform (KnativeServing/KnativeEventing ownership) ---------------------
-//
-// Everything below the banner owns the Knative control plane miura runs Functions
-// on, which as of 2026-12-12 is miura's own: miura creates and reconciles a
-// dedicated KnativeServing instance (and, lazily, a KnativeEventing one) rather
-// than relying on a chart to create it. The knative-operator stays an environment
-// prerequisite — miura is a *consumer* of it, never an installer — but nothing
-// else in the repository writes Knative configuration any more, so miura's
-// spec.config is the single source of domains, the domain template and the istio
-// gateway wiring (serving), and of the sugar namespace selector and broker
-// defaults (eventing). See IMPLEMENTERS.md "Knative platform ownership" for why
-// the chart was retired and for the shared-name caveat that comes with net-istio.
-//
-// This file is self-contained (its own GVKs, constants, RBAC markers and
-// helpers) so the platform reconciler is one file per stage of the fold — see
-// IMPLEMENTERS.md "Reconciler implementation".
-//
-// Everything here is unstructured.Unstructured with an explicit GVK, for the
-// same reason the Knative Service is (IMPLEMENTERS.md's style guide): importing
-// knative.dev/operator's Go types would add another large dependency tree for
-// what miura does with them — write two specs and read a condition list.
 var (
 	knativeServingGVK = schema.GroupVersionKind{
 		Group:   "operator.knative.dev",
@@ -58,33 +37,10 @@ var (
 )
 
 const (
-	// knativeIngressGatewayName is the name net-istio gives the ingress Gateway
-	// it generates for miura's Functions, inside the Knative Serving namespace.
-	// It is set here as the name half of the config-istio external-gateways
-	// entry below; net-istio *creates* the Gateway from that entry (miura never
-	// writes the object), and the resulting name — "<namespace>/<name>" in full
-	// — is what its generated external VirtualServices bind to. The namespace is
-	// the serving instance's own, so the Gateway lands in miura-serving/, not in
-	// the knative-serving/ that every Knative document shows: miura's instance
-	// lives in its own namespace rather than in the operator's default one.
 	knativeIngressGatewayName = "knative-ingress-gateway"
 
-	// knativeDomainTemplate is the Knative config-network domainTemplate miura
-	// asks for: Function URLs of the shape "<name>.<domain>" (e.g.
-	// minimal.apps.example.internal), one label per Function, instead of Knative's
-	// default "{{.Name}}.{{.Namespace}}.{{.Domain}}". The flatter shape is what the
-	// repository's clients (the Bruno collection in test/api) address, and it is
-	// why net-istio can bind a Function's whole public host to one host rule.
 	knativeDomainTemplate = "{{ .Name }}.{{ .Domain }}"
 
-	// knativeEventingNamespace and knativeEventingName name the KnativeEventing
-	// instance miura installs on demand. Eventing has no consumers in v1alpha1
-	// (triggers.events/triggers.schedules generate nothing yet), so installing it
-	// eagerly would mean paying for — and debugging — a control plane nothing uses.
-	// It is installed the first time a Function asks for events or schedules, which
-	// also keeps a broken eventing install (knative 1.21.1's "manifests of the
-	// target version are not available" on staging, 2026-12-06) out of the serving
-	// path entirely.
 	knativeEventingNamespace = "miura-eventing"
 	knativeEventingName      = "miura-eventing"
 
@@ -99,12 +55,6 @@ const (
 	// 2026-12-08).
 	sugarNamespaceSelectorKey = "namespace-selector"
 
-	// brDefaultConfigKey is the config-br-defaults data key holding the
-	// clusterDefault/branchDefault template a Broker gets when it names no
-	// template of its own. See brDefaultConfig for why miura has to write it.
-	// Note this is the *data* key inside that ConfigMap, not the spec.config key
-	// miura asserts it under — that one is "br-defaults" (see
-	// knativeEventingConfig), and the two are not the same string.
 	brDefaultConfigKey = "default-br-config"
 
 	// brDefaultChannelConfigMapName is the ConfigMap the default Broker template
@@ -112,13 +62,6 @@ const (
 	// template, which lives in the eventing instance's own namespace.
 	brDefaultChannelConfigMapName = "config-br-default-channel"
 
-	// istioInjectionAnnotation is the default-istio-injection Kyverno policy's
-	// designed per-namespace opt-out. It is set on the namespaces miura creates
-	// because a Knative control plane's admission webhooks are dialed directly by
-	// kube-apiserver, and that TLS stream does not survive passthrough through an
-	// injected istio-proxy (see the kyverno-policies chart and IMPLEMENTERS.md).
-	// The same namespaces are also in that policy's exclude list; the annotation is
-	// the belt to that suspender, and the only one that travels with the object.
 	istioInjectionAnnotation    = "istio.io/injection-policy"
 	istioInjectionDisabledValue = "disabled"
 
@@ -130,26 +73,9 @@ const (
 	platformNotReadyRequeue = 30 * time.Second
 )
 
-// RBAC for the Knative control plane miura owns. controller-gen has no way to
-// scope a marker to a namespace, so the object grants are cluster-wide; miura
-// only ever writes the one namespace it is configured with.
-//
-// The namespaces grant carries update/patch for one reason: eventing.go labels a
-// Function's namespace with Knative Eventing's broker-injection label so the
-// default Broker is created there (see "Eventing" in IMPLEMENTERS.md, and
-// ensureBrokerInjection). It is a patch of that single label key on a namespace
-// miura did not create.
-//
 // +kubebuilder:rbac:groups=operator.knative.dev,resources=knativeservings,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=operator.knative.dev,resources=knativeeventings,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;create;update;patch
-
-// --- Startup bootstrap (before manager.Start) --------------------------------
-//
-// The bootstrap is the pre-start half of this file: the same ensure* functions the
-// reconcile loop calls, in the one order that works on a fresh cluster, plus the
-// wait that keeps the manager from being started too early. See IMPLEMENTERS.md,
-// "Startup order".
 
 // platformBootstrapPollInterval is how often the bootstrap re-probes the API
 // server while it waits for a CRD to be served. A serving install takes one to two
@@ -287,23 +213,6 @@ func apiTypeServed(disco discovery.DiscoveryInterface, gvk schema.GroupVersionKi
 	return false, nil
 }
 
-// desiredKnativeServing builds the KnativeServing instance miura owns: the
-// whole object for a create, and the source of the fields miura re-asserts on
-// every later reconcile (see applyKnativeServing).
-//
-// spec.config is entirely derived from operator-wide flags, so a Function needs
-// no per-Function Knative configuration and an install's domains are one place:
-//
-//	config.domain                    <- --default-domain
-//	config.network.domainTemplate   <- the "<name>.<domain>" shape (constant)
-//	config.istio.external-gateways  <- the ingress gateway's name (constant),
-//	                                   --knative-serving-namespace (namespace)
-//	                                   and --edge-gateway-service (service).
-//	                                   No selector: net-istio derives the
-//	                                   Gateway's from the Service (see
-//	                                   istioGatewayConfig), and
-//	                                   --default-gateway-selector is not an
-//	                                   input here at all.
 func desiredKnativeServing(cfg *config.Config) (*unstructured.Unstructured, error) {
 	specConfig, err := knativeServingConfig(cfg)
 	if err != nil {
@@ -323,25 +232,7 @@ func desiredKnativeServing(cfg *config.Config) (*unstructured.Unstructured, erro
 	return cr, nil
 }
 
-// knativeServingConfig assembles the spec.config map: the Knative ConfigMaps
-// miura is the single writer of (config-domain, config-network and
-// config-istio), in the shape the knative-operator applies them.
-//
-// Why every value below is a string (or a map of strings): the operator does not
-// apply spec.config as structured configuration. It writes each key's value
-// verbatim as the *data* of the ConfigMap named "config-<key>", and ConfigMap
-// data is map[string]string — so a nested map anywhere under spec.config is
-// rejected by the CRD schema ("must be of type string"). That is exactly what
-// blocked staging's first bootstrap on 2026-12-06, when config.istio carried a
-// nested gateways map instead of net-istio's string-valued keys.
 func knativeServingConfig(cfg *config.Config) (map[string]interface{}, error) {
-	// --default-gateway-selector is no longer an input to config-istio: net-istio
-	// rejects a selector on an external-gateways entry and derives the Gateway's
-	// selector from the backing Service instead (see istioGatewayConfig). It is
-	// still parsed here, and a malformed one still fails the reconcile, because it
-	// is the selector every generated ALLOW AuthorizationPolicy is written with
-	// (gateway.go). Validating it on the platform path means the first reconcile
-	// after startup reports it, rather than the first Function that needs a policy.
 	if _, err := cfg.GatewaySelectorLabels(); err != nil {
 		return nil, err
 	}
@@ -355,72 +246,22 @@ func knativeServingConfig(cfg *config.Config) (map[string]interface{}, error) {
 			"domainTemplate": knativeDomainTemplate,
 		},
 		"istio": map[string]interface{}{
-			// external-gateways is net-istio's own config-istio key: it parses
-			// the string and *creates* the Gateways it names in the serving
-			// namespace, which is the whole of miura's involvement with the
-			// object — miura never pre-creates or owns it.
-			//
-			// local-gateways is deliberately absent. net-istio's default local
-			// gateway (miura-serving/knative-local-gateway ->
-			// knative-local-gateway.istio-system.svc.cluster.local) resolves onto
-			// the shared edge workload, whose pod template carries
-			// istio=ingressgateway for precisely that purpose, so the
-			// cluster-local path needs no custom entry. Since 2026-12-07 the
-			// external gateway above is a different workload — the dedicated
-			// miura gateway — which is what keeps miura's JWT objects off the
-			// edge that serves everything else.
 			"external-gateways": externalGateways,
 		},
 	}
 
-	// config-domain with no domains in it leaves every Function ingress
-	// cluster-local (observed live 2026-12-06: route.status.url was
-	// minimal.miura-dev.svc.cluster.local and no net-istio external
-	// VirtualService existed), so the domain miura serves under is the whole
-	// point of owning the instance. An empty --default-domain has no valid
-	// ConfigMap key to write, so the entry is omitted rather than written blank.
 	if cfg.DefaultDomain != "" {
 		specConfig["domain"] = map[string]interface{}{cfg.DefaultDomain: ""}
 	}
 	return specConfig, nil
 }
 
-// istioGatewayConfig is one entry of config-istio's external-gateways list, in
-// the field spelling net-istio 1.21 parses: pkg/reconciler/ingress/config/
-// istio.go reads the externalGatewaysKey string into []Gateway{Namespace, Name,
-// Service, LabelSelector}, and then its parseNewFormat admits only "exactly one
-// external gateway with no selector" (the operator's InstallSucceeded=False
-// "failed to parse configmap: exactly one external gateway with no selector can
-// be defined, here: []", live on the recreated staging cluster 2026-12-06). The
-// JSON tags are therefore net-istio's wire format, not a Go API choice, and an
-// entry is exactly name/namespace/service.
-//
-// The Gateway object's selector is net-istio's to derive, from the backing
-// Service's spec.selector. Observed live even while the config above was being
-// rejected: net-istio had already created miura-serving/knative-ingress-gateway
-// and miura-serving/knative-local-gateway, both selecting {istio: ingressgateway}
-// — straight from the shared edge `istio-gateway` Service's {app: istio-gateway,
-// istio: ingressgateway}. The entry above now names the dedicated miura
-// gateway's Service instead (2026-12-07), whose pods carry {app: miura-gateway}
-// from the chart's release name, so the derived selector follows it there. The
-// label set miura's own ALLOW AuthorizationPolicies and RequestAuthentications
-// select on is still --default-gateway-selector, and is deliberately not
-// restated here: the two derivations are independent by construction.
 type istioGatewayConfig struct {
 	Name      string `json:"name"`
 	Namespace string `json:"namespace"`
 	Service   string `json:"service"`
 }
 
-// istioExternalGateways renders config-istio's external-gateways value: a JSON
-// string naming the single ingress Gateway net-istio should generate for
-// miura's Functions.
-//
-// The rendering is deterministic on purpose. The value is opaque text to both
-// the operator and the API server (it becomes one ConfigMap data entry), so the
-// same config must render byte-identical or every reconcile rewrites the CR.
-// encoding/json emits struct fields in declaration order and no field here is a
-// map, so the output is a fixed literal for a given config.
 func istioExternalGateways(cfg *config.Config) (string, error) {
 	rendered, err := json.Marshal([]istioGatewayConfig{{
 		Name:      knativeIngressGatewayName,
@@ -486,12 +327,6 @@ func knativeEventingConfig() (map[string]interface{}, error) {
 		return nil, err
 	}
 	return map[string]interface{}{
-		// config-sugar: the broker-provisioning interface. Miura never creates a
-		// Broker; it labels a Function's namespace with
-		// eventing.knative.dev/injection: enabled and the sugar controller mints
-		// the `default` Broker there (see IMPLEMENTERS.md, "Eventing"). That
-		// handoff only exists once a namespace selector says the label means
-		// something, which is what this entry is.
 		"sugar": map[string]interface{}{
 			sugarNamespaceSelectorKey: namespaceSelector,
 		},
@@ -531,17 +366,6 @@ type sugarLabelSelectorRequirement struct {
 	Values   []string `json:"values"`
 }
 
-// sugarNamespaceSelector renders config-sugar's namespace-selector: every
-// namespace carrying the broker-injection label eventing.go sets, and nothing
-// else. This is Knative's documented label-based opt-in, so the set of namespaces
-// that get a Broker is exactly the set of namespaces that asked for one — an
-// empty selector would inject into every namespace in the cluster.
-//
-// The rendering is deterministic for the same reason istioExternalGateways' is:
-// the value is opaque text that becomes one ConfigMap data entry, so the same
-// config must render byte-identical or every reconcile rewrites the CR.
-// encoding/json emits struct fields in declaration order and there is no map
-// here, so the output is a fixed literal.
 func sugarNamespaceSelector() (string, error) {
 	rendered, err := json.Marshal(sugarLabelSelector{
 		MatchExpressions: []sugarLabelSelectorRequirement{{
@@ -556,21 +380,6 @@ func sugarNamespaceSelector() (string, error) {
 	return string(rendered), nil
 }
 
-// brDefaultConfig renders config-br-defaults' default-br-config: the template
-// every Broker miura causes to exist is created from.
-//
-// It is the knative-operator's own block with one value corrected. The operator
-// applies its static manifest verbatim, and that manifest names namespace
-// knative-eventing for the default channel ConfigMap — but nothing lives there
-// under miura's dedicated eventing instance: eventing, and so
-// config-br-default-channel with it, is installed into miura-eventing. Left
-// alone, every Broker sugar creates would point its channel at a ConfigMap in a
-// namespace that does not exist (live finding on staging, 2026-12-08).
-//
-// A single interpolated literal rather than a rendered struct: this is YAML that
-// the operator writes as one ConfigMap data entry (see knativeEventingConfig), so
-// there is no encoder to hand it to, and one fixed format string is as
-// deterministic as it gets.
 func brDefaultConfig() string {
 	return fmt.Sprintf(`clusterDefault:
   apiVersion: v1
@@ -649,12 +458,6 @@ func (r *FunctionReconciler) ensureKnativeServing(ctx context.Context) (*unstruc
 	return cr, nil
 }
 
-// applyKnativeServing writes miura's half of the KnativeServing CR. On create
-// there is nothing to preserve, so the whole spec is written. On every later
-// reconcile only the fields miura owns are re-asserted — spec.version and
-// spec.config — so anything a human or another tool added elsewhere in the CR
-// (resources, pod templates, extra spec keys) survives. That is the single-writer
-// rule: miura owns the configuration it derives from its own flags, not the CR.
 func applyKnativeServing(cr, desired *unstructured.Unstructured) error {
 	if cr.GetResourceVersion() == "" {
 		spec, found, err := unstructured.NestedMap(desired.Object, "spec")
@@ -714,15 +517,6 @@ func (r *FunctionReconciler) ensureKnativeEventing(ctx context.Context) (*unstru
 	return cr, nil
 }
 
-// applyKnativeEventing mirrors applyKnativeServing for the eventing CR: the whole
-// spec on create, then only the fields miura owns — spec.version and spec.config —
-// so anything else somebody put on the instance survives, while spec.config is
-// replaced as a whole (a config key miura does not render is dropped, exactly as
-// on the serving instance). The single-writer argument is the serving one: a
-// second writer of config-sugar/config-br-defaults would revert the namespace
-// selector (making the injection label inert again) or the channel namespace
-// pointer. The operator's other eventing ConfigMaps (config-features, ...) are
-// untouched by this either way; they are not under spec.config at all.
 func applyKnativeEventing(cr, desired *unstructured.Unstructured) error {
 	if cr.GetResourceVersion() == "" {
 		spec, found, err := unstructured.NestedMap(desired.Object, "spec")
@@ -819,16 +613,6 @@ func triggersNeedEventing(fn *miurav1alpha1.Function) bool {
 	return len(fn.Spec.Triggers.Events) > 0 || len(fn.Spec.Triggers.Schedules) > 0
 }
 
-// operatorInstallCondition derives the Function condition of type condType from
-// a Knative operator CR's status. The operator reports Ready plus
-// InstallSucceeded and DependenciesInstalled, and which of those is False is what
-// tells an operator apart from a stuck one:
-//
-//   - Ready true -> Ready
-//   - InstallSucceeded false -> InstallFailed (the operator's own message)
-//   - DependenciesInstalled false -> DependenciesNotInstalled
-//   - anything else (including no status at all, just after the CR was created)
-//     -> Installing, carrying the operator's Ready message when it has one.
 func operatorInstallCondition(cr *unstructured.Unstructured, condType string, generation int64) metav1.Condition {
 	subject := fmt.Sprintf("%s %s/%s", cr.GetKind(), cr.GetNamespace(), cr.GetName())
 

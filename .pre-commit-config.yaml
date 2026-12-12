@@ -37,8 +37,7 @@ repos:
         # inside the quoted script are command separators, so this is the same
         # argv either way.
         entry: |
-          bash -c 'nix run path:nix/agentic-ai-stack#update-pi-extensions --
-          && git add nix/agentic-ai-stack/extensions/package-lock.json nix/agentic-ai-stack/extensions/git-extensions.nix'
+          bash -c 'nix run path:nix/agentic-ai-stack#update-pi-extensions && git add nix/agentic-ai-stack/extensions/package-lock.json nix/agentic-ai-stack/extensions/git-extensions.nix'
         language: system
         pass_filenames: false
         files: >-

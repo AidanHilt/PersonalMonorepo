@@ -47,12 +47,6 @@ var istioRequestAuthenticationGVK = schema.GroupVersionKind{
 }
 
 const (
-	// Deterministic name prefixes for the two auth objects. Function names are
-	// capped at 40 characters and namespaces at 63, so the longest of these
-	// ("miura-jwt-deny-" + 40 + "-" + 63 = 119 characters) is comfortably inside
-	// the 253-character object-name limit, exactly like ingressPolicyName. Deriving
-	// the names rather than recording them is what lets ensure and delete address
-	// the objects without a lookup (see IMPLEMENTERS.md "Deterministic names").
 	jwtRequestAuthenticationPrefix = "miura-jwt-"
 	jwtDenyPolicyPrefix            = "miura-jwt-deny-"
 
@@ -65,25 +59,6 @@ const (
 	jwtScopeClaim  = "request.auth.claims[scope]"
 )
 
-// reconcileJWTAuth reconciles the operator's JWT enforcement objects for fn:
-// fn's RequestAuthentication + DENY AuthorizationPolicy (including deleting them
-// when triggers.http is gone, the mode is not Jwt, or fn moved to another
-// gateway), and the sweep of orphaned objects left by Functions that no longer
-// exist or no longer ask for JWT.
-//
-// Everything here is gated on --ensure-function-gateway, the same flag that owns
-// the ALLOW policies: one flag owns everything miura writes into the gateway
-// namespace, so a deployment supplying its own edge objects opts out of all of
-// them at once. With the flag off this performs no read or write there at all; a
-// Jwt Function still reports AuthConfigured=False (with the flag named in the
-// message) rather than Ready=True for an enforcement rule miura did not write.
-//
-// A Function whose effective issuer/JWKS pair is incomplete is a settled,
-// user-visible failure rather than an error: no object is written (or left
-// behind), AuthConfigured is set False with reason IssuerMissing, and Ready reads
-// False through the condition AND. Requeueing would only repeat the same answer
-// until the spec or the operator's flags change, and the next poll-triggered
-// reconcile (or a spec edit) picks it up.
 func (r *FunctionReconciler) reconcileJWTAuth(ctx context.Context, fn *miurav1alpha1.Function) error {
 	if !r.Config.EnsureFunctionGateway {
 		// The opt-out covers everything miura writes into the gateway namespace, these
@@ -229,30 +204,6 @@ func (r *FunctionReconciler) ensureRequestAuthentication(ctx context.Context, fn
 	return nil
 }
 
-// populateRequestAuthentication fills ra with a RequestAuthentication whose single
-// jwtRule validates tokens for fn: the resolved issuer and JWKS URI, plus the
-// Function's audiences. The rule deliberately leaves the token location at Istio's
-// default, the standard `Authorization: Bearer <token>` header, so the client
-// contract is the ordinary one.
-//
-// That is only safe because this object attaches to the DEDICATED miura gateway
-// (--default-gateway-selector/-namespace), whose envoy serves nothing but function
-// hosts: a RequestAuthentication is workload-scoped — istio has no host or
-// listener scoping for it, and the Gateway API targetRef variant needs CRDs this
-// cluster does not install — so on shared pods it would parse every request's
-// standard header, and reject the bearer tokens of the hosts it knows nothing
-// about. That is exactly what happened on staging on 2026-12-06 (vault and the IdP
-// became unreachable), and it is why the stack installs a second gateway instead of
-// moving the token to a custom header: see IMPLEMENTERS.md, "Dedicated function
-// gateway".
-//
-// Audiences belong in the jwtRule rather than in a DENY clause because Istio
-// enforces them during authentication ("a JWT containing any of these audiences
-// will be accepted") — a wrong-audience token is simply not a valid token, so it
-// yields no principal and is caught by the DENY policy's unauthenticated rule. The
-// same is true of signature and issuer checks. Everything the API models as an
-// any-of/all-of over *claims* has no jwtRule equivalent and therefore lives in the
-// DENY policy.
 func populateRequestAuthentication(ra *unstructured.Unstructured, fn *miurav1alpha1.Function, host, issuer, jwksURI string, selector map[string]string) error {
 	setManagedLabels(ra, map[string]string{
 		labelFunction:          fn.Name,

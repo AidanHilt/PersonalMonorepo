@@ -43,14 +43,6 @@ type commitDefaults struct {
 	knownScopes   []string
 }
 
-// runInteractiveCommit walks the user through building and creating one
-// commit covering the given (already staged) files.
-//
-// Flow (per plan step 4): build the head line, show it, and ask "Commit
-// this?" (default yes) as the only step before committing in the happy
-// path. Only if the user declines does $EDITOR open, pre-filled with the
-// same template as before; whatever remains after the editor closes is
-// committed immediately (aborting only if the head line ends up empty).
 func runInteractiveCommit(files []string, defaults commitDefaults) error {
 	commitType, err := resolveCommitType(defaults)
 	if err != nil {
@@ -121,12 +113,6 @@ func runInteractiveCommit(files []string, defaults commitDefaults) error {
 	return nil
 }
 
-// runNonInteractiveCommit implements the --non-interactive path (plan
-// step 3): no prompts, no TUI, no editor. Type must come from --type or
-// inference; scope resolves the same priority chain as the interactive
-// path but is simply left empty if unresolved; description must come
-// from --description; breaking/body only come from their respective
-// flags.
 func runNonInteractiveCommit(files []string, defaults commitDefaults, description string) error {
 	commitType := defaults.typeOverride
 	if commitType == "" {

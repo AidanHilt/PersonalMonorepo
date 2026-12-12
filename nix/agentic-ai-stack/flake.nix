@@ -9,26 +9,11 @@
     # `nono`: plain nixpkgs-unstable, no overlay, >= 0.81.0.
     nixpkgs-unstable.url = "github:NixOS/nixpkgs/nixos-unstable";
 
-    # Same remote ref as nix/mono-flake's `scripts` input (see
-    # nix/mono-flake/flake.nix). Only wired into devShells here, so the
-    # `agent-plan-create`/`agent-validate` launchers (and anything else
-    # under nix/scripts) are resolvable via `nix develop` from this flake.
-    # Anyone developing from within this monorepo checkout can point this
-    # at their local nix/scripts checkout instead by running
-    # `nix run .#scripts-shell` (see the `scripts-shell` app below), which
-    # mirrors the `--override-input scripts path:...` gating in
-    # nix/mono-flake/modules/roles/universal/_update.nix.
     scripts = {
       url = "github:aidanhilt/PersonalMonorepo/project-lockstep/operator-release-test-18?dir=nix/scripts";
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
-    # ---- build-time pinned agent skills -----------------------------------
-    # agent-skills-nix supplies ONLY its library (lib.agent-skills:
-    # discoverCatalog / allowlistFor / selectSkills / mkBundle), consumed by
-    # ./extra-skills.nix to build a skills bundle the exact same way
-    # extra-extensions.nix builds the extensions bundle. Its home-manager
-    # module and install apps are deliberately NOT used.
     agent-skills = {
       url = "github:Kyure-A/agent-skills-nix";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -86,26 +71,11 @@
           inherit system;
         };
 
-        # Ad-hoc packages granted read+exec access inside the nono sandbox
-        # and put on PATH there, shared by apps.start-agent and apps.shell
-        # (see scripts/start-agent.sh's/scripts/shell.sh's own PI_STACK_EXTRA_PKGS/
-        # PI_STACK_EXTRA_PATH handling, and IMPLEMENTERS.md). gen-profile.sh
-        # already closure-expands any --read path under /nix/store into
-        # filesystem.read, so it needs no change for this. Currently just
-        # coreutils -- the nono-sandboxed `pi` user otherwise has no
-        # coreutils, since it isn't in the host system closure.
         extraPackages = [
           pkgs.coreutils
           pkgs.bash-completion
         ];
 
-        # Same as flake-utils' lib.mkApp, except the app value it returns also
-        # carries the underlying derivation as `drv`. flake-utils' mkApp keeps
-        # only { type; program; } (verified against the pinned flake-utils
-        # source), so without this there is no way for
-        # checks.aggregate-check to reach an app's derivation through
-        # self.apps.<name>.drv. `nix run`/`nix flake show` only read
-        # type/program, so the extra attribute is invisible to them.
         mkAppWithDrv =
           { drv }:
           flake-utils.lib.mkApp { inherit drv; }
@@ -113,33 +83,12 @@
             inherit drv;
           };
 
-        # ---- checks ----------------------------------------------------
-        # agent-validate's flake contract REQUIRES an attribute named exactly
-        # `checks.<system>.agent-validate` for any path at or below this
-        # flake's root; without it the preflight fails (exit 24) before a
-        # single check runs. The ATTRIBUTE name is therefore fixed.
-        #
-        # The derivation that attribute points at is deliberately named
-        # `aggregate-check` (not `agent-validate`/`agent-validate-checks`) so
-        # it is never confused with the `agent-validate` SCRIPT package from
-        # the nix/scripts flake (wired into devShells.default below). Those
-        # are unrelated: one is this flake's aggregate check, the other is
-        # the validator binary that preflights and builds it.
-        #
-        # Explicit fixtures, not a marker-file test-discovery framework:
-        # every check the aggregate covers is named below.
         fixtureChecks = {
           # approval-helper's package build runs `go test ./...` (see its
           # doCheck/checkPhase above); this named check keeps that tested
           # derivation in the aggregate even if `packages` ever drops it.
           approval-helper-tests = self.packages.${system}.approval-helper;
 
-          # scripts/gen-profile.sh's own --self-test, run hermetically. The
-          # self-test brings its own fake closure command
-          # (GEN_PROFILE_CLOSURE_CMD), so neither `nix` nor `nono` is needed
-          # or invoked; HOME/TMPDIR point inside the build sandbox so nothing
-          # reaches host state. Do not rewrite the self-test to fit this
-          # check. $out is only touched once the self-test exits successfully.
           gen-profile-self-test =
             pkgs.runCommand "gen-profile-self-test"
               {
@@ -238,20 +187,6 @@
                 touch $out
               '';
 
-          # A REAL profile generated from profiles/dm.base.json through
-          # scripts/gen-profile.sh, in the same Darwin/no-closure mode and
-          # with the same jq-assertion approach as work-profile above. The
-          # DM (Pathfinder 2e planning assistant) profile is the one place
-          # in this flake that deliberately has LESS access than work, so
-          # these assertions pin the reductions that must survive any
-          # future edit to dm.base.json: no Nix daemon socket, no mediated
-          # `nix` command policy, only the six deny-only system commands,
-          # PF2 reference-domain egress instead of the work allowlist, no
-          # Kubernetes open_port, and no Go toolchain environment.
-          #
-          # What it can NOT assert: the DM persona's config tree
-          # (config/agent-dm/) is laid down by the launcher, not
-          # gen-profile.sh, so it is not visible to this check.
           dm-profile =
             pkgs.runCommand "dm-profile-check"
               {
@@ -341,21 +276,6 @@
               '';
         };
 
-        # The flake's own checks.<system>.agent-validate aggregate.
-        #
-        # An empty-output marker derivation: the real work happens in
-        # buildInputs, which covers EVERY derivation in packages.<system>
-        # (including the nono/pi aliases and the optional extension/skill
-        # bundles), every apps.<system>.<name>.drv (the launcher/wrapper
-        # scripts), and every fixture check above. So one
-        # `nix build .#checks.<system>.agent-validate` builds the whole flake
-        # and fails if anything in it fails.
-        #
-        # The graph stays lazy and acyclic: packages/apps never reference
-        # `checks`, and this aggregate references only packages, apps, and
-        # fixtureChecks -- never the final `checks` attrset or itself.
-        # Duplicate drvs (a package also reachable through an app's
-        # runtimeInputs) are harmless in buildInputs.
         aggregateCheck =
           pkgs.runCommand "aggregate-check"
             {
@@ -370,13 +290,6 @@
       in
       {
         packages = {
-          # This stack flake's own provisioning of `pi` and `nono` (see the
-          # nixpkgs-unstable input comment above): plain nixpkgs-unstable,
-          # NO overlay. Exposed as top-level packages (aliases) both so
-          # they're independently inspectable/buildable (`nix build
-          # .#nono`, `nix build .#pi-coding-agent`) and so apps.start-agent
-          # below can reference concrete store paths at eval time instead
-          # of relying on `command -v` against the invoking user's PATH.
           inherit (pkgsUnstable) nono pi-coding-agent;
 
           # Standalone, opt-in convenience path for pre-built npm/git
@@ -423,14 +336,6 @@
         };
 
         apps = {
-          # nix run .#start-agent -> scripts/start-agent.sh: starts one
-          # nono-sandboxed `pi` session as the untrusted `pi` user. This
-          # stack flake provisions `nono` and `pi` itself
-          # (see the nixpkgs-unstable input and the `nono`/`pi-coding-agent`
-          # packages above) -- their absolute store paths are exported as
-          # PI_STACK_*_BIN env vars below so start-agent.sh never has to
-          # fall back to `command -v` against the invoking user's PATH when
-          # run via `nix run .#start-agent` (the supported entrypoint).
           start-agent = mkAppWithDrv {
             # TODO(scripts-lib): migrate to scripts.lib.mkScript (nix/scripts flake) so shared libs/#include can be used
             drv = pkgs.writeShellApplication {
@@ -590,12 +495,6 @@
           };
         };
 
-        # checks.<system>.agent-validate is the attribute name agent-validate
-        # requires (see the fixtureChecks comment above); it points at
-        # `aggregate-check`, whose derivation name is deliberately distinct
-        # from the agent-validate script package. The individual fixtures
-        # stay exposed here for debugging:
-        # `nix build .#checks.<system>.gen-profile-self-test` etc.
         checks = fixtureChecks // {
           agent-validate = aggregateCheck;
         };

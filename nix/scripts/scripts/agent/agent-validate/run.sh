@@ -231,18 +231,6 @@ compute_tree_sha() {
   return 0
 }
 
-# Per-tool version lookups: most tools support --version, but a handful
-# need a different invocation. Falls through to "<tool> --version" for
-# anything not special-cased.
-#
-# Each probe captures the command's COMPLETE combined stdout/stderr before
-# selecting a line, deliberately avoiding "... 2>&1 | head -1". This
-# script runs with pipefail (see the top of the file), so a pipeline into
-# head would let head exit after the first line, the producer would get
-# SIGPIPE, and the pipeline status would become 141 -- misreporting a
-# perfectly good version probe as a failed one and turning a successful
-# run into an artifact error (exit 23). Capturing first and trimming with
-# parameter expansion keeps the probe's own exit status intact.
 tool_version() {
   local t="$1" probe out rc
   case "$t" in
@@ -277,12 +265,6 @@ json_string_array() {
   printf '%s\n' "$@" | jq -R . | jq -s -c .
 }
 
-# Preflights one affected flake's checks.<system>.agent-validate contract
-# without building it: `nix eval` only instantiates the attribute (producing
-# its derivation in the store) and never realises it. Returns 0 when the
-# attribute exists, 1 when Nix reports it as missing, and 2 -- with the full
-# diagnostic in FLAKE_CONTRACT_OUTPUT -- for any other evaluation failure, so
-# an operational Nix problem is never mislabelled as a missing contract.
 #shellcheck disable=SC2329
 check_flake_contract() {
   local flake_dir="$1" system="$2" flake_path target out rc
@@ -415,13 +397,6 @@ main() {
   FLAKE_CHECK_DIRS=()
   NIX_SYSTEM=""
 
-  # --- failure budget check, preflight, and phases ---------------------------
-  #
-  # A zero-file selection (no --path, no changed files) is a successful no-op:
-  # there is nothing to format, lint, or build, no flake contract to require,
-  # and nothing that could fail -- so the failure budget does not gate it and
-  # it still writes the artifact and resets the failure count below, like any
-  # other passing run.
   if [[ ${#selected_paths[@]} -gt 0 ]]; then
     # --- failure budget check (before doing any work) -------------------------
 

@@ -5,12 +5,6 @@ import (
 	"strings"
 )
 
-// runSplit unstages everything and walks the user through one commit per
-// touched package, followed by a final commit for files matching no
-// package (if any). Callers are expected to have already rejected
-// --non-interactive before reaching here (see run() in main.go) -- this
-// keeps the per-package split UX itself unchanged, per the plan's
-// out-of-scope note.
 func runSplit(touched map[string][]string, unmatched []string, rules []inferenceRule, knownScopes []string, overrideType, overrideScope string) error {
 	var allOriginal []string
 	for _, files := range touched {

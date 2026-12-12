@@ -1,65 +1,7 @@
 #!/usr/bin/env bash
 # nix run $PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#start-agent
-#
-# Brings up one nono-sandboxed `pi` session as the untrusted `pi` user
-# (see nix/mono-flake's `_pi-user-linux.nix`/`_pi-user-darwin.nix` for the
-# NOPASSWD+SETENV sudo rule this relies on). See IMPLEMENTERS.md's
-# "Launcher and approval helper" section for the full writeup.
-#
-# High-level flow:
-#   1. Re-sync this PROFILE's own persistent PI_CODING_AGENT_DIR
-#      (/var/lib/pi/.pi/agent for the work profile, its agent-dm sibling
-#      for the DM profile -- lib-common.sh's agent_dir_for), and
-#      live-share the workdir + any --add/--clone extras with `pi` at
-#      their real host paths via ACLs, not a copy (see "Live file
-#      sharing" below). This is idempotent and NEVER deletes that
-#      directory first -- every launch only adds/overwrites
-#      config/extensions/skills on top -- that's what lets `--resume`
-#      mean anything, now across EVERY session of that profile whatever
-#      its --name (the agent dir is no longer per-run). This session's
-#      own transient
-#      bookkeeping (profile.json, shared-paths, workdir-path, etc.) still
-#      lives per-session, but under /tmp (lib-common.sh's SESSIONS_ROOT)
-#      rather than /var/lib/pi/runs -- nothing relies on it surviving a
-#      reboot/tmp sweep.
-#   2. Start the host-side approval helper (outside the sandbox), and read
-#      back its webhook URL.
-#   3. Generate the launch-ready nono profile (scripts/gen-profile.sh).
-#   4. Run `nono run` as `pi` via sudo, with the live-shared workdir as
-#      `pi`'s cwd (nono's "workdir").
-#
-# `pi` gets a LIVE, read-write share of the invoking user's workdir and
-# every --add/--clone extra, at their real host paths -- not a copy.
-# Access is granted live via ACLs (scripts/lib-common.sh's share_grant)
-# and revoked again -- with ownership of anything `pi` left behind
-# normalized back to the invoking user -- at shutdown (this script's own
-# EXIT trap in foreground mode, the detached wrapper, or `nix run .#stop`).
-#
-# Every write under /var/lib/pi (the profile's agent dir, and this
-# script's own per-session /tmp bookkeeping -- as opposed to the
-# live-shared
-# workdir/--add/--clone paths above) still goes through a `sudo -u pi`
-# invocation (mkdir/tee/cp); every READ of the invoking user's own files
-# (config/agent/ or config/agent-dm/ in particular) runs as the invoking
-# user. That split is
-# what lets this work without the invoking user ever needing traversal
-# rights into pi-owned directories.
 set -euo pipefail
 
-# --- PERSONAL_MONOREPO_LOCATION / lib-common.sh ----------------------------
-# gen-profile.sh, profiles/*.base.json, and config/agent*/ are all read
-# directly from the checkout (not re-packaged into the Nix store the way
-# this script itself is, via flake.nix's writeShellApplication). gen-profile.sh
-# and the base profiles are read directly off disk by this script (running as
-# the invoking user), so no `pi`-readability is needed for those two.
-# config/agent*/ is instead streamed in via a tar pipe (see tar_copy_to_pi
-# below), so it doesn't need to be `pi`-readable in place either.
-#
-# Sources lib-common.sh for STACK_DIR/SESSIONS_ROOT/FIXED_AGENT_DIR/
-# PI_USER_HOME/NIX_COMMAND_HOME and the resolve_or_die/resolve_stack_bin/
-# validate_run_name/nono_state_dir/nono_state_wipe_preserving_audit/
-# resolve_ca_bundle/agent_dir_for/share_*/profile_flag_write/
-# git_safe_dir_env/git_author_identity_env helpers.
 : "${PERSONAL_MONOREPO_LOCATION:?PERSONAL_MONOREPO_LOCATION must point at the monorepo checkout}"
 # shellcheck source=lib-common.sh
 # shellcheck disable=SC1091
@@ -310,12 +252,6 @@ add_extra() {
   if [ "$kind" = add ]; then ADD_PATHS+=("$value"); else CLONE_PATHS+=("$value"); fi
 }
 
-# validate_secret_name: a --secret NAME must be a plausible environment
-# variable name -- it is `export`ed verbatim on this process, threaded
-# through sudo's --preserve-env, AND allow-listed in the generated nono
-# profile (see ALLOW_VAR_ARGS below), so a malformed name would otherwise
-# only blow up much later, halfway through a launch. Rejected here, at
-# argument-parse time, before any grant or per-run state exists.
 validate_secret_name() {
   local name="$1"
   if [[ ! "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
@@ -445,15 +381,6 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-# --- Per-profile resolution: base nono profile, agent config tree, agent
-# dir -------------------------------------------------------------------
-# The ONE place keyed off PROFILE_FLAG. Every consumer below reads these
-# three variables (plus the profile-gated skips further down), so
-# adding/renaming a profile means touching this block, not hunting
-# hardcoded paths. Work's values are exactly what this script hardcoded
-# before --profile dm existed, so a work launch is unaffected.
-# `agent_dir_for` (lib-common.sh) is the authority on per-profile agent
-# dirs, since shell.sh resolves the same one from a run's recorded flag.
 case "$PROFILE_FLAG" in
 work)
   BASE_PROFILE="$STACK_DIR/profiles/work.base.json"
@@ -480,16 +407,6 @@ SESSION_NAME="${SESSION_NAME_ROOT}-${DATE}"
 validate_run_name "$SESSION_NAME"
 echo "==> Session name: $SESSION_NAME" >&2
 
-# --- Live file sharing: check every path BEFORE granting anything --------
-# share_path_check runs no sudo/ACL commands (plain realpath/stat), so
-# it's safe to always run (even under --dry-run) -- a refusal here is
-# reported immediately, before any of the slower per-run seeding below
-# even starts. Order matters: the workdir goes first, so it's always the
-# first entry recorded in $RUN_DIR/shared-paths.
-# The workdir is the invoking shell's $PWD unless --workdir was given (the
-# DM profile's launcher wrapper drives it that way, so `pi`'s cwd is a
-# campaign folder even though nix itself ran from the stack flake); both
-# forms go through the identical share_path_check gate.
 WORKDIR="$(share_path_check "${WORKDIR_FLAG:-$(pwd)}")"
 CHECKED_ADD_PATHS=()
 for add_path in "${ADD_PATHS[@]:-}"; do
@@ -563,22 +480,6 @@ for secret_arg in "${SECRET_ARGS[@]:-}"; do
   SECRET_NAMES+=("$secret_name")
 done
 
-# ALLOW_VAR_ARGS / ALLOW_VAR_NAMES: one `--allow-var NAME` per DISTINCT
-# secret name, threaded into gen-profile.sh through EXTRA_GEN_ARGS below
-# (so the --detached supervisor's own gen-profile.sh invocation gets them
-# too, via GEN_ARGS_QUOTED). nono filters the payload's INHERITED
-# environment through the generated profile's top-level
-# environment.allow_vars, and profiles/work.base.json can only list static
-# patterns there (PI_SANDBOX__SECRET__*, PATH, ...) -- it can never name a
-# dynamic secret like GITHUB_TOKEN, which is the BARE name this launcher
-# exports each secret under (the PI_SANDBOX__SECRET__ prefix is stripped
-# above on purpose, so --secret NAME=VALUE and
-# PI_SANDBOX__SECRET__<NAME> end up identical inside the session). So the
-# NAMES are handed to gen-profile.sh to allow-list explicitly. Names only:
-# no secret VALUE ever reaches gen-profile.sh, the generated profile, or
-# any argv. Deduped (flags win, but the two sources can still name the
-# same var) in first-seen order, the same awk idiom used for the
-# shell-environment grants below.
 ALLOW_VAR_NAMES=()
 ALLOW_VAR_ARGS=()
 while IFS= read -r secret_name; do
@@ -614,15 +515,6 @@ PI_BIN="$(resolve_stack_bin PI_STACK_PI_BIN pi)"
 JQ_BIN="$(resolve_stack_bin PI_STACK_JQ_BIN jq)"
 APPROVAL_HELPER_BIN="$(resolve_stack_bin PI_STACK_APPROVAL_HELPER_BIN approval-helper)"
 
-# --read candidates for gen-profile.sh's Linux exec-ceiling closure
-# (read implies exec on Linux), and --exec-dir candidates for its
-# command_policies.executable_dirs merge (see EXEC_DIRS below) -- this
-# stack's own tools (pi, the nix/scripts tools). node's own files
-# come from the `node_runtime` nono group instead (see
-# profiles/work.base.json), not from here. agent-validate/
-# agent-plan-create are optional -- only added if found, since a plain
-# interactive `pi` session (this script's only job) doesn't strictly need
-# them the way an IMPLEMENT subagent does.
 READ_ROOTS=("$PI_BIN")
 for optional_tool in agent-validate agent-plan-create; do
   if tool_path="$(command -v "$optional_tool" 2>/dev/null)"; then
@@ -630,12 +522,6 @@ for optional_tool in agent-validate agent-plan-create; do
   fi
 done
 
-# --- Ad-hoc extra packages (flake.nix's `extraPackages`, currently just
-# coreutils) -- granted read+exec access the same way $PI_BIN is, and
-# joined onto PATH inside the sandboxed `pi` process below. Set by
-# flake.nix's apps.start-agent wrapper; tolerated unset/empty if this
-# script is somehow run directly, outside the flake wrapper (no extra
-# packages granted or added to PATH in that case). See IMPLEMENTERS.md.
 EXTRA_PKGS="${PI_STACK_EXTRA_PKGS:-}"
 for extra_pkg in $EXTRA_PKGS; do
   [ -n "$extra_pkg" ] || continue
@@ -752,30 +638,10 @@ if [ "$DRY_RUN" = "1" ]; then
   exit 0
 fi
 
-# --- Per-session transient bookkeeping (/tmp) + this PROFILE's
-# persistent, pi-owned agent dir -----------------------------------------
-# RUN_DIR: this launch's own transient scratch (profile.json,
-# shared-paths, workdir-path, profile-flag, state/sessions, supervisor
-# files) -- lives
-# under SESSIONS_ROOT (/tmp by default), not relied on to survive a
-# reboot/tmp sweep (a live nono session is always independently
-# discoverable via `nono ps` against the shared NONO_STATE_DIR below).
-# AGENT_DIR: this PROFILE's persistent PI_CODING_AGENT_DIR, shared by
-# every session of that profile regardless of --name (resolved from
-# PROFILE_FLAG above via lib-common.sh's agent_dir_for) -- never
-# deleted, only ever added/overwritten below, which is what makes
-# `--resume` meaningful now. NONO_STATE_DIR is likewise the ONE shared
-# nono XDG_STATE_HOME every session uses (lib-common.sh's nono_state_dir).
 RUN_DIR="$SESSIONS_ROOT/$SESSION_NAME"
 STATE_DIR="$RUN_DIR/state"
 NONO_STATE_DIR="$(nono_state_dir)"
 
-# Wipe the shared nono state dir before launch, but ONLY if nothing is
-# currently live against it -- a live sibling session's own state must
-# never be torn out from under it just because a new, unrelated session
-# is starting. See lib-common.sh's nono_any_session_running for the
-# "any output from nono ps counts as live" caveat (nono ps's exact
-# "nothing running" output isn't documented in this checkout).
 if [ -d "$NONO_STATE_DIR" ]; then
   if nono_any_session_running "$NONO_BIN" "$NONO_STATE_DIR"; then
     echo "==> Other session(s) already live against $NONO_STATE_DIR -- not wiping it before this launch." >&2
@@ -785,13 +651,6 @@ if [ -d "$NONO_STATE_DIR" ]; then
   fi
 fi
 
-# tar_copy_to_pi: streams the CONTENTS of a host directory (or a lone
-# file) owned by the invoking user into a fresh pi-owned destination
-# directory, without ever requiring `pi` to have read access to the
-# source in place, and without requiring the invoking user to have any
-# access into /var/lib/pi beyond running `sudo -u pi`. The source-side tar
-# runs as the invoking user (who already owns/can read these files); only
-# the destination-side tar runs as `pi`.
 tar_copy_to_pi() {
   local src="$1" dest="$2"
   sudo -u pi mkdir -p "$dest"
@@ -812,21 +671,6 @@ write_as_pi() {
   sudo -u pi tee "$1" <"$2" >/dev/null
 }
 
-# seed_shared_auth_link AGENT_DIR: makes AGENT_DIR/auth.json resolve to the
-# ONE shared OAuth store at $FIXED_PI_HOME/auth.json, so the two profiles'
-# separate agent dirs share a single pi login (see IMPLEMENTERS.md's
-# "Credentials" section). Only the DM profile gets this: the work profile's
-# agent/auth.json is pi's own, written in place by `pi`'s /login, and that
-# path is left exactly as it has always been.
-#   - If AGENT_DIR/auth.json already exists in ANY form (a regular file
-#     from a login done in this profile before the shared store existed, or
-#     an already-correct symlink), it is left untouched -- a pre-existing
-#     real file always wins over this convenience link.
-#   - Otherwise the shared store is created if absent (pi-owned, mode 0600,
-#     holding an empty JSON object so the first read is valid JSON rather
-#     than a zero-byte file), and AGENT_DIR/auth.json is symlinked to it.
-# Every write here goes through `sudo -u pi`, like every other write under
-# /var/lib/pi in this script.
 seed_shared_auth_link() {
   local agent_dir="$1" shared="$FIXED_PI_HOME/auth.json"
   if sudo -u pi test -e "$agent_dir/auth.json" || sudo -u pi test -L "$agent_dir/auth.json"; then
@@ -844,29 +688,12 @@ seed_shared_auth_link() {
 }
 
 echo "==> Seeding $PROFILE_FLAG's agent dir $AGENT_DIR and this session's own transient state under $RUN_DIR (idempotent -- existing pi/session state is kept)..." >&2
-# NIX_COMMAND_HOME is included here even though nothing this launcher runs
-# uses it directly: it is the HOME (and the one exact fs_write grant) of
-# the `nix` command's own mediated sandbox inside the session (see
-# profiles/work.base.json and IMPLEMENTERS.md's "Nix daemon access"). That
-# sandbox inherits none of this session's grants, so the directory has to
-# exist, pi-owned, before `pi` can run `nix` at all. The DM profile has no
-# mediated `nix` command at all (no Nix daemon socket, no command policy),
-# so it gets neither this directory nor the Go cache/module dirs.
 SEED_DIRS=("$AGENT_DIR/extensions" "$AGENT_DIR/skills" "$STATE_DIR/sessions" "$NONO_STATE_DIR")
 if [ "$PROFILE_FLAG" != "dm" ]; then
   SEED_DIRS+=("$GO_CACHE_DIR" "$GO_PATH_DIR" "$NIX_COMMAND_HOME")
 fi
 sudo -u pi mkdir -p "${SEED_DIRS[@]}"
 
-# --- Live file sharing: grant, then record what was granted ---------------
-# Every path in $SHARE_PATHS was already checked (share_path_check, see
-# above) before any per-run state was even created. Granted in order
-# (workdir first); if any grant fails partway through, everything
-# granted so far this launch is released again (best-effort,
-# interactive sudo allowed -- this launcher still has a controlling
-# terminal at this point in both foreground and detached mode) before
-# exiting non-zero, so a failed launch never leaves a half-shared
-# workdir/extra behind.
 echo "==> Live-sharing ${#SHARE_PATHS[@]} path(s) with 'pi': ${SHARE_PATHS[*]}" >&2
 GRANTED_PATHS=()
 for share_path in "${SHARE_PATHS[@]}"; do
@@ -912,30 +739,6 @@ if [ "$PROFILE_FLAG" = "dm" ]; then
   seed_shared_auth_link "$AGENT_DIR"
 fi
 
-# --workdir is passed separately (below, per mode); --add/--clone extras
-# are both passed to gen-profile.sh as --add (identical read-write grant
-# treatment there -- see gen-profile.sh's own "Step 4" comment), since
-# both are now live-shared at their real host path rather than copied
-# into a per-run add-N/clone-N destination.
-#
-# $FIXED_PI_HOME (/var/lib/pi/.pi, covering both AGENT_DIR and
-# FIXED_WEB_SEARCH_FILE), /tmp (this session's own transient bookkeeping
-# under SESSIONS_ROOT), and every resolved shell-environment grant
-# (resolve_shell_env_grants -- /etc/profile/-bashrc and whatever they
-# `source`, resolved to their real, symlink-free targets rather than
-# hardcoded, since nix-darwin's versions churn on every nixpkgs bump) are
-# ALL granted here, in this ONE shared EXTRA_GEN_ARGS array used by BOTH
-# the foreground branch below AND the --detached branch's GEN_ARGS_QUOTED
-# further down -- not just a foreground-only extra --add list -- so both
-# foreground AND --detached sessions actually get the same access (the
-# old equivalent grants, --add "$RUNS_ROOT" and the shell-environment
-# --add flags, lived ONLY in the foreground branch's gen-profile.sh
-# invocation; --detached sessions never got them).
-# $GO_CACHE_DIR is granted here too -- it's NOT under $FIXED_PI_HOME (see
-# GO_CACHE_DIR's own comment above for why it lives outside it), so it
-# needs its own --add; $GO_PATH_DIR is already covered by $FIXED_PI_HOME.
-# Both are work-profile-only: --profile dm declares no Go toolchain, so it
-# never grants a Go cache path it would then have to justify.
 EXTRA_GEN_ARGS=(--add "$FIXED_PI_HOME" --add "/tmp")
 if [ "$PROFILE_FLAG" != "dm" ]; then
   EXTRA_GEN_ARGS+=(--add "$GO_CACHE_DIR")
@@ -970,14 +773,6 @@ if [ "$DETACHED_FLAG" != "1" ]; then
       kill "$HELPER_PID" 2>/dev/null || true
     fi
     rm -f "$INFO_FILE"
-    # Release every live-shared path recorded for this run (workdir +
-    # every --add/--clone extra) -- interactive sudo is fine here, this
-    # launcher still owns a controlling terminal. --self-run excludes
-    # THIS run from its own "still live elsewhere" check (its own
-    # session is ending right now); a release failure is logged but
-    # doesn't abort the rest of the trap (every remaining path still
-    # gets a release attempt, and the overall EXIT code is unaffected --
-    # `nix run .#stop -- <name>` can always finish the job later).
     local shared_path
     while IFS= read -r shared_path; do
       [ -n "$shared_path" ] || continue
@@ -1031,17 +826,6 @@ if [ "$DETACHED_FLAG" != "1" ]; then
   NONO_ARGS=(run --profile "$RUN_DIR/profile.json" --allow-cwd)
   [ "$AUDIT_FLAG" = "1" ] && NONO_ARGS+=(--audit-integrity)
   NONO_ARGS+=(--name "$SESSION_NAME" --)
-  # PAYLOAD_ARGS: the command nono itself launches -- a second, inner
-  # `sh -c` wrapper (the OUTER one below only pins cwd + PATH) that
-  # assigns HOME for the payload alone. HOME is deliberately NOT assigned
-  # before nono starts: nono protects BOTH its legacy $HOME/.nono root AND
-  # its current $XDG_STATE_HOME/nono root, so exporting HOME="$PI_USER_HOME"
-  # here would also create the legacy protected root /var/lib/pi/.nono
-  # (resolved /private/var/lib/pi/.nono on macOS), which overlaps
-  # system_read_macos' /private/var grant -- and nono then refuses to
-  # initialize at all. allow_parent_of_protected is not an acceptable fix,
-  # it is macOS-only. See IMPLEMENTERS.md's "Sandbox HOME and the Go
-  # toolchain env" section.
   PAYLOAD_ARGS=(sh -c "export HOME=\"$PI_USER_HOME\"; exec \"\$@\"" sh "$PI_BIN")
   [ "$RESUME_FLAG" = "1" ] && PAYLOAD_ARGS+=(--resume)
 

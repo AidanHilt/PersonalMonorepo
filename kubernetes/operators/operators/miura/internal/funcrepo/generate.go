@@ -218,12 +218,6 @@ func resolveHostname(function *resolvedFunction, root string, in Inputs) (string
 	return hostname, ""
 }
 
-// noBaseProblem is the failure of the derived-labels resolution when the
-// funcrepo's domain is unset AND the operator-wide default is empty (the
-// bare scan-root case never errors — it goes cluster-local instead, see
-// the note on resolveHostname). The message names the missing
-// configuration; the fix is setting spec.domain (or --default-domain), or
-// an explicit literal hostname in the manifest.
 func noBaseProblem(dir, source string) string {
 	return fmt.Sprintf("function directory %q: no base domain is configured (%s is empty), so no derived hostname can be formed; set spec.domain, configure a default domain, or set a literal hostname in its %s",
 		dir, source, ManifestFileName)

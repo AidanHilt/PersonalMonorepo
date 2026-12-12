@@ -1,25 +1,3 @@
-# extra-skills.nix
-#
-# Build-time pinned agent skills bundle for the pi image. Sibling of
-# extra-extensions.nix and built/consumed the exact same way: this
-# derivation's output is copied straight into
-# $out/home/pi/.pi-seed/agent/skills/ by containers/pi/image.nix.
-#
-# Skills are sourced as plain (non-flake) git inputs pinned via flake.lock
-# (see flake.nix's skills-golang / skills-kubernetes / skills-nixos
-# inputs), selected/filtered through agent-skills-nix's LIBRARY ONLY
-# (`agent-skills.lib.agent-skills`: discoverCatalog / allowlistFor /
-# selectSkills / mkBundle) -- its home-manager module and install apps are
-# intentionally unused; nothing here touches $HOME or runs an installer.
-#
-# pi loads skills lazily: only each skill's name + description go into the
-# system prompt (~100 tokens each); the full SKILL.md body is read on
-# demand when the skill is actually used. That's why the `enable` list
-# below is a deliberately curated subset of cc-skills-golang (14 of its
-# ~20+ skills) rather than everything available -- see RESEARCH-NOTES.md's
-# "package agent skills declaratively" section for the full survey this
-# list was drawn from.
-
 {
   pkgs,
   agentSkills, # the `agent-skills` flake input (Kyure-A/agent-skills-nix)
@@ -31,12 +9,6 @@
 let
   inherit (pkgs) lib;
 
-  # The ONLY part of agent-skills-nix consumed here -- see module header.
-  # UNVERIFIED: this attribute path (`agentSkills.lib.agent-skills`) is
-  # taken from the plan's description of the flake's outputs, mirroring
-  # Kyure-A/agent-skills-nix's examples/local-install/flake.nix. It was
-  # not independently re-read from the actual input source in this
-  # session (no network/nix access -- see the implementation report).
   agentLib = agentSkills.lib.agent-skills;
 
   # ---- sources ------------------------------------------------------------
@@ -67,16 +39,6 @@ let
     };
   };
 
-  # UNVERIFIED: whether agent-skills-nix's discoverCatalog finds a
-  # root-level SKILL.md at all. kubernetes-skill ships SKILL.md directly
-  # at the repo root (not nested under any subdir), which is why it is
-  # NOT listed in `sources` above and is instead built by hand below
-  # (`kubernetesSkill`). If discoverCatalog turns out to handle
-  # root-level SKILL.md correctly, this could be simplified to a
-  # `kubernetes = { path = skillsKubernetes; };` source entry plus
-  # "kubernetes-skill" in `enable`, dropping the manual fallback --
-  # confirm by reading agent-skills-nix's lib/sources.nix /
-  # lib/selection.nix before making that change.
   catalog = agentLib.discoverCatalog sources;
 
   # Curated skill selection -- see module header. Golang set matches the
@@ -120,23 +82,6 @@ let
     inherit pkgs selection;
   };
 
-  # ---- kubernetes-skill (manual fallback) ----------------------------------
-  # kubernetes-skill ships SKILL.md at the repo root alongside references/,
-  # docs/ (book-tooling cruft), and other repo furniture (LICENSE, etc.).
-  # Rather than relying on unverified root-level SKILL.md discovery (see
-  # the UNVERIFIED comment on `catalog` above), copy ONLY what SKILL.md
-  # itself needs. Per the plan: the frontmatter name is "kubernetes-skill",
-  # and its body links into references/ -- nothing else (no docs/,
-  # node_modules/, package.json, .git, .github) ships here.
-  #
-  # UNVERIFIED: this is based on the plan's description of the repo, not
-  # on reading SKILL.md directly (no network access in this
-  # implementation session). Before trusting this is complete: read
-  # SKILL.md's body for every relative link it makes (grep for `](` /
-  # `references/` and any other directory names) and add any additional
-  # linked file/dir this is missing. If SKILL.md links to something
-  # outside references/ (e.g. a specific docs/ page), add that too,
-  # but do NOT bulk-copy docs/ itself (book-tooling cruft per the plan).
   kubernetesSkill = pkgs.runCommand "pi-skill-kubernetes-skill" { } ''
     mkdir -p "$out/kubernetes-skill"
     cp "${skillsKubernetes}/SKILL.md" "$out/kubernetes-skill/SKILL.md"

@@ -5,14 +5,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// Condition types set on FunctionRepository.status.conditions.
-//
-// SourceResolved mirrors the Function reconciler's source resolution
-// (identical semantics, documented as mirrored in docs/funcrepo.md), so
-// the package-level constants defined for Function types are reused
-// rather than duplicated. Synced is funcrepo-specific: it is the outcome
-// of the per-sync validate-and-apply pass. Ready is the overall
-// condition.
 const (
 	// ConditionSynced tracks whether the last listing/validate/apply
 	// pass against the resolved commit succeeded. It carries the

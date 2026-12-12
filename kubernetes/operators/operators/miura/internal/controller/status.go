@@ -21,26 +21,11 @@ const (
 	reasonRoutedFailed     = "Failed"
 	reasonRoutedNotReady   = "NotReady"
 
-	// AuthConfigured's reasons. Configured and Failed are the reconciled / failed
-	// halves of the JWT objects auth.go writes; IssuerMissing is a settled outcome
-	// rather than an error — the Function asked for Jwt but neither its spec nor
-	// the operator-wide --default-jwt-issuer/--default-jwt-jwks-uri supplies a
-	// complete issuer/jwksUri pair, so there is nothing to validate against and no
-	// object was written.
 	reasonAuthConfigured    = "Configured"
 	reasonAuthFailed        = "Failed"
 	reasonAuthIssuerMissing = "IssuerMissing"
 )
 
-// presentConditionTypes returns the condition types expected for fn's
-// current spec. SourceResolved, Built and PlatformReady are always present
-// once reconciliation has run past the paused check (PlatformReady gates the
-// serving pipeline, see platform.go); Routed is only present when
-// triggers.http is set, AuthConfigured only when
-// triggers.http.auth.mode is Jwt, and EventingReady only when triggers has
-// events or schedules. AuthConfigured is included for exactly the specs that
-// make auth.go set it: a mode it never reconciles for would wedge Ready at
-// False forever.
 func presentConditionTypes(fn *miurav1alpha1.Function) []string {
 	types := []string{
 		miurav1alpha1.ConditionSourceResolved,
@@ -154,31 +139,6 @@ func applyServingStatus(fn *miurav1alpha1.Function, svc *unstructured.Unstructur
 	})
 }
 
-// applyDomainMappingStatus folds fn's DomainMapping's own Ready state into the
-// routing picture applyServingStatus wrote from the Knative Service: with a
-// mapping, Routed requires BOTH the Service's RoutesReady and the mapping's
-// Ready, and status.url moves to the effective external host once the mapping
-// is Ready — the Service's URL no longer describes where the Function is
-// actually reachable. No new condition type and no new reasons: the mapping's
-// state rides the existing Routed condition with the existing vocabulary,
-// exactly the way RoutesReady itself is folded.
-//
-// Called only for a mapping that exists (see reconcileDomainMappings in
-// domainmapping.go); with no mapping there is nothing to fold in and
-// applyServingStatus's answer stands unchanged. The two outcomes:
-//
-//   - no Ready condition on the mapping (net-istio has not picked it up yet):
-//     Routed=False/NotReady, with a message naming the mapping — a wait, like
-//     the Service's own not-yet-reported case above;
-//   - a Ready condition that is not True (False or Unknown):
-//     Routed=False/Failed, with the mapping's own detail as the message, the
-//     same shape the RoutesReady failure half uses.
-//
-// A Ready mapping changes url only: Routed stays whatever RoutesReady earned
-// (a mapping ready onto a Service whose RoutesReady failed is still not
-// routed, and Failed is the honest reason), while status.url switches to
-// http://<mapping name> — a DomainMapping's name IS the fqdn it serves, so
-// the effective host is its name verbatim.
 func applyDomainMappingStatus(fn *miurav1alpha1.Function, dm *unstructured.Unstructured) {
 	cond, found := statusCondition(dm, "Ready")
 	if found && cond.Status == metav1.ConditionTrue {

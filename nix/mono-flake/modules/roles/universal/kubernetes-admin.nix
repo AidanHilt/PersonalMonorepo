@@ -48,42 +48,6 @@ let
     done
   '';
 
-  # The cluster name deliberately defaults to "qa-cluster" rather than
-  # kind's bare default ("kind" / context "kind-kind") -- see
-  # nix/agentic-ai-stack/README.md's "Kubernetes access against a local
-  # `kind` cluster" section and terragrunt/qa-cluster's kubeconfig_context
-  # inputs, which hardcode "qa-cluster" to match. `--cluster-name <name>`
-  # overrides it.
-  #
-  # kind always writes its own kubeconfig cluster/user/context entries under
-  # "kind-<name>". Both flows below rename those to the BARE cluster name
-  # right after they appear (after `kind create cluster` locally, and after
-  # fetching the admin kubeconfig in remote mode), so the context everyone
-  # types is "qa-cluster", never "kind-qa-cluster". `--remote <ssh-target>`
-  # creates the cluster on a remote NixOS host instead of locally, with its
-  # API server exposed on that host's LAN address; `--remote-ip <addr>` pins
-  # that address instead of discovering it over SSH. EVERY cluster this script
-  # creates gets a plain-HTTP containerd mirror for a disposable registry
-  # served from the CALLER machine (fixed port 5000, address discovered here)
-  # written into its node as a containerd hosts.toml AFTER the cluster comes
-  # up -- there is no flag for it -- which is what makes the registry pushes
-  # `operator-reconcile --registry-mode` makes pullable; see
-  # kubernetes/operators/README.md's "Local dev loop". A hosts-dir file rather
-  # than a kind containerdConfigPatches entry on purpose: these node images run
-  # containerd 2.x, which dropped the containerd 1.x registry config scheme a
-  # patch used to target (see install_registry_hostsmirror below). Remote
-  # mode also asks the
-  # remote host to route the cluster's metallb LoadBalancer pool onto the LAN
-  # (see the "LAN routing for the LoadBalancer pool" comment in the script),
-  # taking the range from the cluster's own metallb-config.yaml unless
-  # `--lb-route <addr-or-range>` overrides it. Nothing privileged happens on
-  # the caller's side of that: cluster-setup only writes an intent file over
-  # plain ssh, and the kind-lb-reconciler service the remote host can enable
-  # (kubernetesAdmin.lbReconciler.enable, defined below and scheduled only on
-  # NixOS hosts) converges that intent into host state -- sysctls, /32
-  # routes -- as root, on a 15s loop. See
-  # nix/mono-flake/README.md ("Local and remote kind dev clusters") for both
-  # flows.
   cluster-setup = pkgs.writeShellScriptBin "cluster-setup" ''
     set -euo pipefail
 
@@ -1065,31 +1029,6 @@ let
     echo "removed local kubeconfig entries for $CLUSTER_NAME; the pi-sandbox kubeconfig was left untouched (re-run cluster-setup to regenerate it)."
   '';
 
-  # Privileged half of cluster-setup --remote's LoadBalancer routing; the
-  # kubernetesAdmin.lbReconciler option below is what schedules it. It exists
-  # so that NEITHER cluster-setup NOR cluster-teardown needs sudo on the kind
-  # host: both reach it over plain ssh as an ordinary user and only add or
-  # delete an intent file, and this loop (root, every 15s) turns whatever the
-  # intent files currently ask for into host state:
-  #
-  #   * net.ipv4.ip_forward and proxy_arp on the default-route interface,
-  #     which is the segment the pool has to be answered on;
-  #   * one /32 route per pool address, via the kind node container that runs
-  #     the cluster's metallb speakers;
-  #   * one ACCEPT rule per pool address in docker's DOCKER-USER chain, without
-  #     which docker's own FORWARD filtering drops that traffic (see the rule
-  #     block in reconcile below).
-  #
-  # Per-/32 and never a covering prefix: with proxy_arp on, the host answers
-  # ARP for every address it routes, so a prefix would take over the LAN's
-  # traffic for addresses the pool does not own.
-  #
-  # All of that state is runtime-only (no sysctl.d, no persisted routes): a
-  # reboot clears it, and the next pass reinstalls whatever the intent files
-  # still ask for. Every operation is idempotent, so an unconditional loop is
-  # simpler -- and more robust -- than watching the files for changes: it also
-  # heals a flushed route, or a cluster recreated with a new node container
-  # address.
   kind-lb-reconciler = pkgs.writeShellScript "kind-lb-reconciler" ''
     set -u
 
@@ -1648,23 +1587,11 @@ in
   options.kubernetesAdmin.lbReconciler.enable = lib.mkEnableOption "the kind-lb-reconciler service, which routes the LoadBalancer pools of kind clusters managed from another machine (cluster-setup --remote) onto this host's LAN; NixOS hosts only, and only a host that serves clusters to another machine wants it";
 
   config = lib.mkMerge [
-    # `systemd` does not exist on nix-darwin, so on a darwin host the unit must
-    # not be *defined* at all -- an mkIf-disabled definition still has its
-    # attribute name checked against the options tree, which is also why this
-    # is lib.optionalAttrs (shape) with the option as an mkIf *value* rather
-    # than one combined condition: the shape may not depend on `config` either
-    # (that recurses), so isNixOS is the only thing allowed in it.
     (lib.optionalAttrs isNixOS {
       systemd.services.kind-lb-reconciler = lib.mkIf config.kubernetesAdmin.lbReconciler.enable {
         description = "Route the LoadBalancer pools of remote-managed kind clusters onto the LAN";
         wantedBy = [ "multi-user.target" ];
         wants = [ "network-online.target" ];
-        # The routes point at kind node containers, so the docker daemon has to
-        # be reachable (root reaches /run/docker.sock directly, no sudo and no
-        # docker group); network-online so the default route the proxy_arp
-        # sysctl is derived from exists by the first pass. Neither is a hard
-        # requirement: every pass re-reads the containers, so a daemon restart
-        # or a cluster recreate converges without restarting this unit.
         after = [
           "docker.service"
           "network-online.target"

@@ -64,15 +64,6 @@ var clusterDomainClaimGVK = schema.GroupVersionKind{
 	Kind:    "ClusterDomainClaim",
 }
 
-// reconcileDomainMappings ensures the DomainMapping fn's effective hostname
-// needs — and deletes fn's managed mappings once it stops needing one — then
-// folds the mapping's own state into the routing picture applyServingStatus
-// wrote (see applyDomainMappingStatus in status.go).
-//
-// It is called from reconcileServing, not doReconcile, for the gate that
-// matters: the mapping's ref points at the Knative Service serving.go writes,
-// so a Function that has not built yet (the Status.Image early return above)
-// never writes a mapping that points at a Service that does not exist.
 func (r *FunctionReconciler) reconcileDomainMappings(ctx context.Context, fn *miurav1alpha1.Function) error {
 	host, needed := r.domainMappingHost(fn)
 
@@ -110,21 +101,6 @@ func (r *FunctionReconciler) reconcileDomainMappings(ctx context.Context, fn *mi
 	return r.sweepDomainMappings(ctx, fn, host)
 }
 
-// domainMappingHost returns the hostname that needs a DomainMapping and
-// whether one is needed at all.
-//
-// The derived route host is <name>.<--default-domain>, exactly what net-istio
-// serves from the config-domain/domainTemplate pair platform.go writes (the
-// same derivation httpHost uses for the allow rule; the derivation here is
-// spelled separately because its job is the inverse — naming the host that
-// still needs a mapping, not the host miura admits). With --default-domain
-// empty the platform configures no domain at all and leaves every ingress
-// cluster-local (platform.go), so there is no derived external host and ANY
-// spec.triggers.http.hostname needs a mapping.
-//
-// A Function with no HTTP trigger has no hostname, and a hostname equal to
-// the derived host is already routed by net-istio for free; both get no
-// mapping. Their leftovers are swept by the same call.
 func (r *FunctionReconciler) domainMappingHost(fn *miurav1alpha1.Function) (host string, needed bool) {
 	http := fn.Spec.Triggers.HTTP
 	if http == nil || http.Hostname == "" {
@@ -140,14 +116,6 @@ func (r *FunctionReconciler) domainMappingHost(fn *miurav1alpha1.Function) (host
 	return http.Hostname, true
 }
 
-// applyDomainMapping writes one desired DomainMapping onto the live object:
-// the owner reference (the mapping lives in fn's namespace, so — like the
-// Knative Service, unlike the edge objects — a deleted Function takes it with
-// it), the labels the sweep selects on, and the whole spec.
-//
-// The spec is replaced wholesale, like every other miura child: these objects
-// are entirely miura's, no human is expected to hand-edit one, and status
-// (the half net-istio/Knative's controllers write) is never touched here.
 func applyDomainMapping(live *unstructured.Unstructured, fn *miurav1alpha1.Function, host string, scheme *runtime.Scheme) error {
 	if err := controllerutil.SetControllerReference(fn, live, scheme); err != nil {
 		return err
@@ -216,16 +184,6 @@ func (r *FunctionReconciler) sweepDomainMappings(ctx context.Context, fn *miurav
 	return nil
 }
 
-// reconcileClusterDomainClaims keeps the claim gate of fn's DomainMapping in
-// step with the mapping itself: the claim for the CURRENT effective host is
-// ensured first, and claims the hostname no longer needs are swept second.
-// The order matters — ensure-before-sweep — because a hostname change must
-// reap the old claim and free the new one with the new claim already in
-// place by the time the mapping for the new host is written, and because a
-// failed ensure short-circuits the sweep: a pass that could not get its
-// create through leaves the labels it already swept alone. The order is
-// written as ensureThenSweep so it is testable without a fake client (which
-// this repo has none of).
 func (r *FunctionReconciler) reconcileClusterDomainClaims(ctx context.Context, fn *miurav1alpha1.Function, host string, needed bool) error {
 	return ensureThenSweep(
 		func() error {
@@ -240,13 +198,6 @@ func (r *FunctionReconciler) reconcileClusterDomainClaims(ctx context.Context, f
 	)
 }
 
-// ensureThenSweep runs the claim reconcile's two steps in the only supported
-// order: the create for today's host first, the sweep of stale ones second,
-// with a failed ensure short-circuiting the sweep. It is a two-argument
-// function rather than inline code in reconcileClusterDomainClaims only
-// because the order is the behavioral contract here and the tests pin it
-// with recording stubs — this repo has no fake client, and pure functions
-// are what its test style tests.
 func ensureThenSweep(ensure func() error, sweep func() error) error {
 	if err := ensure(); err != nil {
 		return err
@@ -254,17 +205,6 @@ func ensureThenSweep(ensure func() error, sweep func() error) error {
 	return sweep()
 }
 
-// ensureClusterDomainClaim creates the ClusterDomainClaim that gates fn's
-// DomainMapping for host.
-//
-// The create is deliberately the ONLY mutation ever attempted: a claim for
-// this fqdn that already exists — managed by another Function, or written by
-// a webhook or a hand — is left exactly as it is. Adopting or overwriting a
-// claim would assert miura's entitlement to a domain it might not own, so
-// instead the DomainMapping's own reconcile surfaces the conflict
-// (DomainClaimed=False/DomainAlreadyClaimed) as it does today. The create
-// is naturally idempotent: an AlreadyExists is a tolerated outcome, not an
-// error.
 func (r *FunctionReconciler) ensureClusterDomainClaim(ctx context.Context, fn *miurav1alpha1.Function, host string) error {
 	claim := &unstructured.Unstructured{}
 	claim.SetGroupVersionKind(clusterDomainClaimGVK)
@@ -292,14 +232,6 @@ func (r *FunctionReconciler) ensureClusterDomainClaim(ctx context.Context, fn *m
 	return nil
 }
 
-// applyClusterDomainClaim writes the desired claim's shape: the managed
-// labels the sweep selects on and the spec naming the Function the claim
-// serves (mirroring what the DomainMapping is about to point at).
-//
-// The labels are the eventing children's scheme, not the edge objects':
-// like a Trigger there is nothing host-scoped about the claim beyond the
-// name that is one. No owner reference: the claim is cluster-scoped and the
-// Function namespaced, so nothing can reference its owner.
 func applyClusterDomainClaim(claim *unstructured.Unstructured, fn *miurav1alpha1.Function) {
 	setManagedLabels(claim, eventingChildLabels(fn))
 	claim.Object["spec"] = map[string]interface{}{
@@ -319,20 +251,6 @@ func tolerateClusterDomainClaimExists(err error, host string) error {
 	return fmt.Errorf("create clusterdomainclaim %s: %w", host, err)
 }
 
-// sweepClusterDomainClaims deletes fn's managed ClusterDomainClaims whose
-// name is no longer the effective hostname — the claim of a hostname the
-// spec renamed, of an override equal to the derived host again, or of a
-// triggers.http that is gone (desiredHost is then empty, so all of fn's
-// labelled claims go). Freeing a stale claim is the second half of a
-// hostname change: the claim is cluster-wide, so a fqdn this Function no
-// longer claims is domain space it must hand back.
-//
-// The list is label-scoped to this Function, the same selector the other
-// sweeps use — which keeps other Functions' claims (whose fqdn might well be
-// one this Function was refused to claim) out of this delete path. Like the
-// DomainMapping sweep, it runs every reconcile with no finalizer; a claim
-// whose Function was deleted while the operator was down survives until the
-// next reconcile of any Function under the same no-finalizer caveat.
 func (r *FunctionReconciler) sweepClusterDomainClaims(ctx context.Context, fn *miurav1alpha1.Function, desiredHost string) error {
 	list := &unstructured.UnstructuredList{}
 	list.SetGroupVersionKind(clusterDomainClaimGVK.GroupVersion().WithKind("ClusterDomainClaimList"))

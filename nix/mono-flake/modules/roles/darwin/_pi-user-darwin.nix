@@ -1,10 +1,3 @@
-# nix-darwin-only half of the `pi` user (see
-# ../universal/_pi-user.nix for the platform-agnostic part, and why the
-# split exists). Imported only by ./darwin-universal.nix.
-#
-# UNVERIFIED on macOS (no Darwin host available to build/test against in
-# this change) -- written carefully from nix-darwin's documented
-# `users`/`security.sudo` module shape, but not exercised.
 { machine-config, ... }:
 
 {

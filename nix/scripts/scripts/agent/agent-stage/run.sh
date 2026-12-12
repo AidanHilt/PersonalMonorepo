@@ -140,13 +140,6 @@ compute_branch_tree_sha() {
     return "$rc"
   fi
 
-  # --force is required here: with GIT_INDEX_FILE set, plain `git rm --cached`
-  # still compares staged entries against the caller's HEAD and working tree,
-  # so a branch whose .agent/ differs from (or is absent in) the current
-  # checkout makes it fail. --force bypasses those comparisons, and --cached
-  # plus GIT_INDEX_FILE confine the removal to the temporary index, so no
-  # working-tree file is ever deleted. --ignore-unmatch keeps a branch with
-  # no .agent/ at all a success.
   out="$(GIT_INDEX_FILE="$tmp_index" git -C "$REPO_ROOT" rm -r --force --cached --ignore-unmatch -q -- .agent 2>&1)" || rc=$?
   if [[ $rc -ne 0 ]]; then
     print_error "Could not exclude .agent from the temporary index for '$commitish' (git rm exit $rc)"
@@ -281,12 +274,6 @@ main() {
     conflicted_paths="$(git -C "$REPO_ROOT" diff --name-only --diff-filter=U)"
     if [[ -n "$conflicted_paths" ]]; then
       conflicts=1
-      # No `git merge --abort` and no reset here on purpose: the conflicts ARE
-      # the stage, and discarding them would throw away the only place the
-      # two sides exist together. require_clean_worktree() already proved the
-      # destination tree was clean, so nothing of the user's can be stranded
-      # by leaving this in place -- and with `--squash` git records no
-      # MERGE_HEAD, so an abort would not even fully unwind it.
       print_warning "git merge --squash '$branch' produced conflicts. Leaving the conflicted working tree and index untouched for you to resolve."
       print_status "Conflicted files (resolve the markers in each):"
       printf '%s\n' "$conflicted_paths"

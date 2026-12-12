@@ -20,12 +20,6 @@ authentik:
   enabled: false
   repo: https://charts.goauthentik.io
   chart: authentik
-  # 2026.5.7, not the earlier 2026.5.0 pin: it is the first patch in the 2026.5
-  # line with the error-view fix (upstream PR 24902, cherry-picked as 24957) plus
-  # unsupported-HTTP-method handling. Before it, any error raised inside a
-  # POST/PUT -- e.g. the duplicate-name `authentik_group` rejection the
-  # miura-auth module used to hit -- was masked as a spurious HTTP 405, hiding
-  # the real status code and making the failure unreadable.
   version: 2026.5.7
   destinationNamespace: authentik
 bar-assistant:
@@ -267,13 +261,6 @@ knative:
   chart: knative-operator
   version: 1.24.0
   destinationNamespace: knative
-# The knative-config chart this used to enable was retired on 2026-12-12: miura
-# now owns the KnativeServing/KnativeEventing custom resources itself (see
-# kubernetes/operators/operators/miura/IMPLEMENTERS.md, "Knative platform
-# ownership"). Only the operator above remains an environment prerequisite, and
-# nothing else in this repository may write Knative configuration — a second
-# writer would fight miura's config-domain/config-istio and reintroduce the
-# cluster-local-only ingresses that broke external traffic.
 kyverno:
   enabled: false
   repo: https://kyverno.github.io/kyverno

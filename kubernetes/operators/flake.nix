@@ -22,22 +22,6 @@
       flake-utils,
       nix2container,
     }:
-    # Cross-system support was flagged as an open item in the spec but
-    # explicitly requested ("please support x86_64- and aarch64-linux for
-    # our systems") — implemented here via flake-utils rather than a single
-    # hard-coded `system`.
-    #
-    # All FOUR systems carry the full output set (every per-operator package
-    # plus `checks`), including the two darwin ones. That is possible because
-    # operator images are cross-compiled by the Go toolchain itself
-    # (GOOS=linux + GOARCH amd64/arm64 on top of an already CGO-free build;
-    # see nix/mk-operator.nix section 2) instead of through pkgsCross or
-    # binfmt: a mac can therefore build the Linux image a cluster node needs,
-    # for either architecture, at native speed. Keeping one system-agnostic
-    # output set — rather than a Linux set plus a darwin afterthought — also
-    # means the `checks` aggregate below really exercises that cross-build on
-    # a darwin host, and that `nix build .#<op>-image-<arch>` resolves from
-    # any host.
     flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ] (
       system:
       let
@@ -68,25 +52,6 @@
 
         operators = lib.genAttrs operatorNames mkOperator;
 
-        # `perOperatorPackages` is also this flake's publishing surface. Each
-        # image package carries the attributes
-        # `.github/workflows/release-versioned-package.yml` consumes, mirroring
-        # the contract `nix/custom-images` already exposes (see
-        # `nix/mk-operator.nix` section 4):
-        #
-        #   <name>-image-amd64.imageName   ghcr.io/aidanhilt/<name>
-        #   <name>-image-amd64.imageTag    <VERSION contents>-x86_64-linux
-        #   <name>-image-arm64.imageTag    <VERSION contents>-aarch64-linux
-        #   <name>-image-<arch>.copyToRegistry
-        #                                  nix2container's own push wrapper, so
-        #                                  CI never constructs a destination
-        #                                  by hand
-        #
-        # Because the images are host-independent in value (cross-compiled by
-        # the Go toolchain, see `nix/mk-operator.nix` section 2) and the tag
-        # suffix is derived from the image's target architecture rather than
-        # from `system`, both arches can be pushed from one x86_64 runner by
-        # evaluating them out of the same `packages.x86_64-linux` set.
         perOperatorPackages = lib.foldl' (
           acc: name:
           acc
@@ -94,12 +59,6 @@
             "${name}-binary" = operators.${name}.binary;
             "${name}-crds" = operators.${name}.crds;
             "${name}-rbac" = operators.${name}.rbac;
-            # `image` is this host's architecture (on darwin it is still a
-            # Linux image, for the Mac's architecture); the two suffixed ones
-            # are explicit target architectures, which is what the dev loop
-            # builds once it knows the architecture of the node it deploys to.
-            # They exist on every system on purpose: on a mac, `-image-amd64`
-            # is the only way to produce an image an x86 node can run.
             "${name}-image" = operators.${name}.image;
             "${name}-image-amd64" = operators.${name}.imageAmd64;
             "${name}-image-arm64" = operators.${name}.imageArm64;
@@ -107,17 +66,6 @@
           }
         ) { } operatorNames;
 
-        # n2c's `buildImage` output is a single `image-<name>.json` FILE, not
-        # a directory, and stdenv's setup step sources every build input that
-        # is a regular file (generic/setup.sh: `if [ -f "$pkg" ]; then
-        # source "$pkg"` — a file input is indistinguishable from a setup
-        # hook). Passing those JSONs straight to `buildInputs` therefore makes
-        # bash try to execute the JSON, and the aggregate dies with a syntax
-        # error from inside it (`version:: command not found`) before it can
-        # prove anything. linkFarm wraps them in the ordinary directory-shaped
-        # output stdenv expects while still forcing every image derivation to
-        # build, so the aggregate's coverage is exactly what it was meant to
-        # be.
         imagesCheck = pkgs.linkFarm "operator-images" (
           lib.concatMap (name: [
             {
@@ -159,12 +107,6 @@
           }
         ) { } operatorNames;
 
-        # statix over the whole flake source tree, not just the files a
-        # change happens to touch. Every `.nix` file in this tree is a
-        # standalone, parseable Nix file (`flake.nix`,
-        # `nix/mk-operator.nix`, and each operator's `vendor-hash.nix`), so
-        # unlike nix/mono-flake's equivalent fixture this one needs no
-        # `--ignore`.
         statixCheck =
           pkgs.runCommand "statix-check"
             {
@@ -176,14 +118,6 @@
               touch $out
             '';
 
-        # Publishing-interface fixture. `.github/workflows/release-versioned-package.yml`
-        # reads `imageName`/`imageTag` off each image package and runs the
-        # image's own `copyToRegistry` wrapper (the same interface
-        # nix/custom-images exposes). Nothing else in this flake would notice
-        # if one of those attributes disappeared, so this forces their
-        # evaluation — and builds the two wrapper scripts — as part of
-        # `agent-validate`. It pushes nothing: copyToRegistry is a wrapper
-        # script, and building it only writes that script into the store.
         publishInterfaceCheck =
           pkgs.runCommand "operator-publish-interface"
             {
@@ -244,12 +178,6 @@
       in
       {
         packages = perOperatorPackages // {
-          # A host-native copy of nix2container's skopeo fork, which
-          # understands the `nix:` transport over a locally-built image's
-          # JSON output. It exists so a non-Linux host (e.g. this flake's
-          # macOS dev-loop caller) can copy a Linux-built operator image out
-          # of the Nix store without needing to execute any Linux-built
-          # binary itself.
           skopeo-nix2container = nix2container.packages.${system}.skopeo-nix2container;
 
           # Convenience aggregate: `nix build` with no target builds every
