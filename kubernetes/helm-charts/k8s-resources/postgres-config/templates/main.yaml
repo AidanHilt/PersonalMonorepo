@@ -1,40 +1,94 @@
 {{- range $clusterName, $cluster := .Values }}
-{{- if $cluster.enabled | default false }}
+  {{- if $cluster.enabled | default false }}
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
 metadata:
   name: postgres-cluster
   namespace: postgres
 spec:
-  {{- with $cluster.image }}
+    {{- with $cluster.image }}
   imageName: {{ . }}
-  {{- end }}
+    {{- end }}
   description: "The primary postgres cluster for this kubernetes cluster"
   instances: {{ $cluster.replicas | default 1 }}
   startDelay: 300
   stopDelay: 300
   primaryUpdateStrategy: unsupervised
 
-{{- with $cluster.postgresql }}
+    {{- with $cluster.postgresql }}
   postgresql:
     {{- . | toYaml | nindent 4 }}
-{{- end }}
+    {{- end }}
 
-{{- if $cluster.roles }}
+    {{- if $cluster.roles }}
   managed:
     roles:
-{{- range $cluster.roles }}
+      {{- range $cluster.roles }}
       - name: {{ . }}
         login: true
         passwordSecret:
           name: {{ . }}-postgres-user
-{{- end }}
-{{- end }}
+      {{- end }}
+    {{- end }}
 
   storage:
     size: {{ $cluster.storage | default "10Gi" }}
-{{- if $cluster.databases }}
-{{- range $dbName, $db := $cluster.databases }}
+    {{- if $cluster.backup }}
+      {{- if $cluster.backup.enabled }}
+
+  # CNPG owns this cluster's backups: the base backups and the continuous WAL
+  # archive both go to the rclone BACKUP-PLANE bridge's S3 bucket, so Postgres
+  # backup data never lives on Longhorn. Off by default in values.yaml -- every
+  # environment opts in from its configuration-data master-stack.yaml.
+  #
+  # The bridge endpoint, destination and credentials Secret are hardcoded here
+  # rather than exposed as values: they are a fixed contract with that bridge,
+  # not a per-environment knob.
+  backup:
+    retentionPolicy: {{ $cluster.backup.retention | default "14d" }}
+    barmanObjectStore:
+      destinationPath: s3://cnpg-backups@local/
+      endpointURL: http://rclone-bridge-backup.backup.svc.cluster.local:8080
+      # Created outside this chart (the rclone bridge dispatch owns it); both
+      # keys are ordinary S3 access key pairs.
+      s3Credentials:
+        accessKeyId:
+          name: postgres-backup-credentials
+          key: ACCESS_KEY_ID
+        secretAccessKey:
+          name: postgres-backup-credentials
+          key: ACCESS_SECRET_KEY
+      wal:
+        # CNPG defaults this to AES256. An explicit empty string turns off
+        # client-side WAL encryption; the bridge speaks plain HTTP to a local
+        # bucket, so there is no bucket-side encryption to opt into either.
+        encryption: ""
+        retention: {{ $cluster.backup.retention | default "14d" }}
+      {{- end }}
+    {{- end }}
+
+    {{- if $cluster.backup }}
+      {{- if $cluster.backup.enabled }}
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: postgres-cluster-backup
+  namespace: postgres
+spec:
+  # Never take a base backup just because ArgoCD (re)created this object: the
+  # first backup lands on the next cron tick, so a sync cannot fire an extra one.
+  immediate: false
+  # Six-field cron (seconds first), so "0 30 2 * * *" is 02:30 every day.
+  schedule: "{{ $cluster.backup.schedule | default "0 30 2 * * *" }}"
+  method: barmanObjectStore
+  cluster:
+    name: postgres-cluster
+      {{- end }}
+    {{- end }}
+
+    {{- if $cluster.databases }}
+      {{- range $dbName, $db := $cluster.databases }}
 ---
 apiVersion: postgresql.cnpg.io/v1
 kind: Database
@@ -45,12 +99,12 @@ spec:
   owner: {{ $db.owner | default $dbName }}
   cluster:
     name: postgres-cluster
-  {{- with $db.extensions }}
+        {{- with $db.extensions }}
   extensions:
     {{- . | toYaml | nindent 4 }}
-  {{- end }}
-{{- end }}
-{{- end }}
+        {{- end }}
+      {{- end }}
+    {{- end }}
 
-{{- end }}
+  {{- end }}
 {{- end }}

@@ -1,0 +1,28 @@
+# restore-scanner — automatic PVC repopulation, dogfooding miura.
+#
+# A schedule-triggered, cluster-local function: no http trigger, because the
+# only caller is its own PingSource child. Every tick it:
+#
+#   1. refreshes the last-known map of PVC (namespace/name) to Longhorn
+#      volumeHandle in the `restore-mappings` ConfigMap in namespace `miura`,
+#      and
+#   2. for a PVC whose name a deleted PVC used to hold, stamps the
+#      `longhorn.io/from-backup` annotation with the newest completed Longhorn
+#      backup of that old volume, so Longhorn repopulates the data on attach.
+#
+# A PVC labelled `backup.aidanhilt.com/auto-restore: "false"` is never restored,
+# and a mapped volume with no completed backup is skipped — in both cases there
+# is nothing to do. Every tick is idempotent, and a failure only logs and leaves
+# the work for the next one.
+#
+# Runtime: the `restore-scanner` ServiceAccount in this namespace (see
+# runtime.serviceAccountName below). The ConfigMap and the ServiceAccount's RBAC
+# are provisioned outside this function; this function only consumes them.
+#
+# Schedule: every 5 minutes. A tick is two list calls plus one ConfigMap write,
+# so the interval is a freshness knob, not a cost knob.
+triggers:
+  schedules:
+    - cron: "*/5 * * * *"
+runtime:
+  serviceAccountName: restore-scanner

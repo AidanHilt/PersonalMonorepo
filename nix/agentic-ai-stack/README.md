@@ -52,8 +52,9 @@ persistent agent dir under `/var/lib/pi/.pi/`.
 | workdir | your cwd (a repo checkout) | a campaign folder |
 | Nix daemon / mediated `nix` | yes | **no** |
 | Go toolchain env (`GOCACHE`/`GOPATH`) | yes | **no** |
+| helm config/cache (`HELM_*`) | `/tmp/pi-helm`, seeded from this repo's `Chart.lock` files | same — see "Helm in the sandbox" (persona-independent) |
 | Kubernetes API `open_port` | 6443 | **none** |
-| allow-listed egress | Ollama Cloud, GitHub, Go proxy, exa.ai, Nix caches, LAN | Ollama Cloud, exa.ai, `auth.openai.com`, `aonprd.com`, `2e.aonprd.com`, `paizo.com` |
+| allow-listed egress | Ollama Cloud, GitHub, Go proxy, exa.ai, Nix caches, LAN, helm chart repos | Ollama Cloud, exa.ai, `auth.openai.com`, `aonprd.com`, `2e.aonprd.com`, `paizo.com`, helm chart repos |
 
 The work persona is unchanged: coding sessions in the monorepo, with the Nix
 daemon, the mediated `nix` command, GitHub/Go egress and the plan/dispatch/
@@ -62,7 +63,11 @@ workdir is a **campaign folder** (markdown notes, encounters, stat blocks)
 where it may create and organize files, its rules answers come from its own
 PF2 knowledge refreshed against the Archives of Nethys (`aonprd.com`,
 `2e.aonprd.com`) or Paizo (`paizo.com`), and it has no build tooling at all
-— no daemon socket, no mediated `nix`, no Go env, no cluster access.
+— no daemon socket, no mediated `nix`, no Go env, no cluster access. (The
+`HELM_*` env row above is not build tooling for that persona: it fixes
+helm's config location in the sandbox, and both profiles carry it because
+the sandbox `HOME` it derives from is the same for both — see "Helm in the
+sandbox" below.)
 
 ```sh
 start-dm-agent                         # campaign folder: ~/Documents/Campaigns
@@ -421,6 +426,39 @@ default at the RBAC layer is the real backstop — the permission-
 extension `deny` rules on `kubectl apply`/`delete`/`exec`
 (`config/agent/extensions/pi-permission-system/config.json`) are defense
 in depth on top of this, not a substitute for it.
+
+## Helm in the sandbox (`HELM_*`)
+
+helm matters inside a session because the validate workflow runs
+`helm dependency build` before `helm lint` for every chart that declares
+dependencies. Both profiles therefore hand helm a writable config/cache
+location and a seeded chart-repository list, so this works in a fresh
+sandbox with nothing to remember from a previous session:
+
+- `HELM_CONFIG_HOME`, `HELM_CACHE_HOME`, `HELM_DATA_HOME` and
+  `HELM_REPOSITORY_CONFIG` are pinned to `/tmp/pi-helm/...` by each base
+  profile's `environment.set_vars`. helm otherwise derives them from
+  `$HOME` — inside the sandbox that is the `pi` user's own home, and helm
+  insists on writing both its config (`repositories.yaml`,
+  `repositories.lock`) and its chart index cache.
+- At launch, `helm_seed_repositories` (`scripts/lib-common.sh`) writes
+  `/tmp/pi-helm/config/repositories.yaml` from this repository's own
+  `Chart.lock` files — one entry per distinct `http(s)://` chart repo
+  (`https://bjw-s-labs.github.io/helm-charts/` and
+  `https://valkey.io/valkey-helm/` today), with each repo NAME derived
+  from its URL. It only writes the file when it does not exist yet, so
+  anything you or `pi` added with `helm repo add` survives across
+  launches; delete that file (or the whole `/tmp/pi-helm`) to have it
+  re-derived on the next launch. `file://` (this repo's own `lib/` charts)
+  and `oci://` dependencies need no entry and get none.
+- The chart-repository hosts those dependencies live on
+  (`bjw-s-labs.github.io`, `valkey.io`, plus `registry-1.docker.io` for the
+  `oci://` charts) are on both profiles' static allow-list, so a
+  dependency build never triggers an approval prompt.
+
+Nothing here needs to be done by hand: it exists so that
+`helm dependency build kubernetes/helm-charts/applications/<chart>` — and
+anything `agent-validate` runs — just works inside the sandbox.
 
 ## Agent skills (build-time, pinned)
 

@@ -1,0 +1,10 @@
+apiVersion: v2
+name: rclone-bridge
+description: Two rclone `serve s3` gateways in front of one Google Drive remote (a VFS-cached data plane and a cache-less backup plane). Based on the bjw-s library chart
+type: application
+version: 0.1.0
+appVersion: "1.75.1"
+dependencies:
+  - name: common
+    repository: https://bjw-s-labs.github.io/helm-charts/
+    version: 1.5.1

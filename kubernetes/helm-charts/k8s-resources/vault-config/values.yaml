@@ -406,3 +406,79 @@ your-spotify:
         type: string
         default: XXXXXXXX
     mongodbPassword: {}
+# The Google-Drive backup stack (kubernetes/helm-charts/applications/rclone-bridge): four entries, one group.
+#
+#   rclone-bridge      - the bridge's own config Secret (rclone.conf + the per-plane SigV4 auth-key CSVs)
+#   longhorn-backup    - Longhorn's backupTargetCredentialSecret
+#   postgres-backup    - the CNPG cluster's barman object-store credentials
+#   seaweedfs-remote   - SeaweedFS' remote-mount credentials
+#
+# All four are `terraformManaged: false`: their Vault side (mount, KV secret, policy, Kubernetes auth role) is created by
+# nix/terraform/modules/rclone-bridge rather than by the generic per-entry generator in modules/vault, because the three
+# consumer secrets have to carry the SAME Terraform-generated secrets as the bridge's own auth keys, and only one module
+# can own those `random_password`s. lib/vault-secret-generator.nix's mkVaultSecrets skips entries with that flag, so
+# nothing here is provisioned twice.
+#
+# The three consumer entries are enabled by `groupName: rclone-bridge` rather than by their own flag: a cluster opts the
+# whole family in by enabling the rclone-bridge app, which master-stack mirrors into this chart's values as
+# `rclone-bridge: {enabled: ...}` (main.yaml's `common.generateEnabledValues`).
+#
+# `namespaces`/`serviceAccounts` are read by the Terraform side (they are the Kubernetes auth role's bindings). `mount` is
+# explicit on every entry because this chart's fallback for it is `secretDestinationNamespace` while the Terraform side's
+# fallback is the entry key; `path` is left at its default, which both sides derive from the entry key (`<key>/config`).
+# The Secret names below are the fixed contract with the consumers; see the chart's README.
+rclone-bridge:
+  enabled: false
+  terraformManaged: false
+  secretDestinationNamespace: backup
+  # No app creates namespace `backup` before this chart (wave 8) renders into it: the rclone-bridge app that targets it is
+  # wave 9, and it would stay Pending until this entry's Secret exists.
+  createNamespace: true
+  # The backup namespace is dialed directly by Longhorn, CNPG and the kubelet, none of which run a mesh proxy, so keep
+  # istio out of it (this annotation is kyverno's `default-istio-injection` opt-out).
+  namespaceAnnotations:
+    istio.io/injection-policy: "disabled"
+  mount: rclone-bridge
+  namespaces: backup
+  serviceAccounts: rclone-bridge
+  serviceAccount:
+    name: rclone-bridge
+    create: true
+longhorn-backup:
+  enabled: false
+  groupName: rclone-bridge
+  terraformManaged: false
+  # Longhorn reads this Secret itself rather than through a pod, but VSO still authenticates as a ServiceAccount in the
+  # namespace it syncs into, so the chart creates one.
+  secretDestinationNamespace: longhorn-system
+  secretName: longhorn-backup-credentials
+  mount: longhorn-backup
+  namespaces: longhorn-system
+  serviceAccounts: longhorn-backup
+  serviceAccount:
+    name: longhorn-backup
+    create: true
+postgres-backup:
+  enabled: false
+  groupName: rclone-bridge
+  terraformManaged: false
+  secretDestinationNamespace: postgres
+  secretName: postgres-backup-credentials
+  mount: postgres-backup
+  namespaces: postgres
+  serviceAccounts: postgres-backup
+  serviceAccount:
+    name: postgres-backup
+    create: true
+seaweedfs-remote:
+  enabled: false
+  groupName: rclone-bridge
+  terraformManaged: false
+  secretDestinationNamespace: seaweedfs
+  secretName: seaweedfs-remote-credentials
+  mount: seaweedfs-remote
+  namespaces: seaweedfs
+  serviceAccounts: seaweedfs-remote
+  serviceAccount:
+    name: seaweedfs-remote
+    create: true

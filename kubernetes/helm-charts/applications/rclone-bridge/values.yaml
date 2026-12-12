@@ -1,0 +1,222 @@
+#================================================================================================================================================
+# You should be able to use any of the values you can find here: https://github.com/bjw-s-labs/helm-charts/tree/main/charts/library/common
+#
+# This chart runs TWO controllers from one chart, because both are the same rclone `serve s3` process in front of the same
+# Google Drive remote, differing only in how they treat the VFS cache:
+#
+#   data    - the live SeaweedFS remote mount (replicas, cache on, cache PVC)
+#   backup  - Longhorn + CNPG (single replica, cache OFF, no PVC)
+#
+# The backup plane MUST keep `vfsCacheMode: "off"`: with the VFS cache on, an S3 `200 OK` to the client only means "written
+# to the pod's local cache", which is unusable for WAL-acknowledgement durability.
+#================================================================================================================================================
+rcloneBridge:
+  # The rclone remote (a section heading in rclone.conf) both planes serve. Bucket names are the remote's top-level
+  # directories, so `s3://longhorn-backups@local/` resolves to the `longhorn-backups` directory in this remote.
+  #
+  # nix/terraform/modules/rclone-bridge reads this same key to render the `[<remote>]` stanza of the Secret's rclone.conf,
+  # so this is the only place the remote name is written down.
+  remote: gdrive
+  # Secret (sync'd out of Vault by k8s-resources/vault-config's VaultStaticSecret, never created by this chart) holding:
+  #   rclone.conf        - the remote's credentials (OAuth client id/secret + token JSON), mounted read-only at /config
+  #   authKeyDataPlane   - the SigV4 auth-key CSV the data plane accepts
+  #   authKeyBackupPlane - the SigV4 auth-key CSV the backup plane accepts
+  configSecret: rclone-bridge-config
+  #--------------------------------------------------------------------------------------------------------------------------------------------
+  # Per-plane rclone flags. `serve s3 <remote>:` and `--addr` are not configurable here: the port has to stay 8080 to match
+  # the fixed Service names/ports the rest of the backup stack dials.
+  #--------------------------------------------------------------------------------------------------------------------------------------------
+  data:
+    # `full` caches reads and writes; an acknowledged write can therefore still be cache-local until rclone finishes
+    # uploading it to Drive. The data plane is the live SeaweedFS mount, so that trade-off is deliberate (and the cache PV
+    # is what makes it survive a pod restart).
+    vfsCacheMode: full
+    # Per-pod cache budget. Each replica gets its own cache directory (rclone's VFS cache is not multi-process safe), so
+    # keep this comfortably below half of `persistence.cache.size`.
+    vfsCacheMaxSize: 20Gi
+    vfsCacheMaxAge: 24h
+    # How long a directory listing served from a process's VFS directory cache may be stale. Two replicas means two
+    # independent caches, so this bounds cross-instance staleness.
+    dirCacheTime: 1m
+  backup:
+    # Cache OFF: see the note at the top of this file.
+    vfsCacheMode: "off"
+    # Small on purpose: with no VFS cache the directory cache is the only staleness window, and Longhorn/CNPG must see
+    # their own just-written objects (listing consistency matters when the backup store lists objects to garbage-collect).
+    dirCacheTime: 5s
+#--------------------------------------------------------------------------------------------------------------------------------------------
+# The restore-scanner RBAC consumed by the restore tooling: the ServiceAccount, the cluster-scoped permissions it needs
+# (read PVCs/PVs, read Longhorn backups, patch PVCs to hand them to a restore pod) and the (initially empty) mapping
+# ConfigMap it reads. It lives in the miura namespace, where the restore path runs, NOT in `backup`.
+#--------------------------------------------------------------------------------------------------------------------------------------------
+restoreScanner:
+  enabled: true
+  namespace: miura
+  serviceAccountName: restore-scanner
+  mappingsConfigMap: restore-mappings
+controllers:
+  #--------------------------------------------------------------------------------------------------------------------------------------------
+  # Data plane: the live SeaweedFS remote mount.
+  #--------------------------------------------------------------------------------------------------------------------------------------------
+  data:
+    enabled: true
+    replicas: 2
+    containers:
+      main:
+        image:
+          repository: rclone/rclone
+          pullPolicy: IfNotPresent
+          # Pin >= 1.75.1: earlier releases are vulnerable to CVE-2026-88018 (SigV4 auth bypass with empty secrets).
+          tag: "1.75.1"
+        ports:
+          - name: s3
+            containerPort: 8080
+            protocol: TCP
+        probes:
+          startup:
+            enabled: true
+            custom: true
+            spec:
+              exec:
+                command:
+                  - /bin/sh
+                  - -c
+                  - wget -S -t 1 -T 5 -O /dev/null http://127.0.0.1:8080/ 2>&1 | grep -qE '(403|Forbidden)'
+              periodSeconds: 10
+              timeoutSeconds: 10
+              failureThreshold: 30
+          liveness:
+            enabled: true
+            custom: true
+            spec:
+              tcpSocket:
+                port: 8080
+              periodSeconds: 20
+              timeoutSeconds: 3
+              failureThreshold: 3
+          readiness:
+            enabled: true
+            custom: true
+            spec:
+              # An unauthenticated request has to be refused by SigV4 with a 403: that proves the S3 listener is up AND
+              # that auth is wired (kubelet treats 403 as a failed httpGet, so this is an exec probe on purpose).
+              exec:
+                command:
+                  - /bin/sh
+                  - -c
+                  - wget -S -t 1 -T 5 -O /dev/null http://127.0.0.1:8080/ 2>&1 | grep -qE '(403|Forbidden)'
+              periodSeconds: 15
+              timeoutSeconds: 10
+              failureThreshold: 3
+        # Sized for multipart buffering (the cache itself lives on the cache PVC, not in memory).
+        resources:
+          requests:
+            cpu: 100m
+            memory: 256Mi
+          limits:
+            memory: 1Gi
+  #--------------------------------------------------------------------------------------------------------------------------------------------
+  # Backup plane: Longhorn + CNPG. One replica, fast restart, no cache.
+  #--------------------------------------------------------------------------------------------------------------------------------------------
+  backup:
+    enabled: true
+    replicas: 1
+    # Never two writers of the same WAL/backup path during a rollout.
+    strategy:
+      type: Recreate
+    containers:
+      main:
+        image:
+          repository: rclone/rclone
+          pullPolicy: IfNotPresent
+          # Pin >= 1.75.1: earlier releases are vulnerable to CVE-2026-88018 (SigV4 auth bypass with empty secrets).
+          tag: "1.75.1"
+        ports:
+          - name: s3
+            containerPort: 8080
+            protocol: TCP
+        probes:
+          startup:
+            enabled: true
+            custom: true
+            spec:
+              exec:
+                command:
+                  - /bin/sh
+                  - -c
+                  - wget -S -t 1 -T 5 -O /dev/null http://127.0.0.1:8080/ 2>&1 | grep -qE '(403|Forbidden)'
+              periodSeconds: 5
+              timeoutSeconds: 10
+              failureThreshold: 30
+          liveness:
+            enabled: true
+            custom: true
+            spec:
+              tcpSocket:
+                port: 8080
+              periodSeconds: 10
+              timeoutSeconds: 3
+              failureThreshold: 3
+          readiness:
+            enabled: true
+            custom: true
+            spec:
+              exec:
+                command:
+                  - /bin/sh
+                  - -c
+                  - wget -S -t 1 -T 5 -O /dev/null http://127.0.0.1:8080/ 2>&1 | grep -qE '(403|Forbidden)'
+              periodSeconds: 10
+              timeoutSeconds: 10
+              failureThreshold: 3
+        resources:
+          requests:
+            cpu: 50m
+            memory: 128Mi
+          limits:
+            memory: 512Mi
+#--------------------------------------------------------------------------------------------------------------------------------------------
+# Services. The release name is the ArgoCD application name (`rclone-bridge`), and bjw-s names a Service
+# `<release>-<service key>`, so these are the `rclone-bridge-data.backup.svc.cluster.local` /
+# `rclone-bridge-backup.backup.svc.cluster.local` endpoints the rest of the stack dials.
+#--------------------------------------------------------------------------------------------------------------------------------------------
+service:
+  data:
+    controller: data
+    ports:
+      http:
+        port: 8080
+        targetPort: 8080
+  backup:
+    controller: backup
+    ports:
+      http:
+        port: 8080
+        targetPort: 8080
+persistence:
+  # rclone.conf, from the VSO-synced Secret. `name` is set from `rcloneBridge.configSecret` in templates/common.yaml so it
+  # cannot drift from the env wiring.
+  config:
+    enabled: true
+    type: secret
+    globalMounts:
+      - path: /config
+        readOnly: true
+  # Data-plane VFS cache only. The backup plane does not mount it (cache off).
+  #
+  # ReadWriteMany because both data-plane replicas mount it, but each replica uses its OWN subdirectory
+  # (`/cache/$(POD_NAME)`): rclone's VFS cache is not safe to share between processes. That also means a cache directory
+  # outlives the pod that wrote it, so a cache directory orphaned by a rollout stays behind - see the chart README's
+  # runbook notes before pruning one by hand.
+  cache:
+    enabled: true
+    type: persistentVolumeClaim
+    accessMode: ReadWriteMany
+    size: 50Gi
+    # Defaults to the cluster's default StorageClass (Longhorn in each of our clusters). Longhorn serves RWX through its
+    # share-manager, so no NFS server of our own is needed.
+    storageClass: ""
+    advancedMounts:
+      data:
+        main:
+          - path: /cache

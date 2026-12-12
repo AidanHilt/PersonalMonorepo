@@ -18,7 +18,7 @@ prowlarr:
 cert-manager:
   enabled: true
 seaweedfs:
-  enabled: false
+  enabled: true
   configuration:
     enabled: true
 homepage:
@@ -63,6 +63,22 @@ kyverno:
     enabled: true
 postgres:
   enabled: true
+  # CNPG backups are OFF in the postgres-config chart's defaults; this cluster
+  # opts in here. The endpoint, destination and credentials Secret
+  # (`postgres-backup-credentials`, created by the rclone BACKUP-PLANE bridge
+  # dispatch) are fixed in that chart's templates/main.yaml; the schedule and
+  # retention here fall back to the chart's values defaults (daily, 14d).
+  #
+  # `defaultValues` is a STRING, so Helm replaces the chart's
+  # `{{ $.Values.env }}: enabled: true` default wholesale instead of merging
+  # into it -- which is why `enabled` is restated below.
+  dependentApps:
+    postgres-cluster:
+      defaultValues: |
+        {{ $.Values.env }}:
+          enabled: true
+          backup:
+            enabled: true
 # The miura operator and, through `groupName: miura` on its master-stack entry,
 # the miura-funcrepo FunctionRepository that scans this repo's functions/ tree.
 miura:
@@ -76,3 +92,14 @@ miura:
   # main.yaml skips once configuration.enabled is true.
   configuration:
     enabled: true
+# The Google-Drive backup endpoint this cluster's Longhorn/CNPG/SeaweedFS backups go through
+# (kubernetes/helm-charts/applications/rclone-bridge).
+#
+# This key is the whole switch for the stack: master-stack turns the ArgoCD app on from it, and
+# vault-config gets it mirrored as `rclone-bridge: {enabled: true}` (main.yaml's
+# `common.generateEnabledValues`), which is the group its rclone-bridge / longhorn-backup /
+# postgres-backup / seaweedfs-remote entries read. The Terraform side (the Vault secrets those
+# entries sync) is terragrunt/staging-cluster/rclone-bridge. Longhorn's backupTarget and
+# backupTargetCredentialSecret for it live in longhorn.yaml.
+rclone-bridge:
+  enabled: true

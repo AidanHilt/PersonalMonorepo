@@ -1,0 +1,127 @@
+# rclone-bridge
+
+Two [rclone `serve s3`](https://rclone.org/commands/rclone_serve_s3/) gateways in front of **one** Google Drive remote, so
+the rest of the cluster can treat Google Drive as an S3 endpoint (SigV4-signed, path-style, bucket = top-level directory in
+the Drive remote).
+
+It is not a backup system on its own: it is the storage endpoint that Longhorn's `backupTarget`, CNPG's
+`barmanObjectStore` and SeaweedFS's remote mount point at.
+
+## The two planes
+
+| Plane | Service | Replicas | VFS cache | Consumers |
+| --- | --- | --- | --- | --- |
+| data | `rclone-bridge-data.backup.svc.cluster.local:8080` | 2 | `full`, on a cache PVC | SeaweedFS (the live remote mount) |
+| backup | `rclone-bridge-backup.backup.svc.cluster.local:8080` | 1 | **off** | Longhorn, CNPG |
+
+The two planes differ only in that table: same image, same remote, same SigV4 auth scheme, different cache behaviour and
+auth keys.
+
+**The backup plane's cache is off on purpose.** With `--vfs-cache-mode full`/`writes`, an S3 `200 OK` only means rclone
+accepted the object into its local cache; the upload to Drive happens afterwards. That is fine for the data plane (a
+SeaweedFS tiering target, where the cache PVC plus a retried upload is the durability story) and unacceptable for CNPG
+WAL acknowledgement and Longhorn backup completion, which is why those two talk to the cache-less plane.
+
+Both planes run with a small `--dir-cache-time` (1m data, 5s backup): listings are served from each process's own VFS
+directory cache, so with N replicas the cross-instance staleness window is exactly that value.
+
+## Credentials
+
+Nothing secret is in this chart. The Deployment mounts one Secret, `rclone-bridge-config` in namespace `backup`:
+
+| Key | Contents |
+| --- | --- |
+| `rclone.conf` | the `[<remote>]` stanza: OAuth client id, client secret and token JSON |
+| `authKeyDataPlane` | the CSV of SigV4 `access_id:secret` pairs the data plane accepts |
+| `authKeyBackupPlane` | the CSV of SigV4 `access_id:secret` pairs the backup plane accepts |
+
+It is produced by the usual pipeline, never by hand:
+
+1. `nix/terraform/modules/rclone-bridge` writes the Vault KV secret at `rclone-bridge/config` (mount `rclone-bridge`).
+   The rclone.conf OAuth material is user-supplied through Terraform variables
+   (`drive_client_id`, `drive_client_secret`, `drive_token`, fed by `keepass-retrieve-secret` in
+   `terragrunt/<cluster>/rclone-bridge/terragrunt.hcl`); the SigV4 secrets are Terraform-generated `random_password`s, so
+   one `access_id`'s secret is the same value everywhere it appears.
+2. The same module writes one Vault secret per consumer - `longhorn-backup`, `postgres-backup`, `seaweedfs-remote` - each
+   carrying the credentials for that consumer's access id (`longhorn`, `cnpg`, `seaweedfs`). Longhorn and SeaweedFS read
+   the AWS-standard key names (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`); CNPG's barman object store reads
+   `ACCESS_KEY_ID`/`ACCESS_SECRET_KEY`, so that one secret uses the CNPG names instead. All three also carry
+   `AWS_ENDPOINTS` with the plane URL the consumer dials.
+3. `k8s-resources/vault-config` renders the `VaultAuth`/`VaultStaticSecret` pairs that sync those four paths into
+   `rclone-bridge-config` (ns `backup`), `longhorn-backup-credentials` (ns `longhorn-system`), `postgres-backup-credentials`
+   (ns `postgres`) and `seaweedfs-remote-credentials` (ns `seaweedfs`).
+
+Those four Secret names/keys are a fixed contract with the consumers (Longhorn's `backupTargetCredentialSecret`, the CNPG
+cluster spec, SeaweedFS' remote mount) - see `nix/terraform/modules/rclone-bridge/infra.nix`.
+
+The remote name is set once, in `rcloneBridge.remote` below: the Terraform module reads this chart's values to render the
+`[<remote>]` stanza and the Deployment serves `<remote>:`.
+
+## Prerequisites
+
+### A Google Drive OAuth client and token
+
+`rclone serve s3` on a server has no interactive login, so the remote's token has to be minted somewhere else first:
+
+1. On a workstation, with `rclone` >= 1.75.1:
+   `rclone config create gdrive drive client_id <id> client_secret <secret> scope drive`, then `rclone config reconnect gdrive:` to complete the
+   browser flow.
+2. Copy the `[gdrive]` section out of `rclone config file` (`rclone config show gdrive` prints it too). The `token` line
+   ends up being a JSON object plus a `scope` line; everything in that section is what `drive_token`/the other two
+   variables carry, one per Terraform variable.
+3. Store the three values in KeePass (this repo's convention is a `Server/...` entry, read by
+   `keepass-retrieve-secret`):
+
+   | Terraform variable | KeePass field |
+   | --- | --- |
+   | `drive_client_id` | `Username` |
+   | `drive_client_secret` | `Password` |
+   | `drive_token` | `token` (the JSON object only, single line) |
+
+   The entry path used by the checked-in `terragrunt/staging-cluster/rclone-bridge/terragrunt.hcl` is
+   `Server/Rclone Bridge`; change it there if yours differs.
+4. `drive_token`'s JSON contains a refresh token, so rclone keeps the access token fresh on its own; the value only has to
+   be replaced if the refresh token is revoked (Google expires them after 6 months of disuse, or on a password change).
+
+### A cache StorageClass that can do ReadWriteMany
+
+Both data-plane replicas mount the cache PVC, so `persistence.cache` needs an RWX-capable StorageClass (Longhorn's
+share-manager provides it). Set `persistence.cache.storageClass` if the cluster default is not RWX-capable.
+
+## Wiring the consumers
+
+- **Longhorn**: `defaultSettings.backupTarget: s3://longhorn-backups@local/` and
+  `defaultSettings.backupTargetCredentialSecret: longhorn-backup-credentials` in the cluster's `configuration-data`
+  Longhorn values. The bucket name is the directory `longhorn-backups` in the Drive remote, so it has to exist (or be
+  creatable) there.
+- **CNPG**: a `barmanObjectStore` whose endpoint is `http://rclone-bridge-backup.backup.svc.cluster.local:8080` and whose
+  `s3Credentials` reference `ACCESS_KEY_ID`/`ACCESS_SECRET_KEY` in `postgres-backup-credentials`.
+- **SeaweedFS**: its remote mount reads `seaweedfs-remote-credentials`, whose `AWS_ENDPOINTS` points at the **data** plane.
+
+## Restore scanner RBAC
+
+`restoreScanner` (on by default) ships the cluster-side half of the restore path: the `restore-scanner` ServiceAccount in
+namespace `miura`, a ClusterRole/ClusterRoleBinding granting `get`/`list`/`watch` on PVCs and PVs, `get`/`list` on
+`backups.longhorn.io`, `get`/`list`/`watch`/`patch` on `volumes.longhorn.io` (group `longhorn.io` - the scanner records its
+decision by patching the Volume CR's `spec.fromBackup`), `patch` on PVCs, and an initially empty `restore-mappings`
+ConfigMap. The restore implementation itself is not part of this chart.
+
+## Runbook notes
+
+- **Killed uploads leave `.rclone_temp_*` objects behind, and they are hidden from listings.** rclone streams a write to a
+  temporary object and renames it when it completes; an interrupted write leaves that temporary object in the Drive
+  directory, where it is invisible to `ls`/`lsjson` but still consumes quota. Clean them up deliberately, by hand, with a
+  dry run first:
+
+  ```sh
+  rclone --config rclone.conf delete gdrive:longhorn-backups --min-age 7d --include ".rclone_temp_*" --dry-run
+  ```
+
+  This is deliberately **not** automated anywhere: a `.rclone_temp_*` object younger than the longest upload in flight may
+  still be one, so the age window is a judgement call for whoever runs it.
+- **Data-plane cache directories are per pod and outlive the pod.** Each replica caches under `/cache/<pod name>` (rclone's
+  VFS cache is not safe to share between processes), so a rollout leaves the old pod's directory behind on the cache PVC.
+  It is inert but takes space: check `du -sh /cache/*` from a pod mounting the cache PVC before deleting one, and only
+  delete a directory whose pod no longer exists - never a live one, which may be holding an un-uploaded object.
+- **A stalled bridge shows up as failed Longhorn/CNPG backups, not as a crash.** Check the plane that consumer uses:
+  `kubectl -n backup logs deploy/rclone-bridge-backup`.

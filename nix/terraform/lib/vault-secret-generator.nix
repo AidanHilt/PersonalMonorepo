@@ -163,8 +163,16 @@ let
           builtins.mapAttrs (
             envName: envSecrets:
             let
+              # `terraformManaged: false` opts an entry out of the generic per-entry
+              # provisioning: its mount/KV secret/policy/auth role are created by a
+              # dedicated module instead (today only the `rclone-bridge` family, whose
+              # consumer secrets have to carry the same Terraform-generated secrets as
+              # the bridge's own auth keys, which only one module can own). It only
+              # changes what Terraform creates -- the Helm side reads `enabled` from the
+              # chart's own values.
               enabledSecrets = lib.filterAttrs (
-                secretKey: secretValue: (secretValue.enabled or false) == true
+                secretKey: secretValue:
+                (secretValue.enabled or false) == true && (secretValue.terraformManaged or true)
               ) envSecrets;
             in
             builtins.attrValues (

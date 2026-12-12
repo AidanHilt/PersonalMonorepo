@@ -8,6 +8,12 @@ image:
       tag: feat-full-release-beta-test
 defaultSettings:
   defaultReplicaCount: 2
+  # Backups go through the rclone-bridge backup plane, which fronts the `longhorn-backups`
+  # directory of the Google Drive remote as an S3 bucket (kubernetes/helm-charts/applications/rclone-bridge).
+  # `@local/` is the region placeholder Longhorn's S3 target requires; the credentials Secret is synced
+  # out of Vault by vault-config and carries AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY/AWS_ENDPOINTS.
+  backupTarget: s3://longhorn-backups@local/
+  backupTargetCredentialSecret: longhorn-backup-credentials
   allowCollectingLonghornUsageMetrics: false
   systemManagedPodsImagePullPolicy: Always
 persistence:
