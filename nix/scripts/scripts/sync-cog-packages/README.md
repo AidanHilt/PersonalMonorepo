@@ -135,11 +135,13 @@ recomputed on every run from the discovered directories of **both** roots:
 - Added: a new directory meeting either root's standard.
 - Removed: a directory that no longer exists, no longer has a literal
   `tag`, or no longer has a `VERSION`.
-- `path`, `changelog_path`, `public_api`, and `post_bump_hooks` are always
+- `path`, `changelog_path`, `public_api`, and `pre_bump_hooks` are always
   overwritten — these are fully derived from the directory name and
-  path, so there's nothing to preserve. (`tag_prefix` and `bump_hooks` are
-  dropped if an older generated section still carries them: they are not
-  fields of a cocogitto 7 package table.)
+  path, so there's nothing to preserve. (`tag_prefix`, `bump_hooks` and
+  `post_bump_hooks` are dropped if an older generated section still carries
+  them: the first two are not fields of a cocogitto 7 package table, and the
+  third is the key this tool emitted before it moved the version rewrite into
+  `pre_bump_hooks`.)
 - Any **other** key you hand-add to a `[monorepo.packages.<name>]` table (e.g. a
   package-specific override) is preserved across regeneration, as long
   as the package still exists. Supported value types: strings, bools,
@@ -160,7 +162,7 @@ One package renders as exactly this:
 path = "kubernetes/operators/operators/miura"
 changelog_path = "kubernetes/operators/operators/miura/CHANGELOG.md"
 public_api = false
-post_bump_hooks = ["sed -i 's/^.*$/{{version}}/' VERSION"]
+pre_bump_hooks = ["sed -i 's/^.*$/{{version}}/' VERSION"]
 ```
 
 - `[monorepo.packages.<name>]`, **not** `[packages.<name>]`. Cocogitto 7 moved
@@ -171,9 +173,10 @@ post_bump_hooks = ["sed -i 's/^.*$/{{version}}/' VERSION"]
   `cog bump --auto` each package bump would then also move the global monorepo
   version. These packages are not the repository's public API, so they opt
   out.
-- `post_bump_hooks`, not `bump_hooks` — there is no `bump_hooks` field in 7.x.
+- `pre_bump_hooks`, not `bump_hooks` — there is no `bump_hooks` field in 7.x.
   The path inside a hook command is **package-directory-relative**, not
-  repo-root-relative. See below.
+  repo-root-relative, and the hook is emitted as a **pre** hook so the version
+  rewrite lands in the bump commit. See below.
 - No `tag_prefix`: it is not a per-package field any more. See "Tags".
 
 ## Per-package bump hooks
@@ -181,22 +184,41 @@ post_bump_hooks = ["sed -i 's/^.*$/{{version}}/' VERSION"]
 Per your monorepo having other package types with different release
 behavior, this tool does **not** write a global `pre_bump_hooks` /
 `post_bump_hooks` entry in the fixed section. Instead, every package
-gets its own `post_bump_hooks` array in its generated table, whose command
+gets its own `pre_bump_hooks` array in its generated table, whose command
 rewrites the one version literal that package standard defines:
 
 ```toml
 # container image
-post_bump_hooks = ["sed -i 's/tag = \".*\";/tag = \"{{version}}\";/' values.nix"]
+pre_bump_hooks = ["sed -i 's/tag = \".*\";/tag = \"{{version}}\";/' values.nix"]
 
 # operator
-post_bump_hooks = ["sed -i 's/^.*$/{{version}}/' VERSION"]
+pre_bump_hooks = ["sed -i 's/^.*$/{{version}}/' VERSION"]
 ```
 
-They are **post**-bump hooks because the commands embed `{{version}}` — the
-version cocogitto has just computed for the package — so they can only run
-after the bump. A package-level `post_bump_hooks` list also overrides the
-global `post_package_bump_hooks` for that package, which is exactly the
-isolation wanted here.
+They are **pre**-bump hooks, and the choice of half is load-bearing rather
+than cosmetic. Cocogitto runs a package's pre bump hooks from inside
+`bump_packages` (`src/command/bump/monorepo.rs:583-591`, 7.0.0) **before**
+`repository.add_all()` and therefore before the bump commit, with the next
+version already in the hook context — so `{{version}}` resolves in a pre hook
+exactly as it does in a post hook, and the rewritten version literal is staged
+and committed as part of the bump commit.
+
+Post bump hooks are the wrong half of the flow for a file rewrite. In the
+`--auto` monorepo path they run after both the bump commit and the package
+tags (`monorepo.rs:276`, the tags being created at `:253`); in the explicit
+single-package path `create_package_version` runs pre hooks, `add_all`, the
+commit, the tag, and only then the post hooks
+(`src/command/bump/package.rs`). Either way the commit already exists, so a
+post hook's rewrite is left uncommitted in the worktree — no push of commits
+carries it, and the CI runner takes its checkout with it when the job ends.
+That is exactly how a live release lost its `VERSION` update: the auto bump
+produced a `chore(version): v0.0.1` commit carrying the regenerated package
+changelog but no `VERSION` change, and the workflow pushed main, so the
+version file was never committed anywhere.
+
+A package-level `pre_bump_hooks` list also takes precedence over the global
+`pre_package_bump_hooks` for that package, which is exactly the isolation
+wanted here.
 
 **The path each hook names is relative to the package directory, not the
 repository root.** Cocogitto 7 runs a package's hooks with the *package
@@ -219,10 +241,11 @@ them would work under 7.x.
 
 Verified against **cocogitto 7.0.0** (the version nixpkgs installs in the
 release workflows): `MonoRepoPackage`'s hook fields are `pre_bump_hooks` /
-`post_bump_hooks`, and the `{{version}}` hook template still exists. If the
-pinned cocogitto major version changes, re-check the field names against its
-config schema (`cog bump --help`, docs.rs `cocogitto::settings`) — they have
-moved across majors before.
+`post_bump_hooks`, with `pre_package_bump_hooks` / `post_package_bump_hooks`
+as their monorepo-wide counterparts, and the `{{version}}` hook template
+still exists. If the pinned cocogitto major version changes, re-check the
+field names against its config schema (`cog bump --help`, docs.rs
+`cocogitto::settings`) — they have moved across majors before.
 
 ## Tags
 

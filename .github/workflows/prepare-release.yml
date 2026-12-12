@@ -56,18 +56,25 @@ name: prepare-release
 # {{ version }}"`, and that is load-bearing, not cosmetic. cocogitto 7
 # creates LIGHTWEIGHT tags by default: Repository::create_tag delegates to
 # tag_lightweight, and only create_annotated_tag produces an annotated one.
-# The direct push path below relies on `git push --follow-tags`, which
-# pushes ANNOTATED tags only — so a lightweight per-package or monorepo
-# global tag would be written locally, the bump would report success, and
-# the tag would then be silently dropped when the runner goes away: no tag
-# on main, no release-versioned-package.yml run, so no image/chart publish
-# and no GitHub release. `--annotated <template>` routes through
-# create_annotated_tag and expands the template as tera with `latest` and
-# `version` in context, so the literal `Release {{ version }}` on each bump
-# step renders that bump's new version into the tag message. PR mode needs
-# nothing from the flag: it never uses --follow-tags, because
-# release-container-pr-merged.yml pushes the tags itself with an explicit
-# `--tags` once the release PR merges.
+# `git push --follow-tags` pushes ANNOTATED tags only, so a lightweight tag
+# would be written locally, the bump would report success, and the tag would
+# then be silently dropped when the runner goes away: no tag on main, no
+# release-versioned-package.yml run, so no image/chart publish and no GitHub
+# release. `--annotated <template>` routes through create_annotated_tag and
+# expands the template as tera with `latest` and `version` in context, so the
+# literal `Release {{ version }}` on each bump step renders that bump's new
+# version into the tag message.
+#
+# `--annotated` cannot cover every tag the `--auto` path creates, however,
+# which is why the direct push below uses `--tags` and not
+# `--follow-tags`. In the global auto flow cocogitto creates each
+# per-package release tag through Repository::create_tag — i.e. lightweight,
+# deliberately, regardless of `--annotated` — and only the monorepo GLOBAL
+# tag honours the annotated template (src/command/bump/monorepo.rs, per-
+# package tags at :253 and the global tag at :263, 7.0.0). `--follow-tags`
+# would therefore drop every per-package tag the auto path produced. PR mode
+# needs nothing special here: release-container-pr-merged.yml pushes the
+# tags itself with an explicit `--tags` once the release PR merges.
 #
 # REQUIRED repository variable: RELEASE_MODE (i.e. vars.RELEASE_MODE), set
 # to `direct` or `pr` in Settings -> Secrets and variables -> Actions ->
@@ -78,10 +85,15 @@ name: prepare-release
 # ran a full sync/bump/commit/tag and then silently skipped BOTH push
 # steps: the bump looked successful and the runner took the result with it.
 #
-#   direct -> `git push --follow-tags origin main`: the bump commits and
-#             their tags land straight on main, and the tag push fires
+#   direct -> `git push --tags origin main`: the bump commits and their
+#             tags land straight on main, and the tag push fires
 #             release-versioned-package.yml, which publishes the package's
-#             images and helm chart and cuts the GitHub release.
+#             images and helm chart and cuts the GitHub release. `--tags`
+#             (not `--follow-tags`) is required because the auto flow's
+#             per-package tags are lightweight: it pushes refs/tags/*, a
+#             superset of what --follow-tags would send, and is idempotent
+#             for tags already on origin (the checkout fetches all tags, so
+#             nothing unexpected is pushed).
 #   pr     -> the bump is pushed to a `release/auto` branch (tags are NOT
 #             pushed at this point) and a release PR is opened against
 #             main. Once that PR merges, release-container-pr-merged.yml
@@ -253,8 +265,8 @@ jobs:
       # GITHUB_TOKEN (anti-recursion: events caused by GITHUB_TOKEN never
       # create new runs — only workflow_dispatch and repository_dispatch do).
       # Without this override the checkout persists the GITHUB_TOKEN as the git
-      # push credential, so `git push --follow-tags origin main` lands the bump
-      # commit AND its annotated tag as github-actions[bot] with both push
+      # push credential, so `git push --tags origin main` lands the bump
+      # commit AND its tags as github-actions[bot] with both push
       # events silently dropped: the tag exists on origin, but
       # release-versioned-package.yml never fires, so nothing is published and
       # no GitHub release is cut. actions/checkout persists the configured
@@ -443,7 +455,16 @@ jobs:
       # skipping both pushes after a bump has already been produced.
       - name: Push directly to main
         if: vars.RELEASE_MODE == 'direct' && steps.preflight.outputs.nothing_to_release != 'true'
-        run: git push --follow-tags origin main
+        # --tags, not --follow-tags: cocogitto's global auto flow creates each
+        # per-package release tag through create_tag (lightweight,
+        # src/command/bump/monorepo.rs:253, regardless of --annotated) and only
+        # the monorepo global tag gets the annotated template. --follow-tags
+        # pushes ANNOTATED tags only, so it would silently drop every
+        # per-package tag and release-versioned-package.yml would never fire.
+        # --tags pushes refs/tags/*, a superset, and is idempotent for tags
+        # already on origin (the checkout fetches all tags, so there is
+        # nothing unexpected in the set).
+        run: git push --tags origin main
       - name: Push to release branch (PR mode)
         if: vars.RELEASE_MODE == 'pr' && steps.preflight.outputs.nothing_to_release != 'true'
         run: |
