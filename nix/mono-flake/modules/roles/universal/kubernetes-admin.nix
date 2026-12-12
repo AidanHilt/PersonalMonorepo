@@ -132,6 +132,15 @@ let
     cluster-setup carries no such file, and kind will not create over an
     existing cluster, so gaining it (or a different address) means recreating:
     cluster-teardown, then cluster-setup.
+
+    Every cluster created here also loses kind's own default StorageClass
+    annotation: kind ships StorageClass 'standard' (rancher.io/local-path)
+    marked default, and Longhorn -- which this repo runs as THE default class --
+    creates a second default, so an unqualified PVC would bind to either. The
+    annotation is stripped from 'standard' right after creation, leaving
+    Longhorn's class as the only default. That does not help a cluster created
+    before this existed; the same patch by hand is:
+      kubectl patch storageclass standard --type=merge -p '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":null}}}'
     EOF
     }
 
@@ -420,6 +429,45 @@ let
       echo "==> Renamed kubeconfig entries $prefixed -> $CLUSTER_NAME in $kubeconfig_file."
     }
 
+    # ---- default StorageClass: kind's own has to lose the annotation ----
+    # kind creates StorageClass "standard" (rancher.io/local-path) already marked
+    # default, and Longhorn -- which every cluster in this repo runs as THE
+    # default class (configuration-data/<cluster>/longhorn.yaml sets
+    # persistence.defaultClass) -- creates a second default. Two defaults on one
+    # cluster mean an unqualified PVC binds to whichever class the controller
+    # happened to pick, which is the sort of thing that works until it does not.
+    # Longhorn keeps the default (the repo-wide convention, and rclone-bridge's
+    # cache volume and other charts leave storageClassName unset because the
+    # default has to be RWX-capable), so strip kind's annotation right after
+    # creation, while the cluster still holds nothing.
+    #
+    # Longhorn is wave -10 in master-stack, so the window in which no class is
+    # default is short. This only runs for a cluster created by this script:
+    # kind refuses to create over an existing cluster, so a cluster that already
+    # has the overlap has to be patched by hand (same payload as below), or
+    # recreated with cluster-teardown + cluster-setup.
+    strip_kind_default_storageclass() {
+      local kubeconfig="$1"
+      local kctx="$2"
+
+      # A cluster without "standard" is not an error (something already removed
+      # it), so a missing class is a no-op rather than a failed creation.
+      if ! kubectl --kubeconfig "$kubeconfig" --context "$kctx" get storageclass standard >/dev/null 2>&1; then
+        return 0
+      fi
+
+      if kubectl --kubeconfig "$kubeconfig" --context "$kctx" patch storageclass standard \
+        --type=merge \
+        -p '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":null}}}' >/dev/null; then
+        echo "==> Removed the default-class annotation from StorageClass 'standard' in $kctx, leaving Longhorn's class as the only default (see strip_kind_default_storageclass above)."
+      else
+        # Never fatal, same as the registry mirror: the cluster is up and usable,
+        # and the only consequence is an ambiguous default class.
+        echo "warning: could not remove the default-class annotation from StorageClass 'standard' in $kctx, so $kctx now has two default StorageClasses and unqualified PVCs may bind to either." >&2
+        echo "         patch it by hand, or recreate the cluster (cluster-teardown, then cluster-setup) so this runs with a working kubectl." >&2
+      fi
+    }
+
     if [ -z "$REMOTE_TARGET" ]; then
       # ---- local mode (default) --------------------------------------
       cat <<EOF | kind create cluster --name "$CLUSTER_NAME" --config=-
@@ -464,6 +512,11 @@ let
       LOCAL_KUBECONFIG="''${KUBECONFIG:-$HOME/.kube/config}"
       LOCAL_KUBECONFIG="''${LOCAL_KUBECONFIG%%:*}"
       strip_kind_prefix "$LOCAL_KUBECONFIG"
+
+      # Now that the context is reachable under its bare name, drop kind's
+      # default-StorageClass annotation (see strip_kind_default_storageclass
+      # above). Never fatal.
+      strip_kind_default_storageclass "$LOCAL_KUBECONFIG" "$CLUSTER_NAME"
 
       # After the cluster is up, write an RBAC-scoped kubeconfig to the
       # agentic-ai-stack's default kubeconfig directory, using the target
@@ -893,6 +946,12 @@ let
 
       REMOTE_ADMIN_KUBECONFIG="$KUBEDIR/$CLUSTER_NAME.yaml"
       install -m 600 "$FETCHED_KUBECONFIG" "$REMOTE_ADMIN_KUBECONFIG"
+
+      # Same default-StorageClass strip as local mode, against the freshly
+      # fetched admin kubeconfig -- the first point in this flow where the
+      # cluster is reachable from here under its bare context name (see
+      # strip_kind_default_storageclass above). Never fatal.
+      strip_kind_default_storageclass "$REMOTE_ADMIN_KUBECONFIG" "$CLUSTER_NAME"
 
       if [ -f "$KUBEDIR/config" ]; then
         # Replace-on-import: kubectl's merge gives the FIRST file precedence

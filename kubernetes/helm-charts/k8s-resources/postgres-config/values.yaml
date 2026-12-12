@@ -92,9 +92,13 @@ qa-cluster:
   # (`postgres-backup-credentials` in namespace postgres, keys ACCESS_KEY_ID and
   # ACCESS_SECRET_KEY). That Secret is created outside this chart and is only
   # referenced here, so a cluster with backup disabled needs nothing extra.
-  # Encryption is off on both sides: no `wal.encryption` (the CNPG default of
-  # AES256 is explicitly cleared) and no bucket-side encryption, because the
-  # bridge is plain HTTP onto a local bucket.
+  # Encryption is off on both sides: `wal.encryption` is omitted entirely (the key
+  # being absent is the no-encryption spelling this CNPG version accepts) and there
+  # is no bucket-side encryption, because the bridge is plain HTTP onto a local
+  # bucket. It is deliberately NOT set to the empty string this used to carry in
+  # order to "clear" the AES256 default: CNPG's Cluster validation only accepts
+  # AES256, aws:kms or an absent value and rejects "", which made the Cluster
+  # invalid. The intent -- no WAL encryption -- is unchanged.
   backup:
     enabled: false
     # Six-field cron (seconds first, as CNPG's ScheduledBackup expects), so

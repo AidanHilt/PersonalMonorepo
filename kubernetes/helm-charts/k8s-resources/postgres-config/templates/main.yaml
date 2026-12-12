@@ -59,10 +59,12 @@ spec:
           name: postgres-backup-credentials
           key: ACCESS_SECRET_KEY
       wal:
-        # CNPG defaults this to AES256. An explicit empty string turns off
-        # client-side WAL encryption; the bridge speaks plain HTTP to a local
-        # bucket, so there is no bucket-side encryption to opt into either.
-        encryption: ""
+        # WAL encryption is off, expressed by OMITTING this key: this CNPG
+        # version's Cluster validation only accepts AES256, aws:kms, or no value
+        # at all, and rejects the empty string that used to sit here (its docs
+        # describe "" as "use the bucket policy", but the CRD says otherwise, so
+        # the Cluster was simply invalid). Nothing is lost: the bridge speaks
+        # plain HTTP to a local bucket with no bucket-side encryption to opt into.
         retention: {{ $cluster.backup.retention | default "14d" }}
       {{- end }}
     {{- end }}

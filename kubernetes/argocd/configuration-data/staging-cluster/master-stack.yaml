@@ -56,6 +56,10 @@ kyverno:
   enabled: true
   configuration:
     enabled: true
+longhorn:
+  enabled: true
+  configuration:
+    enabled: true
 postgres:
   enabled: true
   dependentApps:
