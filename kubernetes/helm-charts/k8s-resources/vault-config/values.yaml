@@ -413,23 +413,30 @@ your-spotify:
 #   postgres-backup    - the CNPG cluster's barman object-store credentials
 #   seaweedfs-remote   - SeaweedFS' remote-mount credentials
 #
-# All four are `terraformManaged: false`: their Vault side (mount, KV secret, policy, Kubernetes auth role) is created by
-# nix/terraform/modules/rclone-bridge rather than by the generic per-entry generator in modules/vault, because the three
-# consumer secrets have to carry the SAME Terraform-generated secrets as the bridge's own auth keys, and only one module
-# can own those `random_password`s. lib/vault-secret-generator.nix's mkVaultSecrets skips entries with that flag, so
-# nothing here is provisioned twice.
+# These are ordinary entries: this chart defines what each one holds, and the Vault side (mount, KV secret, policy,
+# Kubernetes auth role) is created by the generic per-entry generator in nix/terraform/modules/vault
+# (lib/vault-secret-generator.nix's mkVaultSecrets) -- there is no dedicated Terraform module for the family. Nothing here
+# has to be Terraform-generated either: every value below is either a literal or a `tfVar` fed out of KeePass by
+# terragrunt/<cluster>/vault/terragrunt.hcl.
 #
-# The three consumer entries are enabled by `groupName: rclone-bridge` rather than by their own flag: a cluster opts the
-# whole family in by enabling the rclone-bridge app, which master-stack mirrors into this chart's values as
-# `rclone-bridge: {enabled: ...}` (main.yaml's `common.generateEnabledValues`).
+# The one thing this family needs on top of the generic generator is `groupName`: the three consumer entries are not
+# apps, so a cluster opts the whole family in by enabling the rclone-bridge app, which master-stack mirrors into this
+# chart's values as `rclone-bridge: {enabled: ...}` (main.yaml's `common.generateEnabledValues`). `mkVaultSecrets` applies
+# the same rule the chart's `common.isItemEnabled` does (an entry is enabled by its own flag, or by the flag of the entry
+# it names in `groupName`), so the Vault side and the VSO side always agree on which entries exist.
 #
 # `namespaces`/`serviceAccounts` are read by the Terraform side (they are the Kubernetes auth role's bindings). `mount` is
 # explicit on every entry because this chart's fallback for it is `secretDestinationNamespace` while the Terraform side's
 # fallback is the entry key; `path` is left at its default, which both sides derive from the entry key (`<key>/config`).
 # The Secret names below are the fixed contract with the consumers; see the chart's README.
+#
+# The three `rclone_auth_key_*` values are SigV4 secrets: rclone's `--auth-key` takes a comma-separated
+# `access_id:secret_access_key` list, so each one must be a single-line secret containing neither `,` nor `:`. Each is
+# declared by BOTH the bridge entry and the consumer entry that signs with it (identical name/description/sensitivity, so
+# the duplicate `variable` blocks merge); that is what lets one secret value be written into the bridge's auth-key CSVs
+# and into that consumer's own Secret.
 rclone-bridge:
   enabled: false
-  terraformManaged: false
   secretDestinationNamespace: backup
   # No app creates namespace `backup` before this chart (wave 8) renders into it: the rclone-bridge app that targets it is
   # wave 9, and it would stay Pending until this entry's Secret exists.
@@ -444,10 +451,63 @@ rclone-bridge:
   serviceAccount:
     name: rclone-bridge
     create: true
+  data:
+    # The remote's credentials. This is the single source of truth for rclone.conf: the `[<remote>]` section name has to
+    # match the rclone-bridge chart's `rcloneBridge.remote` (the Deployment serves `<remote>:`), and nothing else
+    # renders this file.
+    rclone.conf:
+      value: |
+        [gdrive]
+        type = drive
+        client_id = ${var.drive_client_id}
+        client_secret = ${var.drive_client_secret}
+        token = ${var.drive_token}
+    # The individual access ids' secrets, and the two CSVs each plane accepts (rclone's `RCLONE_AUTH_KEY`, mapped from
+    # the Secret by the chart's `authKeyDataPlane`/`authKeyBackupPlane`).
+    authKeyLonghorn:
+      tfVar:
+        name: rclone_auth_key_longhorn
+        type: string
+        sensitive: true
+        description: SigV4 secret access key Longhorn's backup target signs with (access id `longhorn`, backup plane)
+    authKeyCnpg:
+      tfVar:
+        name: rclone_auth_key_cnpg
+        type: string
+        sensitive: true
+        description: SigV4 secret access key CNPG's barman object store signs with (access id `cnpg`, backup plane)
+    authKeySeaweedfs:
+      tfVar:
+        name: rclone_auth_key_seaweedfs
+        type: string
+        sensitive: true
+        description: SigV4 secret access key SeaweedFS' remote mount signs with (access id `seaweedfs`, data plane)
+    authKeyDataPlane:
+      value: "seaweedfs:${var.rclone_auth_key_seaweedfs}"
+    authKeyBackupPlane:
+      value: "longhorn:${var.rclone_auth_key_longhorn},cnpg:${var.rclone_auth_key_cnpg}"
+    # Declared here (rather than only referenced by rclone.conf above) because a `tfVar` data key is the only thing that
+    # makes mkVaultSecrets emit a `variable` block; these three keys are extras in the synced Secret and harmless.
+    drive_client_id:
+      tfVar:
+        name: drive_client_id
+        type: string
+        description: OAuth client id of the Google Drive remote the rclone-bridge serves
+    drive_client_secret:
+      tfVar:
+        name: drive_client_secret
+        type: string
+        sensitive: true
+        description: OAuth client secret of the Google Drive remote the rclone-bridge serves
+    drive_token:
+      tfVar:
+        name: drive_token
+        type: string
+        sensitive: true
+        description: OAuth token JSON of the Google Drive remote the rclone-bridge serves, as printed by `rclone config show <remote>`
 longhorn-backup:
   enabled: false
   groupName: rclone-bridge
-  terraformManaged: false
   # Longhorn reads this Secret itself rather than through a pod, but VSO still authenticates as a ServiceAccount in the
   # namespace it syncs into, so the chart creates one.
   secretDestinationNamespace: longhorn-system
@@ -458,10 +518,20 @@ longhorn-backup:
   serviceAccount:
     name: longhorn-backup
     create: true
+  data:
+    AWS_ACCESS_KEY_ID: longhorn
+    # Same variable as the bridge entry's `authKeyLonghorn`: one access id signs with one secret everywhere.
+    AWS_SECRET_ACCESS_KEY:
+      tfVar:
+        name: rclone_auth_key_longhorn
+        type: string
+        sensitive: true
+        description: SigV4 secret access key Longhorn's backup target signs with (access id `longhorn`, backup plane)
+    # The backup plane: CNPG/Longhorn backups must not be cache-local (see the chart's README).
+    AWS_ENDPOINTS: http://rclone-bridge-backup.backup.svc.cluster.local:8080
 postgres-backup:
   enabled: false
   groupName: rclone-bridge
-  terraformManaged: false
   secretDestinationNamespace: postgres
   secretName: postgres-backup-credentials
   mount: postgres-backup
@@ -470,10 +540,19 @@ postgres-backup:
   serviceAccount:
     name: postgres-backup
     create: true
+  data:
+    # The names CNPG's barman object store reads (`s3Credentials` in the cluster spec), not the AWS_* ones.
+    ACCESS_KEY_ID: cnpg
+    ACCESS_SECRET_KEY:
+      tfVar:
+        name: rclone_auth_key_cnpg
+        type: string
+        sensitive: true
+        description: SigV4 secret access key CNPG's barman object store signs with (access id `cnpg`, backup plane)
+    AWS_ENDPOINTS: http://rclone-bridge-backup.backup.svc.cluster.local:8080
 seaweedfs-remote:
   enabled: false
   groupName: rclone-bridge
-  terraformManaged: false
   secretDestinationNamespace: seaweedfs
   secretName: seaweedfs-remote-credentials
   mount: seaweedfs-remote
@@ -482,3 +561,13 @@ seaweedfs-remote:
   serviceAccount:
     name: seaweedfs-remote
     create: true
+  data:
+    AWS_ACCESS_KEY_ID: seaweedfs
+    AWS_SECRET_ACCESS_KEY:
+      tfVar:
+        name: rclone_auth_key_seaweedfs
+        type: string
+        sensitive: true
+        description: SigV4 secret access key SeaweedFS' remote mount signs with (access id `seaweedfs`, data plane)
+    # The data plane: this is the live remote mount, so it reads through the VFS cache.
+    AWS_ENDPOINTS: http://rclone-bridge-data.backup.svc.cluster.local:8080

@@ -14,8 +14,9 @@ rcloneBridge:
   # The rclone remote (a section heading in rclone.conf) both planes serve. Bucket names are the remote's top-level
   # directories, so `s3://longhorn-backups@local/` resolves to the `longhorn-backups` directory in this remote.
   #
-  # nix/terraform/modules/rclone-bridge reads this same key to render the `[<remote>]` stanza of the Secret's rclone.conf,
-  # so this is the only place the remote name is written down.
+  # Only the NAME lives here: rclone.conf is written by the vault-config entry that this Secret is synced from
+  # (k8s-resources/vault-config's `rclone-bridge` entry, `data.rclone.conf`), never by this chart, so that section's
+  # heading has to match this value.
   remote: gdrive
   # Secret (sync'd out of Vault by k8s-resources/vault-config's VaultStaticSecret, never created by this chart) holding:
   #   rclone.conf        - the remote's credentials (OAuth client id/secret + token JSON), mounted read-only at /config

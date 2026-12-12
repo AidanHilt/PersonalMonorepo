@@ -463,8 +463,8 @@ radarr:
 # SeaweedFS' remote mount and a cache-less backup plane for Longhorn and CNPG. It owns no
 # credentials of its own - the rclone-bridge-config Secret it mounts, and the per-consumer
 # credential Secrets in longhorn-system/postgres/seaweedfs, are synced out of Vault by
-# vault-config (see nix/terraform/modules/rclone-bridge), whose entries are grouped under this
-# key.
+# vault-config (see nix/terraform/modules/vault, whose generic per-entry generator provisions its
+# four entries), which are grouped under this key.
 #
 # Wave 9, one behind hashi-vault+vault-config (wave 8): those render the VaultStaticSecrets
 # that create those Secrets, and a pod that mounts a not-yet-existing Secret stays Pending.

@@ -37,25 +37,30 @@ Nothing secret is in this chart. The Deployment mounts one Secret, `rclone-bridg
 
 It is produced by the usual pipeline, never by hand:
 
-1. `nix/terraform/modules/rclone-bridge` writes the Vault KV secret at `rclone-bridge/config` (mount `rclone-bridge`).
-   The rclone.conf OAuth material is user-supplied through Terraform variables
-   (`drive_client_id`, `drive_client_secret`, `drive_token`, fed by `keepass-retrieve-secret` in
-   `terragrunt/<cluster>/rclone-bridge/terragrunt.hcl`); the SigV4 secrets are Terraform-generated `random_password`s, so
-   one `access_id`'s secret is the same value everywhere it appears.
-2. The same module writes one Vault secret per consumer - `longhorn-backup`, `postgres-backup`, `seaweedfs-remote` - each
-   carrying the credentials for that consumer's access id (`longhorn`, `cnpg`, `seaweedfs`). Longhorn and SeaweedFS read
-   the AWS-standard key names (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`); CNPG's barman object store reads
-   `ACCESS_KEY_ID`/`ACCESS_SECRET_KEY`, so that one secret uses the CNPG names instead. All three also carry
-   `AWS_ENDPOINTS` with the plane URL the consumer dials.
+1. The four `vault-config` entries behind it (`rclone-bridge`, `longhorn-backup`, `postgres-backup`,
+   `seaweedfs-remote`) are what write those Vault paths - `k8s-resources/vault-config/values.yaml` defines the contents and
+   `nix/terraform/modules/vault` provisions the mount/KV secret/policy/Kubernetes auth role from them. The `rclone-bridge`
+   entry renders `rclone.conf` from three user-supplied Terraform variables (`drive_client_id`, `drive_client_secret`,
+   `drive_token`, fed by `keepass-retrieve-secret` in `terragrunt/<cluster>/vault/terragrunt.hcl`), and its SigV4 secrets
+   (`authKeyLonghorn`/`authKeyCnpg`/`authKeySeaweedfs`) and the two per-plane CSVs built from them
+   (`authKeyDataPlane`/`authKeyBackupPlane`) come from three more variables (`rclone_auth_key_*`), so one `access_id`'s
+   secret is the same value everywhere it appears.
+2. Those same three variables are also declared by the consumer entries - `longhorn-backup`, `postgres-backup`,
+   `seaweedfs-remote` - which is how each consumer's Secret carries the credentials for its own access id (`longhorn`,
+   `cnpg`, `seaweedfs`). Longhorn and SeaweedFS read the AWS-standard key names (`AWS_ACCESS_KEY_ID`,
+   `AWS_SECRET_ACCESS_KEY`); CNPG's barman object store reads `ACCESS_KEY_ID`/`ACCESS_SECRET_KEY`, so that one secret uses
+   the CNPG names instead. All three also carry `AWS_ENDPOINTS` with the plane URL the consumer dials.
 3. `k8s-resources/vault-config` renders the `VaultAuth`/`VaultStaticSecret` pairs that sync those four paths into
    `rclone-bridge-config` (ns `backup`), `longhorn-backup-credentials` (ns `longhorn-system`), `postgres-backup-credentials`
    (ns `postgres`) and `seaweedfs-remote-credentials` (ns `seaweedfs`).
 
 Those four Secret names/keys are a fixed contract with the consumers (Longhorn's `backupTargetCredentialSecret`, the CNPG
-cluster spec, SeaweedFS' remote mount) - see `nix/terraform/modules/rclone-bridge/infra.nix`.
+cluster spec, SeaweedFS' remote mount) - see the four entries at the bottom of
+`kubernetes/helm-charts/k8s-resources/vault-config/values.yaml`.
 
-The remote name is set once, in `rcloneBridge.remote` below: the Terraform module reads this chart's values to render the
-`[<remote>]` stanza and the Deployment serves `<remote>:`.
+The remote name is set once, in `rcloneBridge.remote` below, and the `[<remote>]` heading of the synced `rclone.conf`
+(written by the `rclone-bridge` vault-config entry) has to match it: the Deployment serves `<remote>:` while the
+credentials for that remote come from the Secret's config file.
 
 ## Prerequisites
 
@@ -69,7 +74,7 @@ The remote name is set once, in `rcloneBridge.remote` below: the Terraform modul
 2. Copy the `[gdrive]` section out of `rclone config file` (`rclone config show gdrive` prints it too). The `token` line
    ends up being a JSON object plus a `scope` line; everything in that section is what `drive_token`/the other two
    variables carry, one per Terraform variable.
-3. Store the three values in KeePass (this repo's convention is a `Server/...` entry, read by
+3. Store the six values in KeePass (this repo's convention is a `Server/...` entry, read by
    `keepass-retrieve-secret`):
 
    | Terraform variable | KeePass field |
@@ -77,9 +82,17 @@ The remote name is set once, in `rcloneBridge.remote` below: the Terraform modul
    | `drive_client_id` | `Username` |
    | `drive_client_secret` | `Password` |
    | `drive_token` | `token` (the JSON object only, single line) |
+   | `rclone_auth_key_longhorn` | `rclone_auth_key_longhorn` (custom field) |
+   | `rclone_auth_key_cnpg` | `rclone_auth_key_cnpg` (custom field) |
+   | `rclone_auth_key_seaweedfs` | `rclone_auth_key_seaweedfs` (custom field) |
 
-   The entry path used by the checked-in `terragrunt/staging-cluster/rclone-bridge/terragrunt.hcl` is
-   `Server/Rclone Bridge`; change it there if yours differs.
+   The three `rclone_auth_key_*` values are the SigV4 secret access keys the three consumers sign with, so they are what
+   the bridge's `--auth-key` lists as well: generate them once (e.g. `openssl rand -hex 24`) and keep them stable, since
+   changing one is a credential rotation for its consumer too. Each has to be a single line without `,` or `:`, which
+   are the separators of rclone's `access_id:secret` list.
+
+   The entry path used by the checked-in `terragrunt/staging-cluster/vault/terragrunt.hcl` is `Server/Rclone Bridge`;
+   change it there if yours differs.
 4. `drive_token`'s JSON contains a refresh token, so rclone keeps the access token fresh on its own; the value only has to
    be replaced if the refresh token is revoked (Google expires them after 6 months of disuse, or on a password change).
 

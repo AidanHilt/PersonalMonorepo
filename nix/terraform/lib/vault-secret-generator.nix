@@ -163,17 +163,21 @@ let
           builtins.mapAttrs (
             envName: envSecrets:
             let
-              # `terraformManaged: false` opts an entry out of the generic per-entry
-              # provisioning: its mount/KV secret/policy/auth role are created by a
-              # dedicated module instead (today only the `rclone-bridge` family, whose
-              # consumer secrets have to carry the same Terraform-generated secrets as
-              # the bridge's own auth keys, which only one module can own). It only
-              # changes what Terraform creates -- the Helm side reads `enabled` from the
-              # chart's own values.
-              enabledSecrets = lib.filterAttrs (
-                secretKey: secretValue:
-                (secretValue.enabled or false) == true && (secretValue.terraformManaged or true)
-              ) envSecrets;
+              # Which entries this environment provisions. An entry counts as enabled
+              # when its own `enabled` flag is true, or when the entry it names in
+              # `groupName` is enabled in the same environment -- the exact rule the
+              # vault-config chart applies when it decides whether to render an entry's
+              # VaultAuth/VaultStaticSecret pair (`k8s-resources-common`'s
+              # `common.isItemEnabled`). `groupName` is how a cluster opts a whole family
+              # of entries in through one switch: master-stack mirrors an app's own
+              # `enabled` into that chart's values (`common.generateEnabledValues`), and
+              # the entries that are not apps themselves name it here. Keeping both sides
+              # on one rule is what lets these entries stay `enabled: false` in the shared
+              # base values and still be provisioned in the environments that turn the
+              # group on.
+              enabled = lib.attrNames (lib.filterAttrs (_: v: (v.enabled or false) == true) envSecrets);
+              isEnabled = v: (v.enabled or false) == true || builtins.elem (v.groupName or null) enabled;
+              enabledSecrets = lib.filterAttrs (_: isEnabled) envSecrets;
             in
             builtins.attrValues (
               builtins.mapAttrs (

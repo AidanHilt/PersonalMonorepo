@@ -9,17 +9,8 @@
   loadMergedValues =
     valuesFile:
     let
-      # Charts live in two places under `kubernetes/helm-charts/`: cluster-resource
-      # charts (`k8s-resources/`, the historical home of every helm-linked module) and
-      # application charts (`applications/`). A module that needs an application
-      # chart's values (rclone-bridge reads its `rcloneBridge.remote`) resolves it the
-      # same way instead of hardcoding a copy.
-      k8sResourcesPath =
-        inputs.personalMonorepo + "/kubernetes/helm-charts/k8s-resources/${valuesFile}/values.yaml";
-      applicationsPath =
-        inputs.personalMonorepo + "/kubernetes/helm-charts/applications/${valuesFile}/values.yaml";
       valuesFilePath =
-        if builtins.pathExists k8sResourcesPath then k8sResourcesPath else applicationsPath;
+        inputs.personalMonorepo + "/kubernetes/helm-charts/k8s-resources/${valuesFile}/values.yaml";
 
       valuesJson = pkgs.runCommand "values.json" { } ''
         ${pkgs.yq-go}/bin/yq -o=json ${valuesFilePath} > $out

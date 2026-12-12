@@ -1,20 +1,11 @@
-terraform {}
-
-include "root" {
-  path   = find_in_parent_folders("root.hcl")
-  expose = true
-}
-
-locals {
-  environment_vars = read_terragrunt_config(find_in_parent_folders("env.hcl"))
-}
-
-# The Google Drive OAuth material the bridge's rclone.conf is rendered from. All
-# three come from one KeePass entry (see the chart README's "Prerequisites" for
-# how the token is minted with a one-off `rclone config` on a workstation).
-inputs = merge(local.environment_vars.inputs, {
-  basename(dirname(get_terragrunt_dir())) = true
-  drive_client_id                         = run_cmd("--terragrunt-quiet", "keepass-retrieve-secret", "--secret-path", "Server/Rclone Bridge", "--key-name", "Username")
-  drive_client_secret                     = run_cmd("--terragrunt-quiet", "keepass-retrieve-secret", "--secret-path", "Server/Rclone Bridge")
-  drive_token                             = run_cmd("--terragrunt-quiet", "keepass-retrieve-secret", "--secret-path", "Server/Rclone Bridge", "--key-name", "token")
-})
+# TO-BE-DELETED (husk): `git rm -r terragrunt/staging-cluster/rclone-bridge`.
+#
+# There is no longer a `rclone-bridge` Terraform module. The Vault side of the
+# Google-Drive backup stack is four ordinary `vault-config` entries
+# (`rclone-bridge`, `longhorn-backup`, `postgres-backup`, `seaweedfs-remote`),
+# provisioned per environment by `nix/terraform/modules/vault`, and the KeePass
+# inputs they need live in `terragrunt/staging-cluster/vault/terragrunt.hcl`.
+#
+# This file is comment-only on purpose: the dispatching agent had no way to
+# delete a tracked file, and an empty `terragrunt.hcl` keeps the directory from
+# appearing to be someone's abandoned scratch space.

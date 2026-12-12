@@ -9,11 +9,10 @@ generated modules are run by [terragrunt/](../../terragrunt) (not covered here
 
 Each directory under `modules/` with an `infra.nix` becomes one buildable
 Terraform package: `modules/vault`, `modules/vault-pki`, `modules/authentik`,
-`modules/miura-auth`, `modules/seaweedfs`, `modules/rclone-bridge`. `lib/` holds the shared Nix helpers
+`modules/miura-auth`, `modules/seaweedfs`. `lib/` holds the shared Nix helpers
 each module is built from — value loading, per-service Vault secret/mount
 generation, Vault PKI cert-manager stacks, SeaweedFS buckets/IAM, Authentik
-proxy applications, the Google-Drive S3 bridge's credential secrets, and the two
-Terraform providers (`vault`, `kubernetes`).
+proxy applications, and the two Terraform providers (`vault`, `kubernetes`).
 `miura-auth` is the one module that does not read Helm chart values: its entries
 come from this repository's funcrepo layout (`functions/`) plus a small
 hand-listed file — see ["The `miura-auth` entries"](#the-miura-auth-entries).
@@ -32,14 +31,13 @@ Concretely:
   same repository, pinned to a branch (`project-rockhard/pki` as of writing —
   see `flake.nix`'s `inputs.personalMonorepo`).
 - `lib/helm-value-loader.nix`'s `loadMergedValues "<chart>"` reads that
-  chart's `values.yaml` — `kubernetes/helm-charts/k8s-resources/<chart>/`, or
-  `kubernetes/helm-charts/applications/<chart>/` for an application chart
-  (`rclone-bridge` reads its `rcloneBridge.remote` that way) — from that input
-  as the base values (converted from YAML to JSON via `yq`, evaluated with
-  import-from-derivation), then, for every directory under
+  chart's `values.yaml` from `kubernetes/helm-charts/k8s-resources/<chart>/`
+  in that input as the base values (converted from YAML to JSON via `yq`,
+  evaluated with import-from-derivation), then, for every directory under
   `kubernetes/argocd/configuration-data/<env>/`, recursively merges that
   env's `master-stack.yaml` over the base values (the env's values win on
-  conflict).
+  conflict). Application charts (`kubernetes/helm-charts/applications/`) are
+  not helm-linked: only `k8s-resources/` charts are.
 - The result is an attrset `{ <env1> = merged1; <env2> = merged2; ...;
   original = base; }` — one merged value set per configured environment, plus
   `original`: the unmerged base `values.yaml`, returned alongside the
@@ -74,12 +72,22 @@ environment).
 
 | Module | Purpose | Helm values consumed | Key variables | Provider notes |
 | --- | --- | --- | --- | --- |
-| `vault` | Creates the Vault Kubernetes auth backend + config, then one Vault KV-v2 mount/policy/auth-role/secret per enabled `vault-config` entry, per environment. | `vault-config` (every entry with `enabled: true`) | Per-entry `tfVar`s declared in `data.*` (e.g. `access_key`, `email`), plus `vault_url`, `vault_token`, `kubeconfig_*` (from the providers) | `standalone = true` — creates the `vault_auth_backend.kubernetes` resource itself. **Must be applied before every other module.** |
+| `vault` | Creates the Vault Kubernetes auth backend + config, then one Vault KV-v2 mount/policy/auth-role/secret per enabled `vault-config` entry, per environment. | `vault-config` (every entry that is enabled by its own `enabled: true` **or** by the `enabled: true` of the entry its `groupName` names) | Per-entry `tfVar`s declared in `data.*` (e.g. `access_key`, `email`), plus `vault_url`, `vault_token`, `kubeconfig_*` (from the providers) | `standalone = true` — creates the `vault_auth_backend.kubernetes` resource itself. **Must be applied before every other module.** |
 | `vault-pki` | Per environment, per hostname in `istio-ingress-config` (every hostname, including bare IPs — no filtering), creates a root CA, an intermediate CA, and a `cert-manager` Vault role/policy/Kubernetes auth role. | `istio-ingress-config` (`hostnames` list per env) | None beyond the environment bools | `standalone = false` — reads the Kubernetes auth backend via `data.vault_auth_backend.kubernetes`, so it needs `vault` applied first. |
 | `authentik` | Per environment, per non-IP hostname, per `istio-ingress-config` entry with `auth.proxy.enabled: true`, creates an Authentik proxy provider, application, and outpost. | `istio-ingress-config` (every entry with `auth.proxy.enabled: true`) | `authentik_access_url`, `authentik_token`, `authentik_insecure`, `authentik_subdomain`, `secure` | `standalone = false`. Requires a running Authentik instance + API token. |
 | `miura-auth` | Per environment, per audience entry (layout-derived from `functions/**/miura.yaml`, plus the hand-listed `data.yaml` fixtures), creates the Authentik OAuth2 provider whose `client_id` **is** the audience, its scope mappings, its groups, a pre-created `service_account` user, the application, a mint-gate expression policy + policy binding on that application (which groups may mint for the audience), and a Vault KV-v2 secret at `miura-auth/<key>` with keys `client_id`, `client_secret`, `default_scopes` (the baseline `"openid profile"` a default mint requests, deliberately *excluding* that entry's `requiredScopes` — the negative JWT-test mints depend on a no-scope mint lacking the scope it is denied for). | **None** — not chart values. Reads the repository's `functions/` funcrepo layout through the `personalMonorepo` input (the same input helm-linked modules read, so the same push-then-`nix flake update` rule), plus `modules/miura-auth/data.yaml` for audiences with no layout manifest | `authentik_access_url`, `authentik_token`, `authentik_insecure`, `authentik_subdomain`, `secure`, `mint_gate_fail_closed` (default `false`: an audience with no effective mint groups gets no binding and mints exactly as before; `true` gives it a deny-all binding) | `standalone = false`. Requires a running Authentik instance + API token; `vault` applied first. Pins `goauthentik/authentik` at **2026.5.2** (first series with the writable `grant_types` argument, matching the 2026.5.0 server schema) and sets `grant_types = ["client_credentials"]` on every provider — authentik 2026.5 defaults API-created providers to an *empty* grant allowlist, which denies every grant. also sets `signing_key` to the authentik Self-signed Certificate — with signing_key unset, authentik 2026.5 signs mints with HS256 keyed on the client secret, which the served JWKS cannot verify (upstream issue 9250; diagnosed 2026-12-08). |
 | `seaweedfs` | Per environment: an admin master secret (if `vault-config`'s `seaweedfs` entry is `enabled: true`), plus a bucket + IAM user + Vault secret for every `vault-config` entry with `seaweedfsSecret.enabled: true` (currently `rxresu`, `tandoor`). | `vault-config` (`seaweedfs` entry + any entry's `seaweedfsSecret.enabled`) | `access_key`, `secret_key` (admin creds), `seaweedfs_endpoint` (default `http://localhost:8333`), `kubeconfig_*` | `standalone = false`. Requires a running SeaweedFS instance reachable at `seaweedfs_endpoint`, with admin `access_key`/`secret_key` already provisioned. |
-| `rclone-bridge` | Per environment, if `vault-config`'s `rclone-bridge` entry is enabled: the rclone-bridge config secret (mount `rclone-bridge`, path `rclone-bridge/config`: `rclone.conf` plus the three per-consumer SigV4 auth keys and the two per-plane auth-key CSVs) and one credential secret per consumer — `longhorn-backup` (`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_ENDPOINTS`), `postgres-backup` (`ACCESS_KEY_ID`/`ACCESS_SECRET_KEY`/`AWS_ENDPOINTS`, the names CNPG's barman object store reads) and `seaweedfs-remote` (`AWS_*`). Each consumer's key is a reference to the same generated secret the bridge authenticates with. | `vault-config` (`rclone-bridge` entry, which is `terraformManaged: false`), plus `rclone-bridge` (application chart) for `rcloneBridge.remote` | `drive_client_id`, `drive_client_secret`, `drive_token` (the remote's OAuth material, from KeePass), `vault_url`, `vault_token`, `kubeconfig_*` | `standalone = false`. Creates no external resources — only Vault objects — but the values it reads follow the same push-then-`nix flake update` rule. |
+
+The Google-Drive backup stack (`kubernetes/helm-charts/applications/rclone-bridge` and the Longhorn/CNPG/SeaweedFS
+consumers it serves) has no module of its own: its four `vault-config` entries — `rclone-bridge` (mount
+`rclone-bridge`, path `rclone-bridge/config`: `rclone.conf` plus the per-plane SigV4 auth-key CSVs), `longhorn-backup`
+(`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_ENDPOINTS`), `postgres-backup` (`ACCESS_KEY_ID`/`ACCESS_SECRET_KEY`/
+`AWS_ENDPOINTS`, the names CNPG's barman object store reads) and `seaweedfs-remote` (`AWS_*`) — are ordinary entries
+provisioned by `vault`, and the three consumers are switched on by `groupName: rclone-bridge`. The credentials are
+Terraform variables fed from KeePass: `drive_client_id`, `drive_client_secret`, `drive_token` (the remote's OAuth
+material, rendered into `rclone.conf`) and `rclone_auth_key_longhorn`/`rclone_auth_key_cnpg`/
+`rclone_auth_key_seaweedfs` (the SigV4 secrets, each declared by both the bridge entry and the consumer that signs with
+it, so one value reaches both the bridge's auth-key CSVs and the consumer's Secret).
 
 ### The `miura-auth` entries
 
@@ -187,9 +195,9 @@ provider at 2026.5.2.
 ### Apply order
 
 `vault` **must** be applied first — it creates the Kubernetes auth backend
-(`vault_auth_backend.kubernetes`) that `vault-pki`, `authentik`, `miura-auth`,
-`seaweedfs`, and `rclone-bridge` all read via `data.vault_auth_backend.kubernetes` (their
-`standalone = false`). The other five modules are order-independent
+(`vault_auth_backend.kubernetes`) that `vault-pki`, `authentik`, `miura-auth`
+and `seaweedfs` all read via `data.vault_auth_backend.kubernetes` (their
+`standalone = false`). The other four modules are order-independent
 relative to each other.
 
 ## Worked examples
@@ -237,23 +245,19 @@ rxresu:
     generates a special-character-free password, for safe use in
     Postgres/bash contexts).
 
-Two more keys are read by Terraform only (the chart ignores them):
+One more key is read by Terraform only (the chart ignores it):
 
-- `groupName` — the entry counts as enabled when the app named here is
-  enabled, mirroring `k8s-resources-common`'s `common.isItemEnabled`. The
-  group's own `enabled` flag is what `master-stack` mirrors into the
-  `vault-config` chart (`common.generateEnabledValues`), so one cluster-level
-  app switch can turn on a family of entries that are not apps themselves.
-  `rclone-bridge`, `longhorn-backup`, `postgres-backup` and
-  `seaweedfs-remote` are the current users.
-- `terraformManaged: false` — `mkVaultSecrets` skips the entry entirely: its
-  mount, KV secret, policy and Kubernetes auth role are created by a dedicated
-  module instead. That is only needed when the Vault secret has to share
-  Terraform-generated values with another secret, which is why
-  `rclone-bridge`'s consumer credentials are provisioned by
-  `modules/rclone-bridge` rather than here. A `terraformManaged: false` entry
-  must not also be applied through a module that calls `mkVaultSecret` for the
-  same key, or the two states will fight over the same Vault path.
+- `groupName` — the entry counts as enabled when the entry named here is
+  enabled in the same environment, mirroring `k8s-resources-common`'s
+  `common.isItemEnabled` (and `mkVaultSecrets` now applies the same rule, so
+  the Vault side and the VSO side agree on which entries exist). The group's
+  own `enabled` flag is what `master-stack` mirrors into the `vault-config`
+  chart (`common.generateEnabledValues`), so one cluster-level app switch can
+  turn on a family of entries that are not apps themselves. `rclone-bridge`,
+  `longhorn-backup`, `postgres-backup` and `seaweedfs-remote` are the current
+  users: only the bridge entry is an app, the three consumers just name it.
+  An entry can therefore be provisioned with its own `enabled` still `false`
+  — it still needs every value its `data.*` references.
 
 ### An `istio-ingress-config` entry (`kubernetes/helm-charts/k8s-resources/istio-ingress-config/values.yaml`)
 
