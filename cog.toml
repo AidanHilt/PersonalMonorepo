@@ -1,4 +1,7 @@
 from_latest_tag = false
+# The repo lands work as merge commits (PR merges, kommit); a merge commit
+# inside a package's scan range is not conventional, so cog check/bump must
+# ignore them rather than reject them.
 ignore_merge_commits = true
 ignore_fixup_commits = false
 disable_changelog = false

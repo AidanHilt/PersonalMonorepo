@@ -1,5 +1,5 @@
 name: prepare-release
-# Two distinct triggers, both landing in the same job:
+# Three distinct triggers, all landing in the same job:
 #
 #   1. A push touching self-versioned package directories -> normal
 #      cocogitto flow: sync-cog-packages, then `cog bump --auto`,
@@ -13,6 +13,19 @@ name: prepare-release
 #      treated as an unconditional patch release across that root's fleet
 #      rather than trying to infer which packages were actually affected
 #      transitively.
+#
+#   3. A manual workflow_dispatch -> an EXPLICIT release: the caller names
+#      the package and the bump level, so tagging does not depend on the
+#      package's commit log at all. That is the only way to produce a
+#      package's FIRST release (`cog bump --auto` has nothing to analyse
+#      when the package has no conventional commits since a tag), and it is
+#      how a maintainer asks for a major/minor bump the log does not
+#      justify on its own.
+#
+# Everything downstream of the bump is IDENTICAL across the three triggers
+# — git identity, sync-cog-packages, the sync commit, `cog check -l`, and
+# the direct-vs-PR push switch all run unconditionally. Only the bump step
+# itself differs.
 #
 # sync-cog-packages manages TWO package roots, and one run of this workflow
 # keeps both in sync — one cog.toml, one bump flow, one release PR:
@@ -31,7 +44,9 @@ name: prepare-release
 #
 # package-versioned packages are never touched here — they don't go through
 # cocogitto at all. See release-pkg-versioned-images.yml.
-on:
+# Quoted so yamllint's truthy rule does not read the key as boolean true;
+# GitHub parses it as the string it is.
+"on":
   push:
     branches: [main]
     paths:
@@ -45,6 +60,26 @@ on:
       # packages — otherwise the correction only lands on the next unrelated
       # package-directory push, and cog never gets a chance to parse it.
       - "cog.toml"
+  workflow_dispatch:
+    # Manual release. `package` is the name cog.toml registers under
+    # [monorepo.packages.<name>] — sync-cog-packages guarantees that name is
+    # unique across both package roots, so the tag it produces
+    # (<package>-v<semver>) resolves unambiguously in
+    # release-versioned-package.yml.
+    inputs:
+      package:
+        description: Package name as registered in cog.toml ([monorepo.packages.<name>])
+        required: true
+        type: string
+      level:
+        description: Bump level to apply to that package
+        required: true
+        default: minor
+        type: choice
+        options:
+          - major
+          - minor
+          - patch
 concurrency:
   group: prepare-release-main
   cancel-in-progress: false
@@ -55,10 +90,29 @@ env:
 jobs:
   prepare:
     # Bail on our own bump commits, so pushing the bump commit doesn't
-    # re-trigger this workflow.
-    if: >
-      !startsWith(github.event.head_commit.message, 'chore(release):')
-
+    # re-trigger this workflow. Two prefixes, because two writers exist:
+    #
+    #   chore(version):  every cocogitto 7 bump commit — `chore(version):
+    #                    <tag> [skip ci]` for a package bump and
+    #                    `chore(version): bump packages [skip ci]` for a
+    #                    monorepo bump (src/command/bump/package.rs,
+    #                    src/command/bump/monorepo.rs) — plus this job's own
+    #                    cog.toml sync commit, which uses the same prefix.
+    #   chore(release):  kept for safety; not a message cocogitto emits.
+    #
+    # The bump commits already carry [skip ci] (cog.toml skip_ci), which
+    # makes GitHub skip the push event natively, so this is defence in depth
+    # plus the only guard the sync commit gets.
+    #
+    # workflow_dispatch has no head_commit at all; the event-name arm both
+    # admits those runs and short-circuits before the null is touched.
+    # A literal block, not a folded one: yamlfmt joins `>-` onto one line,
+    # which then busts yamllint's 160-column limit. A newline is whitespace
+    # inside an expression, so this evaluates the same either way.
+    if: |
+      github.event_name == 'workflow_dispatch'
+      || (!startsWith(github.event.head_commit.message, 'chore(release):')
+      && !startsWith(github.event.head_commit.message, 'chore(version):'))
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -71,22 +125,44 @@ jobs:
         uses: cachix/install-nix-action@v27
       - name: Install cocogitto
         run: nix profile install nixpkgs#cocogitto
+      # cocogitto commits and tags through libgit2, which requires a
+      # committer identity. A GitHub runner has none configured (observed:
+      # "config value user.name was not found, class=Config"), so every
+      # `cog bump` — and the sync commit below — would fail without this.
+      - name: Configure git identity for cocogitto
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
       # Built once and reused below, since this job calls the tool
       # twice (sync, then -list=selfVersioned for the force-bump paths).
       # A single `nix run` per call is simpler and is what every
       # other workflow does, but isn't worth two flake-ref
       # resolutions in the same job.
-      - name: Configure git identity for cocogitto
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
       - name: Build sync-cog-packages
         run: nix build "${{ env.SYNC_TOOL }}" -o /tmp/sync-cog-packages-out
       - name: Sync cog.toml (self-versioned packages, both roots)
         run: >-
           /tmp/sync-cog-packages-out/bin/sync-cog-packages -images-dir "$IMAGES_DIR" -operators-dir "$OPERATORS_DIR"
+      # sync-cog-packages rewrites cog.toml on every run — it migrates the
+      # schema today and discovers new packages forever after — so the tree is
+      # dirty by the time the bump runs. `cog bump` REFUSES to create its
+      # commit/tag on a dirty tree (ChangesNeedToBeCommitted), so the sync
+      # output has to be committed first. Message notes: chore(version) is the
+      # prefix the re-trigger guard above skips, and [skip ci] matches
+      # cog.toml's skip_ci so this commit's own push is skipped natively too.
+      - name: Commit cog.toml if the sync changed it
+        run: |
+          git diff --quiet -- cog.toml || {
+            git add cog.toml
+            git commit -m "chore(version): sync cog.toml [skip ci]"
+          }
       - name: Determine trigger reason
         id: reason
+        # push-only: it diffs github.event.before..github.sha, and a dispatch
+        # run has no before. Leaving the outputs unset is intentional — the
+        # scaffolding flags are then neither 'true' nor 'false', so neither
+        # force path below can fire.
+        if: github.event_name == 'push'
         run: |
           changed=$(git diff --name-only "${{ github.event.before }}" "${{ github.sha }}")
 
@@ -107,16 +183,33 @@ jobs:
           else
             echo "operators_scaffolding_changed=false" >> "$GITHUB_OUTPUT"
           fi
+      # Runs on the dispatch path too: an explicit release still tags existing
+      # history as released, so that history is still held to the
+      # conventional-commit contract.
       - name: Validate conventional commits since last tags
-        if: >-
-          steps.reason.outputs.images_scaffolding_changed == 'false' && steps.reason.outputs.operators_scaffolding_changed == 'false'
+        if: |
+          github.event_name == 'workflow_dispatch'
+          || (steps.reason.outputs.images_scaffolding_changed == 'false'
+          && steps.reason.outputs.operators_scaffolding_changed == 'false')
         run: cog check -l
       - name: Bump — scoped (normal path)
-        if: >-
-          steps.reason.outputs.images_scaffolding_changed == 'false' && steps.reason.outputs.operators_scaffolding_changed == 'false'
+        if: |
+          github.event_name == 'push'
+          && steps.reason.outputs.images_scaffolding_changed == 'false'
+          && steps.reason.outputs.operators_scaffolding_changed == 'false'
         run: cog bump --auto
+      # The one step the dispatch trigger really changes: name the package and
+      # the level instead of deriving both from the commit log. Inputs go
+      # through env so the shell never interpolates them into its own source.
+      - name: Bump — explicit package and level (workflow_dispatch path)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          PACKAGE: ${{ inputs.package }}
+          LEVEL: ${{ inputs.level }}
+        run: cog bump --package "$PACKAGE" "--$LEVEL"
       - name: Bump — force, every self-versioned image package (custom-images flake path)
-        if: steps.reason.outputs.images_scaffolding_changed == 'true'
+        if: >-
+          github.event_name == 'push' && steps.reason.outputs.images_scaffolding_changed == 'true'
         run: |
           for name in $(/tmp/sync-cog-packages-out/bin/sync-cog-packages \
                            -images-dir "$IMAGES_DIR" -operators-dir "$OPERATORS_DIR" \
@@ -126,7 +219,8 @@ jobs:
             cog bump --package "$name" --patch
           done
       - name: Bump — force, every operator package (operators scaffolding path)
-        if: steps.reason.outputs.operators_scaffolding_changed == 'true'
+        if: >-
+          github.event_name == 'push' && steps.reason.outputs.operators_scaffolding_changed == 'true'
         run: |
           for name in $(/tmp/sync-cog-packages-out/bin/sync-cog-packages \
                            -images-dir "$IMAGES_DIR" -operators-dir "$OPERATORS_DIR" \
