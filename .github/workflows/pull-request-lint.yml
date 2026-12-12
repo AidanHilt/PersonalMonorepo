@@ -1,0 +1,60 @@
+name: pull-request-lint
+# PR titles are the commit messages that land on main: this repo squash-merges,
+# so GitHub writes the PR title as the squashed commit's subject line. The
+# release machinery parses those subjects — `cog bump --auto` derives a
+# package's bump level from the strongest conventional type in its range, and
+# the changelog groups entries by type — so a non-conventional title is a
+# release regression, not just untidy history.
+#
+# This is the ONLY conventional-commit gate in the repo. prepare-release.yml
+# deliberately does not run `cog check -l`: that command scans everything since
+# the latest GLOBAL tag with no per-package scoping, and this repo's global tag
+# cannot advance (every package is public_api = false, so `cog bump --auto`
+# never bumps it), which makes a full-history gate both unpassable and
+# redundant. The header of prepare-release.yml carries the full rationale.
+#
+# Only the TITLE is checked. Squash bodies routinely carry bulleted
+# conventional lines plus free-form text, and a body never becomes the
+# released commit subject.
+#
+# `synchronize` is included so that editing a title and then pushing re-runs the
+# check; opened/edited/reopened are the events that actually matter.
+"on":
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+jobs:
+  lint-pr-title:
+    runs-on: ubuntu-24.04
+    # Reading the PR title is all this needs; no contents, no writes.
+    permissions:
+      pull-requests: read
+    steps:
+      - name: Lint PR title against the conventional-commit types
+        # Major-tag pin, like actions/checkout@v5 and softprops/action-gh-release@v2
+        # here: this is the moving v5 line the action's own README documents.
+        uses: amannn/action-semantic-pull-request@v5
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          # cocogitto's default commit types, which apply verbatim here because
+          # cog.toml's [commit_types] section is empty. Keep this list in sync
+          # with cog.toml if a custom type is ever defined there, otherwise the
+          # lint would reject a type cocogitto would happily release.
+          types: |
+            feat
+            fix
+            chore
+            docs
+            style
+            refactor
+            perf
+            test
+            build
+            ci
+            revert
+          # Scopes are free-form: package names are the natural scope
+          # (feat(miura), chore(version)), but nothing in the release flow
+          # depends on a particular scope vocabulary, so nothing is required.
+          requireScope: false
+          # Bodies vary run to run and are never part of the released subject.
+          requireBody: false

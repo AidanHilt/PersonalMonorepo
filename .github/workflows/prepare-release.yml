@@ -23,9 +23,30 @@ name: prepare-release
 #      justify on its own.
 #
 # Everything downstream of the bump is IDENTICAL across the three triggers
-# — git identity, sync-cog-packages, the sync commit, `cog check -l`, and
-# the direct-vs-PR push switch all run unconditionally. Only the bump step
-# itself differs.
+# — git identity, sync-cog-packages, the sync commit, and the direct-vs-PR
+# push switch all run unconditionally. Only the bump step itself differs.
+#
+# There is deliberately NO `cog check -l` full-history gate here. Two
+# properties of this repo make one structurally unpassable: `cog check -l`
+# scans everything since the latest GLOBAL tag, with no per-package scoping
+# and no fallback (src/command/check.rs, get_latest_tag), and that tag can
+# never advance past its v0.0.0 bootstrap because every package here is
+# public_api = false, so `cog bump --auto` never bumps the global version.
+# The scan range therefore only grows — and it spans history this repo
+# squash-merges, whose GitHub auto-generated squash titles are not
+# conventional while the branch bodies are. ignore_merge_commits only filters
+# real merges (parent_count > 1), so it can never cover a squashed
+# single-parent commit.
+#
+# Nothing downstream needs that gate either. cocogitto treats a
+# non-conventional commit as warn-and-skip when building a changelog
+# (src/conventional/changelog/release.rs), and an explicit `cog bump
+# --package <name> --<level>` takes the level from the argument alone — it
+# never parses history for version inference (src/conventional/bump.rs). So
+# the check could only ever block a run, never protect a release. Commit
+# hygiene is enforced where the message is actually authored instead: on the
+# PR title, by pull-request-lint.yml. That is also what keeps future `cog
+# bump --auto` levels and changelogs meaningful.
 #
 # sync-cog-packages manages TWO package roots, and one run of this workflow
 # keeps both in sync — one cog.toml, one bump flow, one release PR:
@@ -183,15 +204,6 @@ jobs:
           else
             echo "operators_scaffolding_changed=false" >> "$GITHUB_OUTPUT"
           fi
-      # Runs on the dispatch path too: an explicit release still tags existing
-      # history as released, so that history is still held to the
-      # conventional-commit contract.
-      - name: Validate conventional commits since last tags
-        if: |
-          github.event_name == 'workflow_dispatch'
-          || (steps.reason.outputs.images_scaffolding_changed == 'false'
-          && steps.reason.outputs.operators_scaffolding_changed == 'false')
-        run: cog check -l
       - name: Bump — scoped (normal path)
         if: |
           github.event_name == 'push'
