@@ -44,7 +44,8 @@ selectively applied per cluster with `-var <env>=true`.
     one `vault-config`-shaped entry (or a whole `loadMergedValues
     "vault-config"` result) into a Vault KV-v2 mount, policy, Kubernetes
     auth role, secret, and any generated `random_password`s/`tfVar`
-    variables. `mkVaultSecrets` picks the entries to provision with the
+    variables (plus `template` composition of a data value out of the
+    entry's other data values). `mkVaultSecrets` picks the entries to provision with the
     chart's own enablement rule — an entry is enabled by its own
     `enabled: true`, or by the `enabled: true` of the entry it names in
     `groupName` (see [README.md](README.md)'s `groupName` note).
@@ -279,9 +280,11 @@ exercises the Darwin tier.
   instance yet.
 - **Generated passwords live in Terraform state.** `random_password`
   resources created by `mkVaultSecret` for any `data.*` entry that isn't a
-  literal, `{value}`, or `{tfVar}` have their plaintext result stored in
-  Terraform state (and then written into the corresponding
-  `vault_kv_secret_v2`) — treat the state file as sensitive accordingly.
+  literal, `{value}`, `{template}`, or `{tfVar}` have their plaintext result
+  stored in Terraform state (and then written into the corresponding
+  `vault_kv_secret_v2`) — treat the state file as sensitive accordingly. They
+  are created once and never re-rolled on their own, so rotating one is an
+  explicit `-replace` of that resource.
 - **Provider version pinning is inconsistent, and pins are per-module.**
   `authentik` and `miura-auth` both use `goauthentik/authentik` but at
   different versions: `authentik` (`goauthentik/authentik`, pinned
@@ -326,11 +329,14 @@ exercises the Darwin tier.
   `groupName` names are the same outcome, so an entry whose own flag stays
   `false` still needs every value its secret data references.
 
-  The flip side is that a group's entries share the values they declare as
-  `tfVar`s (one `variable` block per name, merged by `recursiveUpdate` from
-  every entry that declares it): the backups' SigV4 secrets are declared by
-  both the bridge entry and the consumer entry that signs with one, so the
-  two declarations have to stay identical (name, description, sensitivity).
+  The flip side is that a group's entries share the values they declare: a `tfVar` declares
+  one `variable` block per name, merged by `recursiveUpdate` from every entry that
+  declares it, so two entries' declarations have to stay identical (name, description,
+  sensitivity). The same applies to a generated `random_password`: `key_name` names the
+  resource (`<key_name>-<environment>`), so entries that declare the same `key_name`
+  collapse onto one resource and must agree on its options (`length`, `special`,
+  `override_special`, `postgresPassword`) — the backup stack relies on exactly this to
+  give the bridge's auth-key CSVs and each consumer's Secret the same six SigV4 values.
 - **`seaweedfs` and `vault` can both generate the same admin master
   secret — known, untested overlap.** The `seaweedfs` module was refactored
   to be helm-linked and has not been evaluated or tested since that

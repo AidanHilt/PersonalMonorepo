@@ -83,11 +83,13 @@ consumers it serves) has no module of its own: its four `vault-config` entries �
 `rclone-bridge`, path `rclone-bridge/config`: `rclone.conf` plus the per-plane SigV4 auth-key CSVs), `longhorn-backup`
 (`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_ENDPOINTS`), `postgres-backup` (`ACCESS_KEY_ID`/`ACCESS_SECRET_KEY`/
 `AWS_ENDPOINTS`, the names CNPG's barman object store reads) and `seaweedfs-remote` (`AWS_*`) — are ordinary entries
-provisioned by `vault`, and the three consumers are switched on by `groupName: rclone-bridge`. The credentials are
-Terraform variables fed from KeePass: `drive_client_id`, `drive_client_secret`, `drive_token` (the remote's OAuth
-material, rendered into `rclone.conf`) and `rclone_auth_key_longhorn`/`rclone_auth_key_cnpg`/
-`rclone_auth_key_seaweedfs` (the SigV4 secrets, each declared by both the bridge entry and the consumer that signs with
-it, so one value reaches both the bridge's auth-key CSVs and the consumer's Secret).
+provisioned by `vault`, and the three consumers are switched on by `groupName: rclone-bridge`. Only the remote's OAuth
+material comes from KeePass, as Terraform variables: `drive_client_id`, `drive_client_secret`, `drive_token` (rendered
+into `rclone.conf`). The six SigV4 credentials - a generated access key id and a generated secret access key for each of
+longhorn/cnpg/seaweedfs - are `random_password`s instead, shared between entries by `key_name` (the bridge entry and the
+consumer that signs with it declare the same one, so the duplicate definitions merge and one value reaches both the
+bridge's auth-key CSVs and the consumer's Secret). The CSVs themselves are `template` data keys, since each is several
+generated values joined by rclone's `,`/`:` separators.
 
 ### The `miura-auth` entries
 
@@ -240,10 +242,17 @@ rxresu:
   - `{ value: ... }` — used as-is;
   - `{ tfVar: { name, type, description, default, sensitive } }` — resolved
     to `${var.<name>}`, and that variable is declared;
+  - `{ template: "…" }` — every literal `{{<dataKey>}}` in the string is
+    replaced by that data key's resolved value (literal, `tfVar` or
+    generated), for a value that is several values in one string. rclone's
+    `--auth-key` CSV (`<access_id>:<secret>,…`) is the current user;
   - `{}` or omitted — a `random_password` is generated
     (`key_name` renames the generated resource; `postgresPassword: true`
     generates a special-character-free password, for safe use in
-    Postgres/bash contexts).
+    Postgres/bash contexts). Giving two entries' data keys the same
+    `key_name` is how one generated value is shared between them: both
+    merge into one `random_password` per environment, so the resource name
+    carries that key plus the environment.
 
 One more key is read by Terraform only (the chart ignores it):
 

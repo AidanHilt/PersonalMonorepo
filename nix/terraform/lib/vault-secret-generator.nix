@@ -50,13 +50,36 @@ let
           config.value or (
             if config ? tfVar then
               "\${var.${config.tfVar.name}}"
+            else if config ? template then
+              resolveTemplate config.template
             else
               "\${random_password.${randomPasswordKey}[0].result}"
           );
 
+      # A `template` data key is composed from the entry's other data keys: every literal
+      # `{{<dataKey>}}` occurrence (no spaces inside the braces) becomes that data key's resolved
+      # value -- a literal, a `tfVar` reference, or a generated `random_password` reference. It
+      # exists for compound credentials, where one string has to carry several values: rclone's
+      # `--auth-key` is a comma-separated `<access_id>:<secret>` list, so a generated credential
+      # can reach it without that credential being spelled out here (and without hardcoding an
+      # environment into a resource name). Templates may reference other templates; a template
+      # that references itself is an evaluation-time infinite recursion.
+      resolveTemplate =
+        template:
+        let
+          dataConfigs = value.data or { };
+        in
+        builtins.foldl' (
+          acc: dataKey:
+          builtins.replaceStrings [ "{{${dataKey}}}" ] [ (resolveValue dataKey dataConfigs.${dataKey}) ] acc
+        ) template (builtins.attrNames dataConfigs);
+
       generatedKeys = lib.filterAttrs (
         dataKey: config:
-        !(config ? value) && !(config ? tfVar) && !(builtins.isString config && config != "")
+        !(config ? value)
+        && !(config ? tfVar)
+        && !(config ? template)
+        && !(builtins.isString config && config != "")
       ) (value.data or { });
 
       generatedVariables = lib.filterAttrs (dataKey: config: (config ? tfVar)) (value.data or { });
