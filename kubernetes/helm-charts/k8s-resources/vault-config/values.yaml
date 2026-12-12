@@ -291,9 +291,26 @@ rxresu:
     authSecret: {}
   namespace: misc
   mount: misc
+# The SeaweedFS admin credentials. Supplied from KeePass by each cluster's vault terragrunt inputs and stored in
+# Vault under the `seaweedfs` mount by the `vault` module, which owns every Vault resource for this entry (mount,
+# policy, Kubernetes auth role, and this secret). The `seaweedfs` module's own provider authenticates with the same
+# pair, passed to it directly as its own terragrunt inputs; it does not read this secret back. `secretKey` is
+# sensitive, so its value is never printed by a plan.
 seaweedfs:
   enabled: false
   secretDestinationNamespace: seaweedfs
+  data:
+    accessKey:
+      tfVar:
+        name: access_key
+        type: string
+        description: The pre-existing SeaweedFS admin access key
+    secretKey:
+      tfVar:
+        name: secret_key
+        type: string
+        sensitive: true
+        description: The pre-existing SeaweedFS admin secret key
 sonarr:
   enabled: false
   secretDestinationNamespace: videos

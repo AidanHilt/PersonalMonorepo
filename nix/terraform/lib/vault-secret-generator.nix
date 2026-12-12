@@ -6,6 +6,7 @@ let
     {
       standalone ? true,
       appendSuffix ? true,
+      existingMount ? false,
     }:
     let
       path = value.auth.path or key;
@@ -117,20 +118,12 @@ let
 
         vault_kv_secret_v2."${key}-${environment}" = {
           count = "\${var.${environment} ? 1 : 0}";
-          mount = "\${vault_mount.${mountName}-${environment}[0].path}";
+          # With `existingMount`, the mount is owned by another generator (the entry mirroring it
+          # in a different module), so it can only be referenced by its literal name -- there is
+          # no `vault_mount` resource in this stack to read the path from.
+          mount = if existingMount then mountName else "\${vault_mount.${mountName}-${environment}[0].path}";
           name = value.path or "${key}/config";
           data_json = "\${jsonencode(${builtins.toJSON (lib.mapAttrs resolveValue (value.data or { }))})}";
-        };
-
-        vault_mount."${mountName}-${environment}" = {
-          count = "\${var.${environment} ? 1 : 0}";
-          path = mountName;
-          type = "kv-v2";
-          description = "KV v2 secrets mount for ${mountName}";
-
-          options = {
-            version = "2";
-          };
         };
 
         random_password = lib.mapAttrs' (
@@ -151,6 +144,23 @@ let
             override_special = if postgresPassword then null else config.overrideSpecial or "!@#$%&*-_=+<>:?";
           }
         ) generatedKeys;
+      }
+      # The mount itself is only created when this generator owns it. With
+      # `existingMount` the mount belongs to another module's mirror of the same
+      # entry (e.g. `vault` provisioning a mount that `seaweedfs`'s stacks write
+      # their per-stack credentials into), and creating it a second time is a
+      # "path already in use" collision at apply time.
+      // lib.optionalAttrs (!existingMount) {
+        vault_mount."${mountName}-${environment}" = {
+          count = "\${var.${environment} ? 1 : 0}";
+          path = mountName;
+          type = "kv-v2";
+          description = "KV v2 secrets mount for ${mountName}";
+
+          options = {
+            version = "2";
+          };
+        };
       };
 
       variable =

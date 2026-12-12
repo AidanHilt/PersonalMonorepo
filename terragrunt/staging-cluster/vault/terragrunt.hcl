@@ -23,4 +23,6 @@ inputs = {
   drive_client_id                         = run_cmd("--terragrunt-quiet", "keepass-retrieve-secret", "--secret-path", "Server/Rclone Bridge", "--key-name", "Username")
   drive_client_secret                     = run_cmd("--terragrunt-quiet", "keepass-retrieve-secret", "--secret-path", "Server/Rclone Bridge")
   drive_token                             = run_cmd("--terragrunt-quiet", "keepass-retrieve-secret", "--secret-path", "Server/Rclone Bridge", "--key-name", "token")
+  access_key                              = run_cmd("--terragrunt-quiet", "keepass-retrieve-secret", "--secret-path", "Server/Seaweedfs", "--key-name", "Username")
+  secret_key                              = run_cmd("--terragrunt-quiet", "keepass-retrieve-secret", "--secret-path", "Server/Seaweedfs")
 }

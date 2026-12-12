@@ -20,4 +20,6 @@ inputs = {
   open_subtitles_password                 = run_cmd("--terragrunt-quiet", "keepass-retrieve-secret", "--secret-path", "Internet/OpenSubtitles")
   miura_username                          = run_cmd("--terragrunt-quiet", "keepass-retrieve-secret", "--secret-path", "Server/Miura Dev Push Secret", "--key-name", "Username")
   miura_password                          = run_cmd("--terragrunt-quiet", "keepass-retrieve-secret", "--secret-path", "Server/Miura Dev Push Secret")
+  access_key                              = run_cmd("--terragrunt-quiet", "keepass-retrieve-secret", "--secret-path", "Server/Seaweedfs", "--key-name", "Username")
+  secret_key                              = run_cmd("--terragrunt-quiet", "keepass-retrieve-secret", "--secret-path", "Server/Seaweedfs")
 }

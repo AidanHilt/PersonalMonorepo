@@ -308,10 +308,35 @@ exercises the Darwin tier.
   `var.auth_secret_namespace` (default `vault`) to configure the Kubernetes
   auth backend — that secret must already exist in-cluster before `vault`
   is applied.
-- **`seaweedfs` needs a running instance** reachable at `var.seaweedfs_endpoint`
-  (default `http://localhost:8333`), with pre-existing admin
-  `access_key`/`secret_key` supplied as `tfVar`s, plus a working
-  `kubeconfig_*` for the Vault Kubernetes auth role bindings.
+- **`seaweedfs` needs a running instance**, and Vault has to own its mount
+  first. Ownership split, because both modules read the same `vault-config`
+  entry and creating the same Vault resources twice fails with a `400`
+  "path already in use":
+  - the `vault` module owns **every** Vault resource for the `seaweedfs`
+    entry — the KV-v2 mount, policy, Kubernetes auth role, and the
+    `seaweedfs/config` secret holding the admin `access_key`/`secret_key`
+    (declared as `tfVar`s on that entry in `vault-config`'s `values.yaml`, fed
+    from KeePass by each cluster's `vault` terragrunt inputs). That entry must
+    therefore be `enabled: true` in the environment before `seaweedfs` is
+    applied.
+  - `modules/seaweedfs` owns only the SeaweedFS side (buckets, IAM
+    users/policies) plus the per-stack credential KV secrets, which its stacks
+    build with `mkVaultSecret`'s `existingMount = true` so they reference the
+    vault-owned mount by name instead of emitting a `vault_mount` of their own.
+
+  The instance itself has to be reachable at `var.seaweedfs_endpoint` (default
+  `http://localhost:8333`) while the apply runs, because the `seaweedfs`
+  provider talks to it directly. The documented transport is a port-forward
+  from the running instance:
+
+  ```
+  kubectl port-forward svc/seaweedfs-s3 -n seaweedfs 8333:8333
+  ```
+
+  The module also needs pre-existing admin `access_key`/`secret_key` supplied as
+  its own terraform variables (its own terragrunt inputs — the vault-stored copy
+  is not read back), plus a working `kubeconfig_*` for the Vault Kubernetes auth
+  role bindings.
 - **`authentik` needs a running Authentik instance** and a valid API token
   (`authentik_access_url`, `authentik_token`), since it manages live
   Authentik resources (providers/applications/outposts), not just
@@ -344,9 +369,13 @@ exercises the Darwin tier.
   collapse onto one resource and must agree on its options (`length`, `special`,
   `override_special`, `postgresPassword`) — the backup stack relies on exactly this to
   give the bridge's auth-key CSVs and each consumer's Secret the same six SigV4 values.
-- **`seaweedfs` and `vault` can both generate the same admin master
-  secret — known, untested overlap.** The `seaweedfs` module was refactored
-  to be helm-linked and has not been evaluated or tested since that
-  refactor — treat this overlap as untested rather than confirmed-working
-  or confirmed-broken, and re-check it during the full end-to-end test. See
-  [IMPROVEMENTS.md](IMPROVEMENTS.md) for the details of the duplication.
+- **Vault resources for a `vault-config` entry have exactly one owning
+  module.** `mkVaultSecret` emits a mount, policy, auth role and KV secret per
+  entry, so two modules generating the same entry collide at apply time
+  (`400 path already in use`). `seaweedfs` is the case that matters: the
+  `vault` module owns that entry's whole Vault family, and the `seaweedfs`
+  module's stacks pass `existingMount = true` to write their per-stack
+  credentials into the mount the `vault` module created. Any new generator
+  writing into a mount it does not own needs the same option — otherwise it
+  re-emits `vault_mount."<mount>-<env>"` and the policy/auth-role resources
+  and the two owners fight over them.
