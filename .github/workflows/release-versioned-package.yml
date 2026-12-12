@@ -2,7 +2,10 @@ name: release-versioned-package
 # self-versioned only, for BOTH package roots. Triggered by tags
 # cocogitto/prepare-release produces: <package>-v<semver>. Only the package
 # name is parsed from the ref; WHICH flake owns that package is resolved by
-# probing each flake for packages.<system>.<package>.imageName, so adding a
+# probing each source for that source's release interface shape:
+# packages.<system>.<package>.imageName for nix/custom-images, and
+# packages.<system>.<package>-image-amd64.imageName for kubernetes/operators,
+# whose per-operator attributes are suffixed (see mk-operator.nix). So adding a
 # package needs no change here and there is no hand-maintained
 # package -> flake table to drift. sync-cog-packages guarantees the name is
 # unique across both roots, so at most one probe can hit.
@@ -70,9 +73,17 @@ jobs:
         id: probe
         run: |
           pkg="${{ needs.parse-tag.outputs.package }}"
+          # Each source is probed for its own interface shape: custom-images
+          # exposes the bare <pkg> attribute, operators suffixes its
+          # per-operator attributes (<pkg>-image-amd64).
           while read -r source flake; do
             [ -n "$source" ] || continue
-            if nix eval --raw "${flake}#packages.x86_64-linux.${pkg}.imageName" >/dev/null 2>&1; then
+            case "$source" in
+              images) attr="$pkg" ;;
+              operators) attr="${pkg}-image-amd64" ;;
+              *) continue ;;
+            esac
+            if nix eval --raw "${flake}#packages.x86_64-linux.${attr}.imageName" >/dev/null 2>&1; then
               echo "source=${source}" >> "$GITHUB_OUTPUT"
               echo "flake=${flake}" >> "$GITHUB_OUTPUT"
               exit 0
