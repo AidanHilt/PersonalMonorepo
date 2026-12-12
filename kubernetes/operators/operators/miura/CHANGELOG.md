@@ -4,6 +4,14 @@ All notable changes to miura will be documented in this file. See
 guidelines.
 
 - - -
+## miura-v0.1.1 - 2026-12-12
+#### Bug Fixes
+- (**miura**) correct inaccurate information; force release (#321) - (c9257f8) - Aidan Hilt
+#### Continuous Integration
+- (**ci**) fix error handling for manual dispatch (#320) - (0d3c299) - Aidan Hilt
+
+- - -
+
 ## miura-v0.1.0 - 2026-12-12
 #### Features
 - (**miura**) generate first-pass spec for funcrepo (#303) - (b2fbbf8) - Aidan Hilt
