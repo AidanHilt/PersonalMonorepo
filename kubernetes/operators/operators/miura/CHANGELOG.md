@@ -4,6 +4,12 @@ All notable changes to miura will be documented in this file. See
 guidelines.
 
 - - -
+## miura-v0.1.3 - 2026-12-12
+#### Bug Fixes
+- (**miura**) correct inaccurate changelog; force release (#325) - (60ced9c) - Aidan Hilt
+
+- - -
+
 ## miura-v0.1.2 - 2026-12-12
 #### Bug Fixes
 - (**miura**) correct inaccurate changelog; force release (#324) - (b8604c9) - Aidan Hilt

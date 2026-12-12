@@ -2,6 +2,15 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v0.0.4 - 2026-12-12
+### Package updates
+- miura bumped to miura-v0.1.3
+### Global changes
+#### Bug Fixes
+- (**miura**) correct inaccurate changelog; force release (#325) - (60ced9c) - Aidan Hilt
+
+- - -
+
 ## v0.0.3 - 2026-12-12
 ### Package updates
 - miura bumped to miura-v0.1.2
