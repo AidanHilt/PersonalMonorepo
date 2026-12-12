@@ -160,7 +160,7 @@ One package renders as exactly this:
 path = "kubernetes/operators/operators/miura"
 changelog_path = "kubernetes/operators/operators/miura/CHANGELOG.md"
 public_api = false
-post_bump_hooks = ["sed -i 's/^.*$/{{version}}/' kubernetes/operators/operators/miura/VERSION"]
+post_bump_hooks = ["sed -i 's/^.*$/{{version}}/' VERSION"]
 ```
 
 - `[monorepo.packages.<name>]`, **not** `[packages.<name>]`. Cocogitto 7 moved
@@ -172,7 +172,8 @@ post_bump_hooks = ["sed -i 's/^.*$/{{version}}/' kubernetes/operators/operators/
   version. These packages are not the repository's public API, so they opt
   out.
 - `post_bump_hooks`, not `bump_hooks` — there is no `bump_hooks` field in 7.x.
-  See below.
+  The path inside a hook command is **package-directory-relative**, not
+  repo-root-relative. See below.
 - No `tag_prefix`: it is not a per-package field any more. See "Tags".
 
 ## Per-package bump hooks
@@ -185,10 +186,10 @@ rewrites the one version literal that package standard defines:
 
 ```toml
 # container image
-post_bump_hooks = ["sed -i 's/tag = \".*\";/tag = \"{{version}}\";/' <path>/values.nix"]
+post_bump_hooks = ["sed -i 's/tag = \".*\";/tag = \"{{version}}\";/' values.nix"]
 
 # operator
-post_bump_hooks = ["sed -i 's/^.*$/{{version}}/' <path>/VERSION"]
+post_bump_hooks = ["sed -i 's/^.*$/{{version}}/' VERSION"]
 ```
 
 They are **post**-bump hooks because the commands embed `{{version}}` — the
@@ -196,6 +197,25 @@ version cocogitto has just computed for the package — so they can only run
 after the bump. A package-level `post_bump_hooks` list also overrides the
 global `post_package_bump_hooks` for that package, which is exactly the
 isolation wanted here.
+
+**The path each hook names is relative to the package directory, not the
+repository root.** Cocogitto 7 runs a package's hooks with the *package
+directory* as the hook process's working directory: `Hook::run` sets
+`cmd.current_dir(package_path)` (`src/hook/mod.rs:205`, 7.0.0) and the bump
+command passes the package's own path in (`src/command/bump/mod.rs:430`).
+Both version files live directly inside their package directory, so the
+emitted path is the bare file name (`values.nix`, `VERSION`) — computed with
+`filepath.Rel(packageDir, versionFilePath)` rather than a hardcoded
+basename, so it stays correct if a version file ever moves into a
+subdirectory of its package. Emitting the repo-root-relative path instead
+(e.g. `kubernetes/operators/operators/miura/VERSION`) resolves *inside* the
+package directory instead and fails with `sed: can not read`, naming a path
+that does not exist once joined onto the package directory.
+
+This is a **breaking change from cocogitto <= 6.5**, where bump hooks ran
+from the repository root and a repo-root-relative path was correct — which is
+why the 6.x-era `bump_hooks` entries still carry that shape, and why none of
+them would work under 7.x.
 
 Verified against **cocogitto 7.0.0** (the version nixpkgs installs in the
 release workflows): `MonoRepoPackage`'s hook fields are `pre_bump_hooks` /

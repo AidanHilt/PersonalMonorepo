@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -193,15 +194,50 @@ func renderTomlValue(v interface{}) (string, error) {
 //
 //   - container images: the `tag = "...";` line in values.nix.
 //   - operators: the single line of the operator's VERSION file.
+//
+// The path each hook names is relative to the PACKAGE directory, not the
+// repository root: cocogitto 7 runs per-package hooks with the package
+// directory as their working directory (see packageRelativeHookPath), so a
+// repo-root-relative path would resolve inside the package and fail.
 func BuildPostBumpHooks(pkg discover.Package) []string {
 	if pkg.Source == discover.SourceOperators {
+		versionFile := packageRelativeHookPath(pkg.Dir, pkg.VersionFilePath)
 		return []string{
-			fmt.Sprintf(`sed -i 's/^.*$/{{version}}/' %s`, pkg.VersionFilePath),
+			fmt.Sprintf(`sed -i 's/^.*$/{{version}}/' %s`, versionFile),
 		}
 	}
+	versionFile := packageRelativeHookPath(pkg.Dir, pkg.ValuesNixPath)
 	return []string{
-		fmt.Sprintf(`sed -i 's/tag = ".*";/tag = "{{version}}";/' %s`, pkg.ValuesNixPath),
+		fmt.Sprintf(`sed -i 's/tag = ".*";/tag = "{{version}}";/' %s`, versionFile),
 	}
+}
+
+// packageRelativeHookPath renders path relative to the package directory it
+// lives in.
+//
+// Cocogitto 7 runs each per-package hook with the package directory as the
+// hook process's working directory, not the repository root: Hook::run sets
+// cmd.current_dir(package_path) (verified against cocogitto 7.0.0,
+// src/hook/mod.rs:205) and the bump command passes the package's own path in
+// (src/command/bump/mod.rs:430). An emitted hook path must therefore be
+// package-relative. This is a break from cocogitto <= 6.5, where hooks ran
+// from the repository root and a repo-root-relative path was correct; the
+// 6.x-era generated bump_hooks entries carried exactly that shape.
+//
+// Both version files live directly inside their package directory, so the
+// result is the bare file name (VERSION, values.nix). Computing it with
+// filepath.Rel rather than taking the basename keeps the emission correct if
+// a version file ever moves into a subdirectory of its package.
+func packageRelativeHookPath(pkgDir, path string) string {
+	rel, err := filepath.Rel(pkgDir, path)
+	if err != nil {
+		// Both paths are repo-relative and built by the same discovery walk,
+		// so this is unreachable in practice. Emitting the path unchanged
+		// keeps the hook visible in the generated section (and in --check
+		// output) rather than silently dropping it.
+		return path
+	}
+	return rel
 }
 
 // Build turns discovered packages + preserved extras into the final
