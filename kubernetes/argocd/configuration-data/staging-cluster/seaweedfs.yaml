@@ -1,9 +1,29 @@
+# SeaweedFS for the staging cluster.
+#
+# Object data does not live on the cluster: SeaweedFS mounts a Google Drive
+# folder tree as a *remote* filer mount (through the rclone DATA-PLANE bridge
+# Service `rclone-bridge-data`, owned by the rclone-bridge chart), so the local
+# volume server only holds the write-through cache for in-flight uploads and the
+# durable copy is in Drive. `filer.sidecars` at the bottom of this file is what
+# establishes that mount.
+#
+# Chart schema note: master-stack pins seaweedfs chart 4.20.0, which renamed or
+# dropped several pre-4.0 keys this file still carries from an older pin. The
+# keys marked LEGACY are silently ignored by 4.20.0; they are kept (rather than
+# deleted) so the diff here stays about remote storage, and are called out so
+# nobody relies on them. Everything this file *depends* on is 4.20.0-shaped.
 global:
+  # LEGACY: 4.20.0 reads `global.seaweedfs.image.{name,tag}` and
+  # `global.seaweedfs.replicationPlacement` (the latter only with
+  # `enableReplication: true`). Harmless: the chart default image is the same
+  # repository as `imageName`, with the tag pinned to the chart's own appVersion
+  # instead of a floating "latest", and replication is pinned below via
+  # `master.defaultReplication`.
   imageName: chrislusf/seaweedfs
   imageTag: "latest"
   imagePullPolicy: IfNotPresent
-  #storageClass: "longhorn"
-  replicationPlacement: "000" # single datacenter, no replication — adjust if you have 3+ nodes
+  # storageClass: "longhorn"
+  replicationPlacement: "000" # single datacenter, no replication, adjust if you have 3+ nodes
 master:
   enabled: true
   replicas: 1
@@ -16,9 +36,26 @@ volume:
   enabled: true
   replicas: 1
   minFreeSpacePercent: 10
-  data:
-    type: "persistentVolumeClaim"
-    size: "100Gi"
+  # Bucket data: the volume server's object store.
+  #
+  # Chart 4.20.0 replaced the old `volume.data` map with this `dataDirs` list.
+  # `volume.data` is silently ignored, which would leave the volume server on the
+  # chart default hostPath (`/ssd/object_store`) — node-local disk, not a PVC.
+  # Keep exactly one `persistentVolumeClaim` entry here: in remote mode this
+  # volume is only the landing area for in-flight writes, while the durable copy
+  # lives in Drive.
+  #
+  # GUARDRAIL: never add Longhorn recurring-job labels to these PVCs
+  # (`recurring-job-group.longhorn.io/*`, `recurring-job.longhorn.io/*`). A
+  # Longhorn backup of a write-through cache is worthless and re-uploads the
+  # whole bucket every run; Longhorn backup coverage stays on the filer/master
+  # metadata PVCs only. 4.20.0 does not expose labels for `dataDirs` entries at
+  # all (`annotations` only), so this is a comment-and-guard, not machinery.
+  dataDirs:
+    - name: data1
+      type: "persistentVolumeClaim"
+      size: "100Gi"
+      maxVolumes: 0
   idx:
     type: "persistentVolumeClaim"
     size: "10Gi"
@@ -28,17 +65,203 @@ filer:
   port: 8888
   grpcPort: 18888
   metricsPort: 9327
-  #extraArgs:
-  # - "-iam"
-  # - "-s3.iam.readOnly=false"
+  # extraArgs:
+  #  - "-iam"
+  #  - "-s3.iam.readOnly=false"
   data:
     type: "persistentVolumeClaim"
     size: "10Gi"
+  # Remote object storage on Google Drive, via the rclone DATA-PLANE bridge.
+  #
+  # These constants are a hard contract with the rclone-bridge chart and its
+  # terraform/Vault wiring — change them only together with that dispatch:
+  #   endpoint     http://rclone-bridge-data.backup.svc.cluster.local:8080
+  #   bucket       seaweedfs-data
+  #   remote name  gdrive            (SeaweedFS's name for that S3 remote)
+  #   mount dir    /buckets/gdrive   (filer-side dir, i.e. S3 bucket `gdrive`)
+  #   credentials  Secret seaweedfs-remote-credentials in ns seaweedfs, keys
+  #                AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY (created outside
+  #                helm — reference by name, never create it here)
+  #
+  # Why sidecars rather than a one-shot Job: chart 4.20.0 exposes no
+  # `extraObjects`/hook-job values key, so the only in-values delivery mechanism
+  # for extra workloads is the per-component `sidecars` list. Both containers
+  # below therefore run inside the single-replica filer pod, which also gives the
+  # sequence exactly one writer and lets the config container reach the filer on
+  # the pod's own network. They re-run on every filer pod start, which doubles as
+  # the recovery path: if the filer's metadata is ever rebuilt, the mount is
+  # re-established and `remote.meta.sync` re-indexes it from Drive.
+  #
+  # GUARDRAIL: never add `remote.uncache` to these scripts or to any other
+  # automated flow. Upstream issue 11889: after a `remote.uncache`, the
+  # `filer.remote.sync` write path can overwrite the remote object with zero
+  # bytes when local and remote mtimes land in the same second.
+  sidecars:
+    # 1. Make sure the Drive-side bucket exists. `rclone serve s3` maps an S3
+    #    bucket to a directory in the Drive remote, so an S3 CreateBucket is a
+    #    `rclone mkdir`; re-running it on an existing bucket is a no-op, which is
+    #    what keeps this idempotent across filer restarts. rclone (not `weed`) is
+    #    used because the seaweedfs image has no SigV4 signer and an unsigned PUT
+    #    is refused by the bridge.
+    - name: remote-bucket-init
+      # Keep in step with the rclone pin used by the rclone-bridge chart
+      # (>= 1.75.1, CVE-2026-88018).
+      image: rclone/rclone:1.75.1
+      imagePullPolicy: IfNotPresent
+      env:
+        - name: BRIDGE_ENDPOINT
+          value: "http://rclone-bridge-data.backup.svc.cluster.local:8080"
+        - name: REMOTE_BUCKET
+          value: "seaweedfs-data"
+        - name: AWS_ACCESS_KEY_ID
+          valueFrom:
+            secretKeyRef:
+              name: seaweedfs-remote-credentials
+              key: AWS_ACCESS_KEY_ID
+        - name: AWS_SECRET_ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: seaweedfs-remote-credentials
+              key: AWS_SECRET_ACCESS_KEY
+      command:
+        - /bin/sh
+        - -ec
+      args:
+        - |
+          set -eu
+          # Both keys must exist in the Secret; fail loudly instead of mounting with
+          # empty credentials (CVE-2026-88018 is exactly that failure mode).
+          : "${AWS_ACCESS_KEY_ID:?missing AWS_ACCESS_KEY_ID in seaweedfs-remote-credentials}"
+          : "${AWS_SECRET_ACCESS_KEY:?missing AWS_SECRET_ACCESS_KEY in seaweedfs-remote-credentials}"
+          export RCLONE_CONFIG_BRIDGE_TYPE=s3
+          export RCLONE_CONFIG_BRIDGE_PROVIDER=Other
+          export RCLONE_CONFIG_BRIDGE_ENDPOINT="$BRIDGE_ENDPOINT"
+          export RCLONE_CONFIG_BRIDGE_ACCESS_KEY_ID="$AWS_ACCESS_KEY_ID"
+          export RCLONE_CONFIG_BRIDGE_SECRET_ACCESS_KEY="$AWS_SECRET_ACCESS_KEY"
+          export RCLONE_CONFIG_BRIDGE_FORCE_PATH_STYLE=true
+          attempt=0
+          max_attempts=120 # 20 minutes: the bridge Deployment and the Drive mount may still be coming up
+          while :; do
+            attempt=$((attempt + 1))
+            if rclone mkdir "bridge:$REMOTE_BUCKET" &&
+              rclone lsd "bridge:$REMOTE_BUCKET" >/dev/null 2>&1; then
+              echo "remote bucket $REMOTE_BUCKET is present on $BRIDGE_ENDPOINT"
+              break
+            fi
+            if [ "$attempt" -ge "$max_attempts" ]; then
+              echo "FAILED: could not confirm remote bucket $REMOTE_BUCKET after $attempt attempts" >&2
+              exit 1
+            fi
+            echo "remote bucket not confirmed yet (attempt $attempt/$max_attempts), retrying in 10s"
+            sleep 10
+          done
+          # Stay up: restartPolicy is Always, so exiting would re-run the setup on
+          # every container restart instead of once per filer pod start.
+          while :; do sleep 3600; done
+    # 2. Configure the S3 remote and mount it. Idempotent by construction: if the
+    #    mount dir already exists in the filer namespace the remote config is left
+    #    untouched (re-configuring a live mount is what we specifically do not
+    #    want on a mere filer restart), and the mount step is retried until the
+    #    directory actually appears rather than trusting the command's exit code.
+    - name: remote-storage-config
+      # Keep in step with the master-stack chart pin: chart 4.20.0 ships image tag
+      # 4.20. Must match the filer's own binary, because `weed shell` drives it.
+      image: chrislusf/seaweedfs:4.20
+      imagePullPolicy: IfNotPresent
+      env:
+        # Same cluster-discovery env the chart's own post-install bucket hook
+        # uses, so `weed shell` resolves the filer without flags.
+        - name: WEED_CLUSTER_DEFAULT
+          value: "sw"
+        - name: WEED_CLUSTER_SW_MASTER
+          value: "seaweedfs-master.seaweedfs:9333"
+        - name: WEED_CLUSTER_SW_FILER
+          value: "seaweedfs-filer-client.seaweedfs:8888"
+        - name: REMOTE_NAME
+          value: "gdrive"
+        - name: REMOTE_BUCKET
+          value: "seaweedfs-data"
+        - name: MOUNT_DIR
+          value: "/buckets/gdrive"
+        - name: BRIDGE_ENDPOINT
+          value: "http://rclone-bridge-data.backup.svc.cluster.local:8080"
+        - name: AWS_ACCESS_KEY_ID
+          valueFrom:
+            secretKeyRef:
+              name: seaweedfs-remote-credentials
+              key: AWS_ACCESS_KEY_ID
+        - name: AWS_SECRET_ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: seaweedfs-remote-credentials
+              key: AWS_SECRET_ACCESS_KEY
+      command:
+        - /bin/sh
+        - -ec
+      args:
+        - |
+          set -eu
+          FILER_URL="http://${WEED_CLUSTER_SW_FILER}"
+          attempt=0
+          until wget -q --spider "${FILER_URL}/" >/dev/null 2>&1; do
+            attempt=$((attempt + 1))
+            if [ "$attempt" -ge 120 ]; then
+              echo "FAILED: filer at ${FILER_URL} did not answer within 10 minutes" >&2
+              exit 1
+            fi
+            echo "waiting for filer at ${FILER_URL} (attempt $attempt/120)"
+            sleep 5
+          done
+
+          if wget -q --spider "${FILER_URL}${MOUNT_DIR}" >/dev/null 2>&1; then
+            echo "${MOUNT_DIR} is already mounted, leaving the remote config untouched"
+          else
+            echo "configuring S3 remote ${REMOTE_NAME} -> ${BRIDGE_ENDPOINT}/${REMOTE_BUCKET}"
+            # `remote.configure` is an upsert, and it is only reached when the mount
+            # dir is absent, so a live mount is never re-configured underneath SeaweedFS.
+            REMOTE_CONF="remote.configure -type=s3 -name=${REMOTE_NAME}"
+            REMOTE_CONF="${REMOTE_CONF} -s3.endpoint=${BRIDGE_ENDPOINT}"
+            REMOTE_CONF="${REMOTE_CONF} -s3.access_key=${AWS_ACCESS_KEY_ID}"
+            REMOTE_CONF="${REMOTE_CONF} -s3.secret_key=${AWS_SECRET_ACCESS_KEY}"
+            REMOTE_CONF="${REMOTE_CONF} -s3.force_path_style=true"
+            /bin/echo "${REMOTE_CONF}" | /usr/bin/weed shell
+
+            attempt=0
+            while :; do
+              attempt=$((attempt + 1))
+              # The bucket may still be appearing on the bridge side; mount errors
+              # are tolerated here and judged by whether the dir shows up instead.
+              /bin/echo "remote.mount -dir=${MOUNT_DIR} -remote=${REMOTE_NAME}/${REMOTE_BUCKET}" |
+                /usr/bin/weed shell || true
+              if wget -q --spider "${FILER_URL}${MOUNT_DIR}" >/dev/null 2>&1; then
+                echo "mounted ${REMOTE_NAME}/${REMOTE_BUCKET} at ${MOUNT_DIR}"
+                break
+              fi
+              if [ "$attempt" -ge 60 ]; then
+                echo "FAILED: ${MOUNT_DIR} did not appear after $attempt mount attempts (is ${REMOTE_BUCKET} present on the bridge?)" >&2
+                exit 1
+              fi
+              echo "mount not visible yet (attempt $attempt/60), retrying in 10s"
+              sleep 10
+            done
+          fi
+
+          # Re-index the mount from the remote side. Cheap on an empty or small
+          # remote and this is the metadata recovery path, so it runs on every
+          # filer start; a failure here is logged but not fatal, the mount itself
+          # still works and lazy metadata fills in on access.
+          /bin/echo "remote.meta.sync -dir=${MOUNT_DIR}" |
+            /usr/bin/weed shell || echo "WARNING: remote.meta.sync failed for ${MOUNT_DIR}"
+
+          while :; do sleep 3600; done
 s3:
   enabled: true
   allowEmptyFolder: false
   # Crazy, right?! This is because we want to enable it via env vars
   enableAuth: false
+  # LEGACY: 4.20.0 dropped `skipAuthSecretCreation`; with `enableAuth: false` it
+  # renders no credential Secret of its own, so the env-var wiring below is still
+  # the only source of S3 credentials.
   skipAuthSecretCreation: true
   # existingConfigSecret: "seaweedfs-config-secret"
 
