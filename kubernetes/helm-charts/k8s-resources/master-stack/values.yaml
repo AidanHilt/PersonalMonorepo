@@ -392,6 +392,20 @@ miura-funcrepo:
   gitPath: kubernetes/helm-charts/k8s-resources/miura-funcrepo
   destinationNamespace: miura
   syncWave: "7"
+  # Track the same revision the rest of this cluster reconciles (`gitRevision`)
+  # instead of the chart's own `main` default, which is only right for a
+  # standalone install. main.yaml tpl-renders a top-level `defaultValues` string
+  # against the chart globals, so `$.Values.gitRevision` resolves here, and Helm
+  # merges the resulting `source` map over the chart's values. It has to stay a
+  # BRANCH: funcrepo polls a branch ref, while a tag or SHA pins it permanently
+  # and the generated Functions would stop following new commits. Note
+  # `configuration.enabled: true` REPLACES this block (main.yaml skips an app's
+  # defaultValues then) and this app has no per-cluster values file, so for now
+  # the branch comes from `gitRevision` alone — set per cluster in
+  # configuration-data/<cluster>/master-stack.yaml.
+  defaultValues: |
+    source:
+      ref: "{{ $.Values.gitRevision }}"
 n8n:
   enabled: false
   repo: oci://8gears.container-registry.com/library/n8n
