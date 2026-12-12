@@ -21,6 +21,10 @@ seaweedfs:
   enabled: true
   configuration:
     enabled: true
+tandoor:
+  enabled: true
+  configuration:
+    enabled: true
 homepage:
   enabled: false
 hashi-vault:

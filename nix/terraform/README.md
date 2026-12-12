@@ -76,7 +76,7 @@ environment).
 | `vault-pki` | Per environment, per hostname in `istio-ingress-config` (every hostname, including bare IPs — no filtering), creates a root CA, an intermediate CA, and a `cert-manager` Vault role/policy/Kubernetes auth role. | `istio-ingress-config` (`hostnames` list per env) | None beyond the environment bools | `standalone = false` — reads the Kubernetes auth backend via `data.vault_auth_backend.kubernetes`, so it needs `vault` applied first. |
 | `authentik` | Per environment, per non-IP hostname, per `istio-ingress-config` entry with `auth.proxy.enabled: true`, creates an Authentik proxy provider, application, and outpost. | `istio-ingress-config` (every entry with `auth.proxy.enabled: true`) | `authentik_access_url`, `authentik_token`, `authentik_insecure`, `authentik_subdomain`, `secure` | `standalone = false`. Requires a running Authentik instance + API token. |
 | `miura-auth` | Per environment, per audience entry (layout-derived from `functions/**/miura.yaml`, plus the hand-listed `data.yaml` fixtures), creates the Authentik OAuth2 provider whose `client_id` **is** the audience, its scope mappings, its groups, a pre-created `service_account` user, the application, a mint-gate expression policy + policy binding on that application (which groups may mint for the audience), and a Vault KV-v2 secret at `miura-auth/<key>` with keys `client_id`, `client_secret`, `default_scopes` (the baseline `"openid profile"` a default mint requests, deliberately *excluding* that entry's `requiredScopes` — the negative JWT-test mints depend on a no-scope mint lacking the scope it is denied for). | **None** — not chart values. Reads the repository's `functions/` funcrepo layout through the `personalMonorepo` input (the same input helm-linked modules read, so the same push-then-`nix flake update` rule), plus `modules/miura-auth/data.yaml` for audiences with no layout manifest | `authentik_access_url`, `authentik_token`, `authentik_insecure`, `authentik_subdomain`, `secure`, `mint_gate_fail_closed` (default `false`: an audience with no effective mint groups gets no binding and mints exactly as before; `true` gives it a deny-all binding) | `standalone = false`. Requires a running Authentik instance + API token; `vault` applied first. Pins `goauthentik/authentik` at **2026.5.2** (first series with the writable `grant_types` argument, matching the 2026.5.0 server schema) and sets `grant_types = ["client_credentials"]` on every provider — authentik 2026.5 defaults API-created providers to an *empty* grant allowlist, which denies every grant. also sets `signing_key` to the authentik Self-signed Certificate — with signing_key unset, authentik 2026.5 signs mints with HS256 keyed on the client secret, which the served JWKS cannot verify (upstream issue 9250; diagnosed 2026-12-08). |
-| `seaweedfs` | Per environment: an admin master secret (if `vault-config`'s `seaweedfs` entry is `enabled: true`), plus a bucket + IAM user + Vault secret for every `vault-config` entry with `seaweedfsSecret.enabled: true` (currently `rxresu`, `tandoor`). | `vault-config` (`seaweedfs` entry + any entry's `seaweedfsSecret.enabled`) | `access_key`, `secret_key` (admin creds), `seaweedfs_endpoint` (default `http://localhost:8333`), `kubeconfig_*` | `standalone = false`. Requires a running SeaweedFS instance reachable at `seaweedfs_endpoint`, with admin `access_key`/`secret_key` already provisioned. |
+| `seaweedfs` | Per environment: an admin master secret (if `vault-config`'s `seaweedfs` entry is `enabled: true`), plus a bucket + IAM user + Vault secret for every `vault-config` entry that has `seaweedfsSecret.enabled: true` **and** is enabled in that environment (its own `enabled: true` **or** the `enabled: true` of the entry its `groupName` names — the same rule the `vault` module applies; currently `tandoor`). | `vault-config` (`seaweedfs` entry + any entry's `seaweedfsSecret.enabled`, gated on that entry being enabled in the environment) | `access_key`, `secret_key` (admin creds), `seaweedfs_endpoint` (default `http://localhost:8333`), `kubeconfig_*` | `standalone = false`. Requires a running SeaweedFS instance reachable at `seaweedfs_endpoint`, with admin `access_key`/`secret_key` already provisioned. |
 
 The Google-Drive backup stack (`kubernetes/helm-charts/applications/rclone-bridge` and the Longhorn/CNPG/SeaweedFS
 consumers it serves) has no module of its own: its four `vault-config` entries — `rclone-bridge` (mount
@@ -311,11 +311,19 @@ prowlarr:
 1. In the service's `vault-config` entry, add `seaweedfsSecret.enabled: true`
    (either directly in `values.yaml`, or via the relevant cluster's
    `master-stack.yaml`).
-2. Make sure the `vault-config`'s own `seaweedfs` entry is `enabled: true`
+2. Make sure the entry is **enabled in that environment** — either its own
+   `enabled: true` (what an app's `master-stack.yaml` switch mirrors into
+   `vault-config`) or a `groupName` naming an entry that is enabled there.
+   The `seaweedfs` module emits the bucket/IAM stack only for enabled
+   entries, mirroring the rule the `vault` module uses for the same entries,
+   so a `seaweedfsSecret` on an entry that is switched off in that cluster is
+   inert — and a bucket that already exists for an entry that gets switched
+   off is planned for deletion on the next apply.
+3. Make sure the `vault-config`'s own `seaweedfs` entry is `enabled: true`
    for that environment too, so the `seaweedfs` module has admin
    credentials available to authenticate against the running SeaweedFS
    instance.
-3. Push the change (helm-linked values are read from the pinned
+4. Push the change (helm-linked values are read from the pinned
    `personalMonorepo` input, not your working tree — see
    [IMPLEMENTERS.md](IMPLEMENTERS.md)) and update the flake input.
 

@@ -11,9 +11,10 @@ let
 
   # vault-config is the source of truth for which services get a seaweedfs
   # stack: the "seaweedfs" entry itself (enabled: true) gets the admin
-  # master secret, and any entry with seaweedfsSecret.enabled: true gets a
-  # bucket + IAM user + vault secret (currently rxresu and tandoor). Nothing
-  # here hardcodes a service list.
+  # master secret, and any entry that is enabled in that environment (its own
+  # `enabled`, or the `groupName` rule in mkStacksForEnv below) and has
+  # seaweedfsSecret.enabled: true gets a bucket + IAM user + vault secret
+  # (currently tandoor). Nothing here hardcodes a service list.
   vaultConfigValues = libFunctions.loadMergedValues "vault-config";
   environments = lib.filterAttrs (envName: _: envName != "original") vaultConfigValues;
 
@@ -49,8 +50,19 @@ let
   mkStacksForEnv =
     envName: envValues:
     let
+      # Mirrors the enablement rule in ../../lib/vault-secret-generator.nix's
+      # mkVaultSecrets: an entry counts as enabled when its own `enabled` flag
+      # is true, or when the entry it names in `groupName` is enabled in the
+      # same environment. Only enabled entries get a bucket + IAM user, so the
+      # seaweedfs side follows the same per-environment switches the vault side
+      # does. Keep the two rules in sync.
+      enabledEntries = lib.attrNames (
+        lib.filterAttrs (_: value: (value.enabled or false) == true) envValues
+      );
+      isEnabled =
+        value: (value.enabled or false) == true || builtins.elem (value.groupName or null) enabledEntries;
       seaweedfsBackedEntries = lib.filterAttrs (
-        _: value: (value.seaweedfsSecret.enabled or false) == true
+        _: value: (value.seaweedfsSecret.enabled or false) == true && isEnabled value
       ) envValues;
     in
     builtins.attrValues (

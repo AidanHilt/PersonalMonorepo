@@ -11,6 +11,7 @@ locals {
 }
 
 inputs = merge(local.environment_vars.inputs, {
-  access_key = run_cmd("--terragrunt-quiet", "keepass-retrieve-secret", "--secret-path", "Server/Seaweedfs", "--key-name", "Username")
-  secret_key = run_cmd("--terragrunt-quiet", "keepass-retrieve-secret", "--secret-path", "Server/Seaweedfs")
+  access_key                              = run_cmd("--terragrunt-quiet", "keepass-retrieve-secret", "--secret-path", "Server/Seaweedfs", "--key-name", "Username")
+  basename(dirname(get_terragrunt_dir())) = true
+  secret_key                              = run_cmd("--terragrunt-quiet", "keepass-retrieve-secret", "--secret-path", "Server/Seaweedfs")
 })
