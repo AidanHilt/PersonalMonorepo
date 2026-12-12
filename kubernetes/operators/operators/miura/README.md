@@ -10,7 +10,7 @@
 > [IMPLEMENTERS.md](IMPLEMENTERS.md) for the design, the decision log and the
 > exact boundary of what reconciles today.
 
-Miura turns a small spec into a running Knative function, fronted by
+Miura turns a small spec into a running Knative function with networking, fronted by
 Istio with optional JWT authentication.
 
 ## Prerequisites (the operator's contract)
