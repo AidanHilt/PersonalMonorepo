@@ -2,7 +2,7 @@ env: staging-cluster
 hostnames:
   - staging-cluster-lb.lan
   - 192.168.86.201
-gitRevision: project-lockstep/operator-release-test-18
+gitRevision: project-rockhard/backup
 knative:
   enabled: true
 authentik:
@@ -48,17 +48,8 @@ istio:
   dependentApps:
     kiali:
       enabled: false
-    # The dedicated gateway miura's function hosts are served through (it is
-    # `enabled: false` in the master-stack defaults: only an environment running
-    # miura Functions needs it). Its own LB Service therefore needs its own DNS:
-    # point the function hosts at this gateway's IP, not at the shared edge's.
     miura-gateway:
       enabled: true
-      # Attach this cluster's per-env values file,
-      # configuration-data/staging-cluster/miura-gateway.yaml, which pins the
-      # gateway's LoadBalancer address. master-stack only emits `valueFiles` for
-      # a dependentApp under `configuration.enabled` (see
-      # kubernetes/helm-charts/k8s-resources/master-stack/templates/main.yaml).
       configuration:
         enabled: true
 kyverno:
@@ -67,15 +58,6 @@ kyverno:
     enabled: true
 postgres:
   enabled: true
-  # CNPG backups are OFF in the postgres-config chart's defaults; this cluster
-  # opts in here. The endpoint, destination and credentials Secret
-  # (`postgres-backup-credentials`, created by the rclone BACKUP-PLANE bridge
-  # dispatch) are fixed in that chart's templates/main.yaml; the schedule and
-  # retention here fall back to the chart's values defaults (daily, 14d).
-  #
-  # `defaultValues` is a STRING, so Helm replaces the chart's
-  # `{{ $.Values.env }}: enabled: true` default wholesale instead of merging
-  # into it -- which is why `enabled` is restated below.
   dependentApps:
     postgres-cluster:
       defaultValues: |
@@ -83,27 +65,10 @@ postgres:
           enabled: true
           backup:
             enabled: true
-# The miura operator and, through `groupName: miura` on its master-stack entry,
-# the miura-funcrepo FunctionRepository that scans this repo's functions/ tree.
 miura:
   enabled: true
   destinationNamespace: miura
-  # Attach this cluster's per-env values file, configuration-data/staging-cluster/
-  # miura.yaml. It carries the FULL manager.args list (ArgoCD merges value files
-  # but REPLACES lists, so a partial list would drop the generic flags), the two
-  # staging-only args — --default-domain and the Authentik JWT issuer/JWKS pair —
-  # and image.repository, which master-stack sets in the app's defaultValues and
-  # main.yaml skips once configuration.enabled is true.
   configuration:
     enabled: true
-# The Google-Drive backup endpoint this cluster's Longhorn/CNPG/SeaweedFS backups go through
-# (kubernetes/helm-charts/applications/rclone-bridge).
-#
-# This key is the whole switch for the stack: master-stack turns the ArgoCD app on from it, and
-# vault-config gets it mirrored as `rclone-bridge: {enabled: true}` (main.yaml's
-# `common.generateEnabledValues`), which is the group its rclone-bridge / longhorn-backup /
-# postgres-backup / seaweedfs-remote entries read. The Terraform side (the Vault secrets those
-# entries sync) is terragrunt/staging-cluster/vault. Longhorn's backupTarget and
-# backupTargetCredentialSecret for it live in longhorn.yaml.
 rclone-bridge:
   enabled: true
