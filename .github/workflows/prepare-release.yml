@@ -15,16 +15,41 @@ name: prepare-release
 #      transitively.
 #
 #   3. A manual workflow_dispatch -> an EXPLICIT release: the caller names
-#      the package and the bump level, so tagging does not depend on the
+#      the package and the bump level, so the LEVEL does not depend on the
 #      package's commit log at all. That is the only way to produce a
 #      package's FIRST release (`cog bump --auto` has nothing to analyse
 #      when the package has no conventional commits since a tag), and it is
 #      how a maintainer asks for a major/minor bump the log does not
-#      justify on its own.
+#      justify on its own. Because the level is not log-derived, this path
+#      also needs the no-commits preflight described below — a log-derived
+#      bump could never ask to release an unchanged package, an explicit one
+#      can.
 #
 # Everything downstream of the bump is IDENTICAL across the three triggers
 # — git identity, sync-cog-packages, the sync commit, and the direct-vs-PR
 # push switch all run unconditionally. Only the bump step itself differs.
+#
+# The dispatch path also carries one step the push paths do not: a PREFLIGHT
+# that refuses to bump a package with nothing to release. Trigger 3's
+# independence from the commit log is exactly the hazard — an explicit
+# `cog bump --package <name> --<level>` takes the level from the argument
+# alone and never checks that any commit exists (src/conventional/bump.rs,
+# Tag::bump; the no_change early-return covers auto bumps only), so it
+# computes a new version for an untouched package, and cocogitto then reaches
+# changelog generation with an empty per-package commit range
+# (get_commit_range_for_package, src/git/rev/revwalk.rs) and dies with "No
+# commit found to create a changelog" (ChangelogError::EmptyRelease). The
+# preflight resolves the package's directory and latest tag, counts commits
+# under the package directory since that tag, and — when there are none —
+# SKIPS the bump plus its commit and push steps and ends the run GREEN with a
+# GitHub notice. A green no-op is the correct outcome, not a failure: the
+# package is already versioned, and an already-versioned state is published by
+# pushing its existing tag (delete and re-push it to re-fire the tag event),
+# never by bumping to a version that nothing changed. An UNTAGGED package is
+# always releaseable — that is the first-release case trigger 3 exists for —
+# so a missing tag short-circuits the check entirely. A dispatch naming a
+# package that sync-cog-packages does not know is a real error and fails
+# immediately, before runner time is spent on a bump cocogitto would reject.
 #
 # ALL FOUR bump invocations — the scoped `cog bump --auto`, the explicit
 # dispatch bump, and the two force-bump loops — pass `--annotated "Release
@@ -261,6 +286,70 @@ jobs:
       # resolutions in the same job.
       - name: Build sync-cog-packages
         run: nix build "${{ env.SYNC_TOOL }}" -o /tmp/sync-cog-packages-out
+      # Sits here, immediately after the tool it needs is built and before any
+      # step it can skip, because the outcome gates the sync commit below as
+      # well as the bump and the pushes. Everything it reads is independent of
+      # that sync: the package inventory comes from sync-cog-packages'
+      # discovery (-list=selfVersioned), not from cog.toml, and the git range
+      # is resolved against HEAD, which the sync commit has not moved yet.
+      #
+      # "Nothing to release" is a CONJUNCTION — the package is known, it has a
+      # latest tag, and no commit since that tag touched the package directory.
+      # An untagged package is always releaseable (first release), so a failing
+      # `git describe` short-circuits to nothing_to_release=false.
+      #
+      # Output contract: this step is the ONLY writer of the
+      # nothing_to_release output, and it only runs on workflow_dispatch. On the
+      # push triggers that output is therefore undefined (empty string), so
+      # every consumer below tests `!= 'true'` — undefined MUST mean "go
+      # ahead", never "skip", or the push paths would silently stop releasing.
+      - name: Preflight — anything to release? (workflow_dispatch path)
+        id: preflight
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          PACKAGE: ${{ inputs.package }}
+        run: |
+          # One row per package name — sync-cog-packages treats both roots as a
+          # single namespace, so the name cannot match twice. `dir` is already
+          # relative to the repo root, which is what git log wants; `tagPrefix`
+          # is the full cocogitto tag prefix ("<name>-v"), because cocogitto 7
+          # has no per-package tag_prefix and builds tags from the package name
+          # plus cog.toml's global one.
+          entry=$(/tmp/sync-cog-packages-out/bin/sync-cog-packages \
+                    -images-dir "$IMAGES_DIR" -operators-dir "$OPERATORS_DIR" \
+                    -list=selfVersioned \
+                  | jq -r --arg name "$PACKAGE" \
+                      '.[] | select(.name == $name) | "\(.dir)\t\(.tagPrefix)"')
+
+          if [ -z "$entry" ]; then
+            msg="'$PACKAGE' is not a self-versioned package known to sync-cog-packages, so cog cannot bump it."
+            msg="$msg Use the exact name registered under [monorepo.packages.<name>] in cog.toml"
+            msg="$msg (the -list=selfVersioned output is the authoritative list)."
+            echo "::error::$msg"
+            exit 1
+          fi
+
+          pkg_dir=$(printf '%s' "$entry" | cut -f1)
+          tag_prefix=$(printf '%s' "$entry" | cut -f2)
+
+          if ! latest_tag=$(git describe --tags --abbrev=0 --match "${tag_prefix}*" 2>/dev/null); then
+            echo "no ${tag_prefix}* tag yet — first release, nothing to skip"
+            echo "nothing_to_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          commits=$(git log --oneline "${latest_tag}..HEAD" -- "$pkg_dir" | wc -l)
+
+          if [ "$commits" -eq 0 ]; then
+            msg="$PACKAGE is unchanged since $latest_tag — there is nothing to release."
+            msg="$msg An already-versioned state is published by pushing its existing tag"
+            msg="$msg (delete and re-push that tag to re-fire the tag event), not by bumping."
+            echo "::notice::$msg"
+            echo "nothing_to_release=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "$commits commit(s) touching $pkg_dir since $latest_tag"
+            echo "nothing_to_release=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: Sync cog.toml (self-versioned packages, both roots)
         run: >-
           /tmp/sync-cog-packages-out/bin/sync-cog-packages -images-dir "$IMAGES_DIR" -operators-dir "$OPERATORS_DIR"
@@ -272,6 +361,10 @@ jobs:
       # prefix the re-trigger guard above skips, and [skip ci] matches
       # cog.toml's skip_ci so this commit's own push is skipped natively too.
       - name: Commit cog.toml if the sync changed it
+        # Skipped on a no-op dispatch: nothing is bumped or pushed, so there is
+        # no reason to leave a sync commit behind for it. Undefined on the push
+        # triggers (preflight does not run there), which keeps this running.
+        if: steps.preflight.outputs.nothing_to_release != 'true'
         run: |
           git diff --quiet -- cog.toml || {
             git add cog.toml
@@ -314,7 +407,9 @@ jobs:
       # the level instead of deriving both from the commit log. Inputs go
       # through env so the shell never interpolates them into its own source.
       - name: Bump — explicit package and level (workflow_dispatch path)
-        if: github.event_name == 'workflow_dispatch'
+        if: |
+          github.event_name == 'workflow_dispatch'
+          && steps.preflight.outputs.nothing_to_release != 'true'
         env:
           PACKAGE: ${{ inputs.package }}
           LEVEL: ${{ inputs.level }}
@@ -347,10 +442,10 @@ jobs:
       # step above: unset or unrecognised values fail the job instead of
       # skipping both pushes after a bump has already been produced.
       - name: Push directly to main
-        if: vars.RELEASE_MODE == 'direct'
+        if: vars.RELEASE_MODE == 'direct' && steps.preflight.outputs.nothing_to_release != 'true'
         run: git push --follow-tags origin main
       - name: Push to release branch (PR mode)
-        if: vars.RELEASE_MODE == 'pr'
+        if: vars.RELEASE_MODE == 'pr' && steps.preflight.outputs.nothing_to_release != 'true'
         run: |
           git push origin HEAD:refs/heads/release/auto --force
           # Tags are intentionally NOT pushed yet in PR mode — see
