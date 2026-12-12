@@ -39,7 +39,7 @@ let
         dataKey: config:
         let
           randomPasswordKey =
-            if config.key_name or false then
+            if (config.key_name or "") != "" then
               "${config.key_name}-${environment}"
             else
               "${key}-${dataKey}-${environment}";
@@ -137,7 +137,7 @@ let
           dataKey: config:
           let
             passwordKey =
-              if config.key_name or false then
+              if (config.key_name or "") != "" then
                 "${config.key_name}-${environment}"
               else
                 "${key}-${dataKey}-${environment}";
