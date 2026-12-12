@@ -51,7 +51,7 @@ let
   # this must be regenerated). If it ever goes stale the build fails with a
   # fixed-output hash mismatch that prints the correct `got:` value to paste
   # in (or just re-run update-pi-extensions).
-  npmDepsHash = "sha256-+b31e4EdAiLZVVl0xz5GzYpj+O7guymkiapypl2YfYs=";
+  npmDepsHash = "sha256-VmLuek6zOZq82Q/mkADUOfcoDHvyu8gfBR9qpO51nPg=";
 
   # ---- shared libraries for prebuilt native binaries ----------------------
   # Libraries autoPatchelf may point prebuilt binaries at. glibc itself is
