@@ -221,6 +221,37 @@ build:
 			},
 		},
 		{
+			name: "manifest with jwt auth and mintGroups parses",
+			kind: KindManifest,
+			path: "hello/miura.yaml",
+			body: `triggers:
+  http:
+    auth:
+      mode: Jwt
+      jwt:
+        audiences:
+          - team-api
+        requiredGroups:
+          - team-readers
+        mintGroups:
+          - team-builders
+`,
+			want: Manifest{
+				Triggers: miurav1alpha1.TriggersSpec{
+					HTTP: &miurav1alpha1.HTTPTrigger{
+						Auth: miurav1alpha1.AuthSpec{
+							Mode: miurav1alpha1.AuthModeJwt,
+							JWT: &miurav1alpha1.JWTAuthSpec{
+								Audiences:      []string{"team-api"},
+								RequiredGroups: []string{"team-readers"},
+								MintGroups:     []string{"team-builders"},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
 			name: "manifest with events and schedules parses",
 			kind: KindManifest,
 			path: "events-sink/miura.yaml",
@@ -511,6 +542,141 @@ func TestCascade(t *testing.T) {
 	cascade = Cascade(none, []Manifest{authed})
 	if cascade.Triggers.HTTP.Auth.Mode != miurav1alpha1.AuthModeNone || cascade.Triggers.HTTP.Auth.JWT != nil {
 		t.Errorf("auth = %+v, want the deeper block wholesale (no mixed mode+jwt child)", cascade.Triggers.HTTP.Auth)
+	}
+}
+
+// TestCascadeMintGroups pins the mint gate declaration's replacement
+// semantics. auth.jwt.mintGroups is list-shaped, but its consumer (the
+// miura-auth Terraform module's per-application policy bindings) fails
+// closed on an empty declaration, so nothing may survive THROUGH an
+// explicit empty list: an inherited group merged into a `mintGroups: []`
+// would silently reopen minting. The auth block is atomic, which is what
+// gives the list its replacement — and its nil-vs-empty — behaviour.
+func TestCascadeMintGroups(t *testing.T) {
+	// authWith is the one block these cases vary: Jwt mode with a single
+	// audience and mintGroups exactly as passed (nil = the key is absent,
+	// []string{} = an explicit "nobody may mint").
+	authWith := func(mintGroups []string) Manifest {
+		return Manifest{
+			Triggers: miurav1alpha1.TriggersSpec{
+				HTTP: &miurav1alpha1.HTTPTrigger{
+					Auth: miurav1alpha1.AuthSpec{
+						Mode: miurav1alpha1.AuthModeJwt,
+						JWT:  &miurav1alpha1.JWTAuthSpec{Audiences: []string{"team-api"}, MintGroups: mintGroups},
+					},
+				},
+			},
+		}
+	}
+
+	tests := []struct {
+		name     string
+		manifest Manifest
+		defaults []Manifest
+		want     []string
+	}{
+		{
+			name:     "an explicit empty manifest list overrides the defaults list",
+			manifest: authWith([]string{}),
+			defaults: []Manifest{authWith([]string{"team-builders", "ci"})},
+			want:     []string{},
+		},
+		{
+			name:     "a manifest list replaces rather than extends the defaults list",
+			manifest: authWith([]string{"other"}),
+			defaults: []Manifest{authWith([]string{"team-builders", "ci"})},
+			want:     []string{"other"},
+		},
+		{
+			name:     "a manifest without an auth block inherits the defaults list",
+			manifest: Manifest{},
+			defaults: []Manifest{authWith([]string{"team-builders"})},
+			want:     []string{"team-builders"},
+		},
+		{
+			name:     "the leaf defaults list replaces the root one",
+			manifest: Manifest{},
+			defaults: []Manifest{authWith([]string{"root"}), authWith([]string{"leaf"})},
+			want:     []string{"leaf"},
+		},
+		{
+			name:     "no declaration anywhere stays absent",
+			manifest: Manifest{},
+			defaults: []Manifest{authWith(nil)},
+			want:     nil,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cascade := Cascade(tt.manifest, tt.defaults)
+			if cascade.Triggers.HTTP == nil || cascade.Triggers.HTTP.Auth.JWT == nil {
+				t.Fatalf("cascade = %+v, want the jwt auth block", cascade.Triggers.HTTP)
+			}
+			got := cascade.Triggers.HTTP.Auth.JWT.MintGroups
+			if !reflect.DeepEqual(got, tt.want) {
+				// DeepEqual distinguishes nil from an empty list on purpose:
+				// the empty list is the explicit fail-closed declaration.
+				t.Errorf("mintGroups = %#v, want %#v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestResolveMintGroups pins the whole path the mint gate declaration takes
+// through the layout: the strict decode learns the key, the cascade hands it
+// down (with an explicit empty list overriding an inherited one), and the
+// generated Function carries it on its spec verbatim.
+func TestResolveMintGroups(t *testing.T) {
+	functions, problems := Resolve([]BundleEntry{
+		entry("miura-defaults.yaml", `triggers:
+  http:
+    hostname: "{name}.team.example.com"
+    auth:
+      mode: Jwt
+      jwt:
+        audiences:
+          - team-api
+        mintGroups:
+          - team-builders
+`),
+		entry("open/miura.yaml", `triggers:
+  http: {}
+`),
+		entry("closed/miura.yaml", `triggers:
+  http:
+    auth:
+      mode: Jwt
+      jwt:
+        audiences:
+          - team-api
+        mintGroups: []
+`),
+	}, testInputs("."))
+	if len(problems) > 0 {
+		t.Fatalf("problems =\n%s\nwant none", strings.Join(problems, "\n"))
+	}
+
+	byName := map[string]*miurav1alpha1.Function{}
+	for _, fn := range functions {
+		byName[fn.Name] = fn
+	}
+
+	open := byName["open"]
+	if open == nil || open.Spec.Triggers.HTTP == nil || open.Spec.Triggers.HTTP.Auth.JWT == nil {
+		t.Fatalf("open = %+v, want the inherited jwt auth block", open)
+	}
+	if got := open.Spec.Triggers.HTTP.Auth.JWT.MintGroups; !reflect.DeepEqual(got, []string{"team-builders"}) {
+		t.Errorf("open mintGroups = %#v, want the defaults list inherited", got)
+	}
+
+	closed := byName["closed"]
+	if closed == nil || closed.Spec.Triggers.HTTP == nil || closed.Spec.Triggers.HTTP.Auth.JWT == nil {
+		t.Fatalf("closed = %+v, want its own jwt auth block", closed)
+	}
+	// The explicit empty list is what overrides the inherited one; the
+	// generated Function carries it as an empty (not inherited) list.
+	if got := closed.Spec.Triggers.HTTP.Auth.JWT.MintGroups; !reflect.DeepEqual(got, []string{}) {
+		t.Errorf("closed mintGroups = %#v, want the manifest's empty list, not the inherited one", got)
 	}
 }
 

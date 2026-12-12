@@ -319,6 +319,22 @@ type JWTAuthSpec struct {
 	// +kubebuilder:validation:MaxItems=32
 	RequiredScopes []string `json:"requiredScopes,omitempty"`
 
+	// MintGroups lists the groups allowed to OBTAIN a token for one of
+	// this Function's Audiences (any-of, matched against the prospective
+	// token's "groups" claim). It is a declaration for the mint gate, not
+	// an edge rule: the consumer is the miura-auth Terraform module, which
+	// binds it into the per-application Authentik policy that guards
+	// client-credentials minting. The operator never reads it, so it
+	// changes nothing about the generated RequestAuthentication/DENY pair
+	// — RequiredGroups remains what a token must carry to be SERVED.
+	//
+	// An empty list is the fail-closed declaration (nobody may mint), not
+	// "everyone"; it never widens RequiredGroups.
+	// +optional
+	// +kubebuilder:validation:MaxItems=32
+	// +kubebuilder:validation:items:MaxLength=253
+	MintGroups []string `json:"mintGroups,omitempty"`
+
 	// Issuer overrides the operator-wide default JWT issuer. Must be set
 	// together with JWKSURI, or not at all.
 	// +optional

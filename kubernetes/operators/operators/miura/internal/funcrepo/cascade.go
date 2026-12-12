@@ -30,6 +30,15 @@ import (
 //     mixing a deeper mode with a shallower jwt or the reverse, and the CRD
 //     would reject the mixed child on apply.
 //
+// auth.jwt.mintGroups rides that atomic auth block, which is what gives it
+// the replacement semantics its consumer needs: a manifest's
+// `mintGroups: []` (a non-nil empty list, so "explicitly nobody") overrides
+// an inherited defaults list outright rather than merging with it, and a
+// manifest list replaces rather than extends the inherited one. The list
+// never merges key-wise like build.env does — the miura-auth mint gate
+// fails closed on an empty declaration, so an inherited group surviving an
+// explicit empty list would silently reopen minting.
+//
 // Forbidden fields (build.registry/imageRepository/pushSecretRef, source.*,
 // paused) are never cascaded: ParseLayoutFile reports them before a
 // cascade runs, and Cascade ignores them outright for defence in depth.

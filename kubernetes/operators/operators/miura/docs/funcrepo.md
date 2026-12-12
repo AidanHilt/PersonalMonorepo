@@ -115,6 +115,7 @@ What repository files may set, and who may set it:
 | `name` | optional (else directory name) | forbidden | n/a |
 | `triggers.http` | yes | yes | — |
 | `triggers.http.hostname` | yes (literal) | template only (with `{name}`) | — |
+| `triggers.http.auth.jwt.mintGroups` | yes | yes | — |
 | `triggers.events` | yes | yes | — |
 | `triggers.schedules` | yes | yes | — |
 | `runtime.*` | yes | yes | — |
@@ -129,6 +130,19 @@ is deliberate: build infrastructure (where images go, which push
 credentials) and source (which repository, which ref) are operator-level
 properties shared by every function in the layout; per-function variation
 stays in the cascade.
+
+The `mintGroups` row is the one auth key worth calling out. `auth` is
+cascaded as one atomic block (see `internal/funcrepo/cascade.go`), so a
+manifest overriding an inherited `jwt.mintGroups` must restate `mode` and
+`audiences` alongside it. There is no partial merge, which is exactly the
+replacement semantics the declaration needs: an explicit `mintGroups: []`
+in a `miura.yaml` overrides an inherited list outright instead of merging
+with it, and a manifest list replaces rather than extends one. Empty is the
+fail-closed declaration the mint gate (the `miura-auth` Terraform module, not
+the operator — see [function.md](function.md), "JWT authentication") reads as
+"nobody may mint"; an inherited group surviving it would silently reopen
+minting. Nothing in the layout logic reads `mintGroups` itself: it rides the
+cascade into the generated `Function` verbatim.
 
 ### Naming
 
