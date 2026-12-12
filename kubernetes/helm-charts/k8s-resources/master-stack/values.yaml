@@ -458,6 +458,24 @@ radarr:
   gitPath: kubernetes/helm-charts/applications/radarr
   destinationNamespace: videos
   groupName: videos
+# The Google-Drive-backed S3 bridge (kubernetes/helm-charts/applications/rclone-bridge):
+# two `rclone serve s3` gateways in namespace `backup`, a VFS-cached data plane for
+# SeaweedFS' remote mount and a cache-less backup plane for Longhorn and CNPG. It owns no
+# credentials of its own - the rclone-bridge-config Secret it mounts, and the per-consumer
+# credential Secrets in longhorn-system/postgres/seaweedfs, are synced out of Vault by
+# vault-config (see nix/terraform/modules/rclone-bridge), whose entries are grouped under this
+# key.
+#
+# Wave 9, one behind hashi-vault+vault-config (wave 8): those render the VaultStaticSecrets
+# that create those Secrets, and a pod that mounts a not-yet-existing Secret stays Pending.
+# `destinationNamespace` is also what makes main.yaml mirror this app's enabled flag into
+# vault-config's values (`common.generateEnabledValues`), which is the group switch the
+# longhorn-backup/postgres-backup/seaweedfs-remote vault-config entries read.
+rclone-bridge:
+  enabled: false
+  gitPath: kubernetes/helm-charts/applications/rclone-bridge
+  destinationNamespace: backup
+  syncWave: "9"
 rmfakecloud:
   enabled: false
   gitPath: kubernetes/helm-charts/applications/rmfakecloud
@@ -490,12 +508,6 @@ transmission:
   gitPath: kubernetes/helm-charts/applications/transmission
   destinationNamespace: videos
   groupName: videos
-velero:
-  enabled: false
-  repo: https://vmware-tanzu.github.io/helm-charts
-  chart: velero
-  version: 12.0.0
-  destinationNamespace: backup
 video-stack-configuration:
   enabled: false
   groupName: videos

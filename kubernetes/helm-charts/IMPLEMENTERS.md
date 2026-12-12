@@ -32,7 +32,7 @@ single writer of Knative configuration.
 
 ## Directory layout
 
-- `applications/` — per-application charts (22 currently, e.g.
+- `applications/` — per-application charts (23 currently, e.g.
   `audiobookshelf`, `jellyfin`, `sonarr`), generally based on the bjw-s
   `common` library chart (see "Application chart convention" below).
 - `k8s-resources/` — cluster-resource charts, including `master-stack`

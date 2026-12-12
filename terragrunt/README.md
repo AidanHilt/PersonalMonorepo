@@ -22,7 +22,8 @@ terragrunt/
 ```
 
 A module directory's name must exactly equal the `nix/terraform` module it
-builds (`vault`, `vault-pki`, `authentik`, `miura-auth`, `seaweedfs`), and it
+builds (`vault`, `vault-pki`, `authentik`, `miura-auth`, `seaweedfs`,
+`rclone-bridge`), and it
 must sit
 exactly three directories below the repo root
 (`terragrunt/<cluster>/<module>/`) — `root.hcl`'s `generate` block resolves
@@ -128,6 +129,7 @@ Once `vault` is applied, the rest are order-independent:
 tg vault-pki apply
 tg authentik apply
 tg seaweedfs apply
+tg rclone-bridge apply
 ```
 
 ### Plan / destroy

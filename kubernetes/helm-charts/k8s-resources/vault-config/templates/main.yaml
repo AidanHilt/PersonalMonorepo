@@ -1,8 +1,35 @@
 {{- range $vaultConfigName, $vaultConfig := .Values }}
-{{- if and (and (ne $vaultConfigName "hostnames") $vaultConfig.enabled) $vaultConfig.secretDestinationNamespace }}
+  {{/*
+    Enablement mirrors lib/k8s-resources-common's `common.isItemEnabled`: an entry is enabled by its own `enabled` flag, or
+    by the `enabled` flag of the app named in its `groupName`. The group flag is what master-stack mirrors into this chart
+    (`common.generateEnabledValues`), so one cluster-level app switch can turn on a family of entries that are not apps
+    themselves - the rclone-bridge entries are the first to use it.
+  */}}
+  {{- $groupEnabled := false }}
+  {{- if and (kindIs "map" $vaultConfig) (hasKey $vaultConfig "groupName") }}
+    {{- $group := get $.Values $vaultConfig.groupName }}
+    {{- if and (kindIs "map" $group) (get $group "enabled") }}
+      {{- $groupEnabled = true }}
+    {{- end }}
+  {{- end }}
+  {{- if and (and (ne $vaultConfigName "hostnames") (or $vaultConfig.enabled $groupEnabled)) $vaultConfig.secretDestinationNamespace }}
 ---
-{{- $resourceName := $vaultConfig.resourceName | default $vaultConfigName }}
-{{- $serviceAccountName := ($vaultConfig.serviceAccount).name | default $resourceName }}
+    {{- $resourceName := $vaultConfig.resourceName | default $vaultConfigName }}
+    {{- $serviceAccountName := ($vaultConfig.serviceAccount).name | default $resourceName }}
+    {{- if $vaultConfig.createNamespace }}
+# This entry's Secret has to land in a namespace that no other app creates yet, so
+# create it here. The VaultAuth/VaultStaticSecret below are custom resources, which
+# ArgoCD applies after built-ins within the same sync wave.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $vaultConfig.secretDestinationNamespace }}
+      {{- with $vaultConfig.namespaceAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+      {{- end }}
+    {{- end }}
 apiVersion: secrets.hashicorp.com/v1beta1
 kind: VaultAuth
 metadata:
@@ -26,7 +53,7 @@ spec:
   path: {{ $vaultConfig.path | default (printf "%s/config" $resourceName) }}
 
   destination:
-    name: {{ $resourceName }}-config-secret
+    name: {{ $vaultConfig.secretName | default (printf "%s-config-secret" $resourceName) }}
     create: true
 
     {{- if $vaultConfig.destination }}
@@ -37,16 +64,16 @@ spec:
 
   vaultAuthRef: {{ $resourceName }}-auth
 
-{{- if (get (default (dict) $vaultConfig.serviceAccount) "create") | default false }}
+    {{- if (get (default (dict) $vaultConfig.serviceAccount) "create") | default false }}
 ---
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: {{ $serviceAccountName }}
   namespace: {{ $vaultConfig.serviceAccount.namespace | default $vaultConfig.secretDestinationNamespace }}
-{{- end }}
+    {{- end }}
 
-{{- if $vaultConfig.postgresSecret | default false }}
+    {{- if $vaultConfig.postgresSecret | default false }}
 ---
 apiVersion: secrets.hashicorp.com/v1beta1
 kind: VaultStaticSecret
@@ -89,10 +116,10 @@ spec:
   kubernetes:
     role: {{ $resourceName }}
     serviceAccount: postgres-cluster
-{{- end }}
+    {{- end }}
 
 
-{{- if (get (default (dict) $vaultConfig.seaweedfsSecret) "enabled") | default false }}
+    {{- if (get (default (dict) $vaultConfig.seaweedfsSecret) "enabled") | default false }}
 ---
 apiVersion: secrets.hashicorp.com/v1beta1
 kind: VaultStaticSecret
@@ -123,7 +150,7 @@ spec:
   kubernetes:
     role: {{ $resourceName }}-creds
     serviceAccount: {{ $serviceAccountName }}
-{{- end }}
+    {{- end }}
 
-{{- end }}
+  {{- end }}
 {{- end }}

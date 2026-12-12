@@ -28,7 +28,8 @@ selectively applied per cluster with `-var <env>=true`.
 - `flake.nix` — discovers and builds one Terraform package per directory
   under `modules/` that has an `infra.nix`.
 - `modules/<name>/infra.nix` — per-module Terraform generation. Current
-  modules: `authentik`, `miura-auth`, `seaweedfs`, `vault`, `vault-pki`.
+  modules: `authentik`, `miura-auth`, `rclone-bridge`, `seaweedfs`, `vault`,
+  `vault-pki`.
 - `modules/miura-auth/` — the module plus its two entry sources:
   `generator.nix` (derives audience entries from the repository's
   `functions/` funcrepo layout, read through the `personalMonorepo` input) and
@@ -36,7 +37,9 @@ selectively applied per cluster with `-var <env>=true`.
   are imported/read by that module's own `infra.nix`; nothing else uses them.
 - `lib/` — shared helper code, merged into `libFunctions`:
   - `helm-value-loader.nix` — `loadMergedValues "<chart>"`: reads a Helm
-    chart's base `values.yaml` and merges every cluster's
+    chart's base `values.yaml` (from `k8s-resources/<chart>/`, falling back to
+    `applications/<chart>/` for an application chart — `rclone-bridge` reads
+    its `rcloneBridge.remote` that way) and merges every cluster's
     `master-stack.yaml` over it.
   - `vault-secret-generator.nix` — `mkVaultSecret`/`mkVaultSecrets`: turns
     one `vault-config`-shaped entry (or a whole `loadMergedValues
@@ -310,6 +313,20 @@ exercises the Darwin tier.
 - **`mkVaultSecrets` filters `original`; `authentik`/`vault-pki` don't.**
   See "How it works" above — don't assume `original` is uniformly excluded
   across every generator; check the specific one you're touching.
+- **`rclone-bridge` owns its `vault-config` entries' Vault objects.**
+  `modules/rclone-bridge/infra.nix` calls `mkVaultSecret` for the four
+  `vault-config` entries that make up the Google-Drive backup stack
+  (`rclone-bridge`, `longhorn-backup`, `postgres-backup`,
+  `seaweedfs-remote`), and those entries are flagged
+  `terraformManaged: false` so `mkVaultSecrets` in `modules/vault` skips them
+  — otherwise two states would write the same Vault paths. The reason it
+  cannot be values-driven like every other entry: each consumer's
+  `AWS_SECRET_ACCESS_KEY`/`ACCESS_SECRET_KEY` has to be the *same*
+  `random_password` the bridge's own `RCLONE_AUTH_KEY` CSV is built from, and
+  only one module can own that resource. The consumer secrets therefore
+  reference `random_password.<key>-<dataKey>-<env>` by name — renaming those
+  data keys in `modules/rclone-bridge` breaks those references silently
+  (Terraform reports an unknown resource at plan time, not at eval time).
 - **`seaweedfs` and `vault` can both generate the same admin master
   secret — known, untested overlap.** The `seaweedfs` module was refactored
   to be helm-linked and has not been evaluated or tested since that
