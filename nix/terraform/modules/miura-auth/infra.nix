@@ -426,7 +426,7 @@ let
 
         authentik_policy_binding."${gateResource}" = {
           count = gateCount;
-          target = "\${authentik_application.${providerResource}[0].id}";
+          target = "\${authentik_application.${providerResource}[0].uuid}";
           policy = "\${authentik_policy_expression.${gateResource}[0].id}";
           # This is the application's only binding, so ordering is moot; state
           # it rather than leave the provider default to decide.
