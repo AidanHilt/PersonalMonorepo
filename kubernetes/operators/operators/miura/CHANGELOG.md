@@ -9,6 +9,16 @@ guidelines.
 - (**miura**) correct inaccurate information; force release (#321) - (c9257f8) - Aidan Hilt
 #### Continuous Integration
 - (**ci**) fix error handling for manual dispatch (#320) - (0d3c299) - Aidan Hilt
+#### Miscellaneous Chores
+- (**version**) v0.0.1 - (843817b) - github-actions[bot]
+
+- - -
+
+## miura-v0.1.1 - 2026-12-12
+#### Bug Fixes
+- (**miura**) correct inaccurate information; force release (#321) - (c9257f8) - Aidan Hilt
+#### Continuous Integration
+- (**ci**) fix error handling for manual dispatch (#320) - (0d3c299) - Aidan Hilt
 
 - - -
 
