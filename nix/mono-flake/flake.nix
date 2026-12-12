@@ -16,12 +16,12 @@
     nur.url = "github:nix-community/nur";
 
     personalMonorepo = {
-      url = "github:aidanhilt/PersonalMonorepo/project-appocalypse/knative-function-operator";
+      url = "github:aidanhilt/PersonalMonorepo/project-lockstep/operator-release-test-18";
       flake = false;
     };
 
     scripts = {
-      url = "github:aidanhilt/PersonalMonorepo/project-appocalypse/knative-function-operator?dir=nix/scripts";
+      url = "github:aidanhilt/PersonalMonorepo/project-lockstep/operator-release-test-18?dir=nix/scripts";
     };
 
     comin = {
@@ -86,7 +86,7 @@
 
       globals = {
         nixConfig = inputs.personalMonorepo + "/nix";
-        personalMonorepoBranch = "main";
+        personalMonorepoBranch = "project-lockstep/operator-release-test-18";
         personalMonorepoURL = "https://github.com/AidanHilt/PersonalMonorepo";
       };
 

@@ -2,7 +2,7 @@ env: staging-cluster
 hostnames:
   - staging-cluster-lb.lan
   - 192.168.86.201
-gitRevision: project-appocalypse/knative-function-operator
+gitRevision: project-lockstep/operator-release-test-18
 knative:
   enabled: true
 authentik:

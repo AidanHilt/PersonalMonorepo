@@ -109,17 +109,17 @@
       },
       "locked": {
         "dir": "nix/scripts",
-        "lastModified": 1794407110,
-        "narHash": "sha256-lKdHi95VaqIhfqLudH75+6tz9wbLL28AsHAT/VyuyS8=",
+        "lastModified": 1797086886,
+        "narHash": "sha256-b9bmp7sftChpySj4Ws5WUGGlAJvkKbspQypQWnEhr1I=",
         "owner": "aidanhilt",
         "repo": "PersonalMonorepo",
-        "rev": "5357e28e96f51bbacf409413d3c26a2960e462da",
+        "rev": "e6a5dc8c5eab2ae7f91007934ff18b07377bdc85",
         "type": "github"
       },
       "original": {
         "dir": "nix/scripts",
         "owner": "aidanhilt",
-        "ref": "project-appocalypse/knative-function-operator",
+        "ref": "project-lockstep/operator-release-test-18",
         "repo": "PersonalMonorepo",
         "type": "github"
       }

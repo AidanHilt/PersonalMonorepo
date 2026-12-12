@@ -10,7 +10,7 @@
     };
 
     personalMonorepo = {
-      url = "github:aidanhilt/PersonalMonorepo/project-appocalypse/knative-function-operator";
+      url = "github:aidanhilt/PersonalMonorepo/project-lockstep/operator-release-test-18";
       flake = false;
     };
   };

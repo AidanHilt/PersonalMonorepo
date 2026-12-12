@@ -6,7 +6,7 @@ hostnames:
 defaultGitRepo: https://github.com/AidanHilt/PersonalMonorepo
 # This is the version of Atils resources we are targeting. That means this is the branch that our own Helm charts will use, as well as any of our static config
 # This is also the branch that will be used for configuration (i.e. values files), unless configuration.configurationRevision is set below
-gitRevision: master
+gitRevision: project-lockstep/operator-release-test-18
 configuration:
   configurationRepo: https://github.com/AidanHilt/PersonalMonorepo
   configurationDirectory: kubernetes/argocd/configuration-data
@@ -332,6 +332,15 @@ metallb:
 # flake (Chart.yaml, CRDs, RBAC and values are all assembled from the operator's
 # source), so there is no chart in this repository for ArgoCD to point at.
 #
+# OCI source, single-URL form: `repo` is the WHOLE chart reference,
+# `oci://ghcr.io/aidanhilt/miura`, with the chart name encoded in the URL, and there
+# is deliberately NO `chart:` field here. For an OCI Helm source ArgoCD resolves the
+# revision against `repoURL` alone and does not compose repoURL+chart the way it does
+# for a classic HTTP Helm repo, so the split entry this started as
+# (`repo: oci://ghcr.io/aidanhilt` + `chart: miura`) resolved the wrong package: the
+# live ComparisonError was `HEAD https://ghcr.io/v2/aidanhilt/manifests/0.1.2` with
+# token scope `repository:aidanhilt:pull` — the chart segment absent → `name invalid`.
+#
 # Pinned to the first published chart version. Until that release exists a cluster
 # enabling this syncs an Application that cannot pull its chart; the pin then is a
 # one-line bump alongside each new release.
@@ -341,10 +350,10 @@ metallb:
 # per-Function edge objects are workload-scoped to that gateway and nothing else).
 miura:
   enabled: false
-  repo: oci://ghcr.io/aidanhilt
-  chart: miura
-  version: 0.1.0
+  repo: oci://ghcr.io/aidanhilt/miura/miura
+  version: 0.1.2
   destinationNamespace: miura
+  chart: miura
   # After the knative-operator (no wave, i.e. 0) because miura consumes it, and
   # after istio's `miura-gateway` (wave 4) because the gateway is what miura's
   # generated RequestAuthentication/AuthorizationPolicy objects attach to and what
@@ -383,6 +392,20 @@ miura-funcrepo:
   gitPath: kubernetes/helm-charts/k8s-resources/miura-funcrepo
   destinationNamespace: miura
   syncWave: "7"
+  # Track the same revision the rest of this cluster reconciles (`gitRevision`)
+  # instead of the chart's own `main` default, which is only right for a
+  # standalone install. main.yaml tpl-renders a top-level `defaultValues` string
+  # against the chart globals, so `$.Values.gitRevision` resolves here, and Helm
+  # merges the resulting `source` map over the chart's values. It has to stay a
+  # BRANCH: funcrepo polls a branch ref, while a tag or SHA pins it permanently
+  # and the generated Functions would stop following new commits. Note
+  # `configuration.enabled: true` REPLACES this block (main.yaml skips an app's
+  # defaultValues then) and this app has no per-cluster values file, so for now
+  # the branch comes from `gitRevision` alone — set per cluster in
+  # configuration-data/<cluster>/master-stack.yaml.
+  defaultValues: |
+    source:
+      ref: "{{ $.Values.gitRevision }}"
 n8n:
   enabled: false
   repo: oci://8gears.container-registry.com/library/n8n

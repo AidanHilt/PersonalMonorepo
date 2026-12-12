@@ -24,9 +24,13 @@ name: monorepo
 paused: false
 source:
   url: https://github.com/AidanHilt/PersonalMonorepo
-  # A tag or full commit SHA here pins the funcrepo permanently (polling is
-  # disabled), so a branch is what you want.
-  ref: master
+  # A branch, not a tag or full commit SHA: those pin the funcrepo permanently
+  # (polling is disabled), so nothing would ever re-sync from a new commit. This
+  # default is the repo's default branch, which is only the right ref for a
+  # standalone install — master-stack overrides it with the cluster's
+  # `gitRevision`, the revision the rest of the cluster reconciles (see the
+  # `miura-funcrepo` entry in kubernetes/helm-charts/k8s-resources/master-stack).
+  ref: main
   # Scan root of the layout, relative to the repository root.
   root: functions
   # Optional duration; unset means the operator-wide --default-poll-interval

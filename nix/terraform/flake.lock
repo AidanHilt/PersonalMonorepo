@@ -55,16 +55,16 @@
     "personalMonorepo": {
       "flake": false,
       "locked": {
-        "lastModified": 1792865369,
-        "narHash": "sha256-tf77fjbeHT7AanDPNV/MUQrDExC2GojWFdMsc2GRD+o=",
+        "lastModified": 1797086886,
+        "narHash": "sha256-b9bmp7sftChpySj4Ws5WUGGlAJvkKbspQypQWnEhr1I=",
         "owner": "aidanhilt",
         "repo": "PersonalMonorepo",
-        "rev": "c94b9392b2d7d5ecf7b0007f0139a58df5662a4d",
+        "rev": "e6a5dc8c5eab2ae7f91007934ff18b07377bdc85",
         "type": "github"
       },
       "original": {
         "owner": "aidanhilt",
-        "ref": "project-appocalypse/knative-function-operator",
+        "ref": "project-lockstep/operator-release-test-18",
         "repo": "PersonalMonorepo",
         "type": "github"
       }
