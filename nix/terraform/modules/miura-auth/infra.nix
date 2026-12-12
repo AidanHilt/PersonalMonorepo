@@ -10,29 +10,49 @@ let
   standalone = false;
 
   # The environment bools terragrunt sets: one bool variable per cluster
-  # directory, hardcoded until a generator for these entries exists.
+  # directory. Hardcoded rather than derived from kubernetes/argocd/
+  # configuration-data: the ENTRY set is derived now (generator.nix below), the
+  # environment list is not.
   environments = [
     "qa-cluster"
     "staging-cluster"
     "prod-cluster"
   ];
 
-  # Entries come from a plain committed YAML file inside this module, not from
-  # Helm values: this module deliberately does not go through the pinned
-  # personalMonorepo input, so editing data.yaml takes effect on the next
-  # terragrunt invocation with no push required. It is a hand-maintained
-  # stopgap for a generator that will derive entries from the repo structure.
+  # Entries come from two sources:
   #
-  # The parse mirrors lib/helm-value-loader.nix: one import-from-derivation step
-  # converts the YAML to JSON with yq-go, which is read back with
-  # builtins.fromJSON (builtins has no fromYAML).
+  # - The repository's own funcrepo layout, through generator.nix: every
+  #   Function manifest declaring triggers.http.auth.jwt contributes one entry
+  #   per declared audience, so a repository-declared audience (e.g.
+  #   functions/jwt-hello's jwt-hello-fixture) gets its Authentik application
+  #   and Vault secret with no hand edit here. That generator reads the
+  #   `personalMonorepo` flake INPUT, exactly like every helm-linked module in
+  #   this flake reads its values -- so a layout change follows the pin (push,
+  #   then `nix flake update personalMonorepo`), and a local `terragrunt` run
+  #   reads the working tree through PERSONAL_MONOREPO_LOCATION
+  #   (terragrunt/root.hcl).
+  # - data.yaml, which is now only the home of audiences with no layout
+  #   manifest: the test matrix's http-jwt-fixture and http-jwt-wrong, minted
+  #   through directly by bruno-matrix. Editing it still takes effect on the
+  #   next terragrunt invocation, no push required.
+  #
+  # Both are parsed the way lib/helm-value-loader.nix parses: one
+  # import-from-derivation step converts the YAML to JSON with yq-go, read back
+  # with builtins.fromJSON (builtins has no fromYAML).
   #
   # Key = audience = Authentik client_id = application name/slug = provider
-  # name, one string everywhere. `enabled` is evaluated here, so a disabled
-  # entry emits no Terraform at all; deleting an entry destroys its resources
-  # on the next apply (normal Terraform semantics, called out because these
-  # entries are test fixtures).
-  entries = lib.filterAttrs (_: entry: (entry.enabled or false) == true) (
+  # name, one string everywhere. For hand entries `enabled` is evaluated here,
+  # so a disabled entry emits no Terraform at all; a derived entry is always
+  # enabled (the manifest's declaration IS the switch). Deleting an entry --
+  # or dropping the audience from its manifest -- destroys its resources on the
+  # next apply (normal Terraform semantics, called out because these entries
+  # are test fixtures).
+  generatedEntries = import ./generator.nix {
+    inherit lib pkgs;
+    repoRoot = inputs.personalMonorepo + "/functions";
+  };
+
+  handEntries = lib.filterAttrs (_: entry: (entry.enabled or false) == true) (
     builtins.fromJSON (
       builtins.readFile (
         pkgs.runCommand "miura-auth-data.json" { } ''
@@ -42,9 +62,38 @@ let
     )
   );
 
+  # One audience key has exactly one owner: it is one Authentik client_id, one
+  # application and one Vault path. A key listed in both places would silently
+  # pick a winner instead of surfacing, which is how two sources of truth for
+  # one audience start to drift.
+  duplicatedKeys = builtins.filter (key: builtins.hasAttr key handEntries) (
+    builtins.attrNames generatedEntries
+  );
+
+  entries =
+    if duplicatedKeys != [ ] then
+      throw ''
+        miura-auth: audience(s) ${lib.concatStringsSep ", " duplicatedKeys} are declared both in modules/miura-auth/data.yaml and in a funcrepo manifest. data.yaml is only for audiences with no layout manifest (the hand-listed test fixtures); remove the duplicate entry there.
+      ''
+    else
+      handEntries // generatedEntries;
+
   # Scope names (e.g. fixture:read) arrive in the token's `scope` claim, but
   # they are not valid in a Terraform resource label, so flatten them.
   safeName = name: builtins.replaceStrings [ ":" "/" "." ] [ "-" "-" "-" ] name;
+
+  # The effective MINT set of one entry: `mintGroups` when the source declares it
+  # (even as an empty list -- declaring it empty is how an author says "nobody",
+  # which matters once the module is fail-closed), else `requiredGroups`, else
+  # nothing. It is deliberately NOT what the provider's scope mappings or the
+  # Vault secret's default_scopes use: required scopes and required groups are
+  # what miura checks in a token, mint groups are who may obtain one.
+  mintGroupsOf =
+    entry:
+    if (entry ? mintGroups) && entry.mintGroups != null then
+      entry.mintGroups
+    else
+      entry.requiredGroups or [ ];
 
   static = {
     variable = {
@@ -72,6 +121,23 @@ let
         type = "bool";
         description = "Use https:// for user-accessible URL if true, http:// otherwise";
         default = true;
+      };
+
+      # The one switch in the mint gate, and module-wide rather than per
+      # environment because it is a policy decision about the audiences, not a
+      # property of a cluster. It only decides the case an entry declares NO
+      # effective mint groups (see mintGroupsOf below): fail-open emits no
+      # policy binding at all, so authentik keeps treating that application as
+      # open and every mint that works today keeps working -- which the
+      # http-jwt-wrong fixture depends on (bruno-matrix's
+      # authTokenWrongAudience mints from an entry that declares no groups and
+      # must keep minting). Fail-closed emits a deny-all binding instead, so
+      # nobody may mint for that audience. An entry that DOES declare mint
+      # groups is gated either way: the switch is not a global on/off.
+      mint_gate_fail_closed = {
+        type = "bool";
+        description = "Audiences whose effective mint group set is empty get a deny-all policy binding when true (fail-closed); false (the default) binds nothing for them and leaves their minting unchanged (fail-open)";
+        default = false;
       };
     };
 
@@ -137,8 +203,9 @@ let
   };
 
   # Groups are FIRST-CLASS per (environment, group): one authentik_group resource
-  # per DISTINCT requiredGroups name across ALL entries, not one per entry that
-  # happens to list it. WHY: an Authentik group is keyed by its NAME, and it
+  # per DISTINCT group name across ALL entries -- requiredGroups AND the
+  # effective mint groups (see mintGroupsOf) -- not one per entry that happens to
+  # list it. WHY: an Authentik group is keyed by its NAME, and it
   # does not reliably accept a second group with the same name -- so the moment
   # two entries listed the same requiredGroups name (e.g. two fixtures both
   # listing fixture-admins), the old per-entry generation emitted two resources
@@ -151,10 +218,14 @@ let
   # goauthentik/authentik issue 24902, fixed by PR 24902 and cherry-picked into
   # the 2026.2/2026.5/2026.8 patch series). Emitting the union once makes
   # duplicate-name creation structurally impossible: every entry's groupIds
-  # below references this same resource id.
+  # below references this same resource id, and so does every mint-gate
+  # expression's group name (which is why mint groups join the union: the gate
+  # can only allow a group that exists).
   groupsByEnvironment = lib.genAttrs environments (
     environment:
-    lib.unique (lib.concatMap (entry: entry.requiredGroups or [ ]) (lib.attrValues entries))
+    lib.unique (
+      lib.concatMap (entry: (entry.requiredGroups or [ ]) ++ mintGroupsOf entry) (lib.attrValues entries)
+    )
   );
 
   # The environment-wide group resources. Kept separate from mkEntryResources
@@ -181,6 +252,50 @@ let
     let
       requiredGroups = entry.requiredGroups or [ ];
       requiredScopes = entry.requiredScopes or [ ];
+
+      # The groups allowed to MINT a token for this audience (see mintGroupsOf),
+      # and the resource address shared by its policy and its binding.
+      mintGroups = mintGroupsOf entry;
+
+      gateResource = "${safeName key}-mint-gate-${environment}";
+
+      # WHAT this gate is: a policy binding on THIS entry's application, which
+      # authentik evaluates on the client_credentials token request itself
+      # (check_policy_access -> PolicyEngine), answering invalid_grant on
+      # rejection. The user under evaluation is the provider's pinned service
+      # account -- the ak-<key>-client_credentials user created below, so the
+      # group check is really "is the pinned service account a member of one of
+      # these groups". Without a binding, authentik treats the application as
+      # open, which is exactly the pre-gate behaviour.
+      #
+      # Non-empty effective set: any-of those group names, i.e. only members of
+      # the declared mint groups may obtain a token for this audience.
+      # Empty effective set: fail-open binds nothing (see
+      # var.mint_gate_fail_closed), fail-closed returns False for everyone.
+      gateExpression =
+        if mintGroups != [ ] then
+          ''
+            # miura-auth: mint gate for audience ${key}. Any-of the entry's
+            # effective mint groups, matched against the groups of the user the
+            # client_credentials request is evaluated as.
+            groups = [group.name for group in request.user.ak_groups.all()]
+            return any(group in groups for group in ${builtins.toJSON mintGroups})
+          ''
+        else
+          ''
+            # miura-auth: audience ${key} declares no mint groups and the module
+            # is fail-closed, so nobody may mint for it.
+            return False
+          '';
+
+      # A gated audience is bound unconditionally (the switch is not a global
+      # on/off); an ungated one is bound only when fail-closed is switched on,
+      # so the default output contains no binding for it at all.
+      gateCount =
+        if mintGroups != [ ] then
+          "\${var.${environment} ? 1 : 0}"
+        else
+          "\${var.${environment} && var.mint_gate_fail_closed ? 1 : 0}";
 
       providerResource = "${key}-${environment}";
 
@@ -212,6 +327,16 @@ let
       # mkGroupResources (see groupsByEnvironment above), NOT at per-entry ones:
       # two entries listing the same group name share one Authentik group, so
       # they must also share one Terraform resource.
+      #
+      # The service account's membership comes from requiredGroups ONLY, not from
+      # the effective mint groups: mint groups answer "who may ask for a token",
+      # while this list is what makes the token's own `groups` claim, so folding
+      # them in would silently widen every token of this audience. The
+      # consequence worth knowing: a source declaring mintGroups that don't
+      # include requiredGroups leaves the pinned service account outside them,
+      # so its own mints are denied until that membership is managed elsewhere.
+      # The requiredGroups fallback (mint set = requiredGroups) is what keeps
+      # today's entries minting.
       groupIds = map (group: "\${authentik_group.${safeName group}-${environment}[0].id}") requiredGroups;
     in
     {
@@ -285,6 +410,28 @@ let
           name = key;
           slug = key;
           protocol_provider = "\${authentik_provider_oauth2.${providerResource}[0].id}";
+        };
+
+        # The mint gate (see gateExpression/gateCount above): an expression
+        # policy plus ONE binding on this entry's own application. It is the
+        # application binding -- not a flow or a group binding -- that has to
+        # carry this, because application policy bindings are what authentik
+        # evaluates on the client_credentials token request; a binding anywhere
+        # else would never run for a mint and would gate nothing.
+        authentik_policy_expression."${gateResource}" = {
+          count = gateCount;
+          name = "miura-${key}-mint-gate";
+          expression = gateExpression;
+        };
+
+        authentik_policy_binding."${gateResource}" = {
+          count = gateCount;
+          target = "\${authentik_application.${providerResource}[0].id}";
+          policy = "\${authentik_policy_expression.${gateResource}[0].id}";
+          # This is the application's only binding, so ordering is moot; state
+          # it rather than leave the provider default to decide.
+          order = 0;
+          negate = false;
         };
       };
     };

@@ -13,8 +13,9 @@ Terraform package: `modules/vault`, `modules/vault-pki`, `modules/authentik`,
 each module is built from — value loading, per-service Vault secret/mount
 generation, Vault PKI cert-manager stacks, SeaweedFS buckets/IAM, Authentik
 proxy applications, and the two Terraform providers (`vault`, `kubernetes`).
-`miura-auth` is the one module that does not read Helm values — see
-["The `miura-auth` stopgap"](#the-miura-auth-stopgap).
+`miura-auth` is the one module that does not read Helm chart values: its entries
+come from this repository's funcrepo layout (`functions/`) plus a small
+hand-listed file — see ["The `miura-auth` entries"](#the-miura-auth-entries).
 
 ## The "helm-linked terraform" concept
 
@@ -73,24 +74,46 @@ environment).
 | `vault` | Creates the Vault Kubernetes auth backend + config, then one Vault KV-v2 mount/policy/auth-role/secret per enabled `vault-config` entry, per environment. | `vault-config` (every entry with `enabled: true`) | Per-entry `tfVar`s declared in `data.*` (e.g. `access_key`, `email`), plus `vault_url`, `vault_token`, `kubeconfig_*` (from the providers) | `standalone = true` — creates the `vault_auth_backend.kubernetes` resource itself. **Must be applied before every other module.** |
 | `vault-pki` | Per environment, per hostname in `istio-ingress-config` (every hostname, including bare IPs — no filtering), creates a root CA, an intermediate CA, and a `cert-manager` Vault role/policy/Kubernetes auth role. | `istio-ingress-config` (`hostnames` list per env) | None beyond the environment bools | `standalone = false` — reads the Kubernetes auth backend via `data.vault_auth_backend.kubernetes`, so it needs `vault` applied first. |
 | `authentik` | Per environment, per non-IP hostname, per `istio-ingress-config` entry with `auth.proxy.enabled: true`, creates an Authentik proxy provider, application, and outpost. | `istio-ingress-config` (every entry with `auth.proxy.enabled: true`) | `authentik_access_url`, `authentik_token`, `authentik_insecure`, `authentik_subdomain`, `secure` | `standalone = false`. Requires a running Authentik instance + API token. |
-| `miura-auth` | Per environment, per enabled `data.yaml` entry (currently the `http-jwt-fixture` and `http-jwt-wrong` test audiences), creates the Authentik OAuth2 provider whose `client_id` **is** the audience, its scope mappings, its groups, a pre-created `service_account` user, the application, and a Vault KV-v2 secret at `miura-auth/<key>` with keys `client_id`, `client_secret`, `default_scopes` (the baseline `"openid profile"` a default mint requests, deliberately *excluding* that entry's `requiredScopes` — the negative JWT-test mints depend on a no-scope mint lacking the scope it is denied for). | **None** — reads `modules/miura-auth/data.yaml` directly, not Helm values; does not touch the pinned `personalMonorepo` input | `authentik_access_url`, `authentik_token`, `authentik_insecure`, `authentik_subdomain`, `secure` | `standalone = false`. Requires a running Authentik instance + API token; `vault` applied first. Pins `goauthentik/authentik` at **2026.5.2** (first series with the writable `grant_types` argument, matching the 2026.5.0 server schema) and sets `grant_types = ["client_credentials"]` on every provider — authentik 2026.5 defaults API-created providers to an *empty* grant allowlist, which denies every grant. also sets `signing_key` to the authentik Self-signed Certificate — with signing_key unset, authentik 2026.5 signs mints with HS256 keyed on the client secret, which the served JWKS cannot verify (upstream issue 9250; diagnosed 2026-12-08). |
+| `miura-auth` | Per environment, per audience entry (layout-derived from `functions/**/miura.yaml`, plus the hand-listed `data.yaml` fixtures), creates the Authentik OAuth2 provider whose `client_id` **is** the audience, its scope mappings, its groups, a pre-created `service_account` user, the application, a mint-gate expression policy + policy binding on that application (which groups may mint for the audience), and a Vault KV-v2 secret at `miura-auth/<key>` with keys `client_id`, `client_secret`, `default_scopes` (the baseline `"openid profile"` a default mint requests, deliberately *excluding* that entry's `requiredScopes` — the negative JWT-test mints depend on a no-scope mint lacking the scope it is denied for). | **None** — not chart values. Reads the repository's `functions/` funcrepo layout through the `personalMonorepo` input (the same input helm-linked modules read, so the same push-then-`nix flake update` rule), plus `modules/miura-auth/data.yaml` for audiences with no layout manifest | `authentik_access_url`, `authentik_token`, `authentik_insecure`, `authentik_subdomain`, `secure`, `mint_gate_fail_closed` (default `false`: an audience with no effective mint groups gets no binding and mints exactly as before; `true` gives it a deny-all binding) | `standalone = false`. Requires a running Authentik instance + API token; `vault` applied first. Pins `goauthentik/authentik` at **2026.5.2** (first series with the writable `grant_types` argument, matching the 2026.5.0 server schema) and sets `grant_types = ["client_credentials"]` on every provider — authentik 2026.5 defaults API-created providers to an *empty* grant allowlist, which denies every grant. also sets `signing_key` to the authentik Self-signed Certificate — with signing_key unset, authentik 2026.5 signs mints with HS256 keyed on the client secret, which the served JWKS cannot verify (upstream issue 9250; diagnosed 2026-12-08). |
 | `seaweedfs` | Per environment: an admin master secret (if `vault-config`'s `seaweedfs` entry is `enabled: true`), plus a bucket + IAM user + Vault secret for every `vault-config` entry with `seaweedfsSecret.enabled: true` (currently `rxresu`, `tandoor`). | `vault-config` (`seaweedfs` entry + any entry's `seaweedfsSecret.enabled`) | `access_key`, `secret_key` (admin creds), `seaweedfs_endpoint` (default `http://localhost:8333`), `kubeconfig_*` | `standalone = false`. Requires a running SeaweedFS instance reachable at `seaweedfs_endpoint`, with admin `access_key`/`secret_key` already provisioned. |
 
-### The `miura-auth` stopgap
+### The `miura-auth` entries
 
-`miura-auth` is the one module here that is not helm-linked: its entries come
-from a plain committed YAML file, `modules/miura-auth/data.yaml`, read with
-`builtins.readFile`/`builtins.fromYAML` while the module evaluates. Hand
-driving that file is a stopgap, deliberately explicit: the intent is that a
-generator derives the entries from the repo structure (the miura Function auth
-specs) later, and until then the file is edited by hand. Because it lives in
-this working tree rather than in the pinned `personalMonorepo` input, a
-`data.yaml` change takes effect on the next `terragrunt` invocation — no push
-and no `nix flake update` (the build is a local path flake build, so the file
-just has to be tracked/staged like any other source). Entries are gated at
-evaluation time on `enabled: true`: a disabled entry emits nothing, and
-deleting an entry destroys its Authentik and Vault resources on the next
-apply.
+`miura-auth` is the one module here that does not read Helm chart values, but
+its entries follow the same input discipline as the helm-linked ones. Two
+sources feed it, both plain YAML read at evaluation time (YAML→JSON via
+`yq-go`, then `builtins.fromJSON` — `builtins` has no `fromYAML`):
+
+1. **The funcrepo layout, `functions/**/miura.yaml`**, read through
+   `modules/miura-auth/generator.nix`. Every Function manifest declaring
+   `triggers.http.auth.jwt` contributes one entry **per declared audience**, so
+   declaring an audience in the manifest is what provisions its Authentik
+   application and Vault secret — there is no second place to register it. The
+   generator mirrors the operator's own layout rules (scan skips `.`/`_`
+   subtrees and stops at a function directory; the root-first
+   `miura-defaults.yaml` cascade applies; `triggers.http.auth` is replaced
+   *atomically* by a deeper layer, never merged). An entry's key is the
+   **audience string**, not the directory name: `functions/jwt-hello` declares
+   the audience `jwt-hello-fixture`. Each entry carries the manifest's
+   `requiredGroups`, `requiredScopes` and `mintGroups`.
+2. **`modules/miura-auth/data.yaml`**, hand-maintained and now only the home of
+   audiences that have no layout manifest at all — today the test matrix's
+   `http-jwt-fixture` and `http-jwt-wrong` fixtures. A `data.yaml` change takes
+   effect on the next `terragrunt` invocation with no push required (the file is
+   inside this flake's own source, so it just has to be tracked/staged like any
+   other source). Entries are gated at evaluation time on `enabled: true`: a
+   disabled entry emits nothing, and deleting an entry destroys its Authentik
+   and Vault resources on the next apply.
+
+Because the layout half travels through the pinned `personalMonorepo` input,
+it follows the same rule as `values.yaml` changes: push, then
+`nix flake update personalMonorepo` (or set `PERSONAL_MONOREPO_LOCATION` to a
+local checkout — `terragrunt/root.hcl` then overrides the input with
+`--override-input personalMonorepo path:…`, so a local `terragrunt` run reads
+the working tree). An audience key declared in **both** sources is an
+evaluation error rather than a silent winner, and so is an empty derived set
+(or a missing `functions/` root): these entries own live Authentik providers,
+users and Vault secrets, so an empty set would destroy them on the next apply.
 
 One string is the contract for an entry (`key` = the audience): the Authentik
 `client_id` (so `aud` in the minted token is the key, and a Function declaring
@@ -112,6 +135,40 @@ entry, and a
 `service_account` user pre-created under the name Authentik auto-generates for
 an M2M provider (`ak-<key>-client_credentials`) — whether issuance reuses that
 account is verified on the first real token mint, not by this module.
+
+#### The mint gate
+
+Each entry also gets a **mint gate**: an `authentik_policy_expression` plus an
+`authentik_policy_binding` on that entry's own application. Authentik
+evaluates application policy bindings on the `client_credentials` token request
+itself, against the provider's pinned service account, so a rejected caller is
+answered `invalid_grant` at issuance instead of receiving a token the edge
+later refuses.
+
+Which groups may mint is the entry's **effective mint set**: `mintGroups` if
+the source declares it (even as an empty list), otherwise `requiredGroups`,
+otherwise nothing. Non-empty means one binding whose expression checks
+any-of those group names against the request user's groups; those group names
+also join the per-environment `authentik_group` union, so a mint group is
+guaranteed to exist as a managed group. Empty is where the module-wide
+`mint_gate_fail_closed` variable (default `false`) decides:
+
+- **fail-open (default)** — no binding is emitted at all. Authentik treats an
+  application with no policy bindings as open, so minting is unchanged from
+  before the gate existed. This is not cosmetic: `http-jwt-wrong` declares no
+  groups, and `bruno-matrix`'s `authTokenWrongAudience` fixture mints from its
+  provider to get the `401` it asserts.
+- **fail-closed** — a deny-all binding is emitted, so nobody may mint for that
+  audience. Turning it on is a per-application decision made with
+  `-var mint_gate_fail_closed=true`, never a default.
+
+Mint groups are *not* added to the service account's own membership: that stays
+`requiredGroups`, because it is what the token's `groups` claim carries, and
+widening it would widen every token this audience mints. So a source that
+declares `mintGroups` not including `requiredGroups` puts the pinned service
+account outside the gate it is also subject to, and its mints are denied until
+that membership is managed elsewhere — the `requiredGroups` fallback is exactly
+what keeps the entries that declare no `mintGroups` minting.
 
 Every provider also sets `grant_types = ["client_credentials"]` explicitly.
 Since authentik 2026.5.0 the server keeps a per-provider grant-type allowlist
