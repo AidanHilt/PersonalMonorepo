@@ -1,21 +1,25 @@
 name: check-cog-sync
-
+# Guards cog.toml's generated section against drift, for BOTH package roots
+# sync-cog-packages manages: the container images under
+# nix/custom-images/images and the operators under
+# kubernetes/operators/operators. Both roots are passed explicitly so the
+# check covers exactly what the release flow would regenerate.
 on:
   pull_request:
     paths:
       - "nix/custom-images/images/**"
-
+      - "kubernetes/operators/operators/**"
 jobs:
   check:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@v5
-
       - name: Install Nix
         uses: cachix/install-nix-action@v27
-
       - name: Check cog.toml is in sync
         run: |
           nix run "path:nix/scripts#sync-cog-packages" -- \
-            -images-dir nix/custom-images/images -check
+            -images-dir nix/custom-images/images \
+            -operators-dir kubernetes/operators/operators \
+            -check

@@ -1,0 +1,277 @@
+name: release-versioned-package
+# self-versioned only, for BOTH package roots. Triggered by tags
+# cocogitto/prepare-release produces: <package>-v<semver>. Only the package
+# name is parsed from the ref; WHICH flake owns that package is resolved by
+# probing each flake for packages.<system>.<package>.imageName, so adding a
+# package needs no change here and there is no hand-maintained
+# package -> flake table to drift. sync-cog-packages guarantees the name is
+# unique across both roots, so at most one probe can hit.
+#
+# What gets published, per root:
+#
+#   container images (nix/custom-images): a per-arch image pushed from each
+#     architecture's own runner, folded into one multi-arch index under the
+#     arch-less <version> tag, which is also tagged `latest`.
+#
+#   operators (kubernetes/operators): the same per-arch images and the same
+#     multi-arch index, PLUS the operator's packaged Helm chart pushed to
+#     oci://ghcr.io/aidanhilt/<name>. Both arches are pushed from a SINGLE
+#     x86_64 runner: an operator image is cross-compiled by the Go toolchain,
+#     so packages.x86_64-linux.<name>-image-arm64 really is the arm64 image
+#     (see kubernetes/operators/IMPLEMENTERS.md "Image"). The chart is pushed
+#     with a plain `helm push` of the nix-built packaged tgz — no third-party
+#     push action.
+#
+# Publishing is all this workflow does. It deploys nothing: no ArgoCD
+# application, no helm upgrade of a live cluster.
+#
+# In both cases the per-arch pushed tag comes straight from nix2container's
+# own `imageName`/`imageTag` attributes on each built package, so the per-arch
+# push needs no manually-constructed destination at all: `copyToRegistry`
+# already knows exactly where to push. The only thing this workflow computes
+# itself is the combined, arch-less tag for the final multi-arch index,
+# derived by stripping the known "-<system>" suffix off a per-arch tag — and
+# it refuses to publish if the two arches disagree on that base version.
+on:
+  push:
+    tags:
+      - "*-v*.*.*"
+env:
+  IMAGES_FLAKE: path:nix/custom-images
+  OPERATORS_FLAKE: path:kubernetes/operators
+  REGISTRY: ghcr.io
+jobs:
+  parse-tag:
+    runs-on: ubuntu-24.04
+    outputs:
+      package: ${{ steps.parse.outputs.package }}
+    steps:
+      - id: parse
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          package="${tag%-v*}"
+          echo "package=$package" >> "$GITHUB_OUTPUT"
+  # Which flake owns this package. Split into its own job so every later job
+  # can gate on `needs.resolve.outputs.source` instead of each re-probing, and
+  # so a tag naming no package at all fails once, loudly, before anything is
+  # built.
+  resolve:
+    needs: parse-tag
+    runs-on: ubuntu-24.04
+    outputs:
+      source: ${{ steps.probe.outputs.source }}
+      flake: ${{ steps.probe.outputs.flake }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+      - name: Install Nix
+        uses: cachix/install-nix-action@v27
+      - name: Resolve the flake that owns this package
+        id: probe
+        run: |
+          pkg="${{ needs.parse-tag.outputs.package }}"
+          while read -r source flake; do
+            [ -n "$source" ] || continue
+            if nix eval --raw "${flake}#packages.x86_64-linux.${pkg}.imageName" >/dev/null 2>&1; then
+              echo "source=${source}" >> "$GITHUB_OUTPUT"
+              echo "flake=${flake}" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done <<EOF
+          images ${{ env.IMAGES_FLAKE }}
+          operators ${{ env.OPERATORS_FLAKE }}
+          EOF
+          echo "::error::no package '${pkg}' exposes imageName in either flake — tag ${GITHUB_REF_NAME} does not name a releasable package"
+          exit 1
+  # --- container images path (unchanged behaviour) -------------------------
+  build-images:
+    needs: [parse-tag, resolve]
+    if: needs.resolve.outputs.source == 'images'
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [x86_64-linux, aarch64-linux]
+        include:
+          - system: x86_64-linux
+            runner: ubuntu-24.04
+          - system: aarch64-linux
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+      - name: Install Nix
+        uses: cachix/install-nix-action@v27
+      - name: Log in to GHCR
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | \
+            nix run nixpkgs#crane -- auth login "${{ env.REGISTRY }}" \
+              --username "${{ github.actor }}" --password-stdin
+      - name: Push per-arch image
+        run: |
+          nix run "${{ needs.resolve.outputs.flake }}#packages.${{ matrix.system }}.${{ needs.parse-tag.outputs.package }}.copyToRegistry"
+  publish-image-index:
+    needs: [parse-tag, resolve, build-images]
+    if: needs.resolve.outputs.source == 'images'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+      - name: Install Nix
+        uses: cachix/install-nix-action@v27
+      - name: Install crane
+        uses: imjasonh/setup-crane@v0.4
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | crane auth login "${{ env.REGISTRY }}" -u "${{ github.actor }}" --password-stdin
+      - name: Derive refs
+        id: refs
+        run: |
+          pkg="${{ needs.parse-tag.outputs.package }}"
+          flake="${{ needs.resolve.outputs.flake }}"
+          image_name=$(nix eval --raw "${flake}#packages.x86_64-linux.${pkg}.imageName")
+          x86_tag=$(nix eval --raw "${flake}#packages.x86_64-linux.${pkg}.imageTag")
+          arm_tag=$(nix eval --raw "${flake}#packages.aarch64-linux.${pkg}.imageTag")
+
+          # Both per-arch tags are expected to share a common prefix,
+          # with the flake appending "-<system>". Strip it to get the
+          # combined, arch-less tag for the multi-arch index.
+          final_tag="${x86_tag%-x86_64-linux}"
+          if [ "${arm_tag%-aarch64-linux}" != "$final_tag" ]; then
+            echo "::error::x86_64 and aarch64 image tags disagree on their base version" \
+              "(${x86_tag} vs ${arm_tag}) — refusing to publish a mismatched multi-arch index"
+            exit 1
+          fi
+
+          echo "x86_ref=${image_name}:${x86_tag}" >> "$GITHUB_OUTPUT"
+          echo "arm_ref=${image_name}:${arm_tag}" >> "$GITHUB_OUTPUT"
+          echo "final_ref=${image_name}:${final_tag}" >> "$GITHUB_OUTPUT"
+      - name: Assemble multi-arch index
+        run: |
+          crane index append \
+            -m "${{ steps.refs.outputs.x86_ref }}" \
+            -m "${{ steps.refs.outputs.arm_ref }}" \
+            -t "${{ steps.refs.outputs.final_ref }}"
+          crane tag "${{ steps.refs.outputs.final_ref }}" latest
+      - name: Extract changelog excerpt
+        run: |
+          pkg="${{ needs.parse-tag.outputs.package }}"
+          changelog_path=$(git grep -A1 "^\[packages.${pkg}\]" cog.toml \
+            | grep changelog_path | sed -E 's/.*"(.*)".*/\1/')
+          awk '/^## /{c++} c==1{print} c==2{exit}' "$changelog_path" \
+            > /tmp/release-notes.md
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          body_path: /tmp/release-notes.md
+  # --- operators path ------------------------------------------------------
+  # One runner does everything: both per-arch pushes, the index, and the chart.
+  # That is possible only because the operators flake cross-compiles its images
+  # (see the header comment); nothing here needs an arm64 builder.
+  publish-operator-package:
+    needs: [parse-tag, resolve]
+    if: needs.resolve.outputs.source == 'operators'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+      - name: Install Nix
+        uses: cachix/install-nix-action@v27
+      - name: Install crane
+        uses: imjasonh/setup-crane@v0.4
+      - name: Install Helm
+        run: nix profile install nixpkgs#kubernetes-helm
+      - name: Log in to GHCR
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | crane auth login "${{ env.REGISTRY }}" -u "${{ github.actor }}" --password-stdin
+          echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login "${{ env.REGISTRY }}" -u "${{ github.actor }}" --password-stdin
+      - name: Derive refs
+        id: refs
+        run: |
+          pkg="${{ needs.parse-tag.outputs.package }}"
+          flake="${{ needs.resolve.outputs.flake }}"
+
+          # Both arches are evaluated out of the SAME system: the operators
+          # flake cross-compiles, so `-image-arm64` is the arm64 image (and
+          # carries the arm64 tag) no matter which system set built it.
+          image_name=$(nix eval --raw "${flake}#packages.x86_64-linux.${pkg}-image-amd64.imageName")
+          x86_tag=$(nix eval --raw "${flake}#packages.x86_64-linux.${pkg}-image-amd64.imageTag")
+          arm_tag=$(nix eval --raw "${flake}#packages.x86_64-linux.${pkg}-image-arm64.imageTag")
+
+          final_tag="${x86_tag%-x86_64-linux}"
+          if [ "${arm_tag%-aarch64-linux}" != "$final_tag" ]; then
+            echo "::error::amd64 and arm64 image tags disagree on their base version" \
+              "(${x86_tag} vs ${arm_tag}) — refusing to publish a mismatched multi-arch index"
+            exit 1
+          fi
+
+          # The tag itself came from the operator's VERSION file (via the
+          # per-package cocogitto bump hook). If they disagree the bump hook
+          # did not run, and releasing would publish content and a chart
+          # version that do not match the tag.
+          if [ "${GITHUB_REF_NAME}" != "${pkg}-v${final_tag}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match the packaged version ${pkg}-v${final_tag} — VERSION was not bumped"
+            exit 1
+          fi
+
+          echo "x86_ref=${image_name}:${x86_tag}" >> "$GITHUB_OUTPUT"
+          echo "arm_ref=${image_name}:${arm_tag}" >> "$GITHUB_OUTPUT"
+          echo "final_ref=${image_name}:${final_tag}" >> "$GITHUB_OUTPUT"
+          echo "final_tag=${final_tag}" >> "$GITHUB_OUTPUT"
+          echo "chart_repo=oci://${image_name}" >> "$GITHUB_OUTPUT"
+      - name: Push per-arch images
+        run: |
+          pkg="${{ needs.parse-tag.outputs.package }}"
+          flake="${{ needs.resolve.outputs.flake }}"
+          nix run "${flake}#packages.x86_64-linux.${pkg}-image-amd64.copyToRegistry"
+          nix run "${flake}#packages.x86_64-linux.${pkg}-image-arm64.copyToRegistry"
+      - name: Assemble multi-arch index
+        run: |
+          crane index append \
+            -m "${{ steps.refs.outputs.x86_ref }}" \
+            -m "${{ steps.refs.outputs.arm_ref }}" \
+            -t "${{ steps.refs.outputs.final_ref }}"
+          crane tag "${{ steps.refs.outputs.final_ref }}" latest
+      - name: Push Helm chart
+        run: |
+          pkg="${{ needs.parse-tag.outputs.package }}"
+          flake="${{ needs.resolve.outputs.flake }}"
+
+          chart_path=$(nix build "${flake}#packages.x86_64-linux.${pkg}-chart" \
+            --no-link --print-out-paths)
+
+          # Chart.yaml's `version` is synthesised from the same VERSION file the
+          # image tags came from; a mismatch here means the chart would be
+          # published under a version nobody asked for.
+          chart_version=$(awk '$1 == "version:" { gsub(/"/, "", $2); print $2; exit }' \
+            "${chart_path}/Chart.yaml")
+          if [ "${chart_version}" != "${{ steps.refs.outputs.final_tag }}" ]; then
+            echo "::error::chart version ${chart_version} does not match the release version ${{ steps.refs.outputs.final_tag }}"
+            exit 1
+          fi
+
+          helm push "${chart_path}"/packaged/*.tgz "${{ steps.refs.outputs.chart_repo }}"
+      - name: Extract changelog excerpt
+        run: |
+          pkg="${{ needs.parse-tag.outputs.package }}"
+          changelog_path=$(git grep -A1 "^\[packages.${pkg}\]" cog.toml \
+            | grep changelog_path | sed -E 's/.*"(.*)".*/\1/')
+          awk '/^## /{c++} c==1{print} c==2{exit}' "$changelog_path" \
+            > /tmp/release-notes.md
+          if [ ! -s /tmp/release-notes.md ]; then
+            echo "Operator \`${pkg}\` ${GITHUB_REF_NAME}." > /tmp/release-notes.md
+          fi
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          body_path: /tmp/release-notes.md

@@ -49,9 +49,13 @@ An operator directory (`operators/<name>/`) must contain:
 
 Optionally:
 
-- `VERSION` — a file whose contents become the chart's `version`/
-  `appVersion`. If absent, the flake's own `shortRev` (or `dirtyShortRev`
-  for an uncommitted tree) is used instead.
+- `VERSION` — a file whose first non-empty line becomes the chart's
+  `version` and `appVersion`, and the base of every published image/chart
+  tag (see [IMPLEMENTERS.md](IMPLEMENTERS.md#release-flow)). Every operator
+  needs one to be releasable: a `go.mod`-bearing directory without it is
+  rejected by `sync-cog-packages`. If absent, the flake's own `shortRev`
+  (or `dirtyShortRev` for an uncommitted tree) is used instead, which keeps
+  local builds working but is not a releasable version.
 - `chart/values.yaml` — extra, hand-authored Helm values merged with the
   Nix-generated ones. Must not declare `image.tag` or `chart.version`
   — those keys are owned by the Nix side (`image.tag` only as a default,

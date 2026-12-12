@@ -17,6 +17,13 @@ Two files carry all the logic:
   `<name>-image`, `<name>-image-amd64`, `<name>-image-arm64`,
   `<name>-chart` packages per operator plus a `default` `linkFarm`
   aggregate of every operator's image + chart.
+
+  Those packages are also this flake's **publishing surface**: each image
+  package additionally carries `imageName` (`ghcr.io/aidanhilt/<name>`),
+  `imageTag` (`<version>-<system>`, see "Release flow" below) and
+  nix2container's own `copyToRegistry` push wrapper. That is the same
+  interface `nix/custom-images` exposes, so one release workflow handles
+  both roots — see "Release flow".
 - `nix/mk-operator.nix` — the shared builder invoked once per operator.
   Everything under `operators/` is data; adding an operator means adding
   a directory, not writing Nix.
@@ -191,11 +198,20 @@ architecture of the binary inside them. `operator-reconcile` builds one of
 the explicit two, chosen by the architecture of the node it deploys to (see
 [README.md](README.md)'s "Local dev loop").
 
-`imageTag` is an interim placeholder equal to `chartVersion` (see "Chart
-assembly" below) — every build's image gets a tag equal to its own chart
-version for now. This is meant to be replaced by an auto-incrementing
-semver scheme once charts are actually published; it is not meant to be
-relied on as a stable identity beyond that.
+`imageTag` is `<version>-<system>`: the `VERSION` literal (see "Release
+flow" below) with the system name appended — `0.1.0-x86_64-linux` for the
+amd64 image, `0.1.0-aarch64-linux` for the arm64 one. The suffix is derived
+from the image's **target architecture**, never from the system the package
+was evaluated in: because the binary is cross-compiled (see the next
+paragraph), `packages.x86_64-linux.<name>-image-arm64` and
+`packages.aarch64-darwin.<name>-image-arm64` are the same arm64 image and
+have to resolve to the same tag. That equality is what lets CI push both
+arches from a single x86_64 runner. The release workflow strips the known
+`-<system>` suffix to get the arch-less `<version>` tag the multi-arch index
+is published under.
+
+`imageName` is `ghcr.io/aidanhilt/<name>` — hardcoded to the same namespace
+`nix/custom-images` publishes to, with no per-operator override.
 
 What the image contains, and why:
 
@@ -292,9 +308,27 @@ operator's own `chart/`):
   never confused.
 - `Chart.yaml` is always synthesized by `mk-operator.nix`, never read
   from `operators/<name>/chart/` — there is no per-operator `Chart.yaml`
-  to maintain. `version` and `appVersion` are both set to: the contents
-  of `operators/<name>/VERSION` if that file exists; else
-  `self.shortRev`; else `self.dirtyShortRev` (uncommitted tree).
+  to maintain. `appVersion` is set to: the first non-empty line of
+  `operators/<name>/VERSION` if that file exists; else `self.shortRev`;
+  else `self.dirtyShortRev` (uncommitted tree). Reading the first line
+  rather than the raw file matters: a committed text file almost always
+  ends with a newline, and carrying it into `appVersion` and the image tag
+  would produce a tag no registry client can reference.
+
+  `version` is the same value, except that it falls back to `0.0.0` rather
+  than to a revision: Helm rejects a `Chart.yaml` whose `version` is not
+  valid semver, so the revision-hash fallback that `appVersion` and the
+  image tag tolerate cannot be used there. Only scaffolding without a
+  `VERSION` file is affected — every releasable operator has one (see
+  "Release flow").
+
+  That one `VERSION` literal is therefore the single source of truth for
+  the chart `version`, the chart `appVersion`, the per-arch image tags and
+  the published OCI chart tag.
+- `values.yaml`'s Nix-supplied `image.tag` default is the arch-less
+  `<version>` (not the per-arch `imageTag`), because that is the tag the
+  multi-arch index is published under — the per-arch `-<system>` tags are
+  an implementation detail of how that index is assembled.
 - `values.yaml` is a `yq eval-all` merge of two sources: the
   Nix-generated values (`{ image.tag, chart.version }`) and, if
   present, `operators/<name>/chart/values.yaml`. This is structured
@@ -348,6 +382,70 @@ Nix at build time):
   per cluster. Installing the same chart twice under different release
   names in one cluster will collide on these names.
 
+## Release flow
+
+Publishing is cocogitto-driven, and shares one pipeline with
+`nix/custom-images`: one `cog.toml`, one bump flow, one release PR. Nothing
+here deploys anything — publishing an operator's image and chart is the end
+of the line (no ArgoCD application, no `helm upgrade`).
+
+1. **The version lives in `operators/<name>/VERSION`** — one bare semver
+   literal (`0.1.0`), nothing else. It is the single source of truth:
+   `nix/mk-operator.nix` reads it for the chart `version`/`appVersion`, the
+   image tag and the OCI chart tag, so bumping that one line moves every
+   artefact together. A missing or non-semver `VERSION` is a hard error in
+   `sync-cog-packages`, not a silent fallback.
+2. **`sync-cog-packages` registers the operator** (`nix/scripts`). Its
+   second discovery root is this flake's `operators/` directory; anything
+   with a `go.mod` is an operator, so there is no separate registration
+   step. It writes a `[packages.<name>]` table into `cog.toml`'s generated
+   section with `path`, `changelog_path` (`<dir>/CHANGELOG.md`),
+   `tag_prefix = "<name>-"` and a bump hook that rewrites the `VERSION`
+   line. Operator names share one namespace with the image packages under
+   `nix/custom-images/images`, and a collision is a hard error — the name
+   becomes a cocogitto package key and a `<name>-v<version>` tag.
+3. **`prepare-release.yml`** (`.github/workflows`) runs on pushes onto
+   `main` touching `kubernetes/operators/**`. It syncs `cog.toml` for both
+   roots, then either `cog bump --auto` (scoped to packages with qualifying
+   conventional commits) or, when **shared** operators scaffolding changed
+   (`flake.nix`, `flake.lock`, `nix/mk-operator.nix`, `nix/templates/**`),
+   a force patch-bump of every operator package in this root. That split is
+   deliberate: a shared-builder change has no per-package commit scope, so
+   it is treated as an unconditional patch release across the fleet, while
+   a change to one operator's own source stays scoped to that operator. The
+   image packages under `nix/custom-images/images` are force-bumped only by
+   their own flake's files, never by ours.
+4. **The bump produces a `<name>-v<version>` tag** (`miura-v0.1.0`), which
+   triggers `release-versioned-package.yml`. That workflow resolves which
+   flake owns the package by probing `packages.x86_64-linux.<pkg>.imageName`
+   in each, then for an operator:
+   - pushes `packages.x86_64-linux.<name>-image-amd64` and
+     `.-image-arm64` via their own `copyToRegistry` attributes — both from
+     one x86_64 runner, since the images are cross-compiled;
+   - folds those two platform manifests into the arch-less `<version>`
+     multi-arch index (and tags it `latest`) with `crane index append`,
+     refusing to publish if the two per-arch tags disagree on the base
+     version;
+   - builds `<name>-chart`, checks its synthesised `version` matches the
+     tag, and `helm push`es the packaged tgz to
+     `oci://ghcr.io/aidanhilt/<name>`;
+   - cuts a GitHub Release from the changelog excerpt for that package.
+
+So a released operator publishes:
+
+| Artefact | Where |
+| --- | --- |
+| image, amd64 manifest | `ghcr.io/aidanhilt/<name>:<version>-x86_64-linux` |
+| image, arm64 manifest | `ghcr.io/aidanhilt/<name>:<version>-aarch64-linux` |
+| image, multi-arch index | `ghcr.io/aidanhilt/<name>:<version>` and `:latest` |
+| Helm chart | `oci://ghcr.io/aidanhilt/<name>`, chart version `<version>` |
+| git tag / GitHub Release | `<name>-v<version>` |
+
+In PR release mode (`RELEASE_MODE=pr`) the bump lands on a `release/auto`
+branch first and `release-container-pr-merged.yml` pushes the tags once that
+PR merges, so the tag-triggered workflow can never fire before `main` has
+the commit.
+
 ## Checks
 
 `flake.nix` exposes `checks.<system>` for all four systems — `x86_64-linux`,
@@ -374,11 +472,18 @@ agent-validate; }`:
 - `agent-validate` — the aggregate. An empty-output marker `runCommand`
   named `aggregate-check` whose `buildInputs` are every per-operator package
   (`binary`, `crds`, `rbac`, `chart`), every per-operator `<name>-vet` check,
-  the `operator-images` `linkFarm` (all three images per operator) and the
-  `statix` fixture — so `nix build .#checks.<system>.agent-validate` really
-  builds the operators, not just evaluates them. `default` (the image+chart
-  `linkFarm`) is deliberately not a build input: it only links outputs
-  already covered.
+  the `operator-images` `linkFarm` (all three images per operator), the
+  `statix` fixture and the `operator-publish-interface` fixture — so
+  `nix build .#checks.<system>.agent-validate` really builds the operators,
+  not just evaluates them. `default` (the image+chart `linkFarm`) is
+  deliberately not a build input: it only links outputs already covered.
+
+  The `operator-publish-interface` fixture exists because the release workflow
+  consumes attributes the rest of the flake never touches
+  (`imageName`/`imageTag`/`copyToRegistry` on the image packages, see "Release
+  flow" below). It forces those to evaluate and builds the two
+  `copyToRegistry` wrapper scripts — pushing nothing — so breaking the
+  publishing interface fails here instead of only at release time.
 
   The images go in behind a `linkFarm` rather than directly because
   `nix2container.buildImage`'s output is a bare `image-<name>.json` **file**,
@@ -511,6 +616,12 @@ applied as YAML and break the loop.
 
 ## Gotchas
 
+- **`VERSION` is required, not optional, once an operator exists.**
+  `sync-cog-packages` hard-errors when a directory with a `go.mod` has no
+  `VERSION` file, or one that isn't a bare semver literal — the flake itself
+  would quietly fall back to the tree's revision, but then the released
+  version would be a commit hash rather than something cocogitto can bump.
+  Only the literal matters: no interpolation, no `v` prefix.
 - **`zz_generated.deepcopy.go` is generated at build time, not
   committed.** `nix/mk-operator.nix`'s `binary` derivation runs
   `controller-gen object paths=./api/...` in a `preBuild` hook before
@@ -558,13 +669,14 @@ applied as YAML and break the loop.
   package builds plus `go vet`) and statix, but nothing lints or templates
   the assembled charts; validating a chart still means building it and
   inspecting it by hand.
-- **`imageTag`/`chartVersion` are an interim placeholder, not a real
-  release scheme.** Every build's image and chart currently share one
-  tag/version (`VERSION` file contents, or `shortRev`/`dirtyShortRev` for
-  an uncommitted tree) — fine for local builds and the dev loop, but not
-  a stable identity to publish against. An auto-incrementing semver
-  scheme, plus actual image/chart publishing, is a separate, later piece
-  of work; this flake does not push or publish anything today.
+- **The published chart's `image.repository` default is still the bare chart
+  name.** `nix/templates/manager.yaml` renders
+  `{{ .Values.image.repository | default .Chart.Name }}`, and `image.tag`
+  defaults to the released `<version>` — but the image now lives at
+  `ghcr.io/aidanhilt/<name>`, so installing the published chart still needs
+  an explicit `--set image.repository=ghcr.io/aidanhilt/<name>` until that
+  template default changes. Left alone here because it is a deployment
+  concern, not a publishing one.
 - **Much of the `Function` spec is accepted by the API but not
   reconciled.** The HTTP serving path is implemented in both auth modes
   (see "Overview" above) and `triggers.events`/`triggers.schedules` are
