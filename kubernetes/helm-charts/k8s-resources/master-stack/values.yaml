@@ -343,7 +343,7 @@ miura:
   enabled: false
   repo: oci://ghcr.io/aidanhilt
   chart: miura
-  version: 0.1.0
+  version: 0.1.2
   destinationNamespace: miura
   # After the knative-operator (no wave, i.e. 0) because miura consumes it, and
   # after istio's `miura-gateway` (wave 4) because the gateway is what miura's
