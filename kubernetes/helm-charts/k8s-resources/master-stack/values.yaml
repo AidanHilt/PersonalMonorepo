@@ -82,6 +82,15 @@ hashi-vault:
   chart: vault
   version: 0.32.0
   destinationNamespace: vault
+  # Wave 8, deliberately AFTER miura (6) and miura-funcrepo (7). vault-config (a
+  # dependentApp below, which inherits this wave) renders a VaultAuth and a
+  # VaultStaticSecret into namespace `miura`, bound to that namespace's `default`
+  # ServiceAccount — so the namespace has to exist before those objects are
+  # applied, and ArgoCD only creates it with the first app that targets it. That
+  # ordering is also what makes the funcrepo's `miura-config-secret` (synced from
+  # Vault by that VaultStaticSecret) land in a namespace whose operator is already
+  # running instead of racing it.
+  syncWave: "8"
   dependentApps:
     vault-secrets-operator:
       repo: https://helm.releases.hashicorp.com
@@ -316,6 +325,64 @@ metallb:
       repo: https://github.com/AidanHilt/PersonalMonorepo
       gitPath: kubernetes/helm-charts/k8s-resources/metallb-config
       useDefaultGitRevision: true
+# The miura operator. Consumed as the OCI chart its own release workflow
+# publishes (kubernetes/operators/: tag `miura-v<version>` → image
+# ghcr.io/aidanhilt/miura:<version> and Helm chart `oci://ghcr.io/aidanhilt/miura`),
+# NOT as a `gitPath` app: the chart is synthesized at build time by the operators
+# flake (Chart.yaml, CRDs, RBAC and values are all assembled from the operator's
+# source), so there is no chart in this repository for ArgoCD to point at.
+#
+# Pinned to the first published chart version. Until that release exists a cluster
+# enabling this syncs an Application that cannot pull its chart; the pin then is a
+# one-line bump alongside each new release.
+#
+# Off by default: only an environment that wants Functions enables it, and such an
+# environment also enables istio's `miura-gateway` dependentApp above (miura's
+# per-Function edge objects are workload-scoped to that gateway and nothing else).
+miura:
+  enabled: false
+  repo: oci://ghcr.io/aidanhilt
+  chart: miura
+  version: 0.1.0
+  destinationNamespace: miura
+  # After the knative-operator (no wave, i.e. 0) because miura consumes it, and
+  # after istio's `miura-gateway` (wave 4) because the gateway is what miura's
+  # generated RequestAuthentication/AuthorizationPolicy objects attach to and what
+  # net-istio routes function hosts through. Ahead of hashi-vault (wave 8) for the
+  # namespace-before-VaultAuth reason recorded there.
+  syncWave: "6"
+  # The published chart's image.repository default is still the bare chart name
+  # (`miura`), while the image lives at ghcr.io/aidanhilt/miura — see
+  # kubernetes/operators/IMPLEMENTERS.md, "Areas for improvement". Set it here so a
+  # cluster that enables miura without a per-env values file still pulls the real
+  # image. `configuration.enabled: true` REPLACES this block (main.yaml skips an
+  # app's defaultValues then), so an environment with a per-env values file has to
+  # restate it there.
+  defaultValues: |
+    image:
+      repository: ghcr.io/aidanhilt/miura
+# The FunctionRepository that points miura at this monorepo's `functions/`
+# directory (functions/miura-defaults.yaml anchors the defaults cascade for every
+# function below the scan root). The chart is
+# kubernetes/helm-charts/k8s-resources/miura-funcrepo, which renders exactly one
+# miura.io/v1alpha1 FunctionRepository; miura generates and owns a Function per
+# directory in that layout that holds a miura.yaml.
+#
+# Wired as a TOP-LEVEL entry with `groupName: miura`, not as a dependentApp of the
+# miura entry above: `common.isAppEnabled` (k8s-resources-common) treats an item as
+# enabled when its own `enabled` is true OR the group it names is enabled, so
+# `miura.enabled: true` in a cluster's configuration-data brings the funcrepo along
+# with the operator, in one place, with no ordering coupling to the parent entry.
+# That is the pattern grouped apps are moving to; dependentApps is the older shape.
+#
+# Wave 7, one behind miura: the funcrepo CR is only meaningful once miura's CRDs
+# and controller are installed and running.
+miura-funcrepo:
+  enabled: false
+  groupName: miura
+  gitPath: kubernetes/helm-charts/k8s-resources/miura-funcrepo
+  destinationNamespace: miura
+  syncWave: "7"
 n8n:
   enabled: false
   repo: oci://8gears.container-registry.com/library/n8n

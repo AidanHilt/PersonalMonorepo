@@ -4,20 +4,29 @@
 #
 # manager.args/manager.env are read by ../../../nix/templates/manager.yaml
 # to configure the operator-wide defaults documented in
-# ../IMPLEMENTERS.md and ../docs/function.md. The values below are
-# placeholders: a real install is expected to override at least
-# default-registry (and usually default-push-secret/default-domain) via
-# --set-string/-f at install time, since there is no single correct
-# default for a registry, push secret, or domain across environments.
+# ../IMPLEMENTERS.md and ../docs/function.md.
+#
+# What is here is the GENERIC baseline: the stack-structural wiring any
+# install in this repository shares (Knative serving instance names, the
+# dedicated function gateway, images, scale/history limits) plus placeholder
+# infrastructure defaults (registry, push secret) that a real install is
+# expected to override with --set-string/-f, since there is no single correct
+# registry or push secret across environments.
+#
+# What is deliberately NOT here is anything that identifies an ENVIRONMENT:
+# the domain function hosts are served under, and the JWT issuer/JWKS pair of
+# that environment's IdP. Those are per-cluster values. The GitOps installs
+# keep them in kubernetes/argocd/configuration-data/<cluster>/miura.yaml (see
+# kubernetes/operators/IMPLEMENTERS.md, "GitOps installation"), which matters
+# because ArgoCD merges value files but REPLACES lists — such a file has to
+# restate this whole manager.args list. Left empty, --default-domain means
+# "no domain configured", which leaves every Function ingress cluster-local,
+# and an empty issuer/JWKS pair means a `auth.mode: Jwt` Function has to
+# supply its own pair.
 manager:
   args:
     - --default-registry=ghcr.io/aidanhilt
     - --default-push-secret=miura-config-secret
-    # The domain miura hands the KnativeServing instance it owns (config-domain)
-    # and therefore the suffix of every Function's public host,
-    # <name>.<domain>. Empty here means "no domain configured", which leaves every
-    # Function ingress cluster-local — a real install must set it.
-    - --default-domain=api.staging-cluster-lb.lan
     # miura owns its Knative Serving instance (2026-12-12): these name it, the
     # release the knative-operator installs, and the edge Service net-istio sends
     # a Function's public host to. The edge Service is the DEDICATED miura gateway
@@ -51,33 +60,6 @@ manager:
     # default-gateway-namespace at all). Miura no longer creates a Gateway object or
     # a VirtualService — routing is net-istio's, from the KnativeServing config above.
     - --ensure-function-gateway=true
-    # Operator-wide JWT defaults for triggers.http.auth.mode: Jwt. The issuer must
-    # match the OAuth2/OIDC provider Terraform owns in Authentik; the JWKS URI is
-    # where the edge fetches that provider's signing keys. A Function may override
-    # both per-instance (triggers.http.auth.jwt.issuer/jwksUri, which the API
-    # requires to be set as a pair). Empty means every Jwt Function has to supply
-    # its own pair: with neither in place the Function settles at
-    # AuthConfigured=False/IssuerMissing and no auth object is written. These name
-    # the staging cluster's provider — the `miura-auth` Terraform module's
-    # `http-jwt-fixture` application (so an accepted token's `aud` is that
-    # application's client id) — so a Function that sets no pair of its own gets
-    # working auth out of the box. An install in another environment overrides
-    # them with --set-string/-f.
-    #
-    # The pair is deliberately split, one destination each (2026-12-08): the issuer
-    # stays the external per-provider URL, because istio only string-matches it
-    # against the token's `iss` claim and never fetches it, while the JWKS URI is
-    # where the gateway pod actually fetches signing keys — so that one names the
-    # Authentik Service in-cluster, the same destination the `iam.` VirtualService
-    # forwards to. The external JWKS URL did not work: envoy resolved it out of its
-    # own pod via the MetalLB .201 wildcard path, a hairpin that never arrives, and
-    # authentik logged ZERO /jwks/ requests across a whole matrix run while every
-    # minted token was 401-rejected for want of a signing key. `http` in-cluster is
-    # intentional (mesh traffic, no TLS hop) and affects nothing else: the issuer
-    # string is unchanged, so the pair stays set and the both-or-neither CEL rule
-    # is satisfied.
-    - --default-jwt-issuer=https://iam.staging-cluster-lb.lan/application/o/http-jwt-fixture/
-    - --default-jwt-jwks-uri=http://authentik-server.authentik.svc.cluster.local/application/o/http-jwt-fixture/jwks/
     - --default-poll-interval=5m
     - --default-base-image=cgr.dev/chainguard/static:latest
     - --ko-image=ghcr.io/ko-build/ko:latest

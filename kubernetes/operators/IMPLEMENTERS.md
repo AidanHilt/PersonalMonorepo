@@ -372,8 +372,10 @@ Nix at build time):
   `Deployment` with no `args`/`env` keys at all. This is the hook an
   operator uses to pass operator-wide flags/config into its manager
   binary without needing its own copy of the Deployment template — see
-  `operators/miura/chart/values.yaml` for a real example (one `--flag=value`
-  entry in `manager.args` per `internal/config` flag) and
+  `operators/miura/chart/values.yaml` for a real example (one
+  `--flag=value` entry in `manager.args` per generic `internal/config`
+  flag; the environment-specific ones live in per-cluster
+  `configuration-data`, see "GitOps installation" below) and
   `operators/miura/IMPLEMENTERS.md` "Operator-wide flags" for the
   corresponding Go-side flag parsing.
 
@@ -382,12 +384,66 @@ Nix at build time):
   per cluster. Installing the same chart twice under different release
   names in one cluster will collide on these names.
 
+### GitOps installation
+
+`miura` is installed by ArgoCD from the chart this flake publishes, so the
+chain is: merge → `prepare-release.yml` bumps `VERSION` → `miura-v<version>`
+tag → `release-versioned-package.yml` pushes image + chart to
+`oci://ghcr.io/aidanhilt/miura` → `master-stack` syncs the pinned chart
+version. Consequences worth knowing before touching this operator's chart:
+
+- **The consuming entry is in `kubernetes/helm-charts/k8s-resources/master-stack/values.yaml`**
+  (`miura:`, `repo: oci://ghcr.io/aidanhilt`, `chart: miura`, a pinned
+  `version`, `destinationNamespace: miura`, `syncWave: "6"`), next to a
+  top-level `miura-funcrepo:` entry carrying `groupName: miura` — so
+  `miura.enabled: true` on a cluster brings the operator and the
+  `FunctionRepository` over this repo's `functions/` tree up together. See
+  [kubernetes/helm-charts/IMPLEMENTERS.md](../../helm-charts/IMPLEMENTERS.md),
+  "Grouped apps and sync waves: the miura pair" for the wave rationale
+  (`miura` 6, `miura-funcrepo` 7, `hashi-vault` 8).
+- **`chart/values.yaml` is the GENERIC baseline only.** It carries the
+  stack-structural wiring (Knative serving instance names, the dedicated
+  function gateway and its selector, images, scale/history limits) and
+  placeholder infrastructure defaults (registry, push secret). It must not
+  carry anything that identifies an environment: no `--default-domain`, no
+  `--default-jwt-issuer`/`--default-jwt-jwks-uri`. Left empty, the first
+  means "no domain configured" and every Function ingress stays
+  cluster-local, and the second means an `auth.mode: Jwt` Function has to
+  supply its own pair.
+- **Environment-specific args live in `configuration-data/<cluster>/miura.yaml`.**
+  ArgoCD merges value files but REPLACES lists, so such a file restates the
+  whole `manager.args` list (generic flags verbatim plus that environment's
+  domain and IdP pair) and also restates `image.repository`, because
+  `master-stack`'s template skips an app's `defaultValues` once its
+  `configuration.enabled` is true. Adding a generic flag to
+  `chart/values.yaml` therefore means adding it to every environment file too;
+  `staging-cluster` is the only environment enabled today.
+- **Namespace `miura`, not `miura-dev`.** The GitOps install owns `miura`;
+  `miura-dev` remains the local dev loop's scratch namespace
+  (`operator-reconcile`, and the `test/api` collection's committed values).
+  Nothing operator-side names its own namespace — `manager.yaml`'s
+  ServiceAccount/ClusterRole are chart-name-based — so the two coexist.
+- **The build push credential comes from Vault, not from this flake.**
+  `vault-config` (`kubernetes/helm-charts/k8s-resources/vault-config`) renders
+  a `VaultAuth`/`VaultStaticSecret` into namespace `miura` that syncs a
+  `dockerconfigjson` into `miura-config-secret`, which is exactly the operator's
+  `--default-push-secret`. The Vault side (mount, KV entry, k8s auth role) is
+  provisioned by `nix/terraform/modules/vault` from that same values file, which
+  expects `miura_username`/`miura_password` (GHCR username + PAT) as terragrunt
+  inputs. GHCR packages are public, so that credential matters for *pushing*
+  built function images, not for pulling them.
+- **Sequencing on a fresh environment:** the pinned chart version and the image
+  it references only exist once a release has been cut, so an environment that
+  enables `miura` before that stays `OutOfSync` — expected, not a regression.
+
 ## Release flow
 
 Publishing is cocogitto-driven, and shares one pipeline with
-`nix/custom-images`: one `cog.toml`, one bump flow, one release PR. Nothing
-here deploys anything — publishing an operator's image and chart is the end
-of the line (no ArgoCD application, no `helm upgrade`).
+`nix/custom-images`: one `cog.toml`, one bump flow, one release PR. The flake
+itself deploys nothing — publishing an operator's image and chart is the end of
+its line (no `helm upgrade`). Consumption is ArgoCD's job and lives in the
+`kubernetes/` tree, not here: see "GitOps installation" above for how
+`master-stack` installs the published miura chart.
 
 1. **The version lives in `operators/<name>/VERSION`** — one bare semver
    literal (`0.1.0`), nothing else. It is the single source of truth:
@@ -674,9 +730,13 @@ applied as YAML and break the loop.
   `{{ .Values.image.repository | default .Chart.Name }}`, and `image.tag`
   defaults to the released `<version>` — but the image now lives at
   `ghcr.io/aidanhilt/<name>`, so installing the published chart still needs
-  an explicit `--set image.repository=ghcr.io/aidanhilt/<name>` until that
-  template default changes. Left alone here because it is a deployment
-  concern, not a publishing one.
+  an explicit `image.repository`. Left alone here because it is a deployment
+  concern, not a publishing one; the GitOps install supplies it from
+  `master-stack` (the `miura` entry's `defaultValues`, and, for an environment
+  with `configuration.enabled`, its own `configuration-data/<cluster>/miura.yaml`
+  — see "GitOps installation" above), and every other consumer has to do the
+  same. Moving that value into `chart/values.yaml` would be the real fix, but
+  it would hardcode this repository's registry into a generic operator chart.
 - **Much of the `Function` spec is accepted by the API but not
   reconciled.** The HTTP serving path is implemented in both auth modes
   (see "Overview" above) and `triggers.events`/`triggers.schedules` are

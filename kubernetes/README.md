@@ -56,6 +56,13 @@ Apps that use `secureValues` instead (see "Secrets" below) do **not** get
 a `configuration.enabled` values file — all of their values must be
 inline in `master-stack.yaml` under `secureValues`.
 
+An entry can also belong to a **group**: give it `groupName: <name>` and it is
+enabled whenever the `<name>` entry's own `enabled` is true, so one flag turns
+on a set of apps. `miura-funcrepo` uses this to ride along with `miura` —
+`miura.enabled: true` enables both. Prefer it over the older `dependentApps`
+shape, which also couples a child's sync wave, namespace and repo to its
+parent's entry.
+
 ## Bootstrapping a cluster
 
 Two supported paths to get ArgoCD and `master-stack` running on a new

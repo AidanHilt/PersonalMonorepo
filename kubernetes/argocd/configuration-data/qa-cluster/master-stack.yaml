@@ -52,4 +52,6 @@ postgres:
   enabled: true
 miura:
   enabled: true
-  destinationNamespace: miura-dev
+  # The GitOps-managed namespace (the local dev loop's `miura-dev` scratch
+  # namespace is a separate, operator-reconcile-managed thing).
+  destinationNamespace: miura

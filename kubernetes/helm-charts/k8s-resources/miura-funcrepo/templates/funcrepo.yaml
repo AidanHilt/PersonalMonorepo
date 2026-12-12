@@ -1,0 +1,34 @@
+{{- /*
+  The single FunctionRepository this chart renders. Optional fields are emitted
+  only when set, so an unset value falls through to the operator-wide default
+  (--default-domain, --default-registry, --default-push-secret) instead of
+  being asserted as an empty string.
+*/ -}}
+apiVersion: miura.io/v1alpha1
+kind: FunctionRepository
+metadata:
+  name: {{ .Values.name }}
+spec:
+  paused: {{ .Values.paused }}
+  source:
+    url: {{ .Values.source.url | quote }}
+    ref: {{ .Values.source.ref | quote }}
+{{- with .Values.source.root }}
+    root: {{ . | quote }}
+{{- end }}
+{{- with .Values.source.pollInterval }}
+    pollInterval: {{ . | quote }}
+{{- end }}
+{{- with .Values.build }}
+  build:
+  {{- with .registry }}
+    registry: {{ . | quote }}
+  {{- end }}
+  {{- with .pushSecretRef }}
+    pushSecretRef:
+      name: {{ . | quote }}
+  {{- end }}
+{{- end }}
+{{- with .Values.domain }}
+  domain: {{ . | quote }}
+{{- end }}

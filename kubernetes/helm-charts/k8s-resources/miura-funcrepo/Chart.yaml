@@ -1,0 +1,6 @@
+apiVersion: v2
+name: miura-funcrepo
+description: A FunctionRepository pointing miura at this repository's functions/ directory
+type: application
+version: 0.0.1
+appVersion: "N/A"

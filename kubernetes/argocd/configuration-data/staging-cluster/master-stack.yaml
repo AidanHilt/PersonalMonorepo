@@ -63,6 +63,16 @@ kyverno:
     enabled: true
 postgres:
   enabled: true
+# The miura operator and, through `groupName: miura` on its master-stack entry,
+# the miura-funcrepo FunctionRepository that scans this repo's functions/ tree.
 miura:
   enabled: true
-  destinationNamespace: miura-dev
+  destinationNamespace: miura
+  # Attach this cluster's per-env values file, configuration-data/staging-cluster/
+  # miura.yaml. It carries the FULL manager.args list (ArgoCD merges value files
+  # but REPLACES lists, so a partial list would drop the generic flags), the two
+  # staging-only args — --default-domain and the Authentik JWT issuer/JWKS pair —
+  # and image.repository, which master-stack sets in the app's defaultValues and
+  # main.yaml skips once configuration.enabled is true.
+  configuration:
+    enabled: true
