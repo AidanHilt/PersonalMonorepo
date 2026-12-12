@@ -20,7 +20,12 @@
       "*": "allow"
     },
     "path_write": {
-      "*": "deny"
+      "/home/pi/.pi/*": "deny",
+      "/home/pi/.cache": "allow",
+      "/tmp/*": "allow",
+      "/private/tmp/*": "allow",
+      "/var/lib/pi/.pi/agent/agents/*": "allow",
+      "/private/var/lib/pi/.pi/agent/agents/*": "allow"
     },
     "read": "allow",
     "find": "deny",

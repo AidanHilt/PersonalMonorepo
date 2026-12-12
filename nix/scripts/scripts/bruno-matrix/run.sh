@@ -18,9 +18,11 @@ set -euo pipefail
 # Minting itself is deliberately not implemented here: authentik-test-token owns
 # that contract (OAuth2 client credentials read out of Vault KV), and this script
 # only knows which mints the collection's token variables want. The entry names
-# below are test-artifact names owned by the miura-auth Terraform module's data
-# file -- change them there first, not here:
+# below are test-artifact names owned by the miura-auth Terraform module -- change
+# them there first, not here: the no-manifest fixtures are hand-listed in
 #   nix/terraform/modules/miura-auth/data.yaml
+# and `jwt-hello-fixture` is derived from the audience declared in
+#   functions/jwt-hello/miura.yaml
 # `http-jwt-fixture` serves the four tokens of the user-authored http-jwt fixture,
 # `jwt-hello-fixture` the four of the repository-declared jwt-hello Function (its
 # audience, in functions/jwt-hello/miura.yaml), and the same wrong-audience

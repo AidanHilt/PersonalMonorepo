@@ -55,6 +55,7 @@ configuration supplies the value when the field is unset.
 | `triggers.http.auth.jwt.audiences` | []string | required when `mode: Jwt` | — | min 1 item; max 32 items; each max length 253 | no |
 | `triggers.http.auth.jwt.requiredGroups` | []string | no | `[]` | token accepted if it carries at least one listed group (any-of), read from the `groups` claim; max 32 items; each max length 253 | no |
 | `triggers.http.auth.jwt.requiredScopes` | []string | no | `[]` | token accepted only if it carries every listed scope (all-of), read from the `scope` claim; max 32 items; each max length 253 | no |
+| `triggers.http.auth.jwt.mintGroups` | []string | no | `[]` | groups allowed to OBTAIN a token for one of the audiences (any-of), read from the prospective token's `groups` claim; consumed only by the Authentik mint gate (`miura-auth` Terraform), never by the edge pair; empty means nobody may mint; max 32 items; each max length 253 | no |
 | `triggers.http.auth.jwt.issuer` | string | no | op default (`--default-jwt-issuer`) | CEL: both `issuer` and `jwksUri` set, or neither; max length 512 | no |
 | `triggers.http.auth.jwt.jwksUri` | string | no | op default (`--default-jwt-jwks-uri`) | CEL: both `issuer` and `jwksUri` set, or neither; max length 512 | no |
 | `triggers.events` | []object | no | `[]` | max 32 items | no |
@@ -94,6 +95,8 @@ enclosing level iterates over it) is bounded:
   length 253
 - `triggers.http.auth.jwt.requiredScopes`: max 32 items, each max
   length 253
+- `triggers.http.auth.jwt.mintGroups`: max 32 items, each max length
+  253
 - `triggers.http.auth.jwt.issuer`: max length 512
 - `triggers.http.auth.jwt.jwksUri`: max length 512
 - `triggers.events`: max 32 items
@@ -698,6 +701,15 @@ How the requirements are enforced:
 - **`requiredScopes`** is all-of: every listed scope must be in the token's
   `scope` claim. Istio treats that claim as space-delimited, so each scope is
   matched individually; the policy carries one deny rule per scope.
+- **`mintGroups` is not an edge rule; it never reaches these objects.** It
+  names who may *obtain* a token for the audience, and its consumer is the
+  `miura-auth` Terraform module, which binds it into the per-application
+  Authentik policy gating client-credentials minting. Miura does not read it:
+  the generated `RequestAuthentication`/`DENY` pair is identical with or
+  without it, and `requiredGroups` stays the edge rule (what a token must
+  carry to be served). An empty list therefore means "nobody may mint" — the
+  fail-closed default — and never "everyone", and it never widens
+  `requiredGroups`.
 
 **The two rejection statuses, and why they are separate.** A request that carries
 **no token at all** is denied by the `DENY` policy's no-principal rule, and the

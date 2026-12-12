@@ -1,8 +1,38 @@
-# Hand-maintained stopgap: the planned generator will produce this file from
-# the repo structure (miura Function auth specs) instead.
+# Hand-listed audiences: ONLY for audiences that have no funcrepo layout
+# manifest of their own.
+#
+# Audiences declared by a Function manifest (functions/<dir>/miura.yaml,
+# triggers.http.auth.jwt.audiences) are GENERATED from the layout by
+# modules/miura-auth/generator.nix -- do not list them here. The module refuses
+# to evaluate if the same key appears in both places, because one key is one
+# Authentik client_id, one application and one Vault path.
+#
+# What is left is the test matrix's own fixtures, which no manifest declares:
+# http-jwt-fixture (served by the user-authored http-jwt Function) and
+# http-jwt-wrong (the wrong-audience provider both 401 cases mint from).
+# kubernetes/operators/operators/miura/test/api/README.md is that contract.
+#
 # Contract: key = audience = Authentik client_id = application name/slug =
 # provider name (one string everywhere), and its credentials live in Vault at
 # mount miura-auth, path <key>.
+#
+# Per-entry keys:
+#   enabled (required to emit anything):
+#     false emits no Terraform at all; deleting an entry destroys its Authentik
+#     and Vault resources on the next apply.
+#   requiredGroups (optional): groups miura accepts in the token's groups claim
+#     (any-of), and the service account's own group membership.
+#   requiredScopes (optional): scopes the provider exposes as scope mappings and
+#     miura checks in the token's scope claim (all-of). Deliberately NOT part of
+#     the Vault secret's default_scopes -- see infra.nix.
+#   mintGroups (optional): groups allowed to MINT a token for this audience,
+#     enforced by a policy binding authentik evaluates on the token request
+#     itself. Effective mint set = mintGroups when this key is declared (even as
+#     an empty list), ELSE requiredGroups, ELSE nothing. When that set is empty
+#     the entry gets a deny-all binding only if the module's
+#     mint_gate_fail_closed variable is switched on; by default (fail-open) it
+#     gets no binding at all and mints exactly as it does today -- which
+#     http-jwt-wrong relies on.
 http-jwt-fixture:
   enabled: true
   requiredGroups:
@@ -11,9 +41,3 @@ http-jwt-fixture:
     - fixture:read
 http-jwt-wrong:
   enabled: true
-jwt-hello-fixture:
-  enabled: true
-  requiredGroups:
-    - fixture-admins
-  requiredScopes:
-    - fixture:read

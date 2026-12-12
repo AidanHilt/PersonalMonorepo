@@ -498,7 +498,16 @@ applied as YAML and break the loop.
   `operators/miura/test/api/README.md`, which is the authoritative contract;
   `operators/miura/IMPLEMENTERS.md` covers how the fixtures are routed.
   `bruno-matrix` (`nix/scripts`) wraps all eight mints plus the `bru run` that
-  consumes them into one command.
+  consumes them into one command. The mint path is unchanged by the mint gate
+  `miura-auth` now emits: each audience's application carries a policy binding
+  that Authentik evaluates on the `client_credentials` request itself (a
+  rejected caller gets `invalid_grant` at issuance rather than a token), and
+  layout-declared audiences (`jwt-hello-fixture` included) are derived from the
+  funcrepo manifests instead of a hand-written list, while audiences with no
+  manifest (`http-jwt-fixture`, `http-jwt-wrong`) stay hand-listed. Under the
+  module's default (fail-open) an audience with no effective mint groups is
+  bound by nothing and mints exactly as before — which the wrong-audience
+  `401` fixture depends on.
 
 ## Gotchas
 

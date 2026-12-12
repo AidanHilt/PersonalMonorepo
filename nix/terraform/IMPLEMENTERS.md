@@ -29,6 +29,11 @@ selectively applied per cluster with `-var <env>=true`.
   under `modules/` that has an `infra.nix`.
 - `modules/<name>/infra.nix` — per-module Terraform generation. Current
   modules: `authentik`, `miura-auth`, `seaweedfs`, `vault`, `vault-pki`.
+- `modules/miura-auth/` — the module plus its two entry sources:
+  `generator.nix` (derives audience entries from the repository's
+  `functions/` funcrepo layout, read through the `personalMonorepo` input) and
+  `data.yaml` (the hand-listed audiences that have no layout manifest). Both
+  are imported/read by that module's own `infra.nix`; nothing else uses them.
 - `lib/` — shared helper code, merged into `libFunctions`:
   - `helm-value-loader.nix` — `loadMergedValues "<chart>"`: reads a Helm
     chart's base `values.yaml` and merges every cluster's
@@ -85,15 +90,25 @@ selectively applied per cluster with `-var <env>=true`.
   the generator that creates it declares `variable.<env> = { type = "bool"; default = false; ...}`.
   Terragrunt (out of scope here) is what actually sets `<env> = true`, by
   setting the input named after its own cluster directory.
-- **One module is not helm-linked**: `miura-auth` reads its entries from its
-  own committed `modules/miura-auth/data.yaml` with
-  `builtins.readFile`/`builtins.fromYAML` at evaluation time instead of
-  `loadMergedValues`, so it never touches the pinned `personalMonorepo` input
-  (no push, no `nix flake update`). Entries are filtered at evaluation time on
-  `enabled: true`, i.e. the enabled set is baked into the generated JSON on
-  every `terragrunt` invocation; the environments are a plain hardcoded Nix
-  list in that `infra.nix` (`qa-cluster`, `staging-cluster`, `prod-cluster`)
-  rather than derived from `configuration-data/`. `data.yaml` still has to be
+- **One module reads no chart values, but does follow the input discipline**:
+  `miura-auth` has two entry sources. `modules/miura-auth/generator.nix`
+  derives entries from the repository's funcrepo layout
+  (`functions/**/miura.yaml`, one entry per declared
+  `triggers.http.auth.jwt.audiences` item) read through the SAME
+  `personalMonorepo` flake input every helm-linked module reads — so a layout
+  change follows that pin (push, then `nix flake update personalMonorepo`, or
+  `PERSONAL_MONOREPO_LOCATION` for a local checkout, which
+  `terragrunt/root.hcl` turns into `--override-input personalMonorepo path:…`).
+  `modules/miura-auth/data.yaml` is hand-maintained and now only holds
+  audiences with no layout manifest (the `http-jwt-fixture` and
+  `http-jwt-wrong` test fixtures); it is inside this flake's own source, so it
+  still takes effect with no push and is filtered at evaluation time on
+  `enabled: true`. A key declared in both sources, a missing `functions/` root
+  and an empty derived set are all evaluation errors by design (an empty set
+  would destroy live Authentik/Vault objects on the next apply). The
+  environments are a plain hardcoded Nix list in that `infra.nix`
+  (`qa-cluster`, `staging-cluster`, `prod-cluster`) rather than derived from
+  `configuration-data/`. `data.yaml` and `generator.nix` both have to be
   tracked/staged (see "New files" below) because the flake source is
   git-filtered.
 - **`original` is not uniformly filtered**. `vault-secret-generator.nix`'s
@@ -132,9 +147,22 @@ selectively applied per cluster with `-var <env>=true`.
   chart's `values.yaml`/`master-stack.yaml` in this repo, **push the
   change**, then run `nix flake update personalMonorepo` here so the pinned
   input picks it up (see "Gotchas" — nothing here reads your working tree).
-  The exception is `miura-auth`: edit `modules/miura-auth/data.yaml` directly,
-  no push and no `nix flake update`. Keep its contract intact — key =
-  audience = Authentik `client_id` = application name/slug = provider name,
+  `miura-auth` has one foot on each side of that rule:
+  - Its **layout-derived audiences** come from
+    `modules/miura-auth/generator.nix`, which reads `functions/**/miura.yaml`
+    through the same `personalMonorepo` input — so a manifest change follows
+    the same push-then-`nix flake update` rule as chart values. Declaring an
+    audience (`triggers.http.auth.jwt.audiences`) is all it takes; the entry
+    key is the audience string, the directory name is only where the manifest
+    lives. `mintGroups` (optional) is read from the same block and falls back
+    to `requiredGroups`; see README's "The mint gate".
+  - Its **hand-listed audiences** live in `modules/miura-auth/data.yaml`, which
+    is still edit-in-place with no push and no `nix flake update`, but is now
+    reserved for audiences with no layout manifest (the test fixtures). A key
+    present in both sources is an evaluation error.
+
+  Keep the shared contract intact — key = audience = Authentik `client_id` =
+  application name/slug = provider name,
   with credentials in Vault at mount `miura-auth`, path `<key>`, keys
   `client_id`, `client_secret`, and optional space-separated
   `default_scopes`. `default_scopes` is the baseline `"openid profile"` a
@@ -143,8 +171,9 @@ selectively applied per cluster with `-var <env>=true`.
   `authTokenNoScope`) depend on a no-scope mint lacking the scope it is
   denied for, so don't append `requiredScopes` back in.
 - **New files**: `git add` them. Nix flakes only see files tracked (or at
-  least staged) by git; an untracked new `lib/*.nix`, `modules/*/infra.nix` or
-  `modules/miura-auth/data.yaml` silently won't be picked up.
+  least staged) by git; an untracked new `lib/*.nix`, `modules/*/infra.nix`,
+  `modules/miura-auth/generator.nix` or `modules/miura-auth/data.yaml`
+  silently won't be picked up.
 - **Formatting/linting**: `nixfmt` (formatting) still runs in
   `agent-validate`'s FORMAT phase, and `statix` (lint) now runs as a flake
   check -- it is one of the fixtures in the `checks.<system>.agent-validate`

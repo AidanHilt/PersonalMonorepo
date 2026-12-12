@@ -37,9 +37,11 @@ One token per JWT request in the collection, four for each of the two JWT
 functions: the user-authored `http-jwt` fixture (audience `http-jwt-fixture`) and
 the repository-declared `jwt-hello` function (audience `jwt-hello-fixture`, from
 `functions/jwt-hello/miura.yaml`). The entry names are test-artifact names owned
-by the `miura-auth` Terraform module
-([data.yaml](../../../terraform/modules/miura-auth/data.yaml)); the scopes are
-what make each token's claim set different.
+by the `miura-auth` Terraform module: the two no-manifest fixtures
+(`http-jwt-fixture`, `http-jwt-wrong`) are hand-listed in
+[data.yaml](../../../terraform/modules/miura-auth/data.yaml), while
+`jwt-hello-fixture` is derived from its manifest's declared audience. The scopes
+are what make each token's claim set different.
 
 | Variable | Mint | Expected answer |
 | --- | --- | --- |
