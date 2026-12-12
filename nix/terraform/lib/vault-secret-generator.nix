@@ -133,13 +133,22 @@ let
       variable =
         builtins.foldl' (acc: x: acc // x) { } (
           lib.mapAttrsToList (dataKey: config: {
-            "${config.tfVar.name}" = lib.filterAttrs (_: v: v != null && v != "") {
+            # Only `null` is dropped. That keeps the two cases a `tfVar` can be in
+            # distinguishable, which is what lets some variables be required and others
+            # be optional-but-empty:
+            #
+            #   no `default` key at all -> attribute is null -> dropped -> Terraform sees
+            #     a plain variable with no default, i.e. required (fails at plan time when
+            #     unset, which is the behaviour every entry has had until now)
+            #   `default: ""`           -> attribute is ""   -> emitted as `default = ""`
+            #     (optional, empty unless supplied)
+            #
+            # A `!= ""` clause here would collapse those two into "required", as it did
+            # before: it made an explicit `default: ""` inert, which is exactly the
+            # ambiguity the rclone-bridge backup-stack variables needed resolved.
+            "${config.tfVar.name}" = lib.filterAttrs (_: v: v != null) {
               description = config.tfVar.description or null;
-              default =
-                if config.tfVar ? default then
-                  if config.tfVar.default == "" then "" else config.tfVar.default
-                else
-                  null;
+              default = config.tfVar.default or null;
               sensitive = config.tfVar.sensitive or null;
               type = config.tfVar.type or null;
             };

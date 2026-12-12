@@ -150,12 +150,10 @@ miura:
       tfVar:
         name: miura_username
         type: string
-        default: ""
     password:
       tfVar:
         name: miura_password
         type: string
-        default: ""
 n8n-config:
   enabled: false
   secretDestinationNamespace: n8n
@@ -435,6 +433,16 @@ your-spotify:
 # declared by BOTH the bridge entry and the consumer entry that signs with it (identical name/description/sensitivity, so
 # the duplicate `variable` blocks merge); that is what lets one secret value be written into the bridge's auth-key CSVs
 # and into that consumer's own Secret.
+#
+# All six variables this family references (`drive_client_id`, `drive_client_secret`, `drive_token` and the three
+# `rclone_auth_key_*`) are declared with `default: ""` -- optional, empty unless supplied -- and every place one of them is
+# declared has to say so, for the same merge reason. These are shared base values, so they apply to every cluster running
+# `nix/terraform/modules/vault`; qa and prod never enable the backup group, and without a default their `vault` plan would
+# fail on "No value for required variable". Staging -- the only environment that turns the group on -- supplies all six
+# from KeePass in `terragrunt/staging-cluster/vault/terragrunt.hcl`, so it never falls back to the defaults. The trade-off is
+# deliberate: an enabled-but-empty deployment fails at use-time (rclone cannot authenticate) instead of at plan-time, which
+# can only happen if the group is enabled somewhere the values were not wired. A `tfVar` with no `default` key at all is
+# still a required variable -- `lib/vault-secret-generator.nix` only drops an absent default.
 rclone-bridge:
   enabled: false
   secretDestinationNamespace: backup
@@ -468,18 +476,21 @@ rclone-bridge:
       tfVar:
         name: rclone_auth_key_longhorn
         type: string
+        default: ""
         sensitive: true
         description: SigV4 secret access key Longhorn's backup target signs with (access id `longhorn`, backup plane)
     authKeyCnpg:
       tfVar:
         name: rclone_auth_key_cnpg
         type: string
+        default: ""
         sensitive: true
         description: SigV4 secret access key CNPG's barman object store signs with (access id `cnpg`, backup plane)
     authKeySeaweedfs:
       tfVar:
         name: rclone_auth_key_seaweedfs
         type: string
+        default: ""
         sensitive: true
         description: SigV4 secret access key SeaweedFS' remote mount signs with (access id `seaweedfs`, data plane)
     authKeyDataPlane:
@@ -492,17 +503,20 @@ rclone-bridge:
       tfVar:
         name: drive_client_id
         type: string
+        default: ""
         description: OAuth client id of the Google Drive remote the rclone-bridge serves
     drive_client_secret:
       tfVar:
         name: drive_client_secret
         type: string
+        default: ""
         sensitive: true
         description: OAuth client secret of the Google Drive remote the rclone-bridge serves
     drive_token:
       tfVar:
         name: drive_token
         type: string
+        default: ""
         sensitive: true
         description: OAuth token JSON of the Google Drive remote the rclone-bridge serves, as printed by `rclone config show <remote>`
 longhorn-backup:
@@ -525,6 +539,7 @@ longhorn-backup:
       tfVar:
         name: rclone_auth_key_longhorn
         type: string
+        default: ""
         sensitive: true
         description: SigV4 secret access key Longhorn's backup target signs with (access id `longhorn`, backup plane)
     # The backup plane: CNPG/Longhorn backups must not be cache-local (see the chart's README).
@@ -547,6 +562,7 @@ postgres-backup:
       tfVar:
         name: rclone_auth_key_cnpg
         type: string
+        default: ""
         sensitive: true
         description: SigV4 secret access key CNPG's barman object store signs with (access id `cnpg`, backup plane)
     AWS_ENDPOINTS: http://rclone-bridge-backup.backup.svc.cluster.local:8080
@@ -567,6 +583,7 @@ seaweedfs-remote:
       tfVar:
         name: rclone_auth_key_seaweedfs
         type: string
+        default: ""
         sensitive: true
         description: SigV4 secret access key SeaweedFS' remote mount signs with (access id `seaweedfs`, data plane)
     # The data plane: this is the live remote mount, so it reads through the VFS cache.

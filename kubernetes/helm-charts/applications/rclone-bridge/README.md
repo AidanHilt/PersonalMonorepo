@@ -93,6 +93,18 @@ credentials for that remote come from the Secret's config file.
 
    The entry path used by the checked-in `terragrunt/staging-cluster/vault/terragrunt.hcl` is `Server/Rclone Bridge`;
    change it there if yours differs.
+
+   **Only a cluster that enables the stack needs these values.** All six variables are declared by the four `vault-config`
+   entries above, in that chart's shared base values, so every cluster running `nix/terraform/modules/vault` gets a
+   `variable` block for them - and each declares `default: ""`, i.e. optional and empty. That is what lets a cluster which
+   never enables the backup group (`qa-cluster`, `prod-cluster`) run its `vault` plan/apply with no KeePass entry and no
+   extra terragrunt input at all. `staging-cluster` is the one that turns the group on (`rclone-bridge: {enabled: true}`
+   in its `master-stack.yaml`, which the entries' `groupName` mirrors into this chart), so it is the one that has to
+   supply all six. The defaults are empty rather than placeholder credentials on purpose: a cluster that enables the
+   stack without wiring the values gets a Vault secret of empty strings and an rclone that fails to authenticate at
+   use-time, instead of every cluster's `vault` plan demanding secrets it will never use. Variables that declare no
+   `default` at all are still required (how `miura_username`/`miura_password` behave), so this is per-variable, not a
+   blanket relaxation.
 4. `drive_token`'s JSON contains a refresh token, so rclone keeps the access token fresh on its own; the value only has to
    be replaced if the refresh token is revoked (Google expires them after 6 months of disuse, or on a password change).
 
