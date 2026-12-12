@@ -63,6 +63,33 @@ name: prepare-release
 #             pushes the tags, which then triggers
 #             release-versioned-package.yml as in direct mode.
 #
+# REQUIRED secret: RELEASE_BOT_TOKEN (i.e. secrets.RELEASE_BOT_TOKEN), and it
+# is required because of GitHub's anti-recursion rule, not because the pushes
+# need extra privilege. A push authenticated with the default GITHUB_TOKEN
+# does NOT create workflow runs — that suppression is deliberate on GitHub's
+# side, and the only events exempt from it are workflow_dispatch and
+# repository_dispatch. So in direct mode the bump commit and its annotated tag
+# would reach origin while BOTH resulting push events are dropped, and the
+# tag-triggered release never runs. The Checkout step below therefore supplies
+# the PAT, which actions/checkout persists as the git push credential (its
+# persist-credentials default), so the pushes below authenticate as the bot
+# identity that owns the token and their events are honoured again. PR mode
+# was never exposed to this: release-container-pr-merged.yml already checks
+# out with this same secret before it tags and pushes.
+#
+# Giving those pushes their events back does mean this workflow is once more a
+# candidate to trigger ITSELF (it watches main for the package paths and
+# cog.toml, and every bump touches cog.toml and the packages). Nothing new is
+# needed to stop that: every commit this job writes already carries `[skip
+# ci]` — `chore(version): <tag> [skip ci]` from cocogitto (cog.toml skip_ci)
+# and `chore(version): sync cog.toml [skip ci]` from the sync commit step —
+# and GitHub natively skips the push event whose head commit carries that
+# marker, so the job's own pushes are dropped. The job-level `if` below is the
+# second layer of the same guard. Skip-ci only ever applies to a push event's
+# head commit, so it cannot touch the release path: a tag push event carries no
+# head commit at all, which is exactly the event
+# release-versioned-package.yml listens for.
+#
 # There is deliberately NO `cog check -l` full-history gate here. Two
 # properties of this repo make one structurally unpassable: `cog check -l`
 # scans everything since the latest GLOBAL tag, with no per-package scoping
@@ -196,10 +223,25 @@ jobs:
           msg="$msg then re-run this workflow."
           echo "::error::$msg"
           exit 1
+      # The PAT is what makes the pushes below trigger workflows at all. GitHub
+      # suppresses workflow runs for any push made with the default
+      # GITHUB_TOKEN (anti-recursion: events caused by GITHUB_TOKEN never
+      # create new runs — only workflow_dispatch and repository_dispatch do).
+      # Without this override the checkout persists the GITHUB_TOKEN as the git
+      # push credential, so `git push --follow-tags origin main` lands the bump
+      # commit AND its annotated tag as github-actions[bot] with both push
+      # events silently dropped: the tag exists on origin, but
+      # release-versioned-package.yml never fires, so nothing is published and
+      # no GitHub release is cut. actions/checkout persists the configured
+      # token (persist-credentials defaults to true), so providing it here is
+      # what makes the final push run as the PAT identity instead. PR mode
+      # already depends on this same secret — release-container-pr-merged.yml
+      # checks out with it before pushing tags.
       - name: Checkout
         uses: actions/checkout@v5
         with:
           fetch-depth: 0 # full history: cog needs prior tags
+          token: ${{ secrets.RELEASE_BOT_TOKEN }}
       - name: Install Nix
         uses: cachix/install-nix-action@v27
       - name: Install cocogitto
