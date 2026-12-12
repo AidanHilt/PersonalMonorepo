@@ -12,7 +12,7 @@
 
 Miura turns a small spec into a running Knative function, fronted by
 Istio with optional JWT authentication. Miura handles building code, 
-in addition to deploying knative functions
+in addition to deploying knative functions.
 
 ## Prerequisites (the operator's contract)
 
