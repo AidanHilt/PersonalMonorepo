@@ -76,6 +76,10 @@ jobs:
       # A single `nix run` per call is simpler and is what every
       # other workflow does, but isn't worth two flake-ref
       # resolutions in the same job.
+      - name: Configure git identity for cocogitto
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
       - name: Build sync-cog-packages
         run: nix build "${{ env.SYNC_TOOL }}" -o /tmp/sync-cog-packages-out
       - name: Sync cog.toml (self-versioned packages, both roots)
