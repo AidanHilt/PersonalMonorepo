@@ -249,9 +249,18 @@ let
     readonly MANIFESTS_SERVICE="staging-rke2-bootstrap-manifests.service"
     readonly KUBECONFIG_PATH="/etc/rancher/rke2/rke2.yaml"
     # The same module puts pkgs.rke2 into environment.systemPackages, which is what
-    # guarantees this path; spelling it out keeps the kubectl subcommand working
-    # even when the PATH of an SSH session is not what a login shell would have.
+    # guarantees this path; spelling it out keeps it reachable even when the PATH of
+    # an SSH session is not what a login shell would have.
     readonly RKE2_BIN="/run/current-system/sw/bin/rke2"
+    # This build of rke2 has no kubectl (or ctr) subcommand of its own: `rke2
+    # --help` lists only server, agent, etcd-snapshot, certificate,
+    # secrets-encrypt, token, completion and help, and any other name dies with
+    # "No help topic for <name>" and exit 3 -- which is what the kubectl
+    # subcommand here used to hit. The standalone kubectl the host's system
+    # profile ships is a pure API client with no rke2 runtime behind it, so the
+    # subcommand dispatches to that instead; the admin kubeconfig stays
+    # root-only and only this root helper reads it.
+    readonly KUBECTL_BIN="/run/current-system/sw/bin/kubectl"
 
     usage() {
       cat <<'EOF'
@@ -273,9 +282,9 @@ let
       teardown   Stop the server, then delete /var/lib/rancher/rke2 and
                  /var/lib/longhorn. The staging cluster is ephemeral: this
                  destroys every Longhorn volume and every PVC's data on it.
-      kubectl    Run `rke2 kubectl` against this node's admin kubeconfig, e.g.
-                 `kubectl get nodes`. staging-cluster-setup waits for the node to
-                 report Ready through this.
+      kubectl    Run the host's standalone `kubectl` against this node's admin
+                 kubeconfig, e.g. `kubectl get nodes`. staging-cluster-setup
+                 waits for the node to report Ready through this.
     EOF
     }
 
@@ -362,7 +371,7 @@ let
       teardown_cluster
       ;;
     kubectl)
-      exec "$RKE2_BIN" kubectl --kubeconfig "$KUBECONFIG_PATH" "$@"
+      exec "$KUBECTL_BIN" --kubeconfig "$KUBECONFIG_PATH" "$@"
       ;;
     *)
       echo "error: unknown subcommand: $subcommand" >&2
@@ -434,9 +443,9 @@ in
     };
 
     # openiscsi is the host half of Longhorn's V1 engine (see the comment on
-    # config above); rke2 is the CLI to go with the daemon -- the helper's
-    # kubectl subcommand runs `/run/current-system/sw/bin/rke2 kubectl`, and a
-    # human on the host wants the same binary for `rke2 --help`.
+    # config above); rke2 is the CLI to go with the daemon -- a human on the
+    # host wants the same binary for `rke2 --help` and its etcd-snapshot and
+    # token subcommands, which the helper does not wrap.
     environment.systemPackages = [
       pkgs.openiscsi
       pkgs.rke2
