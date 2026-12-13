@@ -8,24 +8,12 @@ image:
       tag: feat-full-release-beta-test
 defaultSettings:
   defaultReplicaCount: 2
-  # Backups go through the rclone-bridge backup plane, which fronts the `longhorn-backups`
-  # directory of the Google Drive remote as an S3 bucket (kubernetes/helm-charts/applications/rclone-bridge).
-  # `@local/` is the region placeholder Longhorn's S3 target requires; the credentials Secret is synced
-  # out of Vault by vault-config and carries AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY/AWS_ENDPOINTS.
   backupTarget: s3://longhorn-backups@local/
   backupTargetCredentialSecret: longhorn-backup-credentials
   allowCollectingLonghornUsageMetrics: false
   systemManagedPodsImagePullPolicy: Always
 persistence:
   defaultClassReplicaCount: 2
-  # Longhorn's StorageClass is THE default one in every cluster of this repo; the chart
-  # default is restated here to keep that explicit. Unqualified PVCs (rclone-bridge's cache
-  # volume among them) leave storageClassName unset and need a default that can do RWX.
-  # That collides with the `standard` StorageClass kind creates (rancher.io/local-path),
-  # which also carries the default-class annotation -- two defaults bind an unqualified PVC
-  # to whichever the controller happened to pick -- so cluster-setup strips that annotation
-  # right after creating the cluster (modules/roles/universal/kubernetes-admin.nix in
-  # nix/mono-flake). A cluster created before that existed needs the same patch by hand:
-  #   kubectl patch storageclass standard -p \
-  #     '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":null}}}'
   defaultClass: true
+preUpgradeChecker:
+  jobEnabled: false
