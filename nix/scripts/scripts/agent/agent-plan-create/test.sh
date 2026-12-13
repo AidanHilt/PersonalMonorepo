@@ -25,12 +25,15 @@
 # linter. Assertion helpers always return 0 and only count failures, so one
 # broken expectation cannot hide the rest under the builder's errexit.
 
-: "${EXE_git:=}" # runtime-dependency placeholder, substituted at build time
-: "${EXE_jq:=}"  # runtime-dependency placeholder, substituted at build time
-: "${EXE_yq:=}"  # runtime-dependency placeholder, substituted at build time
+# A placeholder's <name> is a pkgs attribute path, with "_" in a segment
+# falling back to "-" -- so yq_go is pkgs.yq-go (mikefarah/yq), which is what
+# run.sh's `yq eval -i` syntax needs; pkgs.yq is kislyuk's python yq instead.
+: "${EXE_git:=}"   # runtime-dependency placeholder, substituted at build time
+: "${EXE_jq:=}"    # runtime-dependency placeholder, substituted at build time
+: "${EXE_yq_go:=}" # runtime-dependency placeholder, substituted at build time
 GIT="${EXE_git}"
 JQ="${EXE_jq}"
-YQ="${EXE_yq}"
+YQ="${EXE_yq_go}"
 
 # The script preflights its baseline tools (git, jq, yq, and coreutils) with
 # `command -v`, so those binaries must be on PATH for it. The check's own
