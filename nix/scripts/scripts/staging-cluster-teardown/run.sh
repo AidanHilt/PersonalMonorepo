@@ -41,6 +41,7 @@ require_monorepo
 # ssh joins its remaining arguments and hands the result to the remote user's
 # shell, so the helper receives exactly the arguments this machine passed.
 helper_ssh() {
+  # shellcheck disable=SC2029
   ssh "${SSH_OPTS[@]}" "$TARGET" "$SUDO_PATH" "$HELPER_PATH" "$@"
 }
 
