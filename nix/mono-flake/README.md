@@ -227,6 +227,20 @@ of symlinks into store paths and those symlinks only resolve inside the
 node if the store is present. The store mount is read-write, since
 `kind` extraMounts has no read-only flag.
 
+The store only puts the kernel half in place, though: the node also needs
+an iSCSI daemon before Longhorn's V1 engine can bring its frontend up.
+`kindest/node` images ship `open-iscsi` (`iscsiadm`, `iscsid`, an
+`/etc/iscsi/initiatorname.iscsi`) since kind v0.16.0, but never enable
+it — the Debian debconf install leaves `iscsid.service` wanted by
+nothing, so only containerd and kubelet come up at boot. `cluster-setup`
+therefore enables and starts `iscsid.socket` plus `iscsid.service`
+inside `<cluster>-control-plane` right after creation, in both local and
+remote mode, and reports it as a one-line summary. A failure there is a
+warning, never a failed creation (start the daemon by hand, or recreate
+the cluster). Without it a Longhorn engine exits at frontend startup
+with `can not connect to iSCSI daemon`, and every volume mount on the
+cluster crash-loops through attach and remount.
+
 ### Local mode (default)
 
 A bare `cluster-setup` creates the `qa-cluster` dev cluster locally with

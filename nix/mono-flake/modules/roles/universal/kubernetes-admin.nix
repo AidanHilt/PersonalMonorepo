@@ -373,6 +373,93 @@ let
       fi
     }
 
+    # kindest/node images have shipped open-iscsi (iscsiadm, iscsid and an
+    # /etc/iscsi/initiatorname.iscsi) since kind v0.16.0, but nothing ever
+    # enables the daemon: the Debian debconf install that puts it there does
+    # not mark iscsid.service wanted by multi-user.target (only containerd and
+    # kubelet are). Longhorn's V1 engine brings its frontend up over iSCSI, so
+    # without iscsid running the engine exits at startup with "can not connect
+    # to iSCSI daemon (111)" and every volume on the cluster cycles
+    # attach -> DetachedUnexpectedly -> remount -> pod deleted forever.
+    #
+    # Starting it in the node container right after creation is the whole fix,
+    # and there is no cheaper moment: kind refuses to create over an existing
+    # cluster, so a cluster that comes up without it needs a manual
+    # `docker exec` or a recreate. Same node container name and the same
+    # local/remote docker split as install_registry_hostsmirror above.
+    #
+    # A failure here is NEVER fatal, exactly like the registry mirror: the
+    # cluster is still a created cluster, and the daemon only has to be up by
+    # the time Longhorn's first engine starts.
+    enable_node_iscsid() {
+      local node_container started active
+
+      node_container="$CLUSTER_NAME-control-plane"
+      started=0
+      active=0
+
+      # open-iscsi is what puts iscsid in the image, so the binary is the
+      # feature probe. A node without it (a pre-0.16 kindest/node, or a custom
+      # image) has nothing to enable: no-op quietly, no warning.
+      if [ -n "$REMOTE_TARGET" ]; then
+        ssh "$REMOTE_TARGET" "docker exec $node_container sh -c 'command -v iscsid >/dev/null 2>&1'" || return 0
+      else
+        docker exec "$node_container" sh -c 'command -v iscsid >/dev/null 2>&1' || return 0
+      fi
+
+      # enable --now does both halves in one shot: it wires the units into
+      # multi-user.target (so a restarted node comes back with the daemon
+      # already running) and starts them for this boot.
+      if [ -n "$REMOTE_TARGET" ]; then
+        if ssh "$REMOTE_TARGET" "docker exec $node_container systemctl enable --now iscsid.socket iscsid.service" >/dev/null 2>&1; then
+          started=1
+        fi
+      else
+        if docker exec "$node_container" systemctl enable --now iscsid.socket iscsid.service >/dev/null 2>&1; then
+          started=1
+        fi
+      fi
+
+      # `docker exec` can land while the node is still activating its own
+      # default.target, and the enable half then takes the whole call down with
+      # it. One plain `start` retry covers that ordering; if it fails too, the
+      # warning below is the honest answer.
+      if [ "$started" -eq 0 ]; then
+        if [ -n "$REMOTE_TARGET" ]; then
+          if ssh "$REMOTE_TARGET" "docker exec $node_container systemctl start iscsid.socket iscsid.service" >/dev/null 2>&1; then
+            started=1
+          fi
+        else
+          if docker exec "$node_container" systemctl start iscsid.socket iscsid.service >/dev/null 2>&1; then
+            started=1
+          fi
+        fi
+      fi
+
+      # Verify rather than trust the exit status: what Longhorn needs is a
+      # daemon it can talk to, so ask systemd whether the unit is active (its
+      # runtime directory is the fallback for the beat between socket
+      # activation and the service).
+      if [ "$started" -eq 1 ]; then
+        if [ -n "$REMOTE_TARGET" ]; then
+          if ssh "$REMOTE_TARGET" "docker exec $node_container sh -c 'systemctl is-active iscsid >/dev/null 2>&1 || [ -e /run/iscsid ]'"; then
+            active=1
+          fi
+        else
+          if docker exec "$node_container" sh -c 'systemctl is-active iscsid >/dev/null 2>&1 || [ -e /run/iscsid ]'; then
+            active=1
+          fi
+        fi
+      fi
+
+      if [ "$active" -eq 1 ]; then
+        echo "==> iSCSI daemon (iscsid.socket + iscsid.service) enabled and running in $node_container, so Longhorn engines in $CLUSTER_NAME can bring their iSCSI frontend up and attach volumes."
+      else
+        echo "warning: iscsid is installed in $node_container but could not be started, so Longhorn V1 engines in $CLUSTER_NAME will exit while bringing up their iSCSI frontend and every volume mount will crash-loop (can not connect to iSCSI daemon)." >&2
+        echo "         start it by hand ('systemctl start iscsid.socket iscsid.service' inside the node container), or recreate the cluster (cluster-teardown, then cluster-setup) so this runs right after creation." >&2
+      fi
+    }
+
     # kind writes its own cluster/user/context entries under "kind-<name>"
     # (all three share that name). Rename them to the bare cluster name, so
     # the context people type -- and the one terragrunt/<cluster>'s
@@ -511,6 +598,11 @@ let
       # containerd hosts directory, never a kind config patch (see
       # install_registry_hostsmirror above). Never fatal.
       install_registry_hostsmirror
+
+      # The node is up, so its iSCSI daemon can be enabled and started -- the
+      # frontend Longhorn's V1 engines attach through (see
+      # enable_node_iscsid above). Never fatal.
+      enable_node_iscsid
 
       # Rewrite the freshly created kubeconfig's "kind-<name>" entries to
       # the bare cluster name before generating the sandbox kubeconfig, so
@@ -760,6 +852,11 @@ let
       # mode writes, over the same ssh transport (see
       # install_registry_hostsmirror above). Never fatal.
       install_registry_hostsmirror
+
+      # Same iSCSI daemon enable as local mode, over the same ssh transport:
+      # Longhorn's V1 engines cannot bring their frontend up without it (see
+      # enable_node_iscsid above). Never fatal.
+      enable_node_iscsid
 
       # ---- LAN routing for the LoadBalancer pool -----------------------
       # metallb's L2 mode announces a pool on the segment its speakers sit
