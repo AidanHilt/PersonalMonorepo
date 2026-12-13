@@ -1147,7 +1147,8 @@ committing, so it has no branch at all).
   `config/agent/AGENTS.md`'s "Worktrees" section for how dispatch/
   validate/stage fits together.
 
-## Composing plan arguments (`agent-plan-create`)
+## Composing long tool arguments (`agent-plan-create` and
+`agent-command-suggest`)
 
 `agent-plan-create` takes long, multi-paragraph prose (`--context`,
 `--steps`, `--out-of-scope`, and optionally `--research`, `--notes`,
@@ -1158,6 +1159,14 @@ for matching ...` before the script runs at all, and embedded newlines
 are fragile even when the quoting survives. Quoting the whole value as
 one inline `"..."` argument works only if nothing inside it needs
 escaping.
+
+The same failure class hits every long single-argument tool call the
+agent makes, not just plan dispatch. The second named case is
+`agent-command-suggest --body`, whose value is a whole script and
+routinely contains quotes, backslashes and backticks: a body carrying an
+embedded quote died at bash parse time, before anything ran. Compose all
+such arguments the same way, and read this section before the first one
+rather than after it breaks.
 
 The pattern that works — proven across several full multi-paragraph
 dispatches in this repo — is heredoc-to-variable, one heredoc block per

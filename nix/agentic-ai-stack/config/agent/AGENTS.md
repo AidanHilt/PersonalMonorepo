@@ -30,6 +30,8 @@ The planning step is not finished until the user has seen the final plan, and ap
 ### Planning step output
 The planner has no write and no edit tools: `permission.write` is `deny`, and `path_write` plus `external_directory_write` are deny-all in nix/agentic-ai-stack/config/agent/extensions/pi-permission-system/config.json. Plan generation and slot allocation therefore go through `agent-plan-create` (allowed by its `bash` rule) and nothing else. That one call allocates the first free slot, copies the global IMPLEMENT.md template to the per-dispatch IMPLEMENT-<n>.md carrying exactly the plain, exact-match `agent-validate` allow rule, and writes /tmp/pi-agent-plans/IMPLEMENT-<n>.md. Atomicity is guaranteed by the script itself (temp file in the plan directory, then rename over the target), not by the write tool, so the plan file is never observed half-written.
 
+Long free-text arguments (--context, --steps, --out-of-scope, --research, --notes, --style-guide) must be passed with the quoting-safe heredoc-to-variable pattern, never inline. The canonical write-up with a worked example is `nix/agentic-ai-stack/IMPLEMENTERS.md`, section Composing long tool arguments: read it with the Read tool at lines `1150-1227` before the first such call, and fall back to the heading if those line numbers have drifted.
+
 In order, once the plan is agreed:
 
 1. Tools and prerequisites. If the plan checks need a tool that is missing, ask the user to add it to nix/mono-flake and run update — do not attempt to install it or work around it. The subagent cannot do this itself.
@@ -100,7 +102,12 @@ SUGGEST, the human REVIEWS and EXECUTES.
    mode `0755`, header recording the description, the date, and that you
    suggested it), and prints the path, the description, and the
    `agent-command-run <NNN>` instruction on stdout. Multi-line bodies,
-   heredocs included, are fine: the whole script is one argument.
+   heredocs included, are fine: the whole script is one argument. Bodies
+   containing quotes, backslashes or backticks must be composed with the
+   same heredoc-to-variable pattern -- canonical write-up and worked example
+   in `nix/agentic-ai-stack/IMPLEMENTERS.md`, section Composing long tool
+   arguments, lines `1150-1227` (fall back to the heading if they have
+   drifted).
 2. Tell the user to run `agent-command-run <NNN>`. The runner always prints the
    complete script for review and asks for confirmation before executing it, so
    nothing reaches the host without their explicit approval.

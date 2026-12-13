@@ -124,7 +124,7 @@ readonly READY_SECONDS=5
 # pods are Ready the Application appears promptly, and 24 x 10s = 4 minutes of
 # patience for it to accept the patch is then generous. The script warns
 # instead of failing a cluster that is otherwise healthy either way.
-readonly ARGOCD_PATCH_ATTEMPTS=24
+readonly ARGOCD_PATCH_ATTEMPTS=36
 readonly ARGOCD_PATCH_SECONDS=10
 # The argocd chart's own install, waited for on its own budget so the patch
 # window above starts when it can actually succeed: on a live run the argocd
