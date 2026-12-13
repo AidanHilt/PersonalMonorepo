@@ -24,6 +24,18 @@ readonly GIT="${EXE_git}"
 # module's header), so the two are not interchangeable. Like `cluster-setup`,
 # a successful start also (re)writes the agent sandbox's RBAC-scoped
 # kubeconfig for this cluster -- see generate_sandbox_kubeconfig below.
+#
+# Because every teardown + setup generation mints a NEW cluster CA, that
+# success also rewrites the single `staging-cluster` cluster entry in the
+# caller's own kubeconfig -- server and CA -- through `kubectl config
+# set-cluster` (see refresh_ambient_kubeconfig below). Without it, `kctx
+# staging-cluster` (a kubecm switch, which refreshes nothing) keeps the
+# previous generation's CA and `kgp` fails with "certificate signed by unknown
+# authority" until someone fixes the entry by hand. The refresh is limited to
+# exactly that one entry: it never switches or creates a context (kubecm add /
+# `kctx-add` stay the user's tool for that), never reads, enumerates or prints
+# anything about the other clusters in that file (prod among them), and never
+# echoes kubeconfig material anywhere.
 
 # The .lan name is what the module's tlsSan option puts on the API server's
 # certificate, so kubeconfigs built from it validate without an override.
@@ -209,6 +221,117 @@ generate_sandbox_kubeconfig() {
   return 0
 }
 
+# Print the exact command that performs the ambient refresh by hand, for the
+# failure paths above and below. The CA is piped in through a process
+# substitution rather than named as a file, so the hint stays copy-pasteable
+# (in bash or zsh, which is what the caller runs) without ever printing a
+# credential -- kubeconfig material never reaches a terminal or a log.
+print_ambient_refresh_hint() {
+  local host="${TARGET#*@}"
+  local sandbox_kubeconfig="$SANDBOX_KUBECONFIG_DIR/kubeconfig-$CLUSTER_NAME.yaml"
+
+  print_warning "refresh the ambient $CLUSTER_NAME cluster entry by hand with:"
+  print_warning "  kubectl config set-cluster $CLUSTER_NAME --server https://${host}:6443 --certificate-authority <(kubectl --kubeconfig $sandbox_kubeconfig config view --raw -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | openssl base64 -d -A) --embed-certs=true"
+}
+
+# kubecm -- the `kctx` alias -- only ever switches contexts; switching to a
+# cluster never refreshes that cluster's entry. gen-kubeconfig, meanwhile,
+# rebuilds the sandbox's per-cluster kubeconfig from scratch on every run, so
+# after a teardown and a fresh setup the ambient `staging-cluster` entry still
+# carries the PREVIOUS cluster generation's CA while the API server presents the
+# new one. This rewrites that one entry from the sandbox kubeconfig this run
+# just generated, which is what makes kctx/kgp usable immediately afterwards.
+#
+# Deliberate restraint, encoded here as behavior rather than convention:
+#
+#   * exactly one cluster entry is written; the same ambient kubeconfig also
+#     holds prod and whatever else, and none of it is read, enumerated or
+#     printed;
+#   * the current context is never touched (the caller may be pointed at prod)
+#     and no context entry is created -- kubecm add / `kctx-add` remain the
+#     user's tool for that, and set-cluster alone is enough for kctx to switch
+#     and for kgp to work;
+#   * no kubeconfig content is ever echoed: the CA travels from the sandbox file
+#     into an owner-only temporary file and then into kubectl, never to stdout;
+#   * a failure is never fatal: the cluster itself is up, exactly like
+#     update_master_stack_branch below, so this warns and returns instead.
+#
+# No --kubeconfig flag on purpose, so kubectl writes the ambient file it would
+# use anyway (KUBECONFIG if the caller sets it, ~/.kube/config otherwise) --
+# the same file kctx switches. Not needing the entry to pre-exist either:
+# set-cluster creates it.
+refresh_ambient_kubeconfig() {
+  local host="${TARGET#*@}"
+  local sandbox_kubeconfig="$SANDBOX_KUBECONFIG_DIR/kubeconfig-$CLUSTER_NAME.yaml"
+  local ca_data ca_file
+
+  # The cluster CA can only come from the sandbox kubeconfig this run generated.
+  if [ ! -f "$sandbox_kubeconfig" ]; then
+    print_warning "not refreshing the ambient kubeconfig's $CLUSTER_NAME entry: $sandbox_kubeconfig does not exist"
+    print_warning "the cluster itself is up; re-run this script to regenerate that file and refresh the entry"
+    return 1
+  fi
+
+  if ! command -v kubectl >/dev/null 2>&1; then
+    print_warning "not refreshing the ambient kubeconfig's $CLUSTER_NAME entry: kubectl is not on PATH"
+    print_ambient_refresh_hint
+    return 1
+  fi
+
+  # The per-cluster file gen-kubeconfig writes holds exactly one cluster, named
+  # $CLUSTER_NAME, so this reads that entry's CA and nothing else.
+  ca_data=""
+  if ! ca_data="$(kubectl --kubeconfig "$sandbox_kubeconfig" config view --raw -o jsonpath="{.clusters[?(@.name=='$CLUSTER_NAME')].cluster.certificate-authority-data}" 2>/dev/null)"; then
+    ca_data=""
+  fi
+
+  if [ -z "$ca_data" ]; then
+    print_warning "could not read the cluster CA for $CLUSTER_NAME out of $sandbox_kubeconfig"
+    print_ambient_refresh_hint
+    return 1
+  fi
+
+  if ! ca_file="$(mktemp)"; then
+    print_warning "could not create a temporary file to hold the cluster CA"
+    print_ambient_refresh_hint
+    return 1
+  fi
+
+  # It holds the cluster's CA until it is deleted below, so it is removed on
+  # every exit path, an interrupt included. mktemp already creates it
+  # owner-only. Replacing the trap is safe: this only runs when
+  # generate_sandbox_kubeconfig succeeded, and that path deletes the admin
+  # kubeconfig before it returns.
+  # shellcheck disable=SC2064 # intentional: expand the path now, not at exit
+  trap "rm -f -- '$ca_file'" EXIT INT TERM
+
+  # -A decodes the single-line base64 kubectl prints, and openssl is what both
+  # macOS and Linux ship (GNU base64 spells the flag --decode).
+  if ! printf '%s' "$ca_data" | openssl base64 -d -A >"$ca_file"; then
+    print_warning "could not decode the cluster CA from $sandbox_kubeconfig"
+    print_ambient_refresh_hint
+    return 1
+  fi
+
+  # --embed-certs=true inlines the CA, so the ambient entry stays self-contained
+  # once the temporary file is gone.
+  if ! kubectl config set-cluster "$CLUSTER_NAME" \
+    --server "https://${host}:6443" \
+    --certificate-authority "$ca_file" \
+    --embed-certs=true >/dev/null; then
+    print_warning "could not write the $CLUSTER_NAME cluster entry into the ambient kubeconfig"
+    print_ambient_refresh_hint
+    return 1
+  fi
+
+  rm -f -- "$ca_file"
+
+  # The only line this step prints: the ambient file's contents stay unread, so
+  # nothing about prod or any other cluster can leak into output or scrollback.
+  print_status "refreshed the ambient kubeconfig's $CLUSTER_NAME cluster entry (server and CA), so kctx/kgp are now valid against this cluster"
+  return 0
+}
+
 # The ArgoCD master-stack Application the module's bootstrap manifests install
 # pins every one of its sources to the module's own
 # globals.personalMonorepoBranch ("main"), a host-build-time value: the module
@@ -303,6 +426,7 @@ print_summary() {
   host="${host#*@}"
   local sandbox_kubeconfig="$1"
   local sandbox_kubeconfig_failed="$2"
+  local ambient_kubeconfig_refreshed="$3"
   local values_dir="$PERSONAL_MONOREPO_LOCATION/kubernetes/argocd/configuration-data/$CLUSTER_NAME"
 
   echo ""
@@ -327,6 +451,15 @@ print_summary() {
     echo "  under context pi-sandbox-agent@$CLUSTER_NAME (read-only RBAC; it can read"
     echo "  Secrets). No relaunch is needed for a running session, and the token is"
     echo "  good for 12h -- re-run this script to refresh it."
+    if [ "$ambient_kubeconfig_refreshed" -eq 1 ]; then
+      echo "  Your own kubeconfig's $CLUSTER_NAME cluster entry was rewritten to match"
+      echo "  (server and CA), so kctx $CLUSTER_NAME then kgp work right away. Only that"
+      echo "  one entry was touched: the current context and every other cluster in there"
+      echo "  are unchanged."
+    else
+      echo "  Your own kubeconfig's $CLUSTER_NAME cluster entry could NOT be rewritten"
+      echo "  (see the warning above), so kctx/kgp keep the old CA until it is."
+    fi
     echo ""
   fi
 
@@ -360,8 +493,16 @@ fi
 # a shell &&-chain) that the sandbox half did not happen.
 sandbox_kubeconfig="NOT generated (see the error above)"
 sandbox_kubeconfig_failed=0
+ambient_kubeconfig_refreshed=0
 if generate_sandbox_kubeconfig; then
   sandbox_kubeconfig="$SANDBOX_KUBECONFIG_DIR/kubeconfig-$CLUSTER_NAME.yaml (+ the merged view in the same directory)"
+  # Only worth doing once this run's sandbox kubeconfig exists: that file is
+  # where the fresh CA comes from. Independent of the failure accounting above
+  # and never fatal -- the cluster is up either way, and the warning is what
+  # reports a refresh that did not happen.
+  if refresh_ambient_kubeconfig; then
+    ambient_kubeconfig_refreshed=1
+  fi
 else
   sandbox_kubeconfig_failed=1
 fi
@@ -371,7 +512,7 @@ fi
 # and its warning is what reports a branch that could not be applied.
 update_master_stack_branch
 
-print_summary "$sandbox_kubeconfig" "$sandbox_kubeconfig_failed"
+print_summary "$sandbox_kubeconfig" "$sandbox_kubeconfig_failed" "$ambient_kubeconfig_refreshed"
 
 if [ "$sandbox_kubeconfig_failed" -eq 1 ]; then
   exit 1
