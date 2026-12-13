@@ -10,8 +10,8 @@ show_help() {
 Usage:
   agent-plan-create --paths <list> --context <text> --steps <text> --out-of-scope <text> \
                      [--new-paths <list>] [--style-guide <text>] [--notes <text>] \
-                     [--research <text>] [--tools <comma-list>]
-  agent-plan-create frontmatter <agent-file.md> key=value [key=value ...] [--allow-bash <cmd>]
+                     [--research <text>] [--tools <comma-list>] \
+                     [--allow-bash <cmd>]...
 
 Primary mode: writes a self-contained IMPLEMENT-subagent plan file to
 /tmp/pi-agent-plans/IMPLEMENT-<n>.md and prints ONLY that absolute path to
@@ -73,6 +73,18 @@ agent definition and the plan file on a successful stage.
   --tools <comma-list>     Optional. Extra tool names (besides the ones
                             inferred from --paths/--new-paths) required on
                             PATH.
+  --allow-bash <cmd>       Optional, repeatable. An extra exact-match bash
+                            allow rule for the dispatched subagent, on top
+                            of the plain `agent-validate` rule every
+                            dispatch gets. <cmd> is granted verbatim (the
+                            whole command string must match exactly), and
+                            rules are merged into the per-dispatch agent
+                            definition in the order the flags are given --
+                            last match wins, so a specific allow lands after
+                            the template's broader denies. These are
+                            planning metadata: decide the grants while
+                            writing the plan, because there is deliberately
+                            no after-the-fact amendment mode.
 
 Required-tools handling: the tool list is computed from the file-type
 profiles detected in --paths, plus --tools. Every tool is checked with
@@ -90,24 +102,21 @@ subagent creates during the work are covered too -- not just what existed at
 dispatch time -- and the --paths/--new-paths lists never become runtime
 arguments.
 
-Secondary mode ("frontmatter"): merges key=value pairs into the YAML
-frontmatter block of an existing agent .md file, leaving all other
-frontmatter keys and the body untouched, and/or grants an exact-match bash
-allow rule via `--allow-bash <cmd>` (sets
-`.permission.bash["<cmd>"] = "allow"`, written as a single-line
-double-quoted mapping key so the pi permission system can parse it -- see
-the --allow-bash case in run_frontmatter for why). Requires the "yq"
-(mikefarah/yq) binary on PATH. Refuses to operate on non-.md files. Refuses to write
-outside the detected repository UNLESS the target file is inside the
-resolved agents_dir (${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/agents) --
-that tmpfs directory holds the per-dispatch agent definitions this script's
-primary mode writes, and is never part of the repo. Does NOT compute or
-infer key=value values -- every pair must be supplied explicitly by the
-caller.
+Permission grants: the per-dispatch definition is granted exactly plain
+`agent-validate` (no arguments), plus one exact-match bash allow rule per
+`--allow-bash <cmd>` flag occurrence, merged into its frontmatter in the
+order given -- the validate rule first, then the user rules. Each rule is
+written as a single-line double-quoted mapping key (`.permission.bash[
+"<cmd>"] = "allow"`, then rewritten in place -- see the --allow-bash case
+in run_frontmatter for why), so the pi permission system can parse it.
+Requires the "yq" (mikefarah/yq) binary on PATH. There is no separate
+amendment mode: grants are planning metadata, so they belong in the same
+invocation that writes the plan, and only the per-dispatch definition this
+run allocated is ever written to.
 EOF
 }
 
-# --- shared repo-root guardrail (frontmatter mode only still writes) -----
+# --- per-dispatch agents dir ---------------------------------------------
 
 resolve_agents_dir() {
   local dir="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/agents"
@@ -124,31 +133,15 @@ resolve_agents_dir() {
   fi
 }
 
-require_within_repo() {
-  local target="$1"
-  local repo_root
-
-  if ! repo_root="$(find_repo_root "$target")"; then
-    print_error "'$target' is not inside a git repository (no .git found walking up from it)"
-    exit 1
-  fi
-
-  case "$target" in
-  "$repo_root" | "$repo_root"/*) ;;
-  *)
-    print_error "'$target' resolved outside of detected repo root '$repo_root'"
-    exit 1
-    ;;
-  esac
-
-  printf '%s\n' "$repo_root"
-}
-
 # --- primary mode: build the plan file ----------------------------------
 
 run_create() {
   local paths="" new_paths="" context="" steps="" out_of_scope="" style_guide="" notes=""
   local research="" extra_tools=""
+  # Extra exact-match bash allow rules for this dispatch, in the order the
+  # --allow-bash flags were given. Merged after the always-on plain
+  # `agent-validate` rule, so a later, more specific allow wins.
+  local -a user_allow_bash=()
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -186,6 +179,14 @@ run_create() {
       ;;
     --tools)
       extra_tools="$2"
+      shift 2
+      ;;
+    --allow-bash)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        print_error "--allow-bash requires a non-empty value"
+        exit 1
+      fi
+      user_allow_bash+=("$2")
       shift 2
       ;;
     --help | -h)
@@ -354,7 +355,16 @@ run_create() {
   per_dispatch_file="$agents_dir/IMPLEMENT-$slot.md"
   cp -- "$template" "$per_dispatch_file"
 
-  run_frontmatter "$per_dispatch_file" --allow-bash "$validate_cmd"
+  # The validate rule always comes first; the user's --allow-bash rules follow
+  # in the order they were given, so each one lands after any broader rule that
+  # might otherwise shadow it.
+  local -a merge_args=(--allow-bash "$validate_cmd")
+  local rule
+  for rule in "${user_allow_bash[@]+"${user_allow_bash[@]}"}"; do
+    merge_args+=(--allow-bash "$rule")
+  done
+
+  run_frontmatter "$per_dispatch_file" "${merge_args[@]+"${merge_args[@]}"}"
 
   print_status "Allocated dispatch slot IMPLEMENT-$slot ($per_dispatch_file)"
   printf '%s\n' "$slot" >&2
@@ -469,15 +479,21 @@ run_create() {
   printf '%s\n' "$plan_file"
 }
 
-# --- secondary mode: frontmatter merge ------------------------------------
+# --- per-dispatch permission grants (internal helper) ----------------------
 
 run_frontmatter() {
-  if [[ $# -lt 2 ]]; then
-    print_error "Usage: agent-plan-create frontmatter <agent-file.md> key=value [key=value ...] [--allow-bash <cmd>]"
-    exit 1
-  fi
-
-  local agent_file_arg="$1"
+  # Internal to run_create ONLY: it merges the dispatch's exact-match bash
+  # allow rules into the per-dispatch agent definition run_create just
+  # created. The target is never caller-supplied (it is always the
+  # ${agents_dir}/IMPLEMENT-<n>.md this run allocated), so there is no
+  # outside-the-agents-dir write path here and no public subcommand that
+  # reaches this helper: grants are planning metadata, supplied as
+  # --allow-bash on the same invocation that writes the plan.
+  #
+  # Every rule arrives as `--allow-bash <cmd>`, in merge order: the always-on
+  # plain `agent-validate` rule first, then any user rules in the order they
+  # were given (so a more specific allow lands after a broader one).
+  local agent_file="$1"
   shift
 
   if ! command -v yq >/dev/null 2>&1; then
@@ -485,35 +501,10 @@ run_frontmatter() {
     exit 1
   fi
 
-  case "$agent_file_arg" in
-  *.md) ;;
-  *)
-    print_error "Refusing to operate on '$agent_file_arg': not a .md file"
-    exit 1
-    ;;
-  esac
-
-  local agent_file
-  agent_file="$(resolve_path "$agent_file_arg")"
-
   if [[ ! -f "$agent_file" ]]; then
-    print_error "'$agent_file' does not exist"
+    print_error "Internal error: per-dispatch agent definition '$agent_file' does not exist"
     exit 1
   fi
-
-  local agents_dir
-  agents_dir="$(resolve_agents_dir)"
-
-  echo "$agents_dir"
-
-  case "$agent_file" in
-  "$agents_dir"/*) ;; # Inside the per-dispatch agents dir: not part of any
-  # repo (it's the tmpfs ~/.pi/agent/agents tree), so the
-  # within-repo guard doesn't apply here.
-  *)
-    require_within_repo "$(dirname "$agent_file")"
-    ;;
-  esac
 
   # Locate the frontmatter delimiters: line 1 must be exactly "---", and
   # the next bare "---" line closes the block.
@@ -543,13 +534,14 @@ run_frontmatter() {
   sed -n "2,$((end_line - 1))p" "$agent_file" >"$frontmatter_file"
   sed -n "$((end_line + 1)),\$p" "$agent_file" >"$body_file"
 
-  local kv key value cmd escaped_cmd allow_bash_set=""
+  local cmd escaped_cmd expected_allow_line
+  local -a expected_allow_lines=()
   local placeholder_key='__AGENT_PLAN_ALLOW_PLACEHOLDER__'
   while [[ $# -gt 0 ]]; do
     case "$1" in
     --allow-bash)
-      if [[ $# -lt 2 ]]; then
-        print_error "--allow-bash requires a value"
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        print_error "--allow-bash requires a non-empty value"
         exit 1
       fi
       cmd="$2"
@@ -558,14 +550,14 @@ run_frontmatter() {
       # go-yaml's emitter (mikefarah/yq v4) switches to YAML's explicit-key
       # form ('? key' / ': allow') for any mapping key longer than 128
       # chars, which the pi permission system does not parse, silently
-      # falling through to deny. agent-validate's --path ... invocation is
-      # routinely longer than that, so we can't let yq write the long key
-      # directly: set a short placeholder key instead (short keys keep
-      # yq's plain one-line form), then hand-rewrite that one line into a
-      # single-line double-quoted key via awk, with the real command value
-      # passed through the environment (never interpolated into the awk
+      # falling through to deny. A user --allow-bash rule can be arbitrarily
+      # long (plain `agent-validate` never is, but every merged rule goes
+      # through the same path so none can slip through), so we can't let yq
+      # write a long key directly: set a short placeholder key instead (short
+      # keys keep yq's plain one-line form), then hand-rewrite that one line
+      # into a single-line double-quoted key via awk, with the real command
+      # value passed through the environment (never interpolated into the awk
       # program text).
-      echo "YQ COMMAND: yq eval -i .permission.bash[\"${placeholder_key}\"] = \"allow\" \"$frontmatter_file\"" >/tmp/command-out.txt
       yq eval -i ".permission.bash[\"${placeholder_key}\"] = \"allow\"" "$frontmatter_file"
 
       if ! grep -q -F -- "$placeholder_key" "$frontmatter_file"; then
@@ -588,40 +580,25 @@ run_frontmatter() {
       ' "$frontmatter_file" >"$frontmatter_file.tmp"
       mv "$frontmatter_file.tmp" "$frontmatter_file"
 
-      allow_bash_set=1
+      expected_allow_lines+=("\"${escaped_cmd}\": allow")
       shift 2
       ;;
     *)
-      kv="$1"
-      if [[ "$kv" != *=* ]]; then
-        print_error "Invalid key=value pair: '$kv'"
-        exit 1
-      fi
-      key="${kv%%=*}"
-      value="${kv#*=}"
-
-      if [[ ! "$key" =~ ^[A-Za-z_][A-Za-z0-9_.-]*$ ]]; then
-        print_error "Invalid frontmatter key: '$key'"
-        exit 1
-      fi
-
-      print_debug "Setting frontmatter key '$key'"
-      VALUE="$value" yq eval -i ".${key} = strenv(VALUE)" "$frontmatter_file"
-      shift
+      print_error "Internal error: unexpected argument '$1' (run_frontmatter accepts only --allow-bash <cmd>)"
+      exit 1
       ;;
     esac
   done
 
-  if [[ -n "$allow_bash_set" ]]; then
-    local expected_allow_line="\"${escaped_cmd}\": allow"
+  for expected_allow_line in "${expected_allow_lines[@]+"${expected_allow_lines[@]}"}"; do
     if ! grep -q -F -- "$expected_allow_line" "$frontmatter_file"; then
       print_error "Internal error: expected allow rule line not found in '$frontmatter_file' after merge"
       exit 1
     fi
-    if grep -q '^[[:space:]]*? ' "$frontmatter_file"; then
-      print_error "Internal error: '$frontmatter_file' contains a YAML explicit-key ('? ') line after merge -- the allow rule would not be parsed by the permission system"
-      exit 1
-    fi
+  done
+  if grep -q '^[[:space:]]*? ' "$frontmatter_file"; then
+    print_error "Internal error: '$frontmatter_file' contains a YAML explicit-key ('? ') line after merge -- the allow rule would not be parsed by the permission system"
+    exit 1
   fi
 
   {
@@ -648,10 +625,6 @@ case "$1" in
 --help | -h)
   show_help
   exit 0
-  ;;
-frontmatter)
-  shift
-  run_frontmatter "$@"
   ;;
 *)
   run_create "$@"

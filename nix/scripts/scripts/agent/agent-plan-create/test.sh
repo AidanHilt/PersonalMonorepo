@@ -1,0 +1,312 @@
+#!/bin/bash
+# Harness for agent-plan-create, run as the flake check
+# "agent-plan-create-test" (see mkTest in nix/scripts/flake.nix).
+#
+# It runs the REAL built script ($SCRIPT_PACKAGE/bin/agent-plan-create) and
+# asserts on what that script actually writes to disk; nothing is stubbed and
+# no permission logic is reimplemented here. Only the ambient environment is
+# faked:
+#
+#   - PI_CODING_AGENT_DIR points at a throwaway tree, so the template lookup
+#     and slot allocation read and write a fixture agents dir instead of the
+#     live ~/.pi/agent/agents.
+#   - cwd is a throwaway "repo": a directory holding a .git entry. That entry
+#     is only a marker for the script's find_repo_root -- no git command is
+#     ever run, here or by the script.
+#
+# The plan directory is deliberately NOT redirected: /tmp/pi-agent-plans is
+# hardcoded in the script, and "the plan lands there, with that path on
+# stdout" is part of the contract being tested. Because that directory is
+# shared with live dispatches, a plan file this run would displace is backed
+# up first and put back on exit, and the plan file it wrote is removed: a
+# harness cleans up what it allocated.
+#
+# Nothing here invokes Nix, Git, agent-validate, or a project formatter or
+# linter. Assertion helpers always return 0 and only count failures, so one
+# broken expectation cannot hide the rest under the builder's errexit.
+
+: "${EXE_git:=}" # runtime-dependency placeholder, substituted at build time
+: "${EXE_jq:=}"  # runtime-dependency placeholder, substituted at build time
+: "${EXE_yq:=}"  # runtime-dependency placeholder, substituted at build time
+GIT="${EXE_git}"
+JQ="${EXE_jq}"
+YQ="${EXE_yq}"
+
+# The script preflights its baseline tools (git, jq, yq, and coreutils) with
+# `command -v`, so those binaries must be on PATH for it. The check's own
+# build environment already provides the coreutils ones; git/jq/yq are
+# provided through the placeholders above, which is also how they end up used
+# for real (yq does the frontmatter merge).
+TOOL_PATH="$(dirname "$GIT"):$(dirname "$JQ"):$(dirname "$YQ")"
+
+failures=0
+shopt -s nullglob
+
+if [[ -z "${SCRIPT_PACKAGE:-}" ]]; then
+  printf '%s\n' 'agent-plan-create: SCRIPT_PACKAGE is empty; this harness needs the built script' >&2
+  exit 1
+fi
+
+# --- assertion helpers -----------------------------------------------------
+
+fail() {
+  failures=$((failures + 1))
+  printf 'FAIL: %s\n' "$*" >&2
+  return 0
+}
+
+assert_line_once() {
+  # assert_line_once <file> <literal line fragment> <label>: the fragment must
+  # occur on exactly one line, so a rule merged twice is a failure.
+  local file="$1" needle="$2" label="$3" count
+  count="$(grep -c -F -- "$needle" "$file" || true)"
+  if [[ "$count" != "1" ]]; then
+    fail "$label: expected exactly one line containing '$needle' in $file, got $count"
+  fi
+  return 0
+}
+
+assert_no_explicit_key() {
+  # assert_no_explicit_key <file> <label>: YAML's explicit-key form ('? key')
+  # is what mikefarah/yq emits for keys longer than 128 chars, and the pi
+  # permission system cannot parse it -- it falls through to deny.
+  local file="$1" label="$2"
+  if grep -q '^[[:space:]]*? ' "$file"; then
+    fail "$label: '$file' contains a YAML explicit-key ('? ') line; the permission system cannot parse that"
+  fi
+  return 0
+}
+
+assert_allow_rule_count() {
+  # assert_allow_rule_count <file> <expected> <label>
+  local file="$1" expected="$2" label="$3" count
+  count="$(grep -c -E -- ':[[:space:]]*allow[[:space:]]*$' "$file" || true)"
+  if [[ "$count" != "$expected" ]]; then
+    fail "$label: expected $expected allow rule line(s) in $file, got $count"
+    printf '%s\n' '--- file ---' >&2
+    cat "$file" >&2
+  fi
+  return 0
+}
+
+line_number_of() {
+  # Prints the 1-based line number of the first line containing <literal>, or
+  # nothing when absent.
+  local file="$1" needle="$2"
+  grep -n -F -m 1 -- "$needle" "$file" | cut -d: -f1 || true
+  return 0
+}
+
+assert_before() {
+  # assert_before <file> <first-literal> <second-literal> <label>: merge order
+  # is part of the contract (last match wins, so the specific rules must land
+  # after the broad ones).
+  local file="$1" first="$2" second="$3" label="$4"
+  local first_line second_line
+  first_line="$(line_number_of "$file" "$first")"
+  second_line="$(line_number_of "$file" "$second")"
+  if [[ -z "$first_line" || -z "$second_line" ]]; then
+    fail "$label: could not locate both rules in $file (first=$first_line second=$second_line)"
+    return 0
+  fi
+  if [[ "$first_line" -ge "$second_line" ]]; then
+    fail "$label: expected '$first' (line $first_line) before '$second' (line $second_line) in $file"
+  fi
+  return 0
+}
+
+# --- fixture ---------------------------------------------------------------
+
+ROOT="$(mktemp -d)"
+PLAN_DIR="/tmp/pi-agent-plans"
+# A fresh agents dir has no per-dispatch definitions, so the script allocates
+# the first slot.
+EXPECTED_SLOT=1
+PREDICTED_PLAN_FILE="$PLAN_DIR/IMPLEMENT-$EXPECTED_SLOT.md"
+AGENT_PLAN_CREATE="${SCRIPT_PACKAGE:-}/bin/agent-plan-create"
+
+FIXTURE_REPO="$ROOT/repo"
+AGENTS_ROOT="$ROOT/agent-root"
+AGENTS_DIR="$AGENTS_ROOT/agents"
+DEFINITION="$AGENTS_DIR/IMPLEMENT-$EXPECTED_SLOT.md"
+
+# Cleanup state: what this run wrote, and what it displaced to write it.
+plan_file=""
+plan_backup=""
+
+cleanup() {
+  # The per-dispatch agent definition lives inside the throwaway
+  # PI_CODING_AGENT_DIR, so removing $ROOT takes the allocation with it.
+  if [[ -n "$plan_backup" && -f "$plan_backup" ]]; then
+    # Puts back the plan file this run displaced, replacing whatever this run
+    # wrote there in one rename (so there is no window where the live
+    # dispatch's plan file is missing).
+    mv -f -- "$plan_backup" "$PREDICTED_PLAN_FILE"
+  elif [[ -n "$plan_file" && -f "$plan_file" ]]; then
+    rm -f -- "$plan_file"
+  fi
+  rm -rf -- "$ROOT"
+}
+trap cleanup EXIT
+
+mkdir -p "$FIXTURE_REPO/.git" "$AGENTS_DIR"
+# notes.md matches no classified profile, so the required-tool preflight stays
+# the baseline set and the plan needs no file-type-specific tool.
+: >"$FIXTURE_REPO/notes.md"
+
+# A minimal dispatch template, shaped like the global IMPLEMENT.md: a
+# frontmatter block carrying an existing permission rule (which the merge must
+# leave alone) plus a body.
+printf '%s\n' \
+  '---' \
+  'name: IMPLEMENT' \
+  'description: fixture dispatch template' \
+  'permission:' \
+  '  bash:' \
+  '    "some-other-command": allow' \
+  '---' \
+  'Fixture body.' >"$AGENTS_DIR/IMPLEMENT.md"
+
+definitions_count() {
+  # Prints how many per-dispatch definitions exist. Every slot definition is
+  # named IMPLEMENT-<n>.md, so the template (IMPLEMENT.md) is the only match
+  # to exclude.
+  local count=0 f
+  for f in "$AGENTS_DIR"/IMPLEMENT-*.md; do
+    if [[ "$f" != "$AGENTS_DIR/IMPLEMENT.md" ]]; then
+      count=$((count + 1))
+    fi
+  done
+  printf '%s\n' "$count"
+}
+
+invoke_plan_create() {
+  # invoke_plan_create <args...>: run the real script from the fixture repo,
+  # with the throwaway PI_CODING_AGENT_DIR and the placeholder-provided tools
+  # on PATH. The caller captures stdout/stderr.
+  (
+    cd "$FIXTURE_REPO" || exit 1
+    PI_CODING_AGENT_DIR="$AGENTS_ROOT" \
+      PATH="$TOOL_PATH:$PATH" \
+      "$AGENT_PLAN_CREATE" "$@"
+  )
+}
+
+# --- scenarios -------------------------------------------------------------
+
+# --allow-bash with no value is an argument error, and an argument error must
+# not have allocated anything yet: a dispatch slot leaked on a typo would stay
+# leaked until someone cleaned it up by hand.
+scenario_allow_bash_requires_value() {
+  local out="$ROOT/missing-value.out" err="$ROOT/missing-value.err" status=0
+
+  if invoke_plan_create --paths "$FIXTURE_REPO/notes.md" \
+    --context context --steps steps --out-of-scope scope \
+    --allow-bash >"$out" 2>"$err"; then
+    status=0
+  else
+    status=$?
+  fi
+
+  if [[ "$status" -eq 0 ]]; then
+    fail "missing value: --allow-bash with no value must exit non-zero"
+  fi
+  # The script's status/error lines come from printing-and-output, which
+  # echoes to stdout, so the message may be on either stream.
+  if ! grep -q -F -- "--allow-bash" "$out" "$err"; then
+    fail "missing value: the error must name --allow-bash; output was:"
+    cat "$out" "$err" >&2
+  fi
+  if [[ "$(definitions_count)" != "0" ]]; then
+    fail "missing value: an argument error must not allocate a dispatch slot, found $(definitions_count) definition(s)"
+  fi
+}
+
+# The primary invocation with user-granted rules: the per-dispatch definition
+# ends up with the always-on plain `agent-validate` rule plus every
+# --allow-bash rule, in the order given, all as single-line double-quoted
+# mapping keys (including a rule whose text needs escaping), and the plan file
+# lands in the shared plan directory with its path printed on its own line
+# last (printing-and-output echoes status lines to stdout too, so stdout is not
+# just the path).
+scenario_grants() {
+  local out="$ROOT/grants.out" err="$ROOT/grants.err" status=0
+  local simple_rule='git status'
+  local quoted_rule='git log --format="%H %s"'
+  # The exact line the escaping path must produce for quoted_rule: one line,
+  # double-quoted key, embedded double quotes escaped (independent of how the
+  # script builds it).
+  local quoted_rule_line='"git log --format=\"%H %s\"": allow'
+
+  # The plan directory is shared with live dispatches: preserve whatever is at
+  # the slot this run will allocate before the script renames over it.
+  if [[ -f "$PREDICTED_PLAN_FILE" ]]; then
+    plan_backup="$ROOT/plan-backup.md"
+    cp -p -- "$PREDICTED_PLAN_FILE" "$plan_backup"
+  fi
+
+  if invoke_plan_create --paths "$FIXTURE_REPO/notes.md" \
+    --context "fixture context" \
+    --steps "fixture steps" \
+    --out-of-scope "fixture scope" \
+    --allow-bash "$simple_rule" \
+    --allow-bash "$quoted_rule" >"$out" 2>"$err"; then
+    status=0
+  else
+    status=$?
+  fi
+
+  if [[ "$status" -ne 0 ]]; then
+    fail "grants: agent-plan-create exited $status; output was:"
+    cat "$out" "$err" >&2
+    return 0
+  fi
+
+  plan_file="$(tail -n 1 -- "$out")"
+
+  # The plan path is the last stdout line, and appears exactly once.
+  if [[ "$plan_file" != "$PREDICTED_PLAN_FILE" ]]; then
+    fail "grants: expected the plan path '$PREDICTED_PLAN_FILE' as the last stdout line, got '$plan_file'"
+  fi
+  if [[ "$(grep -c -x -F -- "$PREDICTED_PLAN_FILE" "$out" || true)" != "1" ]]; then
+    fail "grants: the plan path must be printed on exactly one stdout line; output was:"
+    cat "$out" >&2
+  fi
+  if [[ -z "$plan_file" || ! -f "$plan_file" ]]; then
+    fail "grants: the plan file '$plan_file' printed on stdout was not written"
+  else
+    assert_line_once "$plan_file" '# Plan' "grants: the plan file has a title"
+  fi
+
+  # The per-dispatch definition: allocated, and granted exactly the validate
+  # rule plus the two user rules, on top of the template's own rule.
+  if [[ ! -f "$DEFINITION" ]]; then
+    fail "grants: per-dispatch definition '$DEFINITION' was not created"
+    return 0
+  fi
+  assert_line_once "$DEFINITION" '"agent-validate": allow' \
+    "grants: the plain agent-validate rule is merged exactly once"
+  assert_line_once "$DEFINITION" '"git status": allow' \
+    "grants: a user --allow-bash rule is merged exactly once"
+  assert_line_once "$DEFINITION" "$quoted_rule_line" \
+    "grants: a user rule containing quotes and spaces survives the rewriting step"
+  assert_line_once "$DEFINITION" 'some-other-command' \
+    "grants: the merge preserves the template's existing rules"
+  assert_allow_rule_count "$DEFINITION" 4 \
+    "grants: no rule is merged twice and none is dropped"
+  assert_no_explicit_key "$DEFINITION" "grants: no YAML explicit-key line"
+  assert_before "$DEFINITION" '"agent-validate": allow' '"git status": allow' \
+    "grants: the validate rule is merged before the user rules"
+  assert_before "$DEFINITION" '"git status": allow' "$quoted_rule_line" \
+    "grants: user rules keep the order they were given in"
+}
+
+scenario_allow_bash_requires_value
+scenario_grants
+
+if [[ "$failures" -ne 0 ]]; then
+  printf '%s assertion(s) failed\n' "$failures" >&2
+  exit 1
+fi
+
+printf 'agent-plan-create: all assertions passed\n'

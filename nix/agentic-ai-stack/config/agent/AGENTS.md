@@ -38,12 +38,13 @@ In order, once the plan is agreed:
     ```
     agent-plan-create --paths <touched-files-or-dirs> [--new-paths <to-be-created>] \
       --context <text> --steps <text> --out-of-scope <text> \
-      [--style-guide <text>] [--notes <text>] [--research <text>] [--tools <comma-list>]
+      [--style-guide <text>] [--notes <text>] [--research <text>] [--tools <comma-list>] \
+      [--allow-bash <cmd>]...
     ```
 
     --paths, --context, --steps and --out-of-scope are required; the optional ones only add their section (and, for --tools, the required-tool preflight) when given. Every --paths entry must exist on disk (resolved cwd-relative or absolute), so declare anything the subagent is expected to create with --new-paths instead. The script picks the first free slot in 1..10, grants the per-dispatch copy exactly the plain `agent-validate` allow rule, and atomically writes the plan file. It prints ONLY the plan path on stdout — the slot number and all diagnostics go to stderr — so capture that one line for the dispatch prompt below.
 
-    Plan correctness is the planning agent's own discipline: every --paths entry must exist on disk, every to-be-created entry must be declared via --new-paths, and any tool the plan's checks need must be listed in --tools. Plan-specific permissions are planning metadata — decide them while writing the plan, not at dispatch time — and are added after the fact with the frontmatter subcommand, which merges keys into the per-dispatch definition without rewriting it: `agent-plan-create frontmatter <agents_dir>/IMPLEMENT-<n>.md key=value [--allow-bash <cmd>]` (repeat --allow-bash per verbatim command; rules are last-match-wins, so specific allows land after the template's broad denies).
+    Plan correctness is the planning agent's own discipline: every --paths entry must exist on disk, every to-be-created entry must be declared via --new-paths, and any tool the plan's checks need must be listed in --tools. Plan-specific permissions are planning metadata too — decide them while writing the plan, and declare them inline on the allocating call with `--allow-bash <cmd>`, repeated once per verbatim command. Each rule is an exact string match on the whole command, merged into the per-dispatch definition in the order given, so specific allows land after the template's broad denies; there is no separate after-the-fact amendment mode.
 3. Dispatch IMPLEMENT-<n> with the short prompt below, always with run_in_background true — background-only, never a foreground call. Use the plan path agent-plan-create printed on stdout. Worktree isolation is automatic; nothing extra to do for it. The prompt:
 
     ```
@@ -53,7 +54,7 @@ In order, once the plan is agreed:
 4. Stage. After the subagent finishes, run agent-stage <branch> --slot <n> to stage its changes onto the current branch for review (and free the slot: the stage removes both the agent definition and the plan file). If agent-stage refuses for an artifact mismatch, do not reach for --force by default — run the checks yourself and only proceed once the work is actually sound.
 5. Hand off. Tell the user to review the staged diff and run kommit. Planning/dispatch agents never commit.
 
-agent-plan-create is the required and only path for plan generation and slot allocation — the write-tool path it replaced is denied in the permission config. Its frontmatter mode remains the tool for amending an existing slot's permission rules without rewriting the file. Creating a same-named agent file by hand overrides any default; removing an unused agent definition on error still un-leaks a slot, but since the planner has neither write nor edit tools, only the user (or an agent explicitly granted write permission) can do that cleanup.
+agent-plan-create is the required and only path for plan generation and slot allocation — the write-tool path it replaced is denied in the permission config. It has no secondary mode: a slot's permission rules cannot be amended after allocation, so declare them with --allow-bash on the call that allocates it. Creating a same-named agent file by hand overrides any default; removing an unused agent definition on error still un-leaks a slot, but since the planner has neither write nor edit tools, only the user (or an agent explicitly granted write permission) can do that cleanup.
 
 This is a summary — if the worktree extension behavior has drifted from what is written here, treat the extension and agent-stage own show_help as authoritative and update this section.
 

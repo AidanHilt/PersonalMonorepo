@@ -148,10 +148,13 @@ both colliding paths.
 
   `touch $out` happens only after the harness exits 0, so a failing
   assertion fails the check. Tests are opt-in and never mocked: a harness
-  exercises the real assembled code. The one harness so far
-  (`scripts/agent/agent-plan-classify/test.sh`) builds temporary fixture
-  trees with `mktemp -d` and only calls the classification/emission
-  functions — no Nix, Git, `agent-validate`, or project formatter/linter.
+  exercises the real assembled code. The current harnesses
+  (`scripts/agent/agent-plan-classify/test.sh` and
+  `scripts/agent/agent-plan-create/test.sh`) build temporary fixture
+  trees with `mktemp -d`, and neither calls Nix, Git, `agent-validate`, or
+  a project formatter/linter: the classify harness only calls the
+  classification/emission functions, and the plan-create harness runs the
+  built script against a fixture agents dir.
   Native Go `_test.go` discovery is **not** implemented: a Go leaf's
   tests have to be a `test.sh` harness too.
 - **Check dependency graph**: `leaves.<name>` never references a test;
@@ -332,7 +335,9 @@ project formatter/linter, and a non-zero exit on failure (the check only
 `<leaf-name>-test` and runs as part of
 `nix build .#checks.<system>.agent-validate`. See
 [`scripts/agent/agent-plan-classify/test.sh`](scripts/agent/agent-plan-classify/test.sh)
-for the only example so far.
+and
+[`scripts/agent/agent-plan-create/test.sh`](scripts/agent/agent-plan-create/test.sh)
+for the examples so far.
 
 ### Naming conventions
 
@@ -497,13 +502,24 @@ change (`agent-plan-create`), implements it in an isolated worktree
 - **Permissions are per-dispatch and exact-match.** `agent-plan-create`
   grants a dispatch exactly plain `agent-validate` (no arguments) through an
   exact-match `permission.bash` allow rule on its own copy of
-  `IMPLEMENT-<n>.md`; discovery of the changed files happens inside
-  agent-validate at run time. `--paths`/`--new-paths` remain required/
+  `IMPLEMENT-<n>.md`, plus one such rule per `--allow-bash <cmd>` flag
+  occurrence, merged after the validate rule in the order the flags were
+  given (rules are last-match-wins, so a specific allow lands after the
+  template's broader denies). Every rule is written as a single-line
+  double-quoted mapping key, because mikefarah/yq would otherwise emit YAML's
+  explicit-key form for a key longer than 128 chars, which the permission
+  system cannot parse — it falls through to deny. There is deliberately no
+  secondary mode or any other after-the-fact amendment path into the agents
+  dir: grants are planning metadata, declared on the same invocation that
+  writes the plan, and `run_frontmatter` is an internal helper of the primary
+  flow whose target is always the definition that run allocated. Discovery of
+  the changed files happens inside agent-validate at run time.
+  `--paths`/`--new-paths` remain required/
   optional planning metadata: they are resolved relative to the caller's cwd
   (a missing `--paths` entry is a hard error), drive the required-tool
   preflight and the tool classification, and are recorded in the generated
   plan as repo-relative lists. They are never turned into `agent-validate`
-  arguments and no longer appear in the allow rule, so the plan file's
+  arguments and never appear in the allow rules, so the plan file's
   `## Planning paths` section is descriptive, not executable.
 - **`agent-format`** owns the `FORMAT` phase (`agent_format_emit_phase`);
   `agent-plan-classify` owns classification, flake ownership, tool
