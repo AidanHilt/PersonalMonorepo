@@ -180,40 +180,51 @@ hardcoded in `flake.nix`) with a `switch` operation. See
 [IMPROVEMENTS.md](IMPROVEMENTS.md) for the branch-naming inconsistency
 this creates.
 
-## Local and remote `kind` dev clusters
+## Local `kind` dev cluster (`qa-cluster`)
 
-`cluster-setup` / `cluster-teardown` come from
-`modules/roles/universal/kubernetes-admin.nix`, installed by the
-`kubernetes-admin` role. They create/destroy the `kind` dev cluster the
-`terragrunt/qa-cluster` stack and the agent sandbox talk to. Both take:
+`cluster-setup` / `cluster-teardown` create and destroy the `kind` dev
+cluster the `terragrunt/qa-cluster` stack and the agent sandbox talk to.
+Both are **scripts-flake programs** now:
+[`nix/scripts/scripts/cluster-setup`](../scripts/scripts/cluster-setup) and
+[`nix/scripts/scripts/cluster-teardown`](../scripts/scripts/cluster-teardown).
+The `kubernetes-admin` role
+(`modules/roles/universal/kubernetes-admin.nix`) still installs both — from
+`inputs.scripts`, so the invocation is plain `cluster-setup` /
+`cluster-teardown` on `PATH` — but the code lives in the scripts flake so it
+can use that flake's shared libs and be checked by its shellcheck/flake
+checks, and can also be run straight from a `nix/scripts` dev shell. (That
+makes `inputs.scripts` a hard requirement: after changing either script,
+push the branch and bump the pin with `nix flake update scripts`. A pin that
+predates them still evaluates clean — `host-evaluation` reads each host's
+toplevel *name*, which never forces `environment.systemPackages` — and fails
+only on a real host build, with `attribute 'cluster-setup' missing`.) Both
+take:
 
 - `--cluster-name <name>` — kind cluster name, default `qa-cluster`.
-  kind still writes its own kubeconfig cluster/user/context entries as
-  `kind-<name>`, but both modes rename them to the bare cluster name
-  right after creation (and, in remote mode, after fetching the admin
-  kubeconfig), so the context you type — and the one
+  kind writes its own kubeconfig cluster/user/context entries as
+  `kind-<name>`, but both scripts rename those to the bare cluster name
+  right after creation, so the context you type — and the one
   `terragrunt/qa-cluster`'s `kubeconfig_context` inputs name — is
   `qa-cluster`, never `kind-qa-cluster`.
-- `--remote <ssh-target>` — manage the cluster on another host over SSH
-  (e.g. `aidan@big-boi-desktop`) instead of locally.
-- `--remote-ip <addr>` — `cluster-setup` only: pin the remote host's LAN
-  IPv4 address instead of discovering it over SSH. `cluster-teardown`
-  takes no such flag, since it resolves nothing.
-- `--lb-route <addr-or-range>` — `cluster-setup` only, repeatable: route
-  that address (or `a-b` range inside one `/24`) from the remote host to
-  the cluster, by naming it in the intent file the host's
-  `kind-lb-reconciler` service reads. It overrides the range
-  `cluster-setup` otherwise takes from the cluster's own
-  `metallb-config.yaml`; see [Remote mode](#remote-mode).
 - `-h` / `--help` — usage.
+
+**Local mode only.** The old `cluster-setup --remote <ssh-target>` flow —
+with its `--remote-ip` / `--lb-route` flags, the LoadBalancer intent file it
+wrote and the `kind-lb-reconciler` service that consumed it — is gone. The
+staging cluster it existed for now runs on RKE2 directly on
+`big-boi-desktop`; see [Staging
+cluster](#staging-cluster-rke2-single-node-on-big-boi-desktop) and its
+`staging-cluster-setup` / `staging-cluster-teardown` scripts, which are the
+replacement for the kind staging path. `kubernetesAdmin.lbReconciler` is
+still defined (it does nothing now) and is removed in follow-up work.
 
 There is deliberately **no flag** for the disposable-registry mirror:
 **every** cluster `cluster-setup` creates gets a plain-HTTP containerd
 mirror for a registry served from **the calling machine**, written into
 the node's containerd hosts directory as a `hosts.toml` file right after
 the cluster comes up, so the cluster's nodes can pull what
-`operator-reconcile --registry-mode` pushes. It works in both local and
-remote mode; see [Registry mode](#registry-mode).
+`operator-reconcile --registry-mode` pushes; see
+[Registry mode](#registry-mode).
 
 Every node in the generated `kind` config also mounts the host's
 `/nix/store`, so a storage provider that attaches devices over iSCSI
@@ -234,14 +245,14 @@ an iSCSI daemon before Longhorn's V1 engine can bring its frontend up.
 it — the Debian debconf install leaves `iscsid.service` wanted by
 nothing, so only containerd and kubelet come up at boot. `cluster-setup`
 therefore enables and starts `iscsid.socket` plus `iscsid.service`
-inside `<cluster>-control-plane` right after creation, in both local and
-remote mode, and reports it as a one-line summary. A failure there is a
+inside `<cluster>-control-plane` right after creation and reports it as a
+one-line summary. A failure there is a
 warning, never a failed creation (start the daemon by hand, or recreate
 the cluster). Without it a Longhorn engine exits at frontend startup
 with `can not connect to iSCSI daemon`, and every volume mount on the
 cluster crash-loops through attach and remount.
 
-### Local mode (default)
+### What a run does
 
 A bare `cluster-setup` creates the `qa-cluster` dev cluster locally with
 the API server pinned to `127.0.0.1:6443` (the sandbox's
@@ -257,225 +268,30 @@ the merged `agent-kubeconfig.yaml` view rebuilt from every
 "Sandbox kubeconfig layout"). `PERSONAL_MONOREPO_LOCATION` must be set
 for that last step.
 
-`cluster-teardown` deletes the cluster, removes the locally cached
-`~/.kube/<name>.yaml` (if any) and strips the `<name>` cluster/user/
-context entries from `~/.kube/config` (plus any leftover `kind-<name>`
-ones from before the prefix-stripping convention). It deliberately
+`cluster-teardown` deletes the cluster and strips the `<name>` cluster/
+user/context entries from `~/.kube/config` (plus any leftover
+`kind-<name>` ones from before the prefix-stripping convention — `kind
+delete cluster` only removes those). It deliberately
 leaves the sandbox kubeconfigs alone — `gen-kubeconfig` owns that
 directory (one `kubeconfig-<context>.yaml` per cluster plus the merged
 `agent-kubeconfig.yaml`) and rewrites this cluster's file on every
 `cluster-setup` run, so re-run `cluster-setup` to regenerate it.
-
-### Remote mode
-
-`cluster-setup --remote aidan@big-boi-desktop` creates the cluster on
-that host instead of locally. The differences from local mode:
-
-- the API server listens on every interface (`0.0.0.0:6443`), so the
-  caller — and the agent sandbox — reach it directly over the LAN at
-  `https://<lan-ip>:6443`. No tunnel or forwarder process is involved;
-- the manifest is piped in over stdin, so nothing needs to exist on the
-  remote side except `kind` and its container runtime;
-- the API server's IPv4 address is enumerated on the **remote** host over
-  SSH, preferring `ip -4 -o addr show scope global` and falling back to
-  `hostname -I` (legacy, and not portable — some hosts reject `-I`), taking
-  the first candidate that is neither loopback nor link-local;
-  `--remote-ip <addr>` pins the address instead of discovering it. The
-  remote host is asked first because the caller's resolver is not
-  authoritative for the homelab's `.lan` names — macOS answers NXDOMAIN
-  for them and `getaddrinfo` then synthesizes a loopback alias
-  (`127.0.0.2`) that nothing can dial. Caller-side `getent`/`dig -4` is
-  only a fallback, and an answer that is loopback or unspecified
-  (`127.0.0.0/8`, `0.0.0.0`, `::1`) is ignored rather than trusted. If
-  neither strategy yields a usable address the script hard-fails instead
-  of writing an unreachable URL. The kubeadm patch puts both the host
-  part after `@` (e.g. `big-boi-desktop.lan`) and that address into
-  `apiServerCertSANs`; the `ingress-ready=true` node label and host ports
-  80/443 stanza are the same as local mode's;
-- `kind` bakes `https://0.0.0.0:6443` into the remote admin kubeconfig
-  (the API server listens on `0.0.0.0`), and away from the remote host
-  `0.0.0.0` means loopback — leaving it alone would make a caller-side
-  `kubectl` silently talk to its own local API server, or fail
-  certificate validation. The fetched kubeconfig's cluster entry is
-  repointed at `https://<lan-ip>:6443` before the import;
-- that fetched kubeconfig's `kind-<name>` cluster/user/context entries
-  are renamed to `<name>` (the same strip as local mode), then it is
-  written to `~/.kube/<name>.yaml` (mode 600) and merged into
-  `~/.kube/config` with `kubectl config view --flatten`, so existing
-  clusters/contexts are kept. If `~/.kube/config` does not exist yet, the
-  fetched file simply becomes it;
-- the import replaces rather than appends: before the flatten, any
-  existing `<name>` cluster/user/context entries are deleted from the
-  merged result (`kubectl config delete-cluster`/`-context`/`-user`), so
-  the freshly fetched values always win. That is what purges a stale,
-  broken entry — e.g. an earlier run's `https://127.0.0.2:6443` — on the
-  next `cluster-setup` instead of letting the first-file precedence of
-  the flatten keep it;
-- `gen-kubeconfig` is then run against the `<name>` context with
-  `--server https://<lan-ip>:6443 --tls-server-name big-boi-desktop.lan`,
-  which is what lets the sandbox's scoped kubeconfig validate the
-  certificate without relying on the SAN matching the address it dials;
-- the **LoadBalancer pool is routed to the cluster by the remote host**,
-  which acts as an L2 router for it. metallb's L2 mode announces onto the
-  segment its speakers sit on, and kind's nodes are containers on a private
-  docker bridge — the speakers can never ARP for a pool address out on the
-  host's LAN NIC, so the pool only answers inside the remote host. Remote
-  mode therefore reads the pool from the cluster's own
-  `kubernetes/argocd/configuration-data/<name>/metallb-config.yaml`
-  `addresses:` list (single addresses or `a-b` ranges, expanded; no `yq`
-  needed), drops what the host cannot own (loopback, link-local,
-  unspecified, and the host's own API server address), and then **writes an
-  intent file — and nothing else**. Nothing in either script runs a
-  privileged command: both reach the remote host as an ordinary user over
-  plain `ssh` (no tty, so no `sudo` password could be supplied anyway), and
-  `sysctl`, `ip route` and `docker inspect` are never invoked from the
-  caller's side. The intent file is `~/.local/state/kind-<name>-lb.yaml` on
-  the remote host and is a flat, hand-editable two-key format:
-
-  ```yaml
-  cluster: <name>
-  ip: <pool address>
-  ip: <pool address>
-  ```
-
-  It is consumed by that host's **`kind-lb-reconciler`** service
-  (`kubernetesAdmin.lbReconciler.enable` in
-  `modules/roles/universal/kubernetes-admin.nix`), which converges it as root
-  every 15s:
-
-  - `net.ipv4.ip_forward=1`, and `net.ipv4.conf.<if>.proxy_arp=1` on the
-    interface holding the default route — the LAN segment the pool has to be
-    answered on. Both are runtime-only (no `sysctl.d` entry), so a reboot
-    clears them and the next pass sets them again;
-  - one `ip route replace <pool-address>/32 via <kind-node-container-ip>` per
-    address, with the node container's bridge address re-read on **every**
-    pass, so a cluster recreated with a new bridge address converges instead
-    of black-holing. The container is resolved by the `io.x-k8s.kind.*`
-    labels kind stamps on its node containers (`docker ps` label filters), so
-    both the current `<name>-control-plane` naming and the older
-    `kind-<name>-control-plane` one work (the exact names are also probed as a
-    fallback), and its IPv4 address is read per network instead of from one
-    concatenating template. The routes are per `/32`, never a covering prefix:
-    `proxy_arp` makes the host answer ARP for every address it routes, so a
-    prefix would take over LAN traffic for addresses the pool does not own;
-  - one `iptables -I DOCKER-USER -i <lan-if> -d <pool-address>/32 -j ACCEPT`
-    per routed address, in the same interface the `proxy_arp` sysctl uses, so
-    LAN traffic into the pool is allowed through docker's own firewall.
-    Without it the routes are installed but unreachable: modern docker ends
-    its `DOCKER-FORWARD` chain with a conntrack-gapped `DROP`, so a packet
-    that enters a docker bridge without matching a published-port `DNAT` is
-    discarded even though the `FORWARD` policy reads `ACCEPT`, and traffic
-    the host originates itself bypasses that chain entirely via `OUTPUT` —
-    which is why the same request succeeds on the host and times out from
-    another machine. `DOCKER-USER` is docker's sanctioned user hook (evaluated
-    ahead of docker's own rules, and left alone by daemon restarts), so the
-    docker-managed chains and the `FORWARD` policy stay exactly as docker set
-    them. The rule is idempotent (`iptables -C` first, insert only when
-    missing), recorded per address and interface in
-    `/run/kind-lb-reconciler/installed-iptables.txt`, and withdrawn together
-    with its route once nothing asks for the address any more. This was
-    diagnosed by hand with a single rule —
-    `sudo iptables -I DOCKER-USER -i br0 -d 192.168.86.201 -j ACCEPT`, which
-    turned a request that timed out from another machine into the expected
-    response — so the reconciler owns that rule instead of a hand-maintained
-    one; if `iptables` cannot be run at all the pass warns (naming the manual
-    command) and keeps converging the routes, because a route without its
-    rule is simply unreachable;
-  - the installed set is recorded in
-    `/run/kind-lb-reconciler/installed.txt` and anything no longer asked for
-    is withdrawn with `ip route del`. That is what makes cleanup automatic:
-    deleting the intent file (all `cluster-teardown` does), a cluster whose
-    container is gone, and a reboot all end with the routes either removed or
-    re-created to match the intent files that still exist;
-  - it logs **only when a pass changes something** — routes installed or
-    withdrawn, or a `DOCKER-USER` rule added or removed (which is also what a
-    newly discovered cluster, an edited intent file, or a recreated node
-    container looks like) and any warning —
-    so `journalctl -u kind-lb-reconciler -f` shows convergence as it happens
-    and a converged host is silent. A host with no intent files and nothing
-    installed idles without logging at all.
-
-  The service is opt-in — `kubernetesAdmin.lbReconciler.enable`, default
-  `false` — because only a host that serves clusters to another machine wants
-  to be a router. Enable it in **that host's** `configuration.nix` and
-  `update`:
-
-  ```nix
-  kubernetesAdmin.lbReconciler.enable = true;
-  ```
-
-  If it is not enabled there, the intent file is simply never read: routing
-  does nothing, and does it silently. `cluster-setup` prints that as a
-  reminder, and `ssh <target> systemctl status kind-lb-reconciler` answers
-  it. A cluster whose config has no `addresses:` list (or no config file at
-  all) skips routing with a notice rather than failing; `--lb-route
-  <addr-or-range>` overrides the config-file discovery and fails the run on
-  unusable values instead.
-
-  The remote host's sudo policy is untouched by all of this, which is the
-  point of the split: the caller only ever writes or deletes a file, and the
-  privileged work runs in a root unit that the host's own configuration
-  declares.
-
-```sh
-cluster-setup --remote aidan@big-boi-desktop
-# or pin the address (authoritative when the host has bonded/odd interfaces):
-cluster-setup --remote aidan@big-boi-desktop --remote-ip 192.168.86.40
-cluster-teardown --remote aidan@big-boi-desktop
-```
-
-Remote-mode prerequisites:
-
-- passwordless (key-based) `ssh <target>` from the calling machine;
-- `kind` **on the remote host**, plus the container runtime it needs.
-  This machine's `configuration.nix` has to include the `kubernetes-admin`
-  role (`modules/roles/universal/development-machine.nix` imports it) or
-  otherwise install `kind`, and be `update`d, before remote mode works;
-- an address enumeration that works over SSH on the target: `ip`
-  (iproute2, preferred) with `hostname -I` as a legacy fallback — that is
-  where the address the kubeconfigs carry comes from, unless `--remote-ip`
-  pins it. The caller-side resolver entry (this flake's
-  `modules/roles/universal/_hosts.nix` `dnsHosts`, installed into
-  `/etc/hosts` by `modules/roles/nixos/hosts.nix`) is only a fallback,
-  and loopback/unspecified answers are ignored. If neither path yields a
-  usable address the script hard-fails rather than write a kubeconfig
-  nothing can dial;
-- `PERSONAL_MONOREPO_LOCATION` set on the caller;
-- nothing privileged on the remote host: no passwordless `sudo` is needed
-  (or wanted) — the LoadBalancer routing above is delegated to that host's
-  `kind-lb-reconciler` service. That service does have to be enabled in the
-  **remote host's** configuration (`kubernetesAdmin.lbReconciler.enable =
-  true`; it runs `iproute2`/`iptables`/`procps` itself and reaches the docker
-  socket as root, so `virtualisation.docker.enable` plus `kind` is all the host
-  has to provide). Without it the intent file is ignored and the pool is simply
-  not routed;
-- the target's LAN address (and/or hostname) on the agent sandbox's
-  `allow_domain` list in
-  `nix/agentic-ai-stack/profiles/work.base.json` — the sandbox cannot
-  reach a LAN API server that is not allow-listed.
-
-`cluster-teardown --remote` deletes the cluster over SSH, then removes the
-intent file `~/.local/state/kind-<name>-lb.yaml` on the host — no `sudo`, no
-route commands — and `kind-lb-reconciler` withdraws that cluster's routes and
-`DOCKER-USER` rules within ~15s. The two sysctls are runtime-only host state
-and stay, which is harmless once no route points anywhere. It then does the
-same caller-side kubeconfig cleanup as local mode.
 
 ### Registry mode
 
 Every `kind` cluster `cluster-setup` creates carries a containerd mirror
 pointing at a dev machine's disposable image registry, so that
 [`operator-reconcile`](../../nix/scripts/scripts/operator-reconcile)
-`--registry-mode` can deliver an operator image to a cluster whose node
-is **not** on this machine (a remote `kind` cluster cannot be fed with
-`kind load`, which only reaches a local `kind` binary). There is no flag
+`--registry-mode` can deliver an operator image by pulling it from this
+machine instead of pushing it into the node (`kind load` only works against
+a `kind` binary and node on the same machine). There is no flag
 for it any more — it is always on, because the cost of having it is one
 unused file in a cluster that never runs the loop, and a flag would just
 be one more thing to forget before discovering the cluster cannot take a
 push at all.
 
 Mechanically it is a **`hosts.toml` file written into the node after the
-cluster is up**, in both local and remote mode — not a
+cluster is up** — not a
 `containerdConfigPatches` entry in the generated kind config. kind's node
 images (v0.27.0 and later) already set `/etc/containerd/certs.d` as
 containerd's registry `config_path`, so all `cluster-setup` has to do is
@@ -501,9 +317,9 @@ default, or one whose mirror names an address this machine no longer
 holds, has to be recreated that way before
 `operator-reconcile --registry-mode` can deliver anything to it.
 
-- the address is **this** machine's global IPv4 — the caller's, never the
-  remote host's, because the registry is served from here — discovered
-  the same way in both scripts (macOS: the default-route interface from
+- the address is **this** machine's global IPv4, because the registry is
+  served from here, discovered the same way `operator-reconcile` does it
+  (macOS: the default-route interface from
   `route -n get default` read with `ipconfig getifaddr`, then every other
   interface from `ifconfig` as a fallback; Linux: `ip -4 -o addr show
   scope global`). Loopback, link-local and non-IPv4 candidates are
@@ -584,10 +400,14 @@ cannot be typed, and the alternative — sudoers wildcards over `systemctl` and
 
 Known gaps, left to follow-up work:
 
-- the `kind` scripts (`cluster-setup` / `cluster-teardown`,
-  `kubernetesAdmin.lbReconciler`) stay in place and keep serving
-  `qa-cluster`: the staging-specific parts of that kind path are retired in
-  follow-up work, not by this change;
+- the `kind` path is now local-only and lives outside this flake:
+  `cluster-setup` / `cluster-teardown` are scripts-flake programs
+  (`nix/scripts`), see [Local `kind` dev cluster](#local-kind-dev-cluster-qa-cluster).
+  What is left inside this flake is dead weight scheduled for removal:
+  `kubernetesAdmin.lbReconciler` and its `kind-lb-reconciler` service only
+  ever served `cluster-setup --remote`'s LoadBalancer intent files, and that
+  mode is gone, so nothing writes them any more (the option defaults to
+  `false`, so it is inert until the follow-up dispatch deletes it);
 - `staging-cluster` is **not** in the agent sandbox's kubeconfig yet: nothing
   calls `gen-kubeconfig` for it, so a sandboxed `kubectl` cannot reach it
   (`nix/agentic-ai-stack/README.md`'s "Sandbox kubeconfig layout"). Use
