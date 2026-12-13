@@ -368,11 +368,20 @@ cluster](#local-kind-dev-cluster-qa-cluster)), and a successful
 it.
 
 **The option is `kubernetesAdmin.stagingRke2.enable`, and it defaults to
-`false`.** Importing the module installs nothing: the flag is a *one-time
-install knob* for the unit, the ArgoCD bootstrap manifests, and the
+`false`.** Importing the module installs nothing: the flag is an *install and
+update knob* for the unit, the ArgoCD bootstrap manifests, and the
 `/etc/staging-rke2-helper` script with its single passwordless sudo rule.
-Flip it to `true`, rebuild the host once, and from then on the cluster is
-started and stopped by the scripts below — never by a rebuild.
+Turning it on (or rebuilding the host again later, to update any of that) puts
+the machinery on disk and nothing else — **the cluster never starts at boot**:
+the module forces `rke2-server` out of the boot set, so a rebuild, a switch or
+a reboot leaves it down. It only runs once `staging-cluster-setup` is invoked,
+and only until `staging-cluster-teardown` is invoked.
+
+A plain reboot therefore leaves the cluster down by design, with its data
+intact: `/var/lib/rancher/rke2` and `/var/lib/longhorn` are untouched by a
+reboot, so the next `staging-cluster-setup` resumes the same etcd and the same
+volumes. Only `staging-cluster-teardown` deletes those directories, and that is
+what makes the next setup a brand-new cluster.
 
 Lifecycle, over SSH against `aidan@big-boi-desktop.lan` by default (both take
 `-t`/`--target user@host`):

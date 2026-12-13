@@ -131,7 +131,7 @@ mechanics and gotchas.
   `prod-cluster`), never kind's own `kind-<name>` form: `cluster-setup`
   renames kind's `kind-<name>` kubeconfig entries to `<name>` right after
   creating the dev cluster (see
-  [nix/mono-flake/README.md](../nix/mono-flake/README.md#local-and-remote-kind-dev-clusters)).
+  [nix/mono-flake/README.md](../nix/mono-flake/README.md#local-kind-dev-cluster-qa-cluster)).
 - **Legacy / non-generated modules**: a few directories skip `root.hcl`
   entirely and use a plain `terraform { source = "<path>" }` block instead
   of `include "root"`, pointing at a plain Terraform module (by relative

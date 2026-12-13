@@ -51,12 +51,18 @@
   # engine cannot run inside kind (its iSCSI frontend needs a host whose kernel
   # iSCSI support is not namespaced -- see that module's header).
   #
-  # DELIBERATELY FALSE. Importing the module installs nothing; this flag is the
-  # one-time install knob for the unit, the ArgoCD bootstrap manifests, the
+  # DELIBERATELY FALSE. Importing the module installs nothing; this flag is an
+  # install-and-update knob for the unit, the ArgoCD bootstrap manifests, the
   # staging-rke2-helper at /etc/staging-rke2-helper and the single sudo rule
-  # that reaches it. Flip it to true and rebuild once to install them; the
-  # cluster itself is then started and stopped with nix/scripts'
+  # that reaches it. Flip it to true and rebuild to install or update them;
+  # the cluster is then started and stopped with nix/scripts'
   # staging-cluster-setup / staging-cluster-teardown, never by a rebuild.
+  #
+  # It NEVER starts at boot, even once enabled: this is a shared desktop and
+  # gaming machine, so the module forces rke2-server out of multi-user.target's
+  # boot set. A rebuild or a reboot always leaves the cluster down until
+  # staging-cluster-setup runs again; plain stop/reboot keeps the data
+  # directories, and only staging-cluster-teardown deletes them.
   kubernetesAdmin.stagingRke2.enable = false;
 
   # `pi` group/user and `aidan`'s membership in it are now provisioned by

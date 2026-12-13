@@ -17,6 +17,11 @@
 # because teardown wipes the data directory and the bootstrap manifests have
 # to come back on the next start without a reboot.
 #
+# The cluster NEVER starts at boot. This host is a shared desktop and gaming
+# machine, so services.rke2's default boot wiring is forced off below and the
+# helper's start/stop subcommands are plain systemctl start/stop: a reboot
+# always leaves the cluster down until staging-cluster-setup is run again.
+#
 # DISABLED BY DEFAULT (see the option below): importing this module into a
 # machine's configuration.nix installs nothing until it is turned on.
 {
@@ -257,11 +262,14 @@ let
     naming this script's path.
 
     subcommands:
-      start      Write the RKE2 bootstrap manifests, then enable and start the
-                 single-node server and the iSCSI socket Longhorn's V1 engine
-                 attaches its volume frontends through.
-      stop       Stop and disable the server and stop the iSCSI socket, leaving
-                 the data directory intact so `start` resumes the cluster.
+      start      Write the RKE2 bootstrap manifests, then start the single-node
+                 server and the iSCSI socket Longhorn's V1 engine attaches its
+                 volume frontends through. The cluster never starts at boot:
+                 this subcommand is the only way to bring it up.
+      stop       Stop the server and the iSCSI socket, leaving the data
+                 directory intact so `start` resumes the cluster. Nothing is
+                 re-armed for boot, so a stopped cluster stays stopped until
+                 `start` runs again.
       teardown   Stop the server, then delete /var/lib/rancher/rke2 and
                  /var/lib/longhorn. The staging cluster is ephemeral: this
                  destroys every Longhorn volume and every PVC's data on it.
@@ -293,21 +301,19 @@ let
       # attached. The socket is what activates the daemon.
       systemctl start iscsid.socket
       ensure_bootstrap_manifests
-      # enable, not just start: services.rke2 wires the unit into multi-user.target,
-      # and `stop` disables it, so this is what re-arms the next boot.
-      systemctl enable --now "$RKE2_SERVICE"
+      # Plain start, never enable: the module forces the unit out of the boot
+      # set (see the systemd.services.rke2-server override below), so there is
+      # no boot wiring to re-arm and nothing to undo on `stop`.
+      systemctl start "$RKE2_SERVICE"
       echo "==> $RKE2_SERVICE is starting; the API server answers on port 6443 once etcd and the control plane are up (usually under a minute)"
     }
 
     stop_cluster() {
-      # stop before disable: a disable-only failure must not leave the server
-      # running.
       systemctl stop "$RKE2_SERVICE"
-      systemctl disable "$RKE2_SERVICE" 2>/dev/null || true
       # Nothing will dial the iSCSI socket once the cluster is down, and leaving
       # the daemon up would only keep stale sessions around.
       systemctl stop iscsid.socket iscsid.service 2>/dev/null || true
-      echo "==> $RKE2_SERVICE stopped and disabled, iSCSI socket stopped"
+      echo "==> $RKE2_SERVICE stopped, iSCSI socket stopped"
     }
 
     teardown_cluster() {
@@ -369,7 +375,7 @@ in
 
 {
   options.kubernetesAdmin.stagingRke2 = {
-    enable = lib.mkEnableOption "the single-node RKE2 server that carries the staging cluster on this NixOS host (the replacement for the kind cluster cluster-setup creates); this is a one-time install knob, so it ships the unit disabled and the cluster is started and stopped with nix/scripts' staging-cluster-setup and staging-cluster-teardown";
+    enable = lib.mkEnableOption "the single-node RKE2 server that carries the staging cluster on this NixOS host (the replacement for the kind cluster cluster-setup creates); this is an install-and-update knob only, so it installs the unit without putting it in the boot set and the cluster is started and stopped with nix/scripts' staging-cluster-setup and staging-cluster-teardown";
 
     clusterName = lib.mkOption {
       type = lib.types.str;
@@ -475,6 +481,17 @@ in
         "--ingress-controller=none"
       ];
     };
+
+    # Big-boi-desktop is a shared desktop and gaming machine, so the cluster
+    # must never come up on its own. services.rke2 wires rke2-server into
+    # multi-user.target by default, which would start it on every boot; forcing
+    # wantedBy empty keeps the unit installed and updatable (enable = true
+    # above still builds it, and the helper and this module still own its
+    # config) while leaving it out of the boot set entirely. The lifecycle is
+    # script-only: staging-cluster-setup starts it, staging-cluster-teardown
+    # stops it, and because nothing is ever enabled, a plain `stop` -- or a
+    # reboot -- is enough to keep it down without a matching disable step.
+    systemd.services.rke2-server.wantedBy = lib.mkForce [ ];
 
     # RKE2's Helm controller applies every manifest in the server's manifests
     # directory at startup, which is how ArgoCD self-provisions on the prod
