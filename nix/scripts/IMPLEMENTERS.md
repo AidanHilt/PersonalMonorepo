@@ -149,12 +149,15 @@ both colliding paths.
   `touch $out` happens only after the harness exits 0, so a failing
   assertion fails the check. Tests are opt-in and never mocked: a harness
   exercises the real assembled code. The current harnesses
-  (`scripts/agent/agent-plan-classify/test.sh` and
-  `scripts/agent/agent-plan-create/test.sh`) build temporary fixture
-  trees with `mktemp -d`, and neither calls Nix, Git, `agent-validate`, or
-  a project formatter/linter: the classify harness only calls the
-  classification/emission functions, and the plan-create harness runs the
-  built script against a fixture agents dir.
+  (`scripts/agent/agent-plan-classify/test.sh`,
+  `scripts/agent/agent-plan-create/test.sh` and
+  `scripts/agent/agent-slot-cleanup/test.sh`) build temporary fixture
+  trees with `mktemp -d`, and none of them calls Nix, Git, `agent-validate`,
+  or a project formatter/linter: the classify harness only calls the
+  classification/emission functions, while the plan-create and
+  slot-cleanup harnesses run the built script against a fixture agents dir
+  (and, for slot-cleanup, a backed-up-and-restored slot under the shared
+  `/tmp/pi-agent-plans`).
   Native Go `_test.go` discovery is **not** implemented: a Go leaf's
   tests have to be a `test.sh` harness too.
 - **Check dependency graph**: `leaves.<name>` never references a test;
@@ -337,6 +340,8 @@ project formatter/linter, and a non-zero exit on failure (the check only
 [`scripts/agent/agent-plan-classify/test.sh`](scripts/agent/agent-plan-classify/test.sh)
 and
 [`scripts/agent/agent-plan-create/test.sh`](scripts/agent/agent-plan-create/test.sh)
+and
+[`scripts/agent/agent-slot-cleanup/test.sh`](scripts/agent/agent-slot-cleanup/test.sh)
 for the examples so far.
 
 ### Naming conventions
@@ -411,8 +416,10 @@ is needed. When deps change, update the hash with `nix-update
 
 The `scripts/agent/` group implements the dispatch workflow that plans a
 change (`agent-plan-create`), implements it in an isolated worktree
-(`IMPLEMENT-<n>`), validates it (`agent-validate`), and stages the result
-(`agent-stage`). Only the pieces that matter when changing these scripts:
+(`IMPLEMENT-<n>`), validates it (`agent-validate`), stages the result
+(`agent-stage`), and can free a leaked dispatch slot by hand
+(`agent-slot-cleanup`). Only the pieces that matter when changing these
+scripts:
 
 - **`agent-validate` selection.** With no arguments it discovers the files
   to validate itself, through `agent-git-discovery`: tracked changes against
@@ -521,6 +528,31 @@ change (`agent-plan-create`), implements it in an isolated worktree
   plan as repo-relative lists. They are never turned into `agent-validate`
   arguments and never appear in the allow rules, so the plan file's
   `## Planning paths` section is descriptive, not executable.
+- **`agent-slot-cleanup`** frees one dispatch slot at the file level,
+  removing exactly the two files `agent-plan-create` allocates for it:
+  `${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/agents/IMPLEMENT-<n>.md` (the
+  per-dispatch definition carrying that dispatch's permission rules) and
+  `/tmp/pi-agent-plans/IMPLEMENT-<n>.md` (the dispatch's plan file). It is
+  the same pair `agent-stage --slot <n>` removes as a side effect of a
+  successful stage, exposed on its own for the cases where that side effect
+  never ran: an interrupted pre-dispatch (slot allocated, dispatch never
+  started), or a stage step that errored before its cleanup, leaving a
+  definition and plan file behind for work that already finished. `--slot
+  <n>` is required and must be an integer in `1..10`, the `MAX_SLOTS` slot
+  pool `agent-plan-create` allocates from (each script declares its own copy
+  of that literal; keep them, and
+  `nix/agentic-ai-stack/config/agent/subagents-worktrees.json`'s
+  `worktreeAgents` list, in sync). Each of the two paths is reported as
+  `removed:` or `absent:`, and both being absent is a successful no-op (`slot
+  N already free`, exit 0) with `rm -f` semantics throughout, so purging an
+  already-clean or half-clean slot never errors. It is purely file hygiene:
+  no git (no branches, worktrees, index or working tree changes) and no
+  worktree-extension state -- a leftover `pi-agent-*` branch belongs to
+  `agent-clean-branches` -- and `IMPLEMENT.md` plus every other slot's files
+  are never touched. Safe only when no agent is actively working in that
+  slot: while one is, its worktree and branch are still live and `agent-stage
+  --slot <n>` owns the cleanup, so let it finish instead of destroying the
+  running dispatch's permission rules and plan underneath it.
 - **`agent-format`** owns the `FORMAT` phase (`agent_format_emit_phase`);
   `agent-plan-classify` owns classification, flake ownership, tool
   requirements, and the legacy `LINT`/`BUILD_TEST` emitters plus
