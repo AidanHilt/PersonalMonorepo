@@ -567,6 +567,46 @@ scripts:
   `emit_flake_build_phase`. Neither lib calls `exit`; the caller decides what
   a failure means.
 
+### Host command handoff (`agent-command-suggest` / `agent-command-run`)
+
+The other half of the agent group: a way for the sandboxed agent to get a
+command run OUTSIDE its sandbox (ssh to a homelab host, a host rebuild, a
+local git command it is denied) instead of printing it for the user to
+copy-paste, with the output left in a file the agent can read back.
+
+- **Trust model: the agent SUGGESTS, the human REVIEWS and EXECUTES.**
+  `agent-command-suggest --description <text> --body <text>` only writes a
+  command script -- it never runs what it is given. `agent-command-run <NNN>
+  [--yes]` is the human side: it prints the whole script under a REVIEW header
+  with its description, asks for confirmation (only an explicit `--yes` skips
+  the prompt, never the review), then runs it. Declining prints `declined;
+  nothing was run` and exits 0; with no interactive terminal the runner
+  refuses rather than assuming yes.
+- **Directory and modes.** Everything lives in `/tmp/pi-agent-commands`, which
+  is deliberately outside the repository: `/tmp` is the one place both the
+  sandboxed agent (uid pi) and the user can reach, the same reason
+  `/tmp/pi-agent-plans` holds dispatch plans. The directory is created on
+  demand by `agent-command-suggest` with mode `1777` (sticky and
+  world-writable, like `/tmp` itself) because the user's runner has to create
+  the result file inside it; an existing directory with a different mode is
+  corrected with a warning, never silently used.
+- **Files.** `agent-command-suggest` takes the lowest free number `001`..`999`
+  and writes `<NNN>-<slug>.sh` (slug derived from the description: lowercased,
+  non-alphanumerics collapsed to `-`, at most 40 chars) with mode `0755`, a
+  generated header (a single `# DESCRIPTION: <text>` line, the suggestion
+  date, and the fact the pi-sandbox agent suggested it), `set -euo pipefail`,
+  and the `--body` text verbatim. It prints the path, then the description,
+  then the `agent-command-run <NNN>` instruction.
+- **Results.** `agent-command-run` tees `bash -x <file>` (stdout and stderr,
+  with the trace) into `<NNN>-<slug>.out` under `umask 022`, so the result is
+  mode `0644` and readable by the agent, and appends a final
+  `EXIT STATUS: <code> (wall time: <n>s)` line. It never edits the command
+  script, always runs it with `bash`, and exits with the command's own status.
+- Both are dependency-light leaf scripts in the `agent` group (bash +
+  coreutils only, no `${PKG_...}`/`${EXE_...}` placeholders), and neither needs
+  mono-flake wiring: `modules/roles/universal/personal-development.nix`
+  already installs `inputs.scripts.packages.all` on both personal machines.
+
 ## Gotchas
 
 - The `./` rewrite (see "How it works") only rewrites `./` where it

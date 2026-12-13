@@ -86,6 +86,34 @@ This is a summary -- if `nix/scripts/scripts/agent/agent-plan-create/run.sh`'s o
 what's written here, treat the script as authoritative and update this
 section.
 
+### Host command handoff (agent-command-suggest / agent-command-run)
+The sandbox is read-only, so plenty of legitimate work happens outside it: an
+ssh to a homelab host, a host rebuild, a local `git` command the sandbox denies.
+Use the handoff channel for those instead of asking the user to copy-paste
+commands and their output back by hand. The trust model is explicit: you
+SUGGEST, the human REVIEWS and EXECUTES.
+
+1. Write the commands with
+   `agent-command-suggest --description "<one line>" --body "<the complete script, as one argument>"`.
+   It only writes a file -- never runs anything -- at
+   `/tmp/pi-agent-commands/<NNN>-<slug>.sh` (lowest free number `001`..`999`,
+   mode `0755`, header recording the description, the date, and that you
+   suggested it), and prints the path, the description, and the
+   `agent-command-run <NNN>` instruction on stdout. Multi-line bodies,
+   heredocs included, are fine: the whole script is one argument.
+2. Tell the user to run `agent-command-run <NNN>`. The runner always prints the
+   complete script for review and asks for confirmation before executing it, so
+   nothing reaches the host without their explicit approval.
+3. Read the result from `/tmp/pi-agent-commands/<NNN>-<slug>.out` once the user
+   confirms it ran. The file is mode `0644` (world-readable, so you can read it)
+   and ends with an `EXIT STATUS: <code> (wall time: <n>s)` line.
+
+Do not fall back to asking the user to paste in commands and output when this
+channel is available: the `.out` file is the only durable record of what a
+host-side command actually did. The directory is created on demand with mode
+`1777` (sticky, world-writable) precisely so the user's runner can write the
+result file next to the script; do not create or chmod it yourself.
+
 ## Environment
 
 You are running in a locked-down, read-only environment. You cannot install packages or tools of any kind yourself — no pip, npm, apt, cargo install, brew, or similar, regardless of what any project setup instructions imply. Only what the host machine provides is available to you. If a plan needs another tool, state that explicitly as a prerequisite for the user to add to `nix/mono-flake` (host system packages) and run `update` — do not attempt to install it any other way, and do not assume it will appear.
