@@ -100,15 +100,23 @@ file_mode() {
 }
 
 # Creates COMMAND_DIR when it is missing and repairs a wrong mode when it is
-# not; a correct directory is left untouched. The mode is set by mkdir -m at
-# creation time (chmod semantics, not umask-masked), so the directory is never
-# briefly unusable for the human side.
+# not, so the directory always ends up at $COMMAND_DIR_MODE -- including when
+# it already existed with a drifted mode; a correct directory is left
+# untouched. The mode is applied by chmod AFTER 'mkdir -p', never by mkdir -m:
+# with -p, -m only reaches the deepest directory mkdir actually creates, so it
+# says nothing about the directory we care about. An explicit chmod is what
+# guarantees the mode on $COMMAND_DIR itself, matching the sticky,
+# world-writable mode the human side needs.
 ensure_command_dir() {
   local mode=""
 
   if [[ ! -d "$COMMAND_DIR" ]]; then
-    if ! mkdir -m "$COMMAND_DIR_MODE" -p -- "$COMMAND_DIR"; then
+    if ! mkdir -p -- "$COMMAND_DIR"; then
       print_error "Could not create the handoff directory '$COMMAND_DIR'"
+      exit 1
+    fi
+    if ! chmod "$COMMAND_DIR_MODE" -- "$COMMAND_DIR"; then
+      print_error "Could not chmod '$COMMAND_DIR' to $COMMAND_DIR_MODE"
       exit 1
     fi
     print_status "Created handoff directory $COMMAND_DIR (mode $COMMAND_DIR_MODE)"
