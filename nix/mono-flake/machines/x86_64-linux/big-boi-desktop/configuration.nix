@@ -63,7 +63,7 @@
   # boot set. A rebuild or a reboot always leaves the cluster down until
   # staging-cluster-setup runs again; plain stop/reboot keeps the data
   # directories, and only staging-cluster-teardown deletes them.
-  kubernetesAdmin.stagingRke2.enable = false;
+  kubernetesAdmin.stagingRke2.enable = true;
 
   # `pi` group/user and `aidan`'s membership in it are now provisioned by
   # modules/roles/universal/_pi-user.nix (imported via universal-base.nix),
