@@ -65,4 +65,6 @@ in
   "rke-config-prod-cluster.age".publicKeys = user-machines ++ prod-cluster-machines;
 
   "rke-config-external-user-1-cluster.age".publicKeys = user-machines ++ external-user-1-machines;
+
+  "rke-config-staging-cluster.age".publicKeys = user-machines;
 }
