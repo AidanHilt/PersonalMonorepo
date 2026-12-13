@@ -72,12 +72,17 @@
 #                              context's own API server address (e.g. when
 #                              `pi` reaches the cluster through a network
 #                              intermediary such as a forwarder sidecar
-#                              rather than directly).
+#                              rather than directly). Every kubectl call
+#                              this script makes gets it too, so the run
+#                              works with a kubeconfig file whose own
+#                              server: is unreachable from here (RKE2's
+#                              rke2.yaml names 127.0.0.1).
 #   --tls-server-name <name>  Emit `tls-server-name: <name>` under the
 #                              generated kubeconfig's cluster entry (e.g.
 #                              a SAN on the target API server's cert, when
 #                              --server doesn't match a name the cert was
-#                              issued for).
+#                              issued for). Every kubectl call this script
+#                              makes gets it too, matching --server.
 #   --kubeconfig-file <path>   Run every kubectl call against this kubeconfig
 #                              file, and read the source cluster's API address
 #                              and CA from it, instead of the ambient
@@ -88,7 +93,14 @@
 #                              server: is 127.0.0.1) is consumed. Pair it with
 #                              --server (and --tls-server-name if the cert has
 #                              no SAN for the address a sandbox will dial):
-#                              the file only supplies credentials and the CA.
+#                              the file only supplies credentials and the CA,
+#                              and --server redirects this script's own calls
+#                              as well as the generated cluster entry, so they
+#                              reach the cluster from a machine that cannot
+#                              dial the file's address. Without --server the
+#                              calls dial that address, which for a fetched
+#                              RKE2 kubeconfig means loopback -- the script
+#                              warns when it spots that.
 #
 # Positional arguments (in order, after flags are stripped):
 #   <kube-context>             required; the bare cluster name
@@ -181,6 +193,38 @@ if [ -n "$KUBECONFIG_FILE" ]; then
   KUBECTL=(kubectl --kubeconfig "$KUBECONFIG_FILE")
 else
   KUBECTL=(kubectl --context "$CONTEXT")
+fi
+
+# Redirect every call at an address that is actually reachable from HERE. The
+# source kubeconfig file names its own server, and for a kubeconfig fetched off
+# a cluster host that name is only valid there -- RKE2's rke2.yaml says
+# https://127.0.0.1:6443. kubectl's top-level --server/--tls-server-name take
+# precedence over the kubeconfig's own server while credentials and CA still
+# come from the file, so the SA/role/binding/token calls below work from any
+# machine that can dial the overridden address. Appended to the shared array so
+# every call inherits them; the config-only reads ignore --server harmlessly.
+if [ -n "$SERVER_OVERRIDE" ]; then
+  KUBECTL+=(--server "$SERVER_OVERRIDE")
+fi
+if [ -n "$TLS_SERVER_NAME" ]; then
+  KUBECTL+=(--tls-server-name "$TLS_SERVER_NAME")
+fi
+
+# Safety net: with a kubeconfig FILE and no --server, the calls below dial
+# whatever address that file names. For an RKE2 kubeconfig fetched off the
+# cluster host that is loopback, so they only work on that host. Informational
+# and non-fatal -- reading the config is local, and a broken file fails loudly
+# on the first real call anyway.
+if [ -n "$KUBECONFIG_FILE" ] && [ -z "$SERVER_OVERRIDE" ]; then
+  FILE_CONTEXT="$("${KUBECTL[@]}" config current-context 2>/dev/null || true)"
+  FILE_CLUSTER="$("${KUBECTL[@]}" config view -o jsonpath="{.contexts[?(@.name=='$FILE_CONTEXT')].context.cluster}" 2>/dev/null || true)"
+  FILE_SERVER="$("${KUBECTL[@]}" config view --raw -o jsonpath="{.clusters[?(@.name=='$FILE_CLUSTER')].cluster.server}" 2>/dev/null || true)"
+  case "$FILE_SERVER" in
+  *127.0.0.1* | *localhost* | *::1*)
+    echo "==> Note: $KUBECONFIG_FILE names $FILE_SERVER as its API server, and no --server was given."
+    echo "    The file only supplies credentials and CA, so these calls dial that loopback address -- they only work on the machine the file came from. Pass --server <reachable-url> to redirect them."
+    ;;
+  esac
 fi
 
 echo "==> Target context: $CONTEXT   namespace: $NAMESPACE   service account: $SA_NAME"
