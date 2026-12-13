@@ -166,7 +166,10 @@ staging-cluster:
       owner: tandoor
     authentik:
       owner: authentik
-  storage: 1Gi
+  # Sized up per staging demand: Longhorn and CNPG both grow a bound PVC in
+  # place, so this expands on sync without deleting the volume (unlike the cache
+  # PVCs, which shrink only by re-binding).
+  storage: 5Gi
   # Off in the chart defaults; staging enables this from
   # configuration-data/staging-cluster/master-stack.yaml. See qa-cluster above
   # for the full description of the block.

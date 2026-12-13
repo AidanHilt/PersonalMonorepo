@@ -33,8 +33,9 @@ rcloneBridge:
     # is what makes it survive a pod restart).
     vfsCacheMode: full
     # Per-pod cache budget. Each replica gets its own cache directory (rclone's VFS cache is not multi-process safe), so
-    # keep this comfortably below half of `persistence.cache.size`.
-    vfsCacheMaxSize: 20Gi
+    # keep this comfortably below half of `persistence.cache.size`. Tightened to 10Gi: the data-plane cache is ephemeral
+    # and rebuildable, so two replicas x 10Gi plus headroom is what the 25Gi PVC below is sized for.
+    vfsCacheMaxSize: 10Gi
     vfsCacheMaxAge: 24h
     # How long a directory listing served from a process's VFS directory cache may be stale. Two replicas means two
     # independent caches, so this bounds cross-instance staleness.
@@ -259,7 +260,9 @@ persistence:
     enabled: true
     type: pvc
     accessMode: ReadWriteMany
-    size: 50Gi
+    # Sized for two data-plane replicas x 10Gi `vfsCacheMaxSize` plus headroom (orphaned per-pod cache directories from
+    # a rollout stay behind - see the README runbook note). The cache is ephemeral and rebuildable from Drive.
+    size: 25Gi
     # Defaults to the cluster's default StorageClass (Longhorn in each of our clusters). Longhorn serves RWX through its
     # share-manager, so no NFS server of our own is needed.
     storageClass: ""

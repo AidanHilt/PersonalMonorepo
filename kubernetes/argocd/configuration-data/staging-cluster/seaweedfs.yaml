@@ -43,7 +43,8 @@ volume:
   # chart default hostPath (`/ssd/object_store`) — node-local disk, not a PVC.
   # Keep exactly one `persistentVolumeClaim` entry here: in remote mode this
   # volume is only the landing area for in-flight writes, while the durable copy
-  # lives in Drive.
+  # lives in Drive. 20Gi therefore sizes it as a landing cache only: it just has to
+  # absorb in-flight uploads, not hold the bucket.
   #
   # GUARDRAIL: never add Longhorn recurring-job labels to these PVCs
   # (`recurring-job-group.longhorn.io/*`, `recurring-job.longhorn.io/*`). A
@@ -54,11 +55,13 @@ volume:
   dataDirs:
     - name: data1
       type: "persistentVolumeClaim"
-      size: "100Gi"
+      size: "20Gi"
       maxVolumes: 0
+  # Metadata only (volume index for a cache-only workload), hence the small size;
+  # 5Gi is the same order as the filer/master metadata PVCs below.
   idx:
     type: "persistentVolumeClaim"
-    size: "10Gi"
+    size: "5Gi"
 filer:
   enabled: true
   replicas: 1
