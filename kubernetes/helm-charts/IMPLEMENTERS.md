@@ -49,10 +49,31 @@ single writer of Knative configuration.
 ### Application chart convention
 
 Every `applications/` chart depends on the [bjw-s `common` library
-chart](https://bjw-s-labs.github.io/helm-charts/) (version `1.5.1` in the
-current scaffold; see "Gotchas" for `Chart.lock`). The expected pattern,
-seen consistently across charts (`applications/jellyfin/templates/common.yaml`
-is a good reference; `sonarr`, `radarr`, etc. follow the same shape):
+chart](https://bjw-s-labs.github.io/helm-charts/), but there are two tracks,
+because the library's values API changed shape in `2.0.0`:
+
+- Charts authored on the **v1 single-controller API** (top-level `image`,
+  `service`, `persistence`) pin `common` **`1.5.1`** — `tandoor`,
+  `jellyfin`, `romm`, `sonarr`/`radarr`/`lidarr`/`prowlarr`, and the
+  scaffold in `templates/application/` are still on this track.
+- Charts authored on the **multi-controller API** (`controllers:` with named
+  controllers, each with its own containers/ports) pin `common`
+  **`4.5.0`** — `immich` and `rclone-bridge`. `applications/immich` is the
+  reference chart for this track.
+
+The rule that matters: **the API shape of a chart's `values.yaml` and
+`templates/` MUST match the `common` major it pins.** A multi-controller
+`values.yaml` against a `1.5.1` pin is not an error the library reports —
+`1.5.1` has no `controllers:` key, so it silently ignores the block and
+renders one default controller with an empty image, port `0` and duplicate
+ports. Chart values are not portable between the two tracks without a
+values rewrite: notably `persistence.<name>.type` is `pvc` in v1 and
+`persistentVolumeClaim` in v4 (`secret`, `configMap`, `hostPath` and
+`emptyDir` are unchanged).
+
+The expected pattern, seen consistently across charts
+(`applications/jellyfin/templates/common.yaml` is a good reference;
+`sonarr`, `radarr`, etc. follow the same shape):
 
 - `templates/common.yaml` calls `bjw-s.common.loader.init`, defines a
   `<app>.hardcodedValues` block of values — env vars, secrets, etc. —

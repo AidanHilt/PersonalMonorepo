@@ -166,9 +166,10 @@ controllers:
   backup:
     enabled: true
     replicas: 1
-    # Never two writers of the same WAL/backup path during a rollout.
-    strategy:
-      type: Recreate
+    # Never two writers of the same WAL/backup path during a rollout. In the common v4 API `strategy` is the string
+    # enum itself (`Recreate`/`RollingUpdate`); the common v1 spelling `strategy.type: Recreate` is a map here and fails
+    # the library's deployment validation.
+    strategy: Recreate
     containers:
       main:
         image:
@@ -254,12 +255,12 @@ persistence:
   # outlives the pod that wrote it, so a cache directory orphaned by a rollout stays behind - see the chart README's
   # runbook notes before pruning one by hand.
   #
-  # `type` must be the bjw-s common v1 spelling `pvc` - this chart pins common 1.5.1, whose only valid spellings are
-  # pvc/emptyDir/hostPath/secret/configMap/custom/nfs. `persistentVolumeClaim` is the v2+ spelling and fails 1.5.1
-  # validation with "Not a valid persistence.type". Do not "fix" this while the library stays pinned at 1.5.1.
+  # `type` must be the bjw-s common v4 spelling `persistentVolumeClaim` (`pvc`, the common v1 spelling, is no longer a
+  # valid value). This chart pins common 4.5.0, so its values are written against the multi-controller API
+  # (`controllers:`); applications/immich is the in-repo reference chart for that library major.
   cache:
     enabled: true
-    type: pvc
+    type: persistentVolumeClaim
     accessMode: ReadWriteMany
     # Sized for one data-plane replica x 10Gi `vfsCacheMaxSize` plus headroom (orphaned per-pod cache directories from
     # a rollout stay behind - see the README runbook note). The cache is ephemeral and rebuildable from Drive.
