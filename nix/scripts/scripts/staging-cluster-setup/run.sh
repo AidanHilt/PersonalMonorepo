@@ -38,52 +38,58 @@ readonly YQ="${EXE_yq_go}"
 # kubeconfigs, with deliberately different powers:
 #
 #   * the caller's own (main, ambient) kubeconfig gets the FULL-admin context
-#     named `staging-cluster`, imported with `kubecm add` -- see
-#     refresh_main_kubeconfig below. Unmediated access is the intent: kubectl
-#     against that context is as powerful as the cluster's admin, so `kctx
-#     staging-cluster` is a full-access switch, not a sandbox one;
+#     named `staging-cluster`, written straight into it with three
+#     `kubectl config set-*` calls -- see refresh_main_kubeconfig below.
+#     Unmediated access is the intent: kubectl against that context is as
+#     powerful as the cluster's admin, so `kctx staging-cluster` (a kubecm
+#     switch, and kubecm is the user's own tool) is a full-access switch, not a
+#     sandbox one. Nothing here imports with kubecm any more;
 #   * the agent sandbox keeps exactly the RBAC-scoped view it always had,
 #     minted by gen-kubeconfig -- see generate_sandbox_kubeconfig below.
 #
 # Both come out of ONE read of the host's root-only
 # /etc/rancher/rke2/rke2.yaml, through the helper, into an owner-only temporary
 # file. That fetched file names the loopback 6443 address, which is only valid
-# on the cluster host, so its server is rewritten to the LAN address before the
-# import; its entry names are ALSO renamed to the ones this script wants before
-# the import (context and cluster `staging-cluster`, user
-# `staging-cluster-admin`), because kubecm suffixes entry names it reads as
-# colliding and that shows up as a context called `staging-cluster-default`.
-# Naming the entries correctly in the file is what keeps kubecm's suffix logic
-# out of the way; it changes nothing about the file's lifetime, which never
-# outlives the run. kubecm's `add` also asks an interactive rename question
-# whenever the ambient kubeconfig already holds a context of the incoming name,
-# and --cover does not silence that question, so the import is preceded by an
-# exact-name delete of the three entries this flow owns -- context and cluster
-# $CLUSTER_NAME, user ${CLUSTER_NAME}-admin -- leaving no collision for kubecm
-# to ask about. kubecm -- the user's own kctx/kgp tool -- still owns every merge
-# decision that remains (the --cover overwrite in the ambient kubeconfig): this
-# script does not hand-roll writes into a user kubeconfig.
+# on the cluster host, so its server is rewritten to the LAN address before
+# anything is written out of it; its entry names are ALSO renamed to the final
+# ones (context and cluster `staging-cluster`, user `staging-cluster-admin`),
+# because the server rewrite and the post-import smoke test both address those
+# names, and because they are the names this flow writes into the caller's
+# kubeconfig. It changes nothing about the file's lifetime, which never
+# outlives the run.
 #
-# That import also names its merge TARGET explicitly (`kubecm add --config`), at
-# the kubeconfig kubectl itself reads. Left to itself, kubecm resolves the target
-# through its own candidate selection (SelectKubeconfigFile) and silently chose
-# the temporary file handed to it as the merge SOURCE: the import then reported
-# success, naming that temp path, while writing nothing into the ambient file --
-# which is exactly how three setup generations left the context carrying a
-# three-generations-old admin certificate. Naming the target is what closes that
-# class of silent wrong-file write (see refresh_main_kubeconfig).
+# The import writes those entries directly instead of handing the merge to a
+# tool: three `kubectl config set-*` calls (cluster, credentials, context), each
+# naming the ambient file with an explicit --kubeconfig. `kubecm add` cannot
+# perform that write in the installed version (0.35.1): it merges against and
+# writes to its own merge SOURCE -- the temporary file it is handed -- rather
+# than the ambient kubeconfig, with or without its global --config flag and
+# --cover. Its success line named the temp path as what it had written, while the
+# ambient context kept one three-generations-old admin certificate (md5
+# 03:A3:AD:F0:F9:63:01:D6:53:6C:07:6C:07:5B:0A:80) across three consecutive
+# teardown + setup cycles in which the host rotated its admin cert every cycle.
+# Every import was therefore a disguised no-op, and the context then presented a
+# credential the rebuilt API server rejects: a fully TLS-valid "You must be
+# logged in (Unauthorized)". Three set-* calls have no merge source to confuse,
+# no candidate path to resolve, no prompt and no output (see
+# refresh_main_kubeconfig).
 #
-# Because every teardown + setup generation mints a NEW cluster CA, that import
+# Because every teardown + setup generation mints a NEW cluster CA, that write
 # also refreshes the CA and server of that one context; without it, `kctx
 # staging-cluster` (a kubecm switch, which refreshes nothing) would keep the
 # previous generation's CA and `kgp` would fail with "certificate signed by
-# unknown authority". Restraint, encoded here as behavior rather than
-# convention: the import never switches the current context and never creates
-# one, deletes nothing beyond the three entry names it owns (exact-name deletes
-# derived from $CLUSTER_NAME; prod and every other cluster hold different names
-# by construction, so none of them can be matched), never reads, enumerates or
-# prints anything about the other clusters in that file (prod among them), and
-# never echoes kubeconfig material anywhere.
+# unknown authority". A post-import smoke test (`kubectl auth whoami` against
+# the rewritten temp file) supersedes that silent-stale-context class entirely:
+# a credential that does not authenticate fails this run's main-kubeconfig
+# accounting loudly instead of being left in place. Restraint, encoded here as
+# behavior rather than convention: the import never switches the current context
+# (nothing carries --current) and never creates one, deletes nothing beyond the
+# three entry names it owns (exact-name deletes derived from $CLUSTER_NAME; prod
+# and every other cluster hold different names by construction, so none of them
+# can be matched), never reads, enumerates or prints anything about the other
+# clusters in that file (prod among them), and never echoes kubeconfig material
+# or the decoded credential material anywhere -- the temp PEMs are owner-only and
+# removed by a trap on every exit path, an interrupt included.
 #
 # The last step points the ArgoCD master-stack Application at the caller's
 # branch (see update_master_stack_branch), and it waits for ArgoCD itself rather
@@ -107,13 +113,14 @@ readonly HELPER_PATH="/etc/staging-rke2-helper"
 # the script needs, and it must be the one the sudoers rule applies to.
 readonly SUDO_PATH="/run/wrappers/bin/sudo"
 readonly CLUSTER_NAME="staging-cluster"
-# The names the fetched admin kubeconfig's entries are renamed to BEFORE kubecm
-# ever sees it (see refresh_main_kubeconfig): kubecm suffixes entry names it
-# reads as colliding with what the ambient kubeconfig already holds, which is
-# how a context called `staging-cluster-default` appeared. With the final names
-# already in the file there is nothing to dedup, so the import carries them
-# verbatim. One expression, shared with print_main_kubeconfig_hint so the
-# hand-run equivalent cannot drift from what the script does.
+# The names the fetched admin kubeconfig's entries are rewritten to BEFORE
+# anything reads it (see refresh_main_kubeconfig): the LAN server rewrite and
+# the post-import smoke test both address the cluster entry by $CLUSTER_NAME, and
+# the smoke test authenticates through the file's current-context, so all of them
+# have to already be the final names. Those are the same three names this flow
+# writes into the caller's own kubeconfig. One expression, shared with
+# print_main_kubeconfig_hint so the hand-run equivalent cannot drift from what
+# the script does.
 readonly KUBECONFIG_RENAME_EXPR=".clusters[].name = \"$CLUSTER_NAME\" \
 | .contexts[].name = \"$CLUSTER_NAME\" \
 | .contexts[].context.cluster = \"$CLUSTER_NAME\" \
@@ -130,6 +137,13 @@ readonly SANDBOX_KUBECONFIG_DIR="${PI_SANDBOX__KUBECONFIG_DIR:-$HOME/.config/pi-
 # into a confusing failure. 60 x 5s = 5 minutes.
 readonly READY_ATTEMPTS=60
 readonly READY_SECONDS=5
+# The post-import smoke test asks the API server to confirm the credential just
+# written into the caller's kubeconfig. A server that has only just reported
+# Ready can still be a moment away from serving authenticated requests on the
+# LAN address, so it retries briefly rather than failing a good import on cold-
+# boot jitter. 5 x 2s = 10s.
+readonly SMOKE_ATTEMPTS=5
+readonly SMOKE_SECONDS=2
 # ArgoCD only exists once RKE2's Helm controller has applied the bootstrap
 # manifests and ArgoCD has installed itself, which happens minutes after the
 # node reports Ready -- so the master-stack Application can be missing (and its
@@ -156,7 +170,7 @@ readonly SSH_OPTS=(-o ConnectTimeout=10)
 
 TARGET="$DEFAULT_TARGET"
 
-args_description "Start the staging cluster (single-node RKE2 on big-boi-desktop, see nix/mono-flake's staging-rke2 module), wait for its node to report Ready, then write both kubeconfigs for it: the full-admin context staging-cluster in your own kubeconfig (renamed to that name -- cluster staging-cluster, user staging-cluster-admin -- before kubecm imports it, so nothing lands under a kubecm suffix), and the agent sandbox's RBAC-scoped view (with gen-kubeconfig, as cluster-setup does for kind). Then wait for ArgoCD itself to come up and point its master-stack Application at your current monorepo branch. Every root operation happens through the host's staging-rke2-helper, so nothing privileged runs here."
+args_description "Start the staging cluster (single-node RKE2 on big-boi-desktop, see nix/mono-flake's staging-rke2 module), wait for its node to report Ready, then write both kubeconfigs for it: the full-admin context staging-cluster in your own kubeconfig (written straight into it with kubectl config as cluster staging-cluster and user staging-cluster-admin, then smoke-tested against the cluster), and the agent sandbox's RBAC-scoped view (with gen-kubeconfig, as cluster-setup does for kind). Then wait for ArgoCD itself to come up and point its master-stack Application at your current monorepo branch. Every root operation happens through the host's staging-rke2-helper, so nothing privileged runs here."
 args_example "$(basename "$0")"
 args_example "$(basename "$0") --target aidan@192.168.86.40"
 args_value "-t" "--target" TARGET "SSH-TARGET" "user@host of the NixOS machine that carries the cluster (default: $DEFAULT_TARGET)"
@@ -282,7 +296,7 @@ wait_for_argocd_server() {
 }
 
 # Generate the agent sandbox's RBAC-scoped kubeconfig for this cluster, the
-# same way `cluster-setup` does for kind, and import the full-admin context into
+# same way `cluster-setup` does for kind, and write the full-admin context into
 # the caller's own kubeconfig from the same fetched admin kubeconfig. Two things
 # differ from the kind path, both about where the credentials and the address
 # come from:
@@ -292,7 +306,7 @@ wait_for_argocd_server() {
 #     server, so it is fetched through the helper's kubectl into an owner-only
 #     temporary file. That ONE fetch serves both consumers: gen-kubeconfig runs
 #     its ServiceAccount/ClusterRole/ClusterRoleBinding/token steps against it,
-#     and refresh_main_kubeconfig below imports the full-admin context from it;
+#     and refresh_main_kubeconfig below writes the full-admin context out of it;
 #   * the kubeconfig the sandbox gets carries --server with the LAN address
 #     instead, which the module always puts on the API server's certificate
 #     (tlsSan, plus the host's own address), and takes the cluster CA from
@@ -300,15 +314,17 @@ wait_for_argocd_server() {
 #
 # Everything else -- the RBAC definitions, the token, the per-cluster file and
 # the merged view over every cluster -- stays owned by
-# nix/agentic-ai-stack/scripts/gen-kubeconfig.sh, and every merge decision about
-# the caller's own kubeconfig stays owned by kubecm.
+# nix/agentic-ai-stack/scripts/gen-kubeconfig.sh, and the caller's own kubeconfig
+# only ever receives the three exact-name entries refresh_main_kubeconfig
+# constructs (see there for why it is a direct write rather than a merge).
 #
 # The two halves fail INDEPENDENTLY and are accounted for separately: a
-# gen-kubeconfig failure is remembered rather than returned early, so the import
-# still happens (it depends on the fetched file, not on gen-kubeconfig's
-# output), and each failure is reported on its own by print_summary below while
-# the script exits non-zero if either happened. Neither is fatal to the cluster:
-# it is up regardless, and the exit status is what tells a caller so.
+# gen-kubeconfig failure is remembered rather than returned early, so the write
+# of the full-admin context still happens (it depends on the fetched file, not on
+# gen-kubeconfig's output), and each failure is reported on its own by
+# print_summary below while the script exits non-zero if either happened.
+# Neither is fatal to the cluster: it is up regardless, and the exit status is
+# what tells a caller so.
 generate_sandbox_kubeconfig() {
   local host="${TARGET#*@}"
   local admin_kubeconfig
@@ -323,15 +339,17 @@ generate_sandbox_kubeconfig() {
 
   # It holds the cluster's admin credentials until it is deleted below, so it
   # is removed on every exit path, an interrupt included. mktemp already
-  # creates it owner-only.
+  # creates it owner-only. refresh_main_kubeconfig extends this trap with the
+  # owner-only PEMs it decodes out of this file.
   # shellcheck disable=SC2064 # intentional: expand the path now, not at exit
   trap "rm -f -- '$admin_kubeconfig'" EXIT INT TERM
 
   print_status "generating the sandbox's RBAC-scoped kubeconfig for $CLUSTER_NAME"
 
   # --raw keeps the sensitive fields in the output; only the cluster CA data is
-  # ever copied out of it, by gen-kubeconfig, and the import below reads it
-  # without echoing anything.
+  # ever copied out of it into the sandbox kubeconfig, by gen-kubeconfig, and
+  # the import below decodes the admin materials out of it without echoing
+  # anything.
   if ! helper_ssh kubectl config view --raw >"$admin_kubeconfig"; then
     print_error "could not read the admin kubeconfig from $TARGET through $HELPER_PATH"
     print_error "check that the cluster is still up: ssh $TARGET $SUDO_PATH -n $HELPER_PATH kubectl get nodes"
@@ -373,13 +391,13 @@ generate_sandbox_kubeconfig() {
   return 0
 }
 
-# The kubeconfig kubectl itself reads, which is therefore the file the import
-# has to write to: the first component of $KUBECONFIG when that is set and
-# non-empty (kubectl documents it as a ':'-separated list of files to merge, so
-# the first entry is the one a plain `kubectl config` write lands in, and the one
-# a running kubectl trace loads), otherwise kubectl's own per-user default,
-# ~/.kube/config. Shared by refresh_main_kubeconfig and
-# print_main_kubeconfig_hint so the import and the hand-run equivalent cannot
+# The kubeconfig kubectl itself reads, which is therefore the file a write into
+# the caller's own kubeconfig has to name: the first component of $KUBECONFIG
+# when that is set and non-empty (kubectl documents it as a ':'-separated list
+# of files to merge, so the first entry is the one a plain `kubectl config` write
+# lands in, and the one a running kubectl trace loads), otherwise kubectl's own
+# per-user default, ~/.kube/config. Shared by refresh_main_kubeconfig and
+# print_main_kubeconfig_hint so the writes and the hand-run equivalent cannot
 # resolve different targets.
 main_kubeconfig_path() {
   local path="${KUBECONFIG:-}"
@@ -392,35 +410,46 @@ main_kubeconfig_path() {
   printf '%s\n' "$path"
 }
 
-# Print the exact commands that perform the main-kubeconfig import by hand, for
+# Print the exact commands that perform the main-kubeconfig write by hand, for
 # the failure paths below. They mirror what refresh_main_kubeconfig does, one to
-# one, and the final line deletes the credential file again -- so the hint stays
-# copy-pasteable without any kubeconfig material ever reaching a terminal, a log
-# or a longer-lived file than the run itself.
+# one, and the final line deletes the credential files again -- so the hint stays
+# copy-pasteable without any kubeconfig material, and without the decoded
+# credential material, ever reaching a terminal, a log or a longer-lived file
+# than the run itself.
 #
-# The three `kubectl config delete-*` lines sit immediately before the import
-# because they are what keeps kubecm from asking about a same-named entry a
-# previous run left behind: `kubecm add` raises that question on a context-name
-# collision regardless of --cover, and answering no would skip the merge. They
-# name only the entries this flow owns and tolerate an absent entry.
+# The three `kubectl config delete-*` lines sit immediately before the writes
+# because they are what makes those writes create fresh entries and the smoke
+# test meaningful: they clear exactly the three names this flow owns, so a
+# previous run cannot leave a stale entry for the set-* calls to edit instead of
+# replace. They name only those entries and tolerate an absent one.
 print_main_kubeconfig_hint() {
   local host="${TARGET#*@}"
   local admin_kubeconfig="/tmp/${CLUSTER_NAME}-admin.yaml"
+  local ca_pem="/tmp/${CLUSTER_NAME}-ca.pem"
+  local cert_pem="/tmp/${CLUSTER_NAME}-admin-cert.pem"
+  local key_pem="/tmp/${CLUSTER_NAME}-admin-key.pem"
   local main_kubeconfig
 
-  # Resolved, not spelled out: the hint has to pin the same merge target the
-  # script does, or a hand-run import reproduces the silent wrong-file write
-  # that --config exists to prevent (see main_kubeconfig_path).
+  # Resolved, not spelled out: the hint has to write the same file the script
+  # does, or a hand-run write lands somewhere kubectl never reads (see
+  # main_kubeconfig_path).
   main_kubeconfig="$(main_kubeconfig_path)"
 
-  print_warning "import the full-admin $CLUSTER_NAME context into your own kubeconfig by hand with:"
+  print_warning "write the full-admin $CLUSTER_NAME context into your own kubeconfig by hand with:"
+  print_warning "  umask 077"
   print_warning "  ssh $TARGET $SUDO_PATH -n $HELPER_PATH kubectl config view --raw > $admin_kubeconfig"
   print_warning "  yq eval -i '$KUBECONFIG_RENAME_EXPR' $admin_kubeconfig"
   print_warning "  kubectl --kubeconfig $admin_kubeconfig config set-cluster $CLUSTER_NAME --server https://${host}:6443"
-  print_warning "  kubectl config delete-context $CLUSTER_NAME 2>/dev/null || true"
-  print_warning "  kubectl config delete-cluster $CLUSTER_NAME 2>/dev/null || true"
-  print_warning "  kubectl config delete-credentials ${CLUSTER_NAME}-admin 2>/dev/null || true"
-  print_warning "  kubecm add --config $main_kubeconfig -f $admin_kubeconfig --cover -s && rm -f $admin_kubeconfig"
+  print_warning "  kubectl --kubeconfig $admin_kubeconfig config view --raw -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | openssl base64 -d -A > $ca_pem"
+  print_warning "  kubectl --kubeconfig $admin_kubeconfig config view --raw -o jsonpath='{.users[0].user.client-certificate-data}' | openssl base64 -d -A > $cert_pem"
+  print_warning "  kubectl --kubeconfig $admin_kubeconfig config view --raw -o jsonpath='{.users[0].user.client-key-data}' | openssl base64 -d -A > $key_pem"
+  print_warning "  kubectl --kubeconfig $main_kubeconfig config delete-context $CLUSTER_NAME 2>/dev/null || true"
+  print_warning "  kubectl --kubeconfig $main_kubeconfig config delete-cluster $CLUSTER_NAME 2>/dev/null || true"
+  print_warning "  kubectl --kubeconfig $main_kubeconfig config delete-credentials ${CLUSTER_NAME}-admin 2>/dev/null || true"
+  print_warning "  kubectl --kubeconfig $main_kubeconfig config set-cluster $CLUSTER_NAME --server https://${host}:6443 --certificate-authority $ca_pem --embed-certs=true"
+  print_warning "  kubectl --kubeconfig $main_kubeconfig config set-credentials ${CLUSTER_NAME}-admin --client-certificate $cert_pem --client-key $key_pem --embed-certs=true"
+  print_warning "  kubectl --kubeconfig $main_kubeconfig config set-context $CLUSTER_NAME --cluster $CLUSTER_NAME --user ${CLUSTER_NAME}-admin --namespace default"
+  print_warning "  kubectl --kubeconfig $admin_kubeconfig auth whoami; rm -f $admin_kubeconfig $ca_pem $cert_pem $key_pem"
 }
 
 # Import the FULL-admin context for this cluster into the caller's own (main,
@@ -429,74 +458,74 @@ print_main_kubeconfig_hint() {
 # to be unmediated; the sandbox's limited view is the other half of that design
 # and is unaffected by anything here.
 #
-# Four things are deliberate about how it is done:
+# Five things are deliberate about how it is done:
 #
-#   * the temporary file is rewritten FIRST, before kubecm ever reads it. That
-#     file is this run's own fetched artifact, not a user config, so editing it
-#     is not a write into the caller's kubeconfig -- and it is deleted when this
-#     returns (mktemp + trap in generate_sandbox_kubeconfig), so nothing done
-#     here can reach the ambient file. Two rewrites, both needed:
+#   * it is a direct `kubectl config` construction, not a merge tool's import,
+#     and that is a fix rather than a preference. `kubecm add` in the installed
+#     version (0.35.1) merges against and writes to its own merge SOURCE -- the
+#     temporary file it is handed -- instead of the ambient kubeconfig, with or
+#     without its global --config flag and --cover: its success line named that
+#     temp path as what it had written, while the ambient staging-cluster-admin
+#     user kept the SAME three-generations-old admin certificate (md5
+#     03:A3:AD:F0:F9:63:01:D6:53:6C:07:6C:07:5B:0A:80) across three consecutive
+#     teardown + setup cycles in which the host rotated its admin cert every
+#     cycle (latest F0:09:CF:B5:CB:D5:7C:4F:E3:D9:65:CE:ED:56:BE:FE). Every
+#     import was a disguised no-op, so the context presented a credential the
+#     rebuilt API server rejects: "You must be logged in (Unauthorized)" with
+#     TLS fully valid. Three set-* calls with explicit --kubeconfig paths have no
+#     merge source to confuse, no candidate path to resolve, no prompt and no
+#     output. kubecm stays where it works -- `kctx` (kubecm switch) is the user's
+#     own tool and is untouched by this script;
+#   * the temporary file is rewritten FIRST, and it is this run's own fetched
+#     artifact, not a user config, so editing it is not a write into the caller's
+#     kubeconfig -- and it is deleted when this returns (mktemp + trap in
+#     generate_sandbox_kubeconfig), so nothing done here can reach the ambient
+#     file. Two rewrites, both needed:
 #       - its entry names become the final ones: context and cluster to
 #         $CLUSTER_NAME, its user to ${CLUSTER_NAME}-admin, with the context's
-#         cluster/user references and current-context repointed to match. kubecm
-#         suffixes entry names it reads as colliding with what the ambient
-#         kubeconfig already holds (observed as a context called
-#         `staging-cluster-default`), so the import has to carry the final names
-#         already; naming them here is what keeps kubecm's suffix logic out of
-#         the way. This sets current-context in the FETCHED FILE only -- the
-#         import's own source; the ambient file's current context is never
-#         touched;
+#         cluster/user references and current-context repointed to match. The
+#         server rewrite and the smoke test below both address those names, so
+#         they have to be final before either runs. This sets current-context in
+#         the FETCHED FILE only -- the smoke test authenticates through it; the
+#         ambient file's current context is never touched;
 #       - its server address is repointed at the LAN address: rke2.yaml names
 #         127.0.0.1:6443, which is only valid on the cluster host. Done after the
 #         rename, so it targets $CLUSTER_NAME;
 #   * the three entries this flow owns the names of are then deleted from the
-#     ambient kubeconfig, immediately before the import: `kubectl config
+#     ambient kubeconfig, immediately before the writes: `kubectl config
 #     delete-context`, `delete-cluster` and `delete-credentials`, exact names,
-#     and no --kubeconfig flag so they resolve the ambient default themselves --
-#     the same file the --config on the import below pins. That is what makes the import unattended -- `kubecm add` asks
-#     an interactive rename question whenever the target file already holds a
-#     context of the incoming name, and --cover does not apply to that question
-#     (see the flag notes below), so the collision has to not exist rather than
-#     be overwritten. Deletion is exact-name and limited to $CLUSTER_NAME and
-#     ${CLUSTER_NAME}-admin, the only names this script ever writes; prod and
+#     each naming the same resolved file (main_kubeconfig_path) as every write
+#     below. That is what makes those writes CREATE fresh entries rather than
+#     edit whatever a previous run -- or the older import mechanism -- left
+#     behind: a surviving stale entry with its old credentials is exactly the
+#     failure this replaced. Deletion is exact-name and limited to $CLUSTER_NAME
+#     and ${CLUSTER_NAME}-admin, the only names this script ever writes; prod and
 #     every other cluster hold different names by construction, so no exact-name
 #     delete can reach them. An entry left under any other name (a stale user
-#     entry from an old import, say) is deliberately left as harmless clutter
-#     instead of being guessed at: kubecm owns merge semantics, this script only
-#     clears its own names;
-#   * everything after that is kubecm's job: `kubecm add` owns every remaining
-#     merge decision (dedup against the ambient kubeconfig) by explicit user
-#     decision, rather than this script hand-rolling a subset of them with
-#     kubectl config writes into a user's kubeconfig. There is deliberately no
-#     --context-name: the fetched context already carries its final name after
-#     the rename, and naming it twice would be a second source of truth;
-#   * the merge target is named explicitly (`kubecm add --config`, resolved by
-#     main_kubeconfig_path to the file kubectl itself reads). This is a fix, not
-#     a preference: with no --config, kubecm picked its target among candidate
-#     paths (upstream SelectKubeconfigFile) and chose the very temporary file it
-#     was handed as the merge SOURCE, so the import reported success against a
-#     file that was deleted moments later while the ambient kubeconfig kept its
-#     old credentials. The comment on the import below carries the evidence.
+#     entry from an old mechanism, say) is deliberately left as harmless clutter
+#     instead of being guessed at, and can be removed by hand later with
+#     `kubectl config delete-credentials <name>`;
+#   * the credential material never reaches a terminal, a log or the process
+#     table. It is decoded out of the fetched file into owner-only temp PEMs
+#     (mktemp, mode 0600), and the three writes below embed it from there with
+#     --embed-certs=true, so the ambient file only ever receives the embedded
+#     form. The PEMs are removed as soon as the writes that needed them are
+#     done, and by a trap extended in this function on every other exit path, an
+#     interrupt included;
+#   * every write names its target file explicitly (--kubeconfig, resolved by
+#     main_kubeconfig_path to the file kubectl itself reads). Nothing is left to
+#     a candidate search, which is what made the previous mechanism write
+#     somewhere else entirely while reporting success. The context is set last,
+#     and no call carries --current, so the current context is never switched
+#     and never created; nothing about any other cluster in that file (prod among
+#     them) is read, enumerated or printed -- no kubeconfig content is ever
+#     echoed.
 #
-# Why the flags, and the restraint encoded here as behavior rather than
-# convention:
-#
-#   * --cover is what makes a re-run idempotent: each setup replaces that one
-#     context in place instead of asking kubecm's own overwrite question. It does
-#     NOT suppress the rename question described above -- that one is driven by
-#     the pre-existing same-name context in the target file and is independent of
-#     Cover -- which is why the delete step runs first. Entries kubecm does not
-#     collide with are left alone on purpose;
-#   * -s keeps kubecm's context table -- credential-adjacent output -- out of
-#     the transcript;
-#   * --config pins the merge target at the ambient main kubeconfig -- the file
-#     kctx switches, and the file kubectl reads (first KUBECONFIG component when
-#     set and non-empty, else kubectl's per-user default). Without it kubecm
-#     chose the temporary merge source as its target and wrote nothing where
-#     kubectl looks, success message and all. The current context is never
-#     switched and never created (import does not switch), and nothing about any
-#     other cluster in that file (prod among them) is read, enumerated or
-#     printed -- no kubeconfig content is ever echoed.
+# A post-import smoke test closes the loop the writes themselves cannot: they are
+# silent, so `kubectl auth whoami` is asked of the rewritten temp file -- the very
+# credentials just embedded, at the very address they were embedded for -- and a
+# credential that does not authenticate is reported loudly, with the hand-run
+# hint, instead of being left behind as a context that looks configured.
 #
 # A failure is never fatal: the cluster itself is up, exactly like
 # update_master_stack_branch below, so this warns, prints how to do it by hand
@@ -504,26 +533,23 @@ print_main_kubeconfig_hint() {
 refresh_main_kubeconfig() {
   local admin_kubeconfig="$1"
   local host="${TARGET#*@}"
-  local temp_context temp_cluster temp_user main_kubeconfig
+  local temp_context temp_cluster temp_user main_kubeconfig server_url
+  local ca_pem cert_pem key_pem attempt smoke_ok decode_failed
 
   if ! command -v kubectl >/dev/null 2>&1; then
-    print_warning "not importing the full-admin $CLUSTER_NAME context into your own kubeconfig: kubectl is not on PATH"
+    print_warning "not writing the full-admin $CLUSTER_NAME context into your own kubeconfig: kubectl is not on PATH"
     print_main_kubeconfig_hint
     return 1
   fi
 
-  if ! command -v kubecm >/dev/null 2>&1; then
-    print_warning "not importing the full-admin $CLUSTER_NAME context into your own kubeconfig: kubecm is not on PATH"
-    print_main_kubeconfig_hint
-    return 1
-  fi
+  server_url="https://${host}:6443"
 
   # The entry names come from the fetched file rather than being assumed:
   # today rke2.yaml's one current-context, context, cluster and user are all
   # called `default`, and nothing here should depend on that staying true. Only
   # names are read. The file is single-context by construction, so a
   # current-context that does not name its one context means something
-  # unexpected produced it, and the import stops rather than guess.
+  # unexpected produced it, and this stops rather than guess.
   temp_context=""
   if ! temp_context="$(kubectl --kubeconfig "$admin_kubeconfig" config view -o jsonpath='{.contexts[0].name}' 2>/dev/null)"; then
     temp_context=""
@@ -537,16 +563,20 @@ refresh_main_kubeconfig() {
     temp_user=""
   fi
   if [ -z "$temp_context" ] || [ -z "$temp_cluster" ] || [ -z "$temp_user" ]; then
-    print_warning "could not read the context, cluster and user names out of the fetched admin kubeconfig, so the $CLUSTER_NAME context was not imported into your own kubeconfig"
+    print_warning "could not read the context, cluster and user names out of the fetched admin kubeconfig, so the $CLUSTER_NAME context was not written into your own kubeconfig"
     print_main_kubeconfig_hint
     return 1
   fi
 
   # One yq expression (KUBECONFIG_RENAME_EXPR, shared with the hand-run hint)
-  # renames every entry in the fetched file to the names the import must land
-  # under. The file is one-context by construction, so "every entry" and "that
-  # context's entry" are the same thing, and rewriting all of them cannot reach
-  # past this run's own temporary file. Nothing is printed: only names change.
+  # renames every entry in the fetched file to the final names: the server
+  # rewrite and the smoke test below both address the cluster entry by
+  # $CLUSTER_NAME, the smoke test authenticates through the file's
+  # current-context, and those are the names the writes below put into the
+  # ambient kubeconfig. The file is one-context by construction, so "every
+  # entry" and "that context's entry" are the same thing, and rewriting all of
+  # them cannot reach past this run's own temporary file. Nothing is printed:
+  # only names change.
   if ! "$YQ" eval -i "$KUBECONFIG_RENAME_EXPR" "$admin_kubeconfig"; then
     print_warning "could not rename the fetched admin kubeconfig's entries to $CLUSTER_NAME / ${CLUSTER_NAME}-admin"
     print_main_kubeconfig_hint
@@ -557,65 +587,165 @@ refresh_main_kubeconfig() {
   # host; the LAN address is the one the module puts on the API server's
   # certificate (tlsSan, plus the host's own address). Same derivation as the
   # sandbox --server above, and it targets the cluster entry the rename just
-  # created.
+  # created -- which is also what the smoke test then dials.
   if ! kubectl --kubeconfig "$admin_kubeconfig" config set-cluster "$CLUSTER_NAME" \
-    --server "https://${host}:6443" >/dev/null; then
-    print_warning "could not point the fetched admin kubeconfig's $CLUSTER_NAME entry at https://${host}:6443"
+    --server "$server_url" >/dev/null; then
+    print_warning "could not point the fetched admin kubeconfig's $CLUSTER_NAME entry at $server_url"
     print_main_kubeconfig_hint
     return 1
   fi
 
-  # kubecm's `add` asks an interactive rename question whenever the ambient
-  # kubeconfig already holds a context with the name of the one being imported,
-  # and --cover does not silence it: upstream's cmd/add.go raises that question
-  # from its context-collision check, independently of Cover (answering no skips
-  # the merge and leaves the stale entry in place; answering yes goes
-  # interactive for a new name), and `add` has no force/assume-yes flag. Making
-  # those entries not exist is therefore the only way to import without a
-  # prompt. Each delete is guarded, so an entry that is already absent is a
-  # no-op rather than a failure.
+  # The three names this flow owns are cleared from the ambient kubeconfig
+  # immediately before the writes below, so those writes CREATE fresh entries
+  # instead of editing whatever a previous run -- or the older import mechanism
+  # -- left behind. A surviving stale entry is exactly the failure this replaced:
+  # an entry that keeps its old certificate across generations while its name
+  # looks current. Each delete is guarded, so an entry that is already absent is
+  # a no-op rather than a failure.
   #
   # Only the three names this flow owns are touched: context $CLUSTER_NAME,
   # cluster $CLUSTER_NAME, user ${CLUSTER_NAME}-admin -- all derived from
   # CLUSTER_NAME rather than spelled out, and identical to what the rename above
   # wrote into the fetched file. Prod and every other cluster reference
-  # different names by construction, so an exact-name delete cannot reach them;
-  # kubecm still owns merge semantics, and anything left behind under some other
-  # name is harmless clutter rather than a guess to make here. No --kubeconfig
-  # flag: these resolve the ambient default themselves, which is the same file
-  # the --config on the import below pins (see main_kubeconfig_path).
+  # different names by construction, so an exact-name delete cannot reach them.
+  # Anything left behind under some other name (a stale user entry from an old
+  # mechanism, say) is harmless clutter rather than a guess to make here, and
+  # can be removed by hand later with `kubectl config delete-credentials <name>`.
+  # Each delete names the same resolved file as every write below, so every step
+  # of this flow agrees on one file (see main_kubeconfig_path).
   #
-  # A cleanup failure does not abort the import -- kubecm may still succeed --
-  # and the non-fatal accounting below plus the warning and hint path absorb a
-  # genuine failure. A failed cleanup and a silent successful import can only
-  # coexist when there was no collision to begin with, so a cleanup error here
-  # matters for diagnostics rather than for the import's outcome.
-  kubectl config delete-context "$CLUSTER_NAME" 2>/dev/null || true
-  kubectl config delete-cluster "$CLUSTER_NAME" 2>/dev/null || true
-  kubectl config delete-credentials "${CLUSTER_NAME}-admin" 2>/dev/null || true
-
-  # The merge TARGET is named explicitly, because without it kubecm resolves one
-  # through its own candidate selection (upstream SelectKubeconfigFile) and
-  # silently landed on the very temporary file this script hands it as the merge
-  # SOURCE: the merged result was then written to that temp file, which is
-  # deleted before the script returns, while the file kubectl actually reads was
-  # never touched. The evidence for that was doubly visible -- kubecm's success
-  # line named the temp path as what it had written, and an inventory of the
-  # ambient file showed no entry holding the current generation's admin
-  # certificate at all (its staging-cluster context still carried one three
-  # generations old, so kubectl authenticated with a certificate the rebuilt API
-  # server rejects: 401 on a well-formed, TLS-valid request). The global --config
-  # flag (upstream cmd/root.go, cfgFile) is the documented knob that defines the
-  # target path; naming one explicit path leaves kubecm no candidates to pick
-  # among. The path is kubectl's own resolution (see main_kubeconfig_path), i.e.
-  # the file the deletes above and a plain `kubectl config` write land in, so
-  # every step of this import agrees on one file.
+  # A cleanup failure does not abort what follows -- the writes may still succeed
+  # -- and the non-fatal accounting plus the warning and hint path absorb a
+  # genuine failure.
   main_kubeconfig="$(main_kubeconfig_path)"
 
-  # No --context-name: the context already carries the final name, so kubecm has
-  # nothing to rename and no colliding names to suffix.
-  if ! kubecm add --config "$main_kubeconfig" -f "$admin_kubeconfig" --cover -s; then
-    print_warning "kubecm could not import the $CLUSTER_NAME context into your own kubeconfig"
+  kubectl --kubeconfig "$main_kubeconfig" config delete-context "$CLUSTER_NAME" 2>/dev/null || true
+  kubectl --kubeconfig "$main_kubeconfig" config delete-cluster "$CLUSTER_NAME" 2>/dev/null || true
+  kubectl --kubeconfig "$main_kubeconfig" config delete-credentials "${CLUSTER_NAME}-admin" 2>/dev/null || true
+
+  # The credential material sits base64-encoded in the fetched kubeconfig. It is
+  # decoded here, straight into three owner-only temporary files (mktemp, mode
+  # 0600), so the writes below can embed it with --embed-certs=true without any
+  # of it ever reaching a terminal, a log or the process table: the jsonpath
+  # output is piped, never printed, and only the file names are ever echoed. A
+  # material that is missing, or an openssl that is not on PATH, leaves that file
+  # empty -- the failed pipeline is recorded rather than aborting here -- and the
+  # guard below then refuses to write a partial entry.
+  ca_pem=""
+  cert_pem=""
+  key_pem=""
+  if ! { ca_pem="$(mktemp)" && cert_pem="$(mktemp)" && key_pem="$(mktemp)"; }; then
+    rm -f -- "$ca_pem" "$cert_pem" "$key_pem"
+    print_warning "could not create the owner-only temporary files for the fetched admin kubeconfig's credentials, so the $CLUSTER_NAME context was not written into your own kubeconfig"
+    print_main_kubeconfig_hint
+    return 1
+  fi
+
+  # These three hold credential material until the end of this function, so they
+  # go with the fetched kubeconfig on every exit path, an interrupt included
+  # (mktemp already creates them owner-only).
+  # shellcheck disable=SC2064 # intentional: expand the paths now, not at exit
+  trap "rm -f -- '$admin_kubeconfig' '$ca_pem' '$cert_pem' '$key_pem'" EXIT INT TERM
+
+  decode_failed=0
+  kubectl --kubeconfig "$admin_kubeconfig" config view --raw \
+    -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' 2>/dev/null |
+    openssl base64 -d -A >"$ca_pem" || decode_failed=1
+  kubectl --kubeconfig "$admin_kubeconfig" config view --raw \
+    -o jsonpath='{.users[0].user.client-certificate-data}' 2>/dev/null |
+    openssl base64 -d -A >"$cert_pem" || decode_failed=1
+  kubectl --kubeconfig "$admin_kubeconfig" config view --raw \
+    -o jsonpath='{.users[0].user.client-key-data}' 2>/dev/null |
+    openssl base64 -d -A >"$key_pem" || decode_failed=1
+
+  # Lengths only, checked silently: nothing about the content is ever printed.
+  if [ "$decode_failed" -eq 1 ] || [ ! -s "$ca_pem" ] || [ ! -s "$cert_pem" ] || [ ! -s "$key_pem" ]; then
+    print_warning "could not decode the fetched admin kubeconfig's cluster CA, client certificate and client key (openssl does the decoding; its content is never printed), so the $CLUSTER_NAME context was not written into your own kubeconfig"
+    print_main_kubeconfig_hint
+    return 1
+  fi
+
+  # The writes themselves. Every one of them names its target file explicitly,
+  # so there is no candidate path to resolve wrongly, and each carries
+  # --embed-certs=true so the ambient file receives the material itself rather
+  # than a path into a temporary file that is about to disappear. The names are
+  # the ones the rename above wrote into the fetched file; the server is the LAN
+  # address, not the loopback address the fetched file carries.
+  if ! kubectl --kubeconfig "$main_kubeconfig" config set-cluster "$CLUSTER_NAME" \
+    --server "$server_url" \
+    --certificate-authority "$ca_pem" \
+    --embed-certs=true >/dev/null; then
+    print_warning "could not write the $CLUSTER_NAME cluster entry into your own kubeconfig"
+    print_main_kubeconfig_hint
+    return 1
+  fi
+
+  if ! kubectl --kubeconfig "$main_kubeconfig" config set-credentials "${CLUSTER_NAME}-admin" \
+    --client-certificate "$cert_pem" \
+    --client-key "$key_pem" \
+    --embed-certs=true >/dev/null; then
+    print_warning "could not write the ${CLUSTER_NAME}-admin user entry into your own kubeconfig"
+    print_main_kubeconfig_hint
+    return 1
+  fi
+
+  # Last, and deliberately without --current: the ambient file's current context
+  # is never switched (kctx is the user's switch), and this is the only context
+  # this flow writes.
+  if ! kubectl --kubeconfig "$main_kubeconfig" config set-context "$CLUSTER_NAME" \
+    --cluster "$CLUSTER_NAME" \
+    --user "${CLUSTER_NAME}-admin" \
+    --namespace default >/dev/null; then
+    print_warning "could not write the $CLUSTER_NAME context into your own kubeconfig"
+    print_main_kubeconfig_hint
+    return 1
+  fi
+
+  # The PEMs are now copies of material the ambient file embeds, so they are
+  # removed here rather than waiting for the trap: no credential material
+  # outlives the writes that needed it. The trap stays as the backstop for the
+  # failure paths above.
+  rm -f -- "$ca_pem" "$cert_pem" "$key_pem"
+
+  # POST-IMPORT SMOKE TEST. The writes above are silent by design, which is what
+  # made the previous mechanism's silent wrong write possible to miss for three
+  # generations; this is the loud detector that closes that loop. It asks the
+  # rewritten temp file -- the credentials just embedded, at the address they were
+  # embedded for -- to confirm them, so a credential the API server rejects is
+  # reported here instead of surfacing later as "You must be logged in
+  # (Unauthorized)" from `kctx $CLUSTER_NAME`. Bounded, because a server that has
+  # only just reported Ready can be a moment away from serving authenticated
+  # requests on the LAN address.
+  #
+  # `auth whoami` (SelfSubjectReview) needs kubectl 1.27+, which this repo's 1.34
+  # has; where it is missing, the probe falls back to `kubectl version`, which
+  # still fails when the rewritten server cannot be reached or does not trust the
+  # embedded CA. Detected once, with a --help that never contacts the cluster.
+  smoke_ok=0
+  if kubectl --kubeconfig "$admin_kubeconfig" auth whoami --help >/dev/null 2>&1; then
+    for ((attempt = 1; attempt <= SMOKE_ATTEMPTS; attempt += 1)); do
+      if kubectl --kubeconfig "$admin_kubeconfig" auth whoami >/dev/null 2>&1; then
+        smoke_ok=1
+        break
+      fi
+      print_debug "the written $CLUSTER_NAME credential has not authenticated yet (attempt $attempt/$SMOKE_ATTEMPTS)"
+      sleep "$SMOKE_SECONDS"
+    done
+  else
+    print_debug "this kubectl has no 'auth whoami'; probing the rewritten server with 'kubectl version' instead"
+    for ((attempt = 1; attempt <= SMOKE_ATTEMPTS; attempt += 1)); do
+      if kubectl --kubeconfig "$admin_kubeconfig" version >/dev/null 2>&1; then
+        smoke_ok=1
+        break
+      fi
+      print_debug "the rewritten server has not answered yet (attempt $attempt/$SMOKE_ATTEMPTS)"
+      sleep "$SMOKE_SECONDS"
+    done
+  fi
+
+  if [ "$smoke_ok" -ne 1 ]; then
+    print_error "the full-admin $CLUSTER_NAME credential did not authenticate against $server_url after it was written into your own kubeconfig"
+    print_error "the cluster itself is up, but kctx $CLUSTER_NAME would present a credential this API server rejects"
     print_main_kubeconfig_hint
     return 1
   fi
@@ -779,19 +909,21 @@ print_summary() {
   fi
 
   if [ "$main_kubeconfig_failed" -eq 0 ]; then
-    echo "  Your own kubeconfig now has the full-admin $CLUSTER_NAME context, imported"
-    echo "  from the host's admin kubeconfig with kubecm, so kctx $CLUSTER_NAME then kgp"
-    echo "  have unmediated access to this cluster. It landed under the names it was"
-    echo "  given before the import -- context $CLUSTER_NAME, cluster $CLUSTER_NAME,"
-    echo "  user ${CLUSTER_NAME}-admin -- so there is no kubecm suffix on any of them."
-    echo "  Only that one context was written: your current context and every other"
+    echo "  Your own kubeconfig now has the full-admin $CLUSTER_NAME context, written"
+    echo "  straight into it with kubectl config -- cluster $CLUSTER_NAME, user"
+    echo "  ${CLUSTER_NAME}-admin, context $CLUSTER_NAME -- every call naming that file"
+    echo "  explicitly, so kctx $CLUSTER_NAME then kgp have unmediated access to this"
+    echo "  cluster. The credential was smoke-tested against the cluster after it was"
+    echo "  written: a run reports loudly instead of quietly leaving a context behind"
+    echo "  that cannot authenticate."
+    echo "  Only those three entries were written: your current context and every other"
     echo "  cluster in there are unchanged."
     echo "  Admin client certificates do not expire per run the way the sandbox's 12h"
     echo "  token does, so the context stays valid until the next staging-cluster-teardown"
-    echo "  -- the setup run after that re-imports it."
+    echo "  -- the setup run after that rewrites it."
   else
-    echo "  Your own kubeconfig's full-admin $CLUSTER_NAME context could NOT be imported"
-    echo "  (see the warning above), so kctx $CLUSTER_NAME keeps whatever it had before."
+    echo "  Your own kubeconfig's full-admin $CLUSTER_NAME context could NOT be written"
+    echo "  (see the error above), so kctx $CLUSTER_NAME keeps whatever it had before."
     echo "  The cluster is fine either way; run the hinted commands once the cause is"
     echo "  fixed, or re-run this script to retry just this step."
   fi
