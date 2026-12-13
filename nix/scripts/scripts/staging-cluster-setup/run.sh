@@ -21,21 +21,38 @@ readonly GIT="${EXE_git}"
 #
 # It is the counterpart of `cluster-setup` (kind) and deliberately separate
 # from it: a kind cluster cannot run Longhorn's V1 engine at all (see the
-# module's header), so the two are not interchangeable. Like `cluster-setup`,
-# a successful start also (re)writes the agent sandbox's RBAC-scoped
-# kubeconfig for this cluster -- see generate_sandbox_kubeconfig below.
+# module's header), so the two are not interchangeable.
 #
-# Because every teardown + setup generation mints a NEW cluster CA, that
-# success also rewrites the single `staging-cluster` cluster entry in the
-# caller's own kubeconfig -- server and CA -- through `kubectl config
-# set-cluster` (see refresh_ambient_kubeconfig below). Without it, `kctx
-# staging-cluster` (a kubecm switch, which refreshes nothing) keeps the
-# previous generation's CA and `kgp` fails with "certificate signed by unknown
-# authority" until someone fixes the entry by hand. The refresh is limited to
-# exactly that one entry: it never switches or creates a context (kubecm add /
-# `kctx-add` stay the user's tool for that), never reads, enumerates or prints
-# anything about the other clusters in that file (prod among them), and never
-# echoes kubeconfig material anywhere.
+# A successful start therefore leaves this cluster reachable through TWO
+# kubeconfigs, with deliberately different powers:
+#
+#   * the caller's own (main, ambient) kubeconfig gets the FULL-admin context
+#     named `staging-cluster`, imported with `kubecm add` -- see
+#     refresh_main_kubeconfig below. Unmediated access is the intent: kubectl
+#     against that context is as powerful as the cluster's admin, so `kctx
+#     staging-cluster` is a full-access switch, not a sandbox one;
+#   * the agent sandbox keeps exactly the RBAC-scoped view it always had,
+#     minted by gen-kubeconfig -- see generate_sandbox_kubeconfig below.
+#
+# Both come out of ONE read of the host's root-only
+# /etc/rancher/rke2/rke2.yaml, through the helper, into an owner-only temporary
+# file. That fetched file names the loopback 6443 address, which is only valid
+# on the cluster host, so its server is rewritten to the LAN address before the
+# import; the file itself never outlives the run. kubecm -- the user's own
+# kctx/kgp tool -- owns every merge decision (context naming, cluster/user
+# dedup) by explicit user decision: this script does not hand-roll writes into
+# a user kubeconfig.
+#
+# Because every teardown + setup generation mints a NEW cluster CA, that import
+# also refreshes the CA and server of that one context; without it, `kctx
+# staging-cluster` (a kubecm switch, which refreshes nothing) would keep the
+# previous generation's CA and `kgp` would fail with "certificate signed by
+# unknown authority". Restraint, encoded here as behavior rather than
+# convention: the import never switches the current context and never creates
+# one, never deletes anything (`kubecm delete` stays the user's own hand tool if
+# stale entries bother them), never reads, enumerates or prints anything about
+# the other clusters in that file (prod among them), and never echoes
+# kubeconfig material anywhere.
 
 # The .lan name is what the module's tlsSan option puts on the API server's
 # certificate, so kubeconfigs built from it validate without an override.
@@ -74,7 +91,7 @@ readonly SSH_OPTS=(-o ConnectTimeout=10)
 
 TARGET="$DEFAULT_TARGET"
 
-args_description "Start the staging cluster (single-node RKE2 on big-boi-desktop, see nix/mono-flake's staging-rke2 module), wait for its node to report Ready, generate the agent sandbox's RBAC-scoped kubeconfig for it (with gen-kubeconfig, as cluster-setup does for kind), then point its ArgoCD master-stack Application at your current monorepo branch. Every root operation happens through the host's staging-rke2-helper, so nothing privileged runs here."
+args_description "Start the staging cluster (single-node RKE2 on big-boi-desktop, see nix/mono-flake's staging-rke2 module), wait for its node to report Ready, then write both kubeconfigs for it: the full-admin context staging-cluster in your own kubeconfig (imported with kubecm), and the agent sandbox's RBAC-scoped view (with gen-kubeconfig, as cluster-setup does for kind). Then point its ArgoCD master-stack Application at your current monorepo branch. Every root operation happens through the host's staging-rke2-helper, so nothing privileged runs here."
 args_example "$(basename "$0")"
 args_example "$(basename "$0") --target aidan@192.168.86.40"
 args_value "-t" "--target" TARGET "SSH-TARGET" "user@host of the NixOS machine that carries the cluster (default: $DEFAULT_TARGET)"
@@ -159,14 +176,17 @@ wait_for_node_ready() {
 }
 
 # Generate the agent sandbox's RBAC-scoped kubeconfig for this cluster, the
-# same way `cluster-setup` does for kind. Two things differ from the kind path,
-# both about where the credentials and the address come from:
+# same way `cluster-setup` does for kind, and import the full-admin context into
+# the caller's own kubeconfig from the same fetched admin kubeconfig. Two things
+# differ from the kind path, both about where the credentials and the address
+# come from:
 #
 #   * the cluster's admin kubeconfig is root-only on the host
 #     (--write-kubeconfig-mode=0640) and names 127.0.0.1:6443 as its API
 #     server, so it is fetched through the helper's kubectl into an owner-only
-#     temporary file. That file is only what gen-kubeconfig runs its
-#     ServiceAccount/ClusterRole/ClusterRoleBinding/token steps against;
+#     temporary file. That ONE fetch serves both consumers: gen-kubeconfig runs
+#     its ServiceAccount/ClusterRole/ClusterRoleBinding/token steps against it,
+#     and refresh_main_kubeconfig below imports the full-admin context from it;
 #   * the kubeconfig the sandbox gets carries --server with the LAN address
 #     instead, which the module always puts on the API server's certificate
 #     (tlsSan, plus the host's own address), and takes the cluster CA from
@@ -174,17 +194,24 @@ wait_for_node_ready() {
 #
 # Everything else -- the RBAC definitions, the token, the per-cluster file and
 # the merged view over every cluster -- stays owned by
-# nix/agentic-ai-stack/scripts/gen-kubeconfig.sh.
+# nix/agentic-ai-stack/scripts/gen-kubeconfig.sh, and every merge decision about
+# the caller's own kubeconfig stays owned by kubecm.
 #
-# A failure here is reported and then fails the script (after the summary has
-# told the user the cluster itself is up): the sandbox kubeconfig is the point
-# of this step, so it must not pass silently.
+# The two halves fail INDEPENDENTLY and are accounted for separately: a
+# gen-kubeconfig failure is remembered rather than returned early, so the import
+# still happens (it depends on the fetched file, not on gen-kubeconfig's
+# output), and each failure is reported on its own by print_summary below while
+# the script exits non-zero if either happened. Neither is fatal to the cluster:
+# it is up regardless, and the exit status is what tells a caller so.
 generate_sandbox_kubeconfig() {
   local host="${TARGET#*@}"
   local admin_kubeconfig
+  local sandbox_failed=0
 
   if ! admin_kubeconfig="$(mktemp)"; then
     print_error "could not create a temporary file to hold the admin kubeconfig"
+    # Nothing can be generated or imported without it, so both halves failed.
+    main_kubeconfig_failed=1
     return 1
   fi
 
@@ -197,10 +224,13 @@ generate_sandbox_kubeconfig() {
   print_status "generating the sandbox's RBAC-scoped kubeconfig for $CLUSTER_NAME"
 
   # --raw keeps the sensitive fields in the output; only the cluster CA data is
-  # ever copied out of it, by gen-kubeconfig.
+  # ever copied out of it, by gen-kubeconfig, and the import below reads it
+  # without echoing anything.
   if ! helper_ssh kubectl config view --raw >"$admin_kubeconfig"; then
     print_error "could not read the admin kubeconfig from $TARGET through $HELPER_PATH"
     print_error "check that the cluster is still up: ssh $TARGET $SUDO_PATH -n $HELPER_PATH kubectl get nodes"
+    # Neither consumer can run without that file, so both halves failed.
+    main_kubeconfig_failed=1
     return 1
   fi
 
@@ -214,121 +244,132 @@ generate_sandbox_kubeconfig() {
     "$CLUSTER_NAME"; then
     print_error "gen-kubeconfig could not generate the sandbox kubeconfig for $CLUSTER_NAME"
     print_error "the cluster itself is up; fix the cause above, then re-run this script to retry just this step"
-    return 1
+    # Remembered, not returned early: the import below reads the fetched file
+    # rather than gen-kubeconfig's output, so a failure here must not skip it.
+    sandbox_failed=1
   fi
 
+  # Deliberately after the sandbox half and never fatal -- the cluster is up,
+  # and refresh_main_kubeconfig warns on its own way out. Its failure is
+  # recorded in main_kubeconfig_failed, which print_summary and the exit status
+  # below read, so the two halves are never conflated.
+  if ! refresh_main_kubeconfig "$admin_kubeconfig"; then
+    main_kubeconfig_failed=1
+  fi
+
+  # Removed here as well as by the trap, so the admin credentials do not sit in
+  # an owner-only temporary file for the rest of the run.
   rm -f -- "$admin_kubeconfig"
+
+  if [ "$sandbox_failed" -eq 1 ]; then
+    return 1
+  fi
   return 0
 }
 
-# Print the exact command that performs the ambient refresh by hand, for the
-# failure paths above and below. The CA is piped in through a process
-# substitution rather than named as a file, so the hint stays copy-pasteable
-# (in bash or zsh, which is what the caller runs) without ever printing a
-# credential -- kubeconfig material never reaches a terminal or a log.
-print_ambient_refresh_hint() {
+# Print the exact commands that perform the main-kubeconfig import by hand, for
+# the failure paths below. They mirror what refresh_main_kubeconfig does, one to
+# one, and the final line deletes the credential file again -- so the hint stays
+# copy-pasteable without any kubeconfig material ever reaching a terminal, a log
+# or a longer-lived file than the run itself.
+print_main_kubeconfig_hint() {
   local host="${TARGET#*@}"
-  local sandbox_kubeconfig="$SANDBOX_KUBECONFIG_DIR/kubeconfig-$CLUSTER_NAME.yaml"
+  local admin_kubeconfig="/tmp/${CLUSTER_NAME}-admin.yaml"
 
-  print_warning "refresh the ambient $CLUSTER_NAME cluster entry by hand with:"
-  print_warning "  kubectl config set-cluster $CLUSTER_NAME --server https://${host}:6443 --certificate-authority <(kubectl --kubeconfig $sandbox_kubeconfig config view --raw -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | openssl base64 -d -A) --embed-certs=true"
+  print_warning "import the full-admin $CLUSTER_NAME context into your own kubeconfig by hand with:"
+  print_warning "  ssh $TARGET $SUDO_PATH -n $HELPER_PATH kubectl config view --raw > $admin_kubeconfig"
+  print_warning "  kubectl --kubeconfig $admin_kubeconfig config set-cluster default --server https://${host}:6443"
+  print_warning "  kubecm add -f $admin_kubeconfig --context-name $CLUSTER_NAME --cover -s && rm -f $admin_kubeconfig"
 }
 
-# kubecm -- the `kctx` alias -- only ever switches contexts; switching to a
-# cluster never refreshes that cluster's entry. gen-kubeconfig, meanwhile,
-# rebuilds the sandbox's per-cluster kubeconfig from scratch on every run, so
-# after a teardown and a fresh setup the ambient `staging-cluster` entry still
-# carries the PREVIOUS cluster generation's CA while the API server presents the
-# new one. This rewrites that one entry from the sandbox kubeconfig this run
-# just generated, which is what makes kctx/kgp usable immediately afterwards.
+# Import the FULL-admin context for this cluster into the caller's own (main,
+# ambient) kubeconfig, from the admin kubeconfig generate_sandbox_kubeconfig
+# just fetched into an owner-only temporary file. The user's own access is meant
+# to be unmediated; the sandbox's limited view is the other half of that design
+# and is unaffected by anything here.
 #
-# Deliberate restraint, encoded here as behavior rather than convention:
+# Two things are deliberate about how it is done:
 #
-#   * exactly one cluster entry is written; the same ambient kubeconfig also
-#     holds prod and whatever else, and none of it is read, enumerated or
-#     printed;
-#   * the current context is never touched (the caller may be pointed at prod)
-#     and no context entry is created -- kubecm add / `kctx-add` remain the
-#     user's tool for that, and set-cluster alone is enough for kctx to switch
-#     and for kgp to work;
-#   * no kubeconfig content is ever echoed: the CA travels from the sandbox file
-#     into an owner-only temporary file and then into kubectl, never to stdout;
-#   * a failure is never fatal: the cluster itself is up, exactly like
-#     update_master_stack_branch below, so this warns and returns instead.
+#   * the temporary file's server address is rewritten FIRST. rke2.yaml names
+#     127.0.0.1:6443, which is only valid on the cluster host. That file is this
+#     run's own fetched artifact, not a user config, so editing it is not a
+#     write into the caller's kubeconfig -- and it is deleted when this returns;
+#   * everything after that is kubecm's job: `kubecm add` owns all merge
+#     semantics (context naming, cluster/user dedup) by explicit user decision,
+#     rather than this script hand-rolling a subset of them with kubectl
+#     config writes into a user's kubeconfig.
 #
-# No --kubeconfig flag on purpose, so kubectl writes the ambient file it would
-# use anyway (KUBECONFIG if the caller sets it, ~/.kube/config otherwise) --
-# the same file kctx switches. Not needing the entry to pre-exist either:
-# set-cluster creates it.
-refresh_ambient_kubeconfig() {
+# Why the flags, and the restraint encoded here as behavior rather than
+# convention:
+#
+#   * --context-name renames the fetched file's single `default` context to
+#     $CLUSTER_NAME, which is the name kctx/kgp expect;
+#   * --cover makes overwriting the same-named context non-interactive, and is
+#     what makes a re-run idempotent: each setup replaces that one context in
+#     place. Entries kubecm does not collide with are left alone on purpose --
+#     `kubecm delete` is the user's own hand tool if they care about stale ones;
+#   * -s keeps kubecm's context table -- credential-adjacent output -- out of
+#     the transcript;
+#   * no --config at all: kubecm's default target IS the ambient main
+#     kubeconfig, the file kctx switches. The current context is never switched
+#     and never created (import does not switch), and nothing about any other
+#     cluster in that file (prod among them) is read, enumerated or printed --
+#     no kubeconfig content is ever echoed.
+#
+# A failure is never fatal: the cluster itself is up, exactly like
+# update_master_stack_branch below, so this warns, prints how to do it by hand
+# and returns instead. The caller records that in main_kubeconfig_failed.
+refresh_main_kubeconfig() {
+  local admin_kubeconfig="$1"
   local host="${TARGET#*@}"
-  local sandbox_kubeconfig="$SANDBOX_KUBECONFIG_DIR/kubeconfig-$CLUSTER_NAME.yaml"
-  local ca_data ca_file
-
-  # The cluster CA can only come from the sandbox kubeconfig this run generated.
-  if [ ! -f "$sandbox_kubeconfig" ]; then
-    print_warning "not refreshing the ambient kubeconfig's $CLUSTER_NAME entry: $sandbox_kubeconfig does not exist"
-    print_warning "the cluster itself is up; re-run this script to regenerate that file and refresh the entry"
-    return 1
-  fi
+  local temp_cluster
 
   if ! command -v kubectl >/dev/null 2>&1; then
-    print_warning "not refreshing the ambient kubeconfig's $CLUSTER_NAME entry: kubectl is not on PATH"
-    print_ambient_refresh_hint
+    print_warning "not importing the full-admin $CLUSTER_NAME context into your own kubeconfig: kubectl is not on PATH"
+    print_main_kubeconfig_hint
     return 1
   fi
 
-  # The per-cluster file gen-kubeconfig writes holds exactly one cluster, named
-  # $CLUSTER_NAME, so this reads that entry's CA and nothing else.
-  ca_data=""
-  if ! ca_data="$(kubectl --kubeconfig "$sandbox_kubeconfig" config view --raw -o jsonpath="{.clusters[?(@.name=='$CLUSTER_NAME')].cluster.certificate-authority-data}" 2>/dev/null)"; then
-    ca_data=""
-  fi
-
-  if [ -z "$ca_data" ]; then
-    print_warning "could not read the cluster CA for $CLUSTER_NAME out of $sandbox_kubeconfig"
-    print_ambient_refresh_hint
+  if ! command -v kubecm >/dev/null 2>&1; then
+    print_warning "not importing the full-admin $CLUSTER_NAME context into your own kubeconfig: kubecm is not on PATH"
+    print_main_kubeconfig_hint
     return 1
   fi
 
-  if ! ca_file="$(mktemp)"; then
-    print_warning "could not create a temporary file to hold the cluster CA"
-    print_ambient_refresh_hint
+  # The cluster name comes from the fetched file rather than being assumed:
+  # rke2.yaml's one context is named `default` today, and its cluster entry is
+  # the one whose server has to be repointed. Only names are read here.
+  temp_cluster=""
+  if ! temp_cluster="$(kubectl --kubeconfig "$admin_kubeconfig" config view -o jsonpath='{.contexts[0].context.cluster}' 2>/dev/null)"; then
+    temp_cluster=""
+  fi
+
+  if [ -z "$temp_cluster" ]; then
+    print_warning "could not read the cluster name out of the fetched admin kubeconfig, so the $CLUSTER_NAME context was not imported into your own kubeconfig"
+    print_main_kubeconfig_hint
     return 1
   fi
 
-  # It holds the cluster's CA until it is deleted below, so it is removed on
-  # every exit path, an interrupt included. mktemp already creates it
-  # owner-only. Replacing the trap is safe: this only runs when
-  # generate_sandbox_kubeconfig succeeded, and that path deletes the admin
-  # kubeconfig before it returns.
-  # shellcheck disable=SC2064 # intentional: expand the path now, not at exit
-  trap "rm -f -- '$ca_file'" EXIT INT TERM
-
-  # -A decodes the single-line base64 kubectl prints, and openssl is what both
-  # macOS and Linux ship (GNU base64 spells the flag --decode).
-  if ! printf '%s' "$ca_data" | openssl base64 -d -A >"$ca_file"; then
-    print_warning "could not decode the cluster CA from $sandbox_kubeconfig"
-    print_ambient_refresh_hint
+  # The loopback address the fetched file carries is only valid on the cluster
+  # host; the LAN address is the one the module puts on the API server's
+  # certificate (tlsSan, plus the host's own address). Same derivation as the
+  # sandbox --server above.
+  if ! kubectl --kubeconfig "$admin_kubeconfig" config set-cluster "$temp_cluster" \
+    --server "https://${host}:6443" >/dev/null; then
+    print_warning "could not point the fetched admin kubeconfig's $temp_cluster entry at https://${host}:6443"
+    print_main_kubeconfig_hint
     return 1
   fi
 
-  # --embed-certs=true inlines the CA, so the ambient entry stays self-contained
-  # once the temporary file is gone.
-  if ! kubectl config set-cluster "$CLUSTER_NAME" \
-    --server "https://${host}:6443" \
-    --certificate-authority "$ca_file" \
-    --embed-certs=true >/dev/null; then
-    print_warning "could not write the $CLUSTER_NAME cluster entry into the ambient kubeconfig"
-    print_ambient_refresh_hint
+  if ! kubecm add -f "$admin_kubeconfig" --context-name "$CLUSTER_NAME" --cover -s; then
+    print_warning "kubecm could not import the $CLUSTER_NAME context into your own kubeconfig"
+    print_main_kubeconfig_hint
     return 1
   fi
-
-  rm -f -- "$ca_file"
 
   # The only line this step prints: the ambient file's contents stay unread, so
   # nothing about prod or any other cluster can leak into output or scrollback.
-  print_status "refreshed the ambient kubeconfig's $CLUSTER_NAME cluster entry (server and CA), so kctx/kgp are now valid against this cluster"
+  print_status "imported the full-admin $CLUSTER_NAME context into your own kubeconfig, so kctx $CLUSTER_NAME then kgp now have unmediated access"
   return 0
 }
 
@@ -426,14 +467,14 @@ print_summary() {
   host="${host#*@}"
   local sandbox_kubeconfig="$1"
   local sandbox_kubeconfig_failed="$2"
-  local ambient_kubeconfig_refreshed="$3"
+  local main_kubeconfig_failed="$3"
   local values_dir="$PERSONAL_MONOREPO_LOCATION/kubernetes/argocd/configuration-data/$CLUSTER_NAME"
 
   echo ""
   print_status "staging cluster is up on $TARGET"
   echo ""
   echo "  API server:   https://${host}:6443"
-  echo "  kubeconfig:   root-only, at /etc/rancher/rke2/rke2.yaml on the host"
+  echo "  admin:        root-only, at /etc/rancher/rke2/rke2.yaml on the host"
   echo "                (read it through the helper: ssh $TARGET $SUDO_PATH -n $HELPER_PATH kubectl get nodes)"
   echo "  pi-sandbox:   $sandbox_kubeconfig"
   echo "  ArgoCD:       bootstrapping now -- RKE2's Helm controller applies"
@@ -451,17 +492,24 @@ print_summary() {
     echo "  under context pi-sandbox-agent@$CLUSTER_NAME (read-only RBAC; it can read"
     echo "  Secrets). No relaunch is needed for a running session, and the token is"
     echo "  good for 12h -- re-run this script to refresh it."
-    if [ "$ambient_kubeconfig_refreshed" -eq 1 ]; then
-      echo "  Your own kubeconfig's $CLUSTER_NAME cluster entry was rewritten to match"
-      echo "  (server and CA), so kctx $CLUSTER_NAME then kgp work right away. Only that"
-      echo "  one entry was touched: the current context and every other cluster in there"
-      echo "  are unchanged."
-    else
-      echo "  Your own kubeconfig's $CLUSTER_NAME cluster entry could NOT be rewritten"
-      echo "  (see the warning above), so kctx/kgp keep the old CA until it is."
-    fi
     echo ""
   fi
+
+  if [ "$main_kubeconfig_failed" -eq 0 ]; then
+    echo "  Your own kubeconfig now has the full-admin $CLUSTER_NAME context, imported"
+    echo "  from the host's admin kubeconfig with kubecm, so kctx $CLUSTER_NAME then kgp"
+    echo "  have unmediated access to this cluster. Only that one context was written:"
+    echo "  your current context and every other cluster in there are unchanged."
+    echo "  Admin client certificates do not expire per run the way the sandbox's 12h"
+    echo "  token does, so the context stays valid until the next staging-cluster-teardown"
+    echo "  -- the setup run after that re-imports it."
+  else
+    echo "  Your own kubeconfig's full-admin $CLUSTER_NAME context could NOT be imported"
+    echo "  (see the warning above), so kctx $CLUSTER_NAME keeps whatever it had before."
+    echo "  The cluster is fine either way; run the hinted commands once the cause is"
+    echo "  fixed, or re-run this script to retry just this step."
+  fi
+  echo ""
 
   if [[ ! -d "$values_dir" ]]; then
     print_warning "$values_dir does not exist"
@@ -487,22 +535,20 @@ if ! wait_for_node_ready; then
   exit 1
 fi
 
-# The cluster is up, so the sandbox kubeconfig is worth generating. A failure
-# here does not undo the start: the summary below still reports the cluster as
-# up and names what is missing, and the exit status is what tells a caller (or
-# a shell &&-chain) that the sandbox half did not happen.
+# The cluster is up, so both kubeconfigs are worth writing: the sandbox's
+# RBAC-scoped view and the full-admin context in the caller's own kubeconfig,
+# both out of one helper fetch (see generate_sandbox_kubeconfig). Either half
+# failing does not undo the start: the summary below still reports the cluster
+# as up and names each missing half, and the exit status is what tells a caller
+# (or a shell &&-chain) that part of the setup did not happen.
+#
+# main_kubeconfig_failed is set by generate_sandbox_kubeconfig, which owns the
+# import; it is declared here because print_summary and the exit status read it.
 sandbox_kubeconfig="NOT generated (see the error above)"
 sandbox_kubeconfig_failed=0
-ambient_kubeconfig_refreshed=0
+main_kubeconfig_failed=0
 if generate_sandbox_kubeconfig; then
   sandbox_kubeconfig="$SANDBOX_KUBECONFIG_DIR/kubeconfig-$CLUSTER_NAME.yaml (+ the merged view in the same directory)"
-  # Only worth doing once this run's sandbox kubeconfig exists: that file is
-  # where the fresh CA comes from. Independent of the failure accounting above
-  # and never fatal -- the cluster is up either way, and the warning is what
-  # reports a refresh that did not happen.
-  if refresh_ambient_kubeconfig; then
-    ambient_kubeconfig_refreshed=1
-  fi
 else
   sandbox_kubeconfig_failed=1
 fi
@@ -512,8 +558,11 @@ fi
 # and its warning is what reports a branch that could not be applied.
 update_master_stack_branch
 
-print_summary "$sandbox_kubeconfig" "$sandbox_kubeconfig_failed" "$ambient_kubeconfig_refreshed"
+print_summary "$sandbox_kubeconfig" "$sandbox_kubeconfig_failed" "$main_kubeconfig_failed"
 
-if [ "$sandbox_kubeconfig_failed" -eq 1 ]; then
+# Non-zero if either half of the kubeconfig step failed, so a shell &&-chain
+# does not treat a half-configured setup as success -- the summary above says
+# which half it was.
+if [ "$sandbox_kubeconfig_failed" -eq 1 ] || [ "$main_kubeconfig_failed" -eq 1 ]; then
   exit 1
 fi
