@@ -21,6 +21,7 @@
 
     ../../../modules/roles/nixos/fixed-ip-machine.nix
     ../../../modules/roles/nixos/nvidia.nix
+    ../../../modules/roles/nixos/server/staging-rke2.nix
     ../../../modules/roles/nixos/vscode-server.nix
     ../../../modules/roles/nixos/desktop/virtual-machine.nix
 
@@ -49,6 +50,19 @@
   # machine (cluster-setup --remote) onto the LAN, per the intent files that
   # script writes to ~/.local/state/kind-<cluster>-lb.yaml on this host.
   kubernetesAdmin.lbReconciler.enable = true;
+
+  # The staging cluster, as a single-node RKE2 server on this host instead of
+  # the kind cluster `cluster-setup` used to create here: Longhorn's V1 data
+  # engine cannot run inside kind (its iSCSI frontend needs a host whose kernel
+  # iSCSI support is not namespaced -- see that module's header).
+  #
+  # DELIBERATELY FALSE. Importing the module installs nothing; this flag is the
+  # one-time install knob for the unit, the ArgoCD bootstrap manifests, the
+  # staging-rke2-helper at /etc/staging-rke2-helper and the single sudo rule
+  # that reaches it. Flip it to true and rebuild once to install them; the
+  # cluster itself is then started and stopped with nix/scripts'
+  # staging-cluster-setup / staging-cluster-teardown, never by a rebuild.
+  kubernetesAdmin.stagingRke2.enable = false;
 
   # `pi` group/user and `aidan`'s membership in it are now provisioned by
   # modules/roles/universal/_pi-user.nix (imported via universal-base.nix),

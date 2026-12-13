@@ -533,6 +533,69 @@ holds, has to be recreated that way before
 Delivery from the operators side is described in
 [`kubernetes/operators/README.md`'s "Local dev loop"](../../kubernetes/operators/README.md#local-dev-loop).
 
+## Staging cluster (RKE2, single node on `big-boi-desktop`)
+
+`staging-cluster` moves off `kind` and onto a **single-node RKE2 server
+running directly as a systemd service** on `big-boi-desktop`, defined by
+`modules/roles/nixos/server/staging-rke2.nix` and imported (disabled) by
+`machines/x86_64-linux/big-boi-desktop/configuration.nix`. The reason is
+storage, not preference: Longhorn's V1 data engine cannot run in `kind` at
+all — its frontend attaches volumes over an iSCSI session, and the kernel's
+iSCSI netlink support is not network-namespace aware, so the `iscsid` inside
+a `kind` node dies with `sendmsg: bug? ctrl_fd 5` (open-iscsi#214, wontfix
+upstream). A real host running `openiscsi` (the same `_longhorn.nix` fragment
+the prod clusters use) is what the engine expects. Until the kind-based
+staging cluster is retired in follow-up work, the two exist side by side, and
+nothing in the sandbox kubeconfig points at the new one (see "Known gaps").
+
+**The option is `kubernetesAdmin.stagingRke2.enable`, and it defaults to
+`false`.** Importing the module installs nothing: the flag is a *one-time
+install knob* for the unit, the ArgoCD bootstrap manifests, and the
+`/etc/staging-rke2-helper` script with its single passwordless sudo rule.
+Flip it to `true`, rebuild the host once, and from then on the cluster is
+started and stopped by the scripts below — never by a rebuild.
+
+Lifecycle, over SSH against `aidan@big-boi-desktop.lan` by default (both take
+`-t`/`--target user@host`):
+
+- **`staging-cluster-setup`** (`nix/scripts`) — re-creates the RKE2 bootstrap
+  manifests, enables and starts the server plus the iSCSI socket Longhorn
+  needs, then waits (up to 5 minutes) for the node to report `Ready` and
+  prints the API address, where ArgoCD is bootstrapping from, and where
+  Longhorn's single-node values live. Its first check is that the helper
+  exists and is passwordless-sudoable, so an un-rebuilt host fails with that
+  reason instead of a confusing wait.
+- **`staging-cluster-teardown`** — stops and disables the server, then deletes
+  `/var/lib/rancher/rke2` and `/var/lib/longhorn`.
+
+**Teardown is destructive on purpose: the cluster is ephemeral.** Every
+Longhorn replica, and therefore every PVC's data on `staging-cluster`, is
+deleted with those two directories. Only what
+`kubernetes/argocd/configuration-data/staging-cluster/` declares comes back on
+the next `staging-cluster-setup`; anything a workload stored in a PVC does
+not.
+
+Every root operation goes through `/etc/staging-rke2-helper`
+(`start` / `stop` / `teardown` / `kubectl`), which the module installs and for
+which it writes exactly one `NOPASSWD` sudo rule. That is deliberate: the
+scripts reach the host as an ordinary user over SSH, where a sudo password
+cannot be typed, and the alternative — sudoers wildcards over `systemctl` and
+`rm` — would be far wider than one script that validates its own subcommands.
+
+Known gaps, left to follow-up work:
+
+- the `kind` scripts (`cluster-setup` / `cluster-teardown`,
+  `kubernetesAdmin.lbReconciler`) stay in place and keep serving
+  `qa-cluster`: the staging-specific parts of that kind path are retired in
+  follow-up work, not by this change;
+- `staging-cluster` is **not** in the agent sandbox's kubeconfig yet: nothing
+  calls `gen-kubeconfig` for it, so a sandboxed `kubectl` cannot reach it
+  (`nix/agentic-ai-stack/README.md`'s "Sandbox kubeconfig layout"). Use
+  `ssh -t big-boi-desktop.lan sudo /etc/staging-rke2-helper kubectl ...` for
+  now;
+- teardown runs without a confirmation prompt, matching `cluster-teardown`'s
+  behaviour.
+
 ## Common tasks
 
 Prefer these scripts (all under `nix/scripts/scripts/`, all require
