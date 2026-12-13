@@ -12,6 +12,13 @@ defaultSettings:
   backupTargetCredentialSecret: longhorn-backup-credentials
   allowCollectingLonghornUsageMetrics: false
   systemManagedPodsImagePullPolicy: Always
+  # Kind nodes are single-node containers whose root filesystem is the host disk through the container overlay, so
+  # Longhorn default 30 percent storage reservation for the default disk carves ~274GiB out of a much smaller actual
+  # free pool while every replica in a one-node cluster must land on that same disk - at 30 percent the replica
+  # scheduler reports "no available disk" for any new replica once total demand passes roughly 117GiB (available
+  # minus reserved). 10 percent keeps a reservation guard but lets the staged workload schedule; real hosts keep
+  # Longhorn default 30 percent (this is a per-cluster override file).
+  storageReservedPercentageForDefaultDisk: 10
 persistence:
   defaultClassReplicaCount: 2
   defaultClass: true
