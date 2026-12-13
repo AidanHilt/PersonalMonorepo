@@ -10,7 +10,7 @@
     };
 
     personalMonorepo = {
-      url = "github:aidanhilt/PersonalMonorepo/project-lockstep/operator-release-test-18";
+      url = "github:aidanhilt/PersonalMonorepo/project-rockhard/backup";
       flake = false;
     };
   };
