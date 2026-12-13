@@ -42,7 +42,9 @@ doing anything else, e.g.:
 It also allocates a per-dispatch agent definition: it picks the first free
 slot n in 1..MAX_SLOTS for which ${agents_dir}/IMPLEMENT-n.md does not
 already exist (agents_dir resolves to
-${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/agents), copies the global
+${PI_CODING_AGENT_DIR:-/var/lib/pi/.pi/agent}/agents -- the persistent
+agent tree this deployment keeps under the pi sandbox user's home, not
+under the invoking user's home), copies the global
 ${agents_dir}/IMPLEMENT.md template to ${agents_dir}/IMPLEMENT-n.md, and
 grants that copy permission to run exactly one bash command: plain
 `agent-validate` (no arguments), via an exact-match permission.bash allow
@@ -134,7 +136,15 @@ EOF
 # --- per-dispatch agents dir ---------------------------------------------
 
 resolve_agents_dir() {
-  local dir="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/agents"
+  # The default mirrors FIXED_AGENT_DIR in nix/agentic-ai-stack
+  # scripts/lib-common.sh (/var/lib/pi/.pi/agent): this flake deploys the
+  # persistent, per-profile agent tree under the pi sandbox user's home, not
+  # under $HOME of whoever runs this script, so a HOME-based fallback would
+  # allocate slots in the wrong tree -- and agent-stage/agent-slot-cleanup,
+  # which resolve the same default, would then free them from a different
+  # one. PI_CODING_AGENT_DIR still overrides it; the test harnesses rely on
+  # exactly that to keep their fixtures throwaway.
+  local dir="${PI_CODING_AGENT_DIR:-/var/lib/pi/.pi/agent}/agents"
   local resolved
 
   # cd -P / pwd -P follow symlinks (e.g. /var -> /private/var) physically.

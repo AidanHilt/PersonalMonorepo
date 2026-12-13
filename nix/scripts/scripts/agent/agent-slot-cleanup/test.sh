@@ -223,10 +223,102 @@ scenario_help() {
   assert_output_contains "$out" "already free" "--help: the both-absent success case"
 }
 
+# The agents dir defaults to the deployment's persistent tree
+# (/var/lib/pi/.pi/agent, mirroring FIXED_AGENT_DIR in
+# nix/agentic-ai-stack scripts/lib-common.sh), NOT to $HOME/.pi/agent: the
+# live definition the planner leaked lived there, and a HOME-based default
+# aimed the cleanup at a tree nobody was using. Asserted on --help only, which
+# exits before any path is touched -- no fixture file and, above all, no live
+# agents tree is read or removed to prove it.
+scenario_default_agents_dir() {
+  local out="$ROOT/default.out" err="$ROOT/default.err" status=0
+
+  # Deliberately NOT run_cleanup: that helper exports PI_CODING_AGENT_DIR, and
+  # this scenario is about what the script does without it.
+  if (
+    unset PI_CODING_AGENT_DIR
+    AGENT_PLAN_DIR="$PLAN_DIR" "$SLOT_CLEANUP" --help >"$out" 2>"$err"
+  ); then
+    status=0
+  else
+    status=$?
+  fi
+  assert_status "$status" 0 "default agents dir: --help"
+
+  # The help spells the default as ${PI_CODING_AGENT_DIR:-<default>}, so the
+  # literal path -- not path + "/agents" -- is what the text contains.
+  assert_output_contains "$out" "/var/lib/pi/.pi/agent" "default agents dir: the built-in default"
+  if grep -q -F -- "\$HOME/.pi/agent" "$out" "$err"; then
+    fail "default agents dir: the help still states a \$HOME-based default; output was:"
+    cat -- "$out" "$err" >&2
+  fi
+
+  assert_fixture_intact "default agents dir"
+}
+
+# The live agents tree belongs to the pi sandbox user, while the sanctioned
+# runners (agent-command-run, the user's own shell) execute as the HOST user.
+# So the removal legitimately fails with EACCES and the script has to name the
+# path and its owner and then escalate through sudo -- ONCE, never in a loop.
+#
+# That boundary is simulated without a second user and without ever elevating:
+# the fixture agents dir is made non-writable for the duration, so the
+# unprivileged rm fails exactly as it does against the live tree. In the flake
+# build sandbox sudo is not installed, which is the path asserted here: a
+# non-zero exit, a message naming sudo and the by-hand command, and NEITHER
+# fixture file removed (the definition is attempted first, so the plan file is
+# never even reached). If sudo IS on PATH -- a dev shell on a host that has it
+# -- the script legitimately goes on to re-exec itself, so only the escalation
+# diagnostic is asserted; with passwordless sudo that re-exec really can free
+# the slot, so nothing asserts the fixture files survive on that branch.
+scenario_removal_escalation_is_bounded() {
+  local out="$ROOT/escalate.out" err="$ROOT/escalate.err" status
+
+  seed_slot_files
+  chmod 0555 "$AGENTS_DIR"
+  # stdin from /dev/null so an unexpected sudo prompt fails fast instead of
+  # waiting on a terminal the build sandbox does not have.
+  status="$(run_cleanup "$out" "$err" --slot "$SLOT" </dev/null)"
+  # Restore before asserting anything, so the EXIT trap's rm -rf still works.
+  chmod 0755 "$AGENTS_DIR"
+
+  if [[ "$EUID" -eq 0 ]]; then
+    # Root ignores the directory's mode bits, so the removal cannot fail and
+    # the escalation path is unreachable: assert the plain purge instead.
+    assert_status "$status" 0 "privilege boundary (running as root)"
+    assert_file_absent "$DEFINITION" "privilege boundary (running as root)"
+    assert_file_absent "$PLAN_FILE" "privilege boundary (running as root)"
+    assert_fixture_intact "privilege boundary (running as root)"
+    return 0
+  fi
+
+  if grep -q -F -- 'sudo' "$out" "$err"; then
+    : # escalation diagnostic present; see the comment above
+  else
+    fail "privilege boundary: expected a diagnostic naming sudo; output was:"
+    cat -- "$out" "$err" >&2
+  fi
+
+  if command -v sudo >/dev/null 2>&1; then
+    return 0
+  fi
+
+  if [[ "$status" -eq 0 ]]; then
+    fail "privilege boundary: expected a non-zero exit when the removal cannot be escalated, got 0"
+  fi
+  assert_output_contains "$out" "$DEFINITION" "privilege boundary: the by-hand command names the file"
+  assert_output_contains "$out" "sudo rm -f" "privilege boundary: the by-hand command"
+  assert_file_exists "$DEFINITION" "privilege boundary"
+  assert_file_exists "$PLAN_FILE" "privilege boundary"
+  assert_fixture_intact "privilege boundary"
+}
+
 scenario_argument_errors_remove_nothing
 scenario_frees_the_slot
 scenario_already_free_is_success
 scenario_help
+scenario_default_agents_dir
+scenario_removal_escalation_is_bounded
 
 if [[ "$failures" -ne 0 ]]; then
   printf '%s assertion(s) failed\n' "$failures" >&2

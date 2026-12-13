@@ -535,18 +535,25 @@ scripts:
   `## Planning paths` section is descriptive, not executable.
 - **`agent-slot-cleanup`** frees one dispatch slot at the file level,
   removing exactly the two files `agent-plan-create` allocates for it:
-  `${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/agents/IMPLEMENT-<n>.md` (the
+  `${PI_CODING_AGENT_DIR:-/var/lib/pi/.pi/agent}/agents/IMPLEMENT-<n>.md` (the
   per-dispatch definition carrying that dispatch's permission rules) and
   `${AGENT_PLAN_DIR:-/tmp/pi-agent-plans}/IMPLEMENT-<n>.md` (the dispatch's
   plan file; the default is the live shared path, and the `AGENT_PLAN_DIR`
   override exists only so a test harness can point both this script and
-  `agent-plan-create` at a throwaway directory). It is
-  the same pair `agent-stage --slot <n>` removes as a side effect of a
-  successful stage, exposed on its own for the cases where that side effect
-  never ran: an interrupted pre-dispatch (slot allocated, dispatch never
-  started), or a stage step that errored before its cleanup, leaving a
-  definition and plan file behind for work that already finished. `--slot
-  <n>` is required and must be an integer in `1..10`, the `MAX_SLOTS` slot
+  `agent-plan-create` at a throwaway directory). The agents-dir default is
+  the deployment's persistent tree (`FIXED_AGENT_DIR` in
+  `nix/agentic-ai-stack`'s `scripts/lib-common.sh`), not `$HOME/.pi/agent`:
+  it lives under the pi sandbox user's home and is where the live dispatch
+  definitions actually are, so a `$HOME`-based fallback aimed the cleanup at
+  a tree nobody used. `agent-plan-create` and `agent-stage` resolve the same
+  default, so plan-create, stage and cleanup always operate on one tree;
+  `PI_CODING_AGENT_DIR` still overrides it in all three (the harnesses rely
+  on exactly that). It is the same pair `agent-stage --slot <n>` removes as a
+  side effect of a successful stage, exposed on its own for the cases where
+  that side effect never ran: an interrupted pre-dispatch (slot allocated,
+  dispatch never started), or a stage step that errored before its cleanup,
+  leaving a definition and plan file behind for work that already finished.
+  `--slot <n>` is required and must be an integer in `1..10`, the `MAX_SLOTS` slot
   pool `agent-plan-create` allocates from (each script declares its own copy
   of that literal; keep them, and
   `nix/agentic-ai-stack/config/agent/subagents-worktrees.json`'s
@@ -561,6 +568,27 @@ scripts:
   slot: while one is, its worktree and branch are still live and `agent-stage
   --slot <n>` owns the cleanup, so let it finish instead of destroying the
   running dispatch's permission rules and plan underneath it.
+- **`agent-slot-cleanup` escalates through sudo, once, per file.** The live
+  agents tree is owned by the pi sandbox user, while the sanctioned runners
+  (`agent-command-run`, the user's own shell) execute as the host user, so an
+  unprivileged `rm -f` of a live definition fails with `EACCES` -- that is
+  why freeing a leaked slot by hand used to need a manual `sudo rm`.
+  `remove_file_or_escalate` makes the script do it: it attempts the removal
+  unprivileged, and only if that fails does it name the path, its actual
+  owner and the fact that the tree belongs to the pi sandbox user, then
+  re-exec itself once via `sudo -- env PI_CODING_AGENT_DIR=...
+  AGENT_PLAN_DIR=... <script> --slot <n>` (both overrides always exported, so
+  the elevated run resolves the same two paths; `--slot` alone so it does a
+  clean fresh parse). Guards: exactly one escalation attempt, never a retry
+  loop -- the root-run branch of the function reports and exits 1 instead of
+  re-execing, so sudo cannot be entered twice; `sudo` missing from `PATH`
+  prints the exact `sudo rm -f` command to run by hand and exits 1; a file
+  the first pass already removed simply reports as `absent:` in the elevated
+  run, so the re-exec is idempotent; and a caller that CAN remove the file
+  never involves sudo at all. Interactive sudo prompts are fine here because
+  the sanctioned runner has a tty. The harness exercises the no-sudo branch
+  only -- a non-writable fixture agents dir stands in for the ownership
+  boundary -- so a build sandbox never prompts or elevates.
 - **`agent-format`** owns the `FORMAT` phase (`agent_format_emit_phase`);
   `agent-plan-classify` owns classification, flake ownership, tool
   requirements, and the legacy `LINT`/`BUILD_TEST` emitters plus

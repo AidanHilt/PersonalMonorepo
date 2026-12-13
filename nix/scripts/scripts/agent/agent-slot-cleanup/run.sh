@@ -36,9 +36,15 @@ Usage: agent-slot-cleanup --slot <n>
 Frees one dispatch slot by removing the two files agent-plan-create allocates
 for it, and nothing else:
 
-  ${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/agents/IMPLEMENT-<n>.md
+  ${PI_CODING_AGENT_DIR:-/var/lib/pi/.pi/agent}/agents/IMPLEMENT-<n>.md
       The per-dispatch agent definition: a copy of the IMPLEMENT.md template
       carrying only that dispatch's permission rules.
+
+      PI_CODING_AGENT_DIR overrides that directory. The default is this
+      deployment's persistent agent tree (FIXED_AGENT_DIR in
+      nix/agentic-ai-stack's scripts/lib-common.sh), which lives under the pi
+      sandbox user's home rather than under the home directory of whoever
+      runs this script.
 
   __PLAN_DIR__/IMPLEMENT-<n>.md
       The dispatch's plan file, read by the IMPLEMENT-<n> subagent.
@@ -48,6 +54,17 @@ Each of the two paths is reported as either "removed: <path>" or
 one status line says so, and the script exits 0. That is what lets it
 purge a completely clean slot, or one where an interrupted dispatch left
 only a single file behind.
+
+Each removal is attempted unprivileged first. If it fails because the file
+belongs to another user -- the usual case, since the live agents tree is
+owned by the pi sandbox user while the sanctioned runners execute as the
+host user -- the script names the path and its actual owner, then
+re-executes itself ONCE through sudo to finish that removal. Interactive
+sudo prompts are expected: the sanctioned runner has a tty. There is never a
+retry loop: the elevated run either removes the file or reports the failure
+and exits 1, so sudo cannot be entered twice. If sudo is not on PATH the
+exact `sudo rm -f` command to run by hand is printed instead. Files the
+caller can already remove are removed without involving sudo at all.
 
 This is exactly the file-level cleanup `agent-stage --slot <n>` performs as a
 side effect of a successful stage, exposed on its own so a slot leaked by an
@@ -80,6 +97,68 @@ When it is safe to run:
 EOF
   )"
   printf '%s\n' "${help//__PLAN_DIR__/$PLAN_DIR}"
+}
+
+# --- removal, with one sudo escalation ------------------------------------
+
+# Removes one slot file, escalating through sudo exactly once when the caller
+# cannot. The persistent agents tree is fixed at /var/lib/pi/.pi/agent (see
+# FIXED_AGENT_DIR in nix/agentic-ai-stack scripts/lib-common.sh) and belongs
+# to the pi sandbox user, while the sanctioned runners -- agent-command-run
+# and the user's own shell -- execute as the HOST user. So an unprivileged
+# rm -f of a live definition fails with EACCES, and that has to be reported as
+# what it is (which path, which owner, which user is trying) instead of
+# surfacing as a bare "Permission denied", then handed to sudo in ONE re-exec
+# of this script. The re-exec, not a retry loop here, is what makes the loop
+# impossible: the elevated copy runs with EUID 0 and hits the root guard below
+# if the removal still fails.
+remove_file_or_escalate() {
+  # remove_file_or_escalate <path> <slot>: exits (0 by returning) once the
+  # path is gone, and exec's the elevated copy or exits 1 otherwise.
+  local path="$1" slot="$2"
+  local owner
+
+  if rm -f -- "$path" 2>/dev/null; then
+    return 0
+  fi
+
+  # -c is GNU stat, -f is BSD stat; this repo builds for Linux but the tests
+  # are cheap to keep portable, and an unknown owner is better than aborting
+  # on the diagnostic itself.
+  owner="$(stat -c '%U' -- "$path" 2>/dev/null || stat -f '%Su' -- "$path" 2>/dev/null || printf 'unknown')"
+
+  # Already root: there is no elevation left to try, so re-execing would loop
+  # forever or prompt a second time. Report and stop instead.
+  if [[ "$EUID" -eq 0 ]]; then
+    print_error "Failed to remove '$path' (owned by '$owner') even though this script is already running as root; nothing else was attempted"
+    exit 1
+  fi
+
+  print_error "Cannot remove '$path': it is owned by '$owner', and this deployment's agents tree belongs to the pi sandbox user, not to the current user ($(id -un 2>/dev/null || printf 'unknown'))."
+
+  if ! command -v sudo >/dev/null 2>&1; then
+    print_error "sudo is not on PATH, so the removal cannot be escalated. Run this by hand, then retry:"
+    print_error "  sudo rm -f -- '$path'"
+    exit 1
+  fi
+
+  # BASH_SOURCE, not $0: this is the path of the assembled script itself, and
+  # it has to be absolute for the elevated invocation to find it again.
+  local self
+  self="$(realpath -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
+
+  print_status "Escalating via sudo (one attempt) to remove '$path'"
+  # Both directory overrides are passed explicitly: the elevated environment is
+  # not necessarily this one, and PI_CODING_AGENT_DIR is always exported -- even
+  # when it was unset here -- so the elevated run resolves exactly the two paths
+  # this run intended. --slot alone means the elevated copy does a clean fresh
+  # parse rather than inheriting this one's argument list. A file the
+  # unprivileged pass already removed simply reports as absent in the elevated
+  # run, so the re-exec is idempotent.
+  exec sudo -- env \
+    PI_CODING_AGENT_DIR="${PI_CODING_AGENT_DIR:-/var/lib/pi/.pi/agent}" \
+    AGENT_PLAN_DIR="$PLAN_DIR" \
+    "$self" --slot "$slot"
 }
 
 main() {
@@ -134,7 +213,12 @@ main() {
   fi
 
   local agents_dir def_file plan_dir plan_file
-  agents_dir="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/agents"
+  # The default mirrors FIXED_AGENT_DIR nix/agentic-ai-stack scripts/lib-common.sh
+  # (/var/lib/pi/.pi/agent): this flake deploys the persistent agent tree under
+  # the pi sandbox user's home, not under the invoking user's home, so a
+  # HOME-based fallback would aim at the wrong tree. PI_CODING_AGENT_DIR still
+  # overrides it -- the test harnesses rely on exactly that.
+  agents_dir="${PI_CODING_AGENT_DIR:-/var/lib/pi/.pi/agent}/agents"
   def_file="$agents_dir/IMPLEMENT-$slot.md"
   plan_dir="$PLAN_DIR"
   plan_file="$plan_dir/IMPLEMENT-$slot.md"
@@ -145,10 +229,12 @@ main() {
   # reported as removed vs. absent; -f additionally keeps a file that
   # disappears between that test and the removal -- e.g. a concurrent
   # `agent-stage --slot <n>` finishing at the same time -- from turning a
-  # successful purge into a failure.
+  # successful purge into a failure. A removal the caller lacks permission for
+  # is escalated (see remove_file_or_escalate above), per file, after that
+  # file's own unprivileged attempt failed.
   local removed=0
   if [[ -e "$def_file" ]]; then
-    rm -f -- "$def_file"
+    remove_file_or_escalate "$def_file" "$slot"
     print_status "removed: $def_file"
     removed=$((removed + 1))
   else
@@ -156,7 +242,7 @@ main() {
   fi
 
   if [[ -e "$plan_file" ]]; then
-    rm -f -- "$plan_file"
+    remove_file_or_escalate "$plan_file" "$slot"
     print_status "removed: $plan_file"
     removed=$((removed + 1))
   else
