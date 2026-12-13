@@ -201,7 +201,10 @@ longhorn:
   repo: https://charts.longhorn.io
   chart: longhorn
   destinationNamespace: longhorn-system
-  version: 1.8.0
+  # Held at 1.7.0 so the chart matches the currently built longhorn-manager-nixos/instance-manager-nixos images (v1.7.0
+  # binaries). Chart 1.8.0 ran against a v1.7.0 manager, which silently drops the 1.8 settings ConfigMap channel, so every
+  # defaultSettings value fell back to upstream defaults. A separate pass re-upgrades once the images are rebuilt on 1.8.x.
+  version: 1.7.0
   syncWave: "-10"
   defaultValues: |
     preUpgradeChecker:
@@ -228,7 +231,6 @@ miura:
   defaultValues: |
     image:
       repository: ghcr.io/aidanhilt/miura
-
 miura-funcrepo:
   enabled: false
   groupName: miura
