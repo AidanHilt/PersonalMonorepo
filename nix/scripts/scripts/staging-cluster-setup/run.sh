@@ -6,12 +6,17 @@
 
 set -euo pipefail
 
-# EXE_git is a flake runtime-dependency placeholder (see
+# EXE_git and EXE_yq_go are flake runtime-dependency placeholders (see
 # nix/scripts/IMPLEMENTERS.md's "Runtime dependencies" section) substituted at
-# build time. The declaration below avoids a shellcheck SC2154 warning without
+# build time. The declarations below avoid a shellcheck SC2154 warning without
 # needing a disable directive.
-: "${EXE_git:=}" # runtime-dependency placeholder, substituted at build time
+: "${EXE_git:=}"   # runtime-dependency placeholder, substituted at build time
+: "${EXE_yq_go:=}" # runtime-dependency placeholder, substituted at build time
 readonly GIT="${EXE_git}"
+# yq-go is mikefarah/yq (the `eval`-subcommand tool), not the jq-clone python
+# `yq` package of the same base name: only the former can rewrite a fetched
+# kubeconfig in place with a YAML expression.
+readonly YQ="${EXE_yq_go}"
 
 # Brings up the single-node RKE2 server that carries the staging cluster on the
 # host running nix/mono-flake/modules/roles/nixos/server/staging-rke2.nix. All
@@ -38,10 +43,15 @@ readonly GIT="${EXE_git}"
 # /etc/rancher/rke2/rke2.yaml, through the helper, into an owner-only temporary
 # file. That fetched file names the loopback 6443 address, which is only valid
 # on the cluster host, so its server is rewritten to the LAN address before the
-# import; the file itself never outlives the run. kubecm -- the user's own
-# kctx/kgp tool -- owns every merge decision (context naming, cluster/user
-# dedup) by explicit user decision: this script does not hand-roll writes into
-# a user kubeconfig.
+# import; its entry names are ALSO renamed to the ones this script wants before
+# the import (context and cluster `staging-cluster`, user
+# `staging-cluster-admin`), because kubecm suffixes entry names it reads as
+# colliding and that shows up as a context called `staging-cluster-default`.
+# Naming the entries correctly in the file is what keeps kubecm's suffix logic
+# out of the way; it changes nothing about the file's lifetime, which never
+# outlives the run. kubecm -- the user's own kctx/kgp tool -- still owns every
+# merge decision that remains (the --cover overwrite in the ambient
+# kubeconfig): this script does not hand-roll writes into a user kubeconfig.
 #
 # Because every teardown + setup generation mints a NEW cluster CA, that import
 # also refreshes the CA and server of that one context; without it, `kctx
@@ -53,6 +63,16 @@ readonly GIT="${EXE_git}"
 # stale entries bother them), never reads, enumerates or prints anything about
 # the other clusters in that file (prod among them), and never echoes
 # kubeconfig material anywhere.
+#
+# The last step points the ArgoCD master-stack Application at the caller's
+# branch (see update_master_stack_branch), and it waits for ArgoCD itself rather
+# than for the node: RKE2's Helm controller installs the argocd chart after the
+# node is Ready, so the Application (and its CRD) cannot exist before that, and
+# a live run showed it appearing ~3.5 minutes after Ready. Node Ready is
+# therefore a false start for a patch window; the argocd pods coming up is the
+# real one. The wait does not make the step fatal -- a cluster that is up stays
+# a successful start, and the warning says the Application kept the branch the
+# host build baked in.
 
 # The .lan name is what the module's tlsSan option puts on the API server's
 # certificate, so kubeconfigs built from it validate without an override.
@@ -66,6 +86,19 @@ readonly HELPER_PATH="/etc/staging-rke2-helper"
 # the script needs, and it must be the one the sudoers rule applies to.
 readonly SUDO_PATH="/run/wrappers/bin/sudo"
 readonly CLUSTER_NAME="staging-cluster"
+# The names the fetched admin kubeconfig's entries are renamed to BEFORE kubecm
+# ever sees it (see refresh_main_kubeconfig): kubecm suffixes entry names it
+# reads as colliding with what the ambient kubeconfig already holds, which is
+# how a context called `staging-cluster-default` appeared. With the final names
+# already in the file there is nothing to dedup, so the import carries them
+# verbatim. One expression, shared with print_main_kubeconfig_hint so the
+# hand-run equivalent cannot drift from what the script does.
+readonly KUBECONFIG_RENAME_EXPR=".clusters[].name = \"$CLUSTER_NAME\" \
+| .contexts[].name = \"$CLUSTER_NAME\" \
+| .contexts[].context.cluster = \"$CLUSTER_NAME\" \
+| .contexts[].context.user = \"${CLUSTER_NAME}-admin\" \
+| .users[].name = \"${CLUSTER_NAME}-admin\" \
+| .current-context = \"$CLUSTER_NAME\""
 # Where gen-kubeconfig puts the sandbox's per-cluster kubeconfig file and the
 # merged view it rebuilds. Same default and env override as
 # nix/agentic-ai-stack/scripts/gen-kubeconfig.sh (which owns the directory);
@@ -77,13 +110,24 @@ readonly SANDBOX_KUBECONFIG_DIR="${PI_SANDBOX__KUBECONFIG_DIR:-$HOME/.config/pi-
 readonly READY_ATTEMPTS=60
 readonly READY_SECONDS=5
 # ArgoCD only exists once RKE2's Helm controller has applied the bootstrap
-# manifests and ArgoCD has installed itself, which happens a minute or two
-# after the node reports Ready -- so the master-stack Application can be
-# missing (and its CRD with it) for a while after the cluster is up.
-# 24 x 10s = 4 minutes of patience for it to appear and accept the patch; the
-# script then warns instead of failing a cluster that is otherwise healthy.
+# manifests and ArgoCD has installed itself, which happens minutes after the
+# node reports Ready -- so the master-stack Application can be missing (and its
+# CRD with it) for a while after the cluster is up. Node Ready is a false start
+# for a patch window, which is why wait_for_argocd_server runs before this
+# budget rather than only this budget covering the whole thing: once the argocd
+# pods are Ready the Application appears promptly, and 24 x 10s = 4 minutes of
+# patience for it to accept the patch is then generous. The script warns
+# instead of failing a cluster that is otherwise healthy either way.
 readonly ARGOCD_PATCH_ATTEMPTS=24
 readonly ARGOCD_PATCH_SECONDS=10
+# The argocd chart's own install, waited for on its own budget so the patch
+# window above starts when it can actually succeed: on a live run the argocd
+# pods were created ~3.5 minutes after the node reported Ready, i.e. after the
+# patch budget had already expired. 60 x 5s = 5 minutes, matching the Ready
+# wait's patience -- installing a chart is quick once the node is up, but image
+# pulls on a cold host are not.
+readonly ARGOCD_SERVER_WAIT_ATTEMPTS=60
+readonly ARGOCD_SERVER_WAIT_SECONDS=5
 # ConnectTimeout bounds a host that is not answering at all instead of hanging
 # the wait loop. No BatchMode on purpose: this runs from a human's shell, and
 # password-based ssh auth should keep working (unlike a scheduled job).
@@ -91,7 +135,7 @@ readonly SSH_OPTS=(-o ConnectTimeout=10)
 
 TARGET="$DEFAULT_TARGET"
 
-args_description "Start the staging cluster (single-node RKE2 on big-boi-desktop, see nix/mono-flake's staging-rke2 module), wait for its node to report Ready, then write both kubeconfigs for it: the full-admin context staging-cluster in your own kubeconfig (imported with kubecm), and the agent sandbox's RBAC-scoped view (with gen-kubeconfig, as cluster-setup does for kind). Then point its ArgoCD master-stack Application at your current monorepo branch. Every root operation happens through the host's staging-rke2-helper, so nothing privileged runs here."
+args_description "Start the staging cluster (single-node RKE2 on big-boi-desktop, see nix/mono-flake's staging-rke2 module), wait for its node to report Ready, then write both kubeconfigs for it: the full-admin context staging-cluster in your own kubeconfig (renamed to that name -- cluster staging-cluster, user staging-cluster-admin -- before kubecm imports it, so nothing lands under a kubecm suffix), and the agent sandbox's RBAC-scoped view (with gen-kubeconfig, as cluster-setup does for kind). Then wait for ArgoCD itself to come up and point its master-stack Application at your current monorepo branch. Every root operation happens through the host's staging-rke2-helper, so nothing privileged runs here."
 args_example "$(basename "$0")"
 args_example "$(basename "$0") --target aidan@192.168.86.40"
 args_value "-t" "--target" TARGET "SSH-TARGET" "user@host of the NixOS machine that carries the cluster (default: $DEFAULT_TARGET)"
@@ -170,6 +214,47 @@ wait_for_node_ready() {
     fi
     print_debug "node is not Ready yet (attempt $attempt/$READY_ATTEMPTS)"
     sleep "$READY_SECONDS"
+  done
+
+  return 1
+}
+
+# Whether ArgoCD has finished installing itself. The question is asked of the
+# argocd-server pod rather than of the master-stack Application on purpose: the
+# Application's CRD arrives with the chart, and the server only reports Ready
+# once it can serve, so the pod being up is what makes a patch attempt
+# meaningful. Before the chart is applied there are no pods at all (no
+# namespace, no output), which is the normal early state and not an error.
+argocd_server_is_up() {
+  local pods
+
+  if ! pods="$(helper_ssh kubectl get pods --namespace argocd --no-headers 2>/dev/null)"; then
+    return 1
+  fi
+
+  # kubectl's pod table is NAME READY STATUS RESTARTS AGE. Match the NAME and
+  # STATUS columns rather than a substring, and read READY as its a/b counts: a
+  # pod is up only when the counts are equal and non-zero, so `0/1` still
+  # starting, `0/0` with no containers and `1/1 Terminating` (a stale count from
+  # a previous generation) are all correctly not up.
+  printf '%s\n' "$pods" | awk '
+    $1 ~ /^argocd-server/ && $3 == "Running" {
+      split($2, counts, "/")
+      if (counts[1] == counts[2] && counts[1] > 0) { found = 1 }
+    }
+    END { exit(found ? 0 : 1) }'
+}
+
+wait_for_argocd_server() {
+  local attempt
+
+  for ((attempt = 1; attempt <= ARGOCD_SERVER_WAIT_ATTEMPTS; attempt += 1)); do
+    if argocd_server_is_up; then
+      print_status "ArgoCD reports Ready after roughly $(((attempt - 1) * ARGOCD_SERVER_WAIT_SECONDS))s"
+      return 0
+    fi
+    print_debug "ArgoCD is not up yet (attempt $attempt/$ARGOCD_SERVER_WAIT_ATTEMPTS)"
+    sleep "$ARGOCD_SERVER_WAIT_SECONDS"
   done
 
   return 1
@@ -278,8 +363,9 @@ print_main_kubeconfig_hint() {
 
   print_warning "import the full-admin $CLUSTER_NAME context into your own kubeconfig by hand with:"
   print_warning "  ssh $TARGET $SUDO_PATH -n $HELPER_PATH kubectl config view --raw > $admin_kubeconfig"
-  print_warning "  kubectl --kubeconfig $admin_kubeconfig config set-cluster default --server https://${host}:6443"
-  print_warning "  kubecm add -f $admin_kubeconfig --context-name $CLUSTER_NAME --cover -s && rm -f $admin_kubeconfig"
+  print_warning "  yq eval -i '$KUBECONFIG_RENAME_EXPR' $admin_kubeconfig"
+  print_warning "  kubectl --kubeconfig $admin_kubeconfig config set-cluster $CLUSTER_NAME --server https://${host}:6443"
+  print_warning "  kubecm add -f $admin_kubeconfig --cover -s && rm -f $admin_kubeconfig"
 }
 
 # Import the FULL-admin context for this cluster into the caller's own (main,
@@ -290,20 +376,34 @@ print_main_kubeconfig_hint() {
 #
 # Two things are deliberate about how it is done:
 #
-#   * the temporary file's server address is rewritten FIRST. rke2.yaml names
-#     127.0.0.1:6443, which is only valid on the cluster host. That file is this
-#     run's own fetched artifact, not a user config, so editing it is not a
-#     write into the caller's kubeconfig -- and it is deleted when this returns;
-#   * everything after that is kubecm's job: `kubecm add` owns all merge
-#     semantics (context naming, cluster/user dedup) by explicit user decision,
-#     rather than this script hand-rolling a subset of them with kubectl
-#     config writes into a user's kubeconfig.
+#   * the temporary file is rewritten FIRST, before kubecm ever reads it. That
+#     file is this run's own fetched artifact, not a user config, so editing it
+#     is not a write into the caller's kubeconfig -- and it is deleted when this
+#     returns (mktemp + trap in generate_sandbox_kubeconfig), so nothing done
+#     here can reach the ambient file. Two rewrites, both needed:
+#       - its entry names become the final ones: context and cluster to
+#         $CLUSTER_NAME, its user to ${CLUSTER_NAME}-admin, with the context's
+#         cluster/user references and current-context repointed to match. kubecm
+#         suffixes entry names it reads as colliding with what the ambient
+#         kubeconfig already holds (observed as a context called
+#         `staging-cluster-default`), so the import has to carry the final names
+#         already; naming them here is what keeps kubecm's suffix logic out of
+#         the way. This sets current-context in the FETCHED FILE only -- the
+#         import's own source; the ambient file's current context is never
+#         touched;
+#       - its server address is repointed at the LAN address: rke2.yaml names
+#         127.0.0.1:6443, which is only valid on the cluster host. Done after the
+#         rename, so it targets $CLUSTER_NAME;
+#   * everything after that is kubecm's job: `kubecm add` owns every remaining
+#     merge decision (dedup against the ambient kubeconfig) by explicit user
+#     decision, rather than this script hand-rolling a subset of them with
+#     kubectl config writes into a user's kubeconfig. There is deliberately no
+#     --context-name: the fetched context already carries its final name after
+#     the rename, and naming it twice would be a second source of truth.
 #
 # Why the flags, and the restraint encoded here as behavior rather than
 # convention:
 #
-#   * --context-name renames the fetched file's single `default` context to
-#     $CLUSTER_NAME, which is the name kctx/kgp expect;
 #   * --cover makes overwriting the same-named context non-interactive, and is
 #     what makes a re-run idempotent: each setup replaces that one context in
 #     place. Entries kubecm does not collide with are left alone on purpose --
@@ -322,7 +422,7 @@ print_main_kubeconfig_hint() {
 refresh_main_kubeconfig() {
   local admin_kubeconfig="$1"
   local host="${TARGET#*@}"
-  local temp_cluster
+  local temp_context temp_cluster temp_user
 
   if ! command -v kubectl >/dev/null 2>&1; then
     print_warning "not importing the full-admin $CLUSTER_NAME context into your own kubeconfig: kubectl is not on PATH"
@@ -336,16 +436,37 @@ refresh_main_kubeconfig() {
     return 1
   fi
 
-  # The cluster name comes from the fetched file rather than being assumed:
-  # rke2.yaml's one context is named `default` today, and its cluster entry is
-  # the one whose server has to be repointed. Only names are read here.
+  # The entry names come from the fetched file rather than being assumed:
+  # today rke2.yaml's one current-context, context, cluster and user are all
+  # called `default`, and nothing here should depend on that staying true. Only
+  # names are read. The file is single-context by construction, so a
+  # current-context that does not name its one context means something
+  # unexpected produced it, and the import stops rather than guess.
+  temp_context=""
+  if ! temp_context="$(kubectl --kubeconfig "$admin_kubeconfig" config view -o jsonpath='{.contexts[0].name}' 2>/dev/null)"; then
+    temp_context=""
+  fi
   temp_cluster=""
   if ! temp_cluster="$(kubectl --kubeconfig "$admin_kubeconfig" config view -o jsonpath='{.contexts[0].context.cluster}' 2>/dev/null)"; then
     temp_cluster=""
   fi
+  temp_user=""
+  if ! temp_user="$(kubectl --kubeconfig "$admin_kubeconfig" config view -o jsonpath='{.contexts[0].context.user}' 2>/dev/null)"; then
+    temp_user=""
+  fi
+  if [ -z "$temp_context" ] || [ -z "$temp_cluster" ] || [ -z "$temp_user" ]; then
+    print_warning "could not read the context, cluster and user names out of the fetched admin kubeconfig, so the $CLUSTER_NAME context was not imported into your own kubeconfig"
+    print_main_kubeconfig_hint
+    return 1
+  fi
 
-  if [ -z "$temp_cluster" ]; then
-    print_warning "could not read the cluster name out of the fetched admin kubeconfig, so the $CLUSTER_NAME context was not imported into your own kubeconfig"
+  # One yq expression (KUBECONFIG_RENAME_EXPR, shared with the hand-run hint)
+  # renames every entry in the fetched file to the names the import must land
+  # under. The file is one-context by construction, so "every entry" and "that
+  # context's entry" are the same thing, and rewriting all of them cannot reach
+  # past this run's own temporary file. Nothing is printed: only names change.
+  if ! "$YQ" eval -i "$KUBECONFIG_RENAME_EXPR" "$admin_kubeconfig"; then
+    print_warning "could not rename the fetched admin kubeconfig's entries to $CLUSTER_NAME / ${CLUSTER_NAME}-admin"
     print_main_kubeconfig_hint
     return 1
   fi
@@ -353,15 +474,18 @@ refresh_main_kubeconfig() {
   # The loopback address the fetched file carries is only valid on the cluster
   # host; the LAN address is the one the module puts on the API server's
   # certificate (tlsSan, plus the host's own address). Same derivation as the
-  # sandbox --server above.
-  if ! kubectl --kubeconfig "$admin_kubeconfig" config set-cluster "$temp_cluster" \
+  # sandbox --server above, and it targets the cluster entry the rename just
+  # created.
+  if ! kubectl --kubeconfig "$admin_kubeconfig" config set-cluster "$CLUSTER_NAME" \
     --server "https://${host}:6443" >/dev/null; then
-    print_warning "could not point the fetched admin kubeconfig's $temp_cluster entry at https://${host}:6443"
+    print_warning "could not point the fetched admin kubeconfig's $CLUSTER_NAME entry at https://${host}:6443"
     print_main_kubeconfig_hint
     return 1
   fi
 
-  if ! kubecm add -f "$admin_kubeconfig" --context-name "$CLUSTER_NAME" --cover -s; then
+  # No --context-name: the context already carries the final name, so kubecm has
+  # nothing to rename and no colliding names to suffix.
+  if ! kubecm add -f "$admin_kubeconfig" --cover -s; then
     print_warning "kubecm could not import the $CLUSTER_NAME context into your own kubeconfig"
     print_main_kubeconfig_hint
     return 1
@@ -391,9 +515,14 @@ refresh_main_kubeconfig() {
 # value and ssh hands every argv element it is given to the remote user's
 # shell for re-parsing.
 #
-# Bounded, and never fatal: the Application (and the CRD behind it) can be
-# absent for the first minute or two, and a cluster that is up and ready must
+# Bounded, and never fatal: the Application (and the CRD behind it) cannot
+# exist until ArgoCD installs itself, and a cluster that is up and ready must
 # not be reported as a failed start just because ArgoCD is still installing.
+# The wait below is what keeps that framing honest: node Ready is a false start
+# for the patch window (RKE2's Helm controller installs the argocd chart after
+# it, ~3.5 minutes after Ready on a live run, straight past the patch budget),
+# so the argocd pods coming up is the signal the patch loop is allowed to
+# start on.
 update_master_stack_branch() {
   local branch attempt count i ops patch ls_remote_status
 
@@ -428,7 +557,21 @@ update_master_stack_branch() {
     ;;
   esac
 
-  print_status "pointing the ArgoCD master-stack Application at branch $branch (waiting for ArgoCD, up to $((ARGOCD_PATCH_ATTEMPTS * ARGOCD_PATCH_SECONDS))s)"
+  # ArgoCD is installed by RKE2's Helm controller, not by RKE2 itself, so it
+  # arrives minutes after the node reports Ready -- and the master-stack
+  # Application, with its CRD, only exists once it has. Waiting for the pods
+  # here, before the patch window opens, is what makes that window meaningful:
+  # with the wait skipped, the budget below expires while the Application is
+  # still being created, and the cluster then serves the branch the host build
+  # baked in. Still never fatal: this warns and falls through to the patch loop,
+  # which is generous enough to catch an ArgoCD that came up just too late.
+  print_status "waiting for ArgoCD to come up before pointing the master-stack Application at branch $branch (up to $((ARGOCD_SERVER_WAIT_ATTEMPTS * ARGOCD_SERVER_WAIT_SECONDS))s)"
+  if ! wait_for_argocd_server; then
+    print_warning "ArgoCD did not come up within $((ARGOCD_SERVER_WAIT_ATTEMPTS * ARGOCD_SERVER_WAIT_SECONDS))s"
+    print_warning "trying the patch anyway; the cluster itself is healthy either way"
+  fi
+
+  print_status "pointing the ArgoCD master-stack Application at branch $branch (waiting for it to accept the patch, up to $((ARGOCD_PATCH_ATTEMPTS * ARGOCD_PATCH_SECONDS))s)"
   for ((attempt = 1; attempt <= ARGOCD_PATCH_ATTEMPTS; attempt += 1)); do
     if helper_ssh kubectl get application master-stack --namespace argocd >/dev/null 2>&1; then
       # How many sources the Application has is asked of the Application
@@ -498,8 +641,11 @@ print_summary() {
   if [ "$main_kubeconfig_failed" -eq 0 ]; then
     echo "  Your own kubeconfig now has the full-admin $CLUSTER_NAME context, imported"
     echo "  from the host's admin kubeconfig with kubecm, so kctx $CLUSTER_NAME then kgp"
-    echo "  have unmediated access to this cluster. Only that one context was written:"
-    echo "  your current context and every other cluster in there are unchanged."
+    echo "  have unmediated access to this cluster. It landed under the names it was"
+    echo "  given before the import -- context $CLUSTER_NAME, cluster $CLUSTER_NAME,"
+    echo "  user ${CLUSTER_NAME}-admin -- so there is no kubecm suffix on any of them."
+    echo "  Only that one context was written: your current context and every other"
+    echo "  cluster in there are unchanged."
     echo "  Admin client certificates do not expire per run the way the sandbox's 12h"
     echo "  token does, so the context stays valid until the next staging-cluster-teardown"
     echo "  -- the setup run after that re-imports it."
