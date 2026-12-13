@@ -92,9 +92,18 @@ check_target() {
     return 1
   fi
 
-  if ! ssh "${SSH_OPTS[@]}" "$TARGET" test -x "$HELPER_PATH"; then
+  # Existence only, deliberately not executability: the module installs the
+  # helper as an environment.etc file with mode 0750 root:root, so this
+  # unprivileged SSH user sees no permission bits on it and a `test -x` here
+  # would fail even on a correctly rebuilt host. Presence is still stat-visible
+  # to any user (stat needs +x on /etc, nothing on the file itself), so that is
+  # the question this check can answer. Executability through the only
+  # sanctioned caller is proven by the sudo -n check below, which is the gate
+  # that matters anyway.
+  if ! ssh "${SSH_OPTS[@]}" "$TARGET" test -e "$HELPER_PATH"; then
     print_error "$HELPER_PATH is not installed on $TARGET"
     print_error "the cluster is a NixOS module: set kubernetesAdmin.stagingRke2.enable = true in that host's configuration.nix, rebuild the host, then re-run this"
+    print_error "if that host has already been rebuilt, the rebuild may not have finished yet or the helper's mode changed"
     return 1
   fi
 
