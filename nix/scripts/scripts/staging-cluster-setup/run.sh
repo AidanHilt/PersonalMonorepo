@@ -49,9 +49,14 @@ readonly YQ="${EXE_yq_go}"
 # colliding and that shows up as a context called `staging-cluster-default`.
 # Naming the entries correctly in the file is what keeps kubecm's suffix logic
 # out of the way; it changes nothing about the file's lifetime, which never
-# outlives the run. kubecm -- the user's own kctx/kgp tool -- still owns every
-# merge decision that remains (the --cover overwrite in the ambient
-# kubeconfig): this script does not hand-roll writes into a user kubeconfig.
+# outlives the run. kubecm's `add` also asks an interactive rename question
+# whenever the ambient kubeconfig already holds a context of the incoming name,
+# and --cover does not silence that question, so the import is preceded by an
+# exact-name delete of the three entries this flow owns -- context and cluster
+# $CLUSTER_NAME, user ${CLUSTER_NAME}-admin -- leaving no collision for kubecm
+# to ask about. kubecm -- the user's own kctx/kgp tool -- still owns every merge
+# decision that remains (the --cover overwrite in the ambient kubeconfig): this
+# script does not hand-roll writes into a user kubeconfig.
 #
 # Because every teardown + setup generation mints a NEW cluster CA, that import
 # also refreshes the CA and server of that one context; without it, `kctx
@@ -59,10 +64,11 @@ readonly YQ="${EXE_yq_go}"
 # previous generation's CA and `kgp` would fail with "certificate signed by
 # unknown authority". Restraint, encoded here as behavior rather than
 # convention: the import never switches the current context and never creates
-# one, never deletes anything (`kubecm delete` stays the user's own hand tool if
-# stale entries bother them), never reads, enumerates or prints anything about
-# the other clusters in that file (prod among them), and never echoes
-# kubeconfig material anywhere.
+# one, deletes nothing beyond the three entry names it owns (exact-name deletes
+# derived from $CLUSTER_NAME; prod and every other cluster hold different names
+# by construction, so none of them can be matched), never reads, enumerates or
+# prints anything about the other clusters in that file (prod among them), and
+# never echoes kubeconfig material anywhere.
 #
 # The last step points the ArgoCD master-stack Application at the caller's
 # branch (see update_master_stack_branch), and it waits for ArgoCD itself rather
@@ -357,6 +363,12 @@ generate_sandbox_kubeconfig() {
 # one, and the final line deletes the credential file again -- so the hint stays
 # copy-pasteable without any kubeconfig material ever reaching a terminal, a log
 # or a longer-lived file than the run itself.
+#
+# The three `kubectl config delete-*` lines sit immediately before the import
+# because they are what keeps kubecm from asking about a same-named entry a
+# previous run left behind: `kubecm add` raises that question on a context-name
+# collision regardless of --cover, and answering no would skip the merge. They
+# name only the entries this flow owns and tolerate an absent entry.
 print_main_kubeconfig_hint() {
   local host="${TARGET#*@}"
   local admin_kubeconfig="/tmp/${CLUSTER_NAME}-admin.yaml"
@@ -365,6 +377,9 @@ print_main_kubeconfig_hint() {
   print_warning "  ssh $TARGET $SUDO_PATH -n $HELPER_PATH kubectl config view --raw > $admin_kubeconfig"
   print_warning "  yq eval -i '$KUBECONFIG_RENAME_EXPR' $admin_kubeconfig"
   print_warning "  kubectl --kubeconfig $admin_kubeconfig config set-cluster $CLUSTER_NAME --server https://${host}:6443"
+  print_warning "  kubectl config delete-context $CLUSTER_NAME 2>/dev/null || true"
+  print_warning "  kubectl config delete-cluster $CLUSTER_NAME 2>/dev/null || true"
+  print_warning "  kubectl config delete-credentials ${CLUSTER_NAME}-admin 2>/dev/null || true"
   print_warning "  kubecm add -f $admin_kubeconfig --cover -s && rm -f $admin_kubeconfig"
 }
 
@@ -374,7 +389,7 @@ print_main_kubeconfig_hint() {
 # to be unmediated; the sandbox's limited view is the other half of that design
 # and is unaffected by anything here.
 #
-# Two things are deliberate about how it is done:
+# Three things are deliberate about how it is done:
 #
 #   * the temporary file is rewritten FIRST, before kubecm ever reads it. That
 #     file is this run's own fetched artifact, not a user config, so editing it
@@ -394,6 +409,21 @@ print_main_kubeconfig_hint() {
 #       - its server address is repointed at the LAN address: rke2.yaml names
 #         127.0.0.1:6443, which is only valid on the cluster host. Done after the
 #         rename, so it targets $CLUSTER_NAME;
+#   * the three entries this flow owns the names of are then deleted from the
+#     ambient kubeconfig, immediately before the import: `kubectl config
+#     delete-context`, `delete-cluster` and `delete-credentials`, exact names,
+#     and no --kubeconfig flag so they resolve the same ambient default the
+#     import does. That is what makes the import unattended -- `kubecm add` asks
+#     an interactive rename question whenever the target file already holds a
+#     context of the incoming name, and --cover does not apply to that question
+#     (see the flag notes below), so the collision has to not exist rather than
+#     be overwritten. Deletion is exact-name and limited to $CLUSTER_NAME and
+#     ${CLUSTER_NAME}-admin, the only names this script ever writes; prod and
+#     every other cluster hold different names by construction, so no exact-name
+#     delete can reach them. An entry left under any other name (a stale user
+#     entry from an old import, say) is deliberately left as harmless clutter
+#     instead of being guessed at: kubecm owns merge semantics, this script only
+#     clears its own names;
 #   * everything after that is kubecm's job: `kubecm add` owns every remaining
 #     merge decision (dedup against the ambient kubeconfig) by explicit user
 #     decision, rather than this script hand-rolling a subset of them with
@@ -404,10 +434,12 @@ print_main_kubeconfig_hint() {
 # Why the flags, and the restraint encoded here as behavior rather than
 # convention:
 #
-#   * --cover makes overwriting the same-named context non-interactive, and is
-#     what makes a re-run idempotent: each setup replaces that one context in
-#     place. Entries kubecm does not collide with are left alone on purpose --
-#     `kubecm delete` is the user's own hand tool if they care about stale ones;
+#   * --cover is what makes a re-run idempotent: each setup replaces that one
+#     context in place instead of asking kubecm's own overwrite question. It does
+#     NOT suppress the rename question described above -- that one is driven by
+#     the pre-existing same-name context in the target file and is independent of
+#     Cover -- which is why the delete step runs first. Entries kubecm does not
+#     collide with are left alone on purpose;
 #   * -s keeps kubecm's context table -- credential-adjacent output -- out of
 #     the transcript;
 #   * no --config at all: kubecm's default target IS the ambient main
@@ -482,6 +514,34 @@ refresh_main_kubeconfig() {
     print_main_kubeconfig_hint
     return 1
   fi
+
+  # kubecm's `add` asks an interactive rename question whenever the ambient
+  # kubeconfig already holds a context with the name of the one being imported,
+  # and --cover does not silence it: upstream's cmd/add.go raises that question
+  # from its context-collision check, independently of Cover (answering no skips
+  # the merge and leaves the stale entry in place; answering yes goes
+  # interactive for a new name), and `add` has no force/assume-yes flag. Making
+  # those entries not exist is therefore the only way to import without a
+  # prompt. Each delete is guarded, so an entry that is already absent is a
+  # no-op rather than a failure.
+  #
+  # Only the three names this flow owns are touched: context $CLUSTER_NAME,
+  # cluster $CLUSTER_NAME, user ${CLUSTER_NAME}-admin -- all derived from
+  # CLUSTER_NAME rather than spelled out, and identical to what the rename above
+  # wrote into the fetched file. Prod and every other cluster reference
+  # different names by construction, so an exact-name delete cannot reach them;
+  # kubecm still owns merge semantics, and anything left behind under some other
+  # name is harmless clutter rather than a guess to make here. No --kubeconfig
+  # flag: these resolve the ambient default, exactly like the import below.
+  #
+  # A cleanup failure does not abort the import -- kubecm may still succeed --
+  # and the non-fatal accounting below plus the warning and hint path absorb a
+  # genuine failure. A failed cleanup and a silent successful import can only
+  # coexist when there was no collision to begin with, so a cleanup error here
+  # matters for diagnostics rather than for the import's outcome.
+  kubectl config delete-context "$CLUSTER_NAME" 2>/dev/null || true
+  kubectl config delete-cluster "$CLUSTER_NAME" 2>/dev/null || true
+  kubectl config delete-credentials "${CLUSTER_NAME}-admin" 2>/dev/null || true
 
   # No --context-name: the context already carries the final name, so kubecm has
   # nothing to rename and no colliding names to suffix.
