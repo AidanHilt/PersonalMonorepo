@@ -4,9 +4,18 @@
 
 set -euo pipefail
 
+# Where agent-plan-create writes plan files. The default is the shared /tmp
+# location, which is what makes a plan file readable from a dispatched
+# subagent's isolated worktree. AGENT_PLAN_DIR is a test-only override: the
+# flake check harnesses point both this script and agent-plan-create at a
+# throwaway directory, because the live one is 0600 and belongs to whoever
+# dispatched -- a build user cannot read (or safely remove) another user's plan
+# file there. Nothing but the tests should set it.
+readonly PLAN_DIR="${AGENT_PLAN_DIR:-/tmp/pi-agent-plans}"
+
 # Upper bound of the dispatch slot pool: agent-plan-create picks the first free
 # slot n in 1..MAX_SLOTS and allocates ${agents_dir}/IMPLEMENT-<n>.md plus
-# /tmp/pi-agent-plans/IMPLEMENT-<n>.md for it. That script declares MAX_SLOTS
+# ${PLAN_DIR}/IMPLEMENT-<n>.md for it. That script declares MAX_SLOTS
 # as its own local literal (there is no shared copy between the two scripts,
 # so it is mirrored here, like agent-stage's own use of the same range), and
 # it must also stay in sync with the worktreeAgents list in
@@ -17,7 +26,11 @@ MAX_SLOTS=10
 # The 1..10 range spelled out in this help text is MAX_SLOTS above; keep the
 # two in sync when the slot pool changes.
 show_help() {
-  cat <<'EOF'
+  # The help text names the plan directory, so it is templated on the value this
+  # run actually uses (PLAN_DIR above) instead of restating the default.
+  local help
+  help="$(
+    cat <<'EOF'
 Usage: agent-slot-cleanup --slot <n>
 
 Frees one dispatch slot by removing the two files agent-plan-create allocates
@@ -27,12 +40,12 @@ for it, and nothing else:
       The per-dispatch agent definition: a copy of the IMPLEMENT.md template
       carrying only that dispatch's permission rules.
 
-  /tmp/pi-agent-plans/IMPLEMENT-<n>.md
+  __PLAN_DIR__/IMPLEMENT-<n>.md
       The dispatch's plan file, read by the IMPLEMENT-<n> subagent.
 
 Each of the two paths is reported as either "removed: <path>" or
-"absent: <path>". Both being absent is NOT an error: the slot is already
-free, one status line says so, and the script exits 0. That is what lets it
+"absent: <path>". Both being absent is NOT an error: the slot is already free,
+one status line says so, and the script exits 0. That is what lets it
 purge a completely clean slot, or one where an interrupted dispatch left
 only a single file behind.
 
@@ -65,6 +78,8 @@ When it is safe to run:
           mid-run destroys the dispatch's own permission rules and plan
           while its work continues.
 EOF
+  )"
+  printf '%s\n' "${help//__PLAN_DIR__/$PLAN_DIR}"
 }
 
 main() {
@@ -121,7 +136,7 @@ main() {
   local agents_dir def_file plan_dir plan_file
   agents_dir="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/agents"
   def_file="$agents_dir/IMPLEMENT-$slot.md"
-  plan_dir="/tmp/pi-agent-plans"
+  plan_dir="$PLAN_DIR"
   plan_file="$plan_dir/IMPLEMENT-$slot.md"
 
   # rm -f, not plain rm: purging a slot that is already clean (or half-clean,

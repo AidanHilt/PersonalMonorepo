@@ -215,8 +215,9 @@ staging cluster it existed for now runs on RKE2 directly on
 `big-boi-desktop`; see [Staging
 cluster](#staging-cluster-rke2-single-node-on-big-boi-desktop) and its
 `staging-cluster-setup` / `staging-cluster-teardown` scripts, which are the
-replacement for the kind staging path. `kubernetesAdmin.lbReconciler` is
-still defined (it does nothing now) and is removed in follow-up work.
+replacement for the kind staging path. `kubernetesAdmin.lbReconciler` and
+its `kind-lb-reconciler` unit only ever served that flow's LoadBalancer
+intent files, so they were removed with it.
 
 There is deliberately **no flag** for the disposable-registry mirror:
 **every** cluster `cluster-setup` creates gets a plain-HTTP containerd
@@ -360,9 +361,11 @@ all — its frontend attaches volumes over an iSCSI session, and the kernel's
 iSCSI netlink support is not network-namespace aware, so the `iscsid` inside
 a `kind` node dies with `sendmsg: bug? ctrl_fd 5` (open-iscsi#214, wontfix
 upstream). A real host running `openiscsi` (the same `_longhorn.nix` fragment
-the prod clusters use) is what the engine expects. Until the kind-based
-staging cluster is retired in follow-up work, the two exist side by side, and
-nothing in the sandbox kubeconfig points at the new one (see "Known gaps").
+the prod clusters use) is what the engine expects. This is the staging
+cluster now: the kind-based one it replaced is gone (see [Local `kind` dev
+cluster](#local-kind-dev-cluster-qa-cluster)), and a successful
+`staging-cluster-setup` also gives the agent sandbox a scoped kubeconfig for
+it.
 
 **The option is `kubernetesAdmin.stagingRke2.enable`, and it defaults to
 `false`.** Importing the module installs nothing: the flag is a *one-time
@@ -376,11 +379,16 @@ Lifecycle, over SSH against `aidan@big-boi-desktop.lan` by default (both take
 
 - **`staging-cluster-setup`** (`nix/scripts`) — re-creates the RKE2 bootstrap
   manifests, enables and starts the server plus the iSCSI socket Longhorn
-  needs, then waits (up to 5 minutes) for the node to report `Ready` and
-  prints the API address, where ArgoCD is bootstrapping from, and where
-  Longhorn's single-node values live. Its first check is that the helper
-  exists and is passwordless-sudoable, so an un-rebuilt host fails with that
-  reason instead of a confusing wait.
+  needs, then waits (up to 5 minutes) for the node to report `Ready`. It then
+  generates the agent sandbox's RBAC-scoped kubeconfig for the cluster — the
+  same `gen-kubeconfig` run `cluster-setup` does for `kind`, fed the host's
+  admin kubeconfig through `--kubeconfig-file` and pointed at the LAN address
+  with `--server` — and prints the API address, the sandbox kubeconfig path,
+  where ArgoCD is bootstrapping from, and where Longhorn's single-node values
+  live. Its first check is that the helper exists and is
+  passwordless-sudoable, so an un-rebuilt host fails with that reason instead
+  of a confusing wait; if the cluster comes up but the kubeconfig step fails,
+  it says so, still reports the cluster as up, and exits non-zero.
 - **`staging-cluster-teardown`** — stops and disables the server, then deletes
   `/var/lib/rancher/rke2` and `/var/lib/longhorn`.
 
@@ -398,21 +406,24 @@ scripts reach the host as an ordinary user over SSH, where a sudo password
 cannot be typed, and the alternative — sudoers wildcards over `systemctl` and
 `rm` — would be far wider than one script that validates its own subcommands.
 
+**A started cluster tracks the branch you are on, not `main`.** The
+bootstrap manifest's ArgoCD `master-stack` Application pins its sources to
+the module's `globals.personalMonorepoBranch`, which is baked in at host
+build time and cannot know the caller's checkout, so `staging-cluster-setup`
+patches every one of its sources' `targetRevision` to
+`git rev-parse --abbrev-ref HEAD` of `$PERSONAL_MONOREPO_LOCATION` — the same
+invariant the kind flow enforces with
+`nix/scripts/scripts/argocd/argocd-update-master-stack-revision`. It retries
+for up to 4 minutes while ArgoCD installs itself, warns (and leaves the
+cluster up) if the Application never appears, and warns up front when the
+branch is not on `origin`: ArgoCD can only serve what that branch's remote
+actually has, so an unpushed branch syncs nothing.
+
 Known gaps, left to follow-up work:
 
-- the `kind` path is now local-only and lives outside this flake:
+- the `kind` path is local-only and lives outside this flake:
   `cluster-setup` / `cluster-teardown` are scripts-flake programs
-  (`nix/scripts`), see [Local `kind` dev cluster](#local-kind-dev-cluster-qa-cluster).
-  What is left inside this flake is dead weight scheduled for removal:
-  `kubernetesAdmin.lbReconciler` and its `kind-lb-reconciler` service only
-  ever served `cluster-setup --remote`'s LoadBalancer intent files, and that
-  mode is gone, so nothing writes them any more (the option defaults to
-  `false`, so it is inert until the follow-up dispatch deletes it);
-- `staging-cluster` is **not** in the agent sandbox's kubeconfig yet: nothing
-  calls `gen-kubeconfig` for it, so a sandboxed `kubectl` cannot reach it
-  (`nix/agentic-ai-stack/README.md`'s "Sandbox kubeconfig layout"). Use
-  `ssh -t big-boi-desktop.lan sudo /etc/staging-rke2-helper kubectl ...` for
-  now;
+  (`nix/scripts`), see [Local `kind` dev cluster](#local-kind-dev-cluster-qa-cluster);
 - teardown runs without a confirmation prompt, matching `cluster-teardown`'s
   behaviour.
 

@@ -46,11 +46,6 @@
 
   #boot.kernelPackages = pkgs.cachyosKernels.linuxPackages-cachyos-latest;
 
-  # Route the LoadBalancer pools of the kind clusters managed from another
-  # machine (cluster-setup --remote) onto the LAN, per the intent files that
-  # script writes to ~/.local/state/kind-<cluster>-lb.yaml on this host.
-  kubernetesAdmin.lbReconciler.enable = true;
-
   # The staging cluster, as a single-node RKE2 server on this host instead of
   # the kind cluster `cluster-setup` used to create here: Longhorn's V1 data
   # engine cannot run inside kind (its iSCSI frontend needs a host whose kernel

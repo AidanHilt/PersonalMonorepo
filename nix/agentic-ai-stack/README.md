@@ -376,6 +376,36 @@ supports `--server`/`--tls-server-name` (see
 generated kubeconfig's cluster address/SAN, but `cluster-setup` does not
 use them. `--yes` skips the interactive dev/staging confirmation prompt.
 
+## Kubernetes access against the RKE2 `staging-cluster`
+
+`staging-cluster-setup` (`nix/scripts`) runs the same app for the RKE2
+staging cluster after the node reports `Ready`, with two differences that
+both come from where that cluster's credentials live:
+
+```sh
+nix run "$PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#gen-kubeconfig" -- \
+  --yes \
+  --kubeconfig-file <admin kubeconfig fetched from the host> \
+  --server https://big-boi-desktop.lan:6443 \
+  staging-cluster
+```
+
+The cluster's admin kubeconfig is root-only on the host and names
+`127.0.0.1:6443` as its API server. `--kubeconfig-file` makes kubectl read
+that file -- its own current-context (`default`, for RKE2), its CA and its
+client credentials -- instead of the ambient kubeconfig, while `--server`
+replaces the address a sandbox cannot reach with the LAN one. Both names on
+that address are SANs the staging-rke2 module always adds (`tlsSan`, and the
+host's own address), so no `--tls-server-name` is needed. Nothing outside
+`$PI_SANDBOX__KUBECONFIG_DIR` is written: the fetched admin kubeconfig is a
+temporary file `staging-cluster-setup` deletes again, and the sandbox file
+itself only ever carries the scoped ServiceAccount token.
+
+Inside the sandbox, `kubectl --context pi-sandbox-agent@staging-cluster ...`
+then works with no further setup: `profiles/work.base.json` already
+allow-lists `big-boi-desktop.lan` and `192.168.86.40`, and its
+`network.open_port: [6443]` covers the API server port.
+
 ### Sandbox kubeconfig layout (multi-cluster)
 
 The sandbox holds one kubeconfig **file per cluster** plus a merged view,

@@ -14,12 +14,12 @@
 #     is only a marker for the script's find_repo_root -- no git command is
 #     ever run, here or by the script.
 #
-# The plan directory is deliberately NOT redirected: /tmp/pi-agent-plans is
-# hardcoded in the script, and "the plan lands there, with that path on
-# stdout" is part of the contract being tested. Because that directory is
-# shared with live dispatches, a plan file this run would displace is backed
-# up first and put back on exit, and the plan file it wrote is removed: a
-# harness cleans up what it allocated.
+# The plan directory is redirected through the scripts' test-only
+# AGENT_PLAN_DIR override: /tmp/pi-agent-plans is the LIVE directory for this
+# machine's dispatches, its files are 0600 and owned by whoever dispatched, and
+# a build user can neither read nor displace them. The plan file is written
+# under the throwaway tree below instead, and "the plan lands in that
+# directory, with its path on stdout" is still the contract being tested.
 #
 # Nothing here invokes Nix, Git, agent-validate, or a project formatter or
 # linter. Assertion helpers always return 0 and only count failures, so one
@@ -100,6 +100,19 @@ line_number_of() {
   return 0
 }
 
+assert_exact_line_once() {
+  # assert_exact_line_once <file> <literal line> <label>: the WHOLE line must
+  # equal <literal>, so a longer line that merely contains it does not count --
+  # the plan's title "# Plan" is a substring of its own "## Planning paths"
+  # heading, which a substring assertion would double-count.
+  local file="$1" needle="$2" label="$3" count
+  count="$(grep -c -x -F -- "$needle" "$file" || true)"
+  if [[ "$count" != "1" ]]; then
+    fail "$label: expected exactly one line equal to '$needle' in $file, got $count"
+  fi
+  return 0
+}
+
 assert_before() {
   # assert_before <file> <first-literal> <second-literal> <label>: merge order
   # is part of the contract (last match wins, so the specific rules must land
@@ -121,7 +134,7 @@ assert_before() {
 # --- fixture ---------------------------------------------------------------
 
 ROOT="$(mktemp -d)"
-PLAN_DIR="/tmp/pi-agent-plans"
+PLAN_DIR="$ROOT/plans"
 # A fresh agents dir has no per-dispatch definitions, so the script allocates
 # the first slot.
 EXPECTED_SLOT=1
@@ -133,26 +146,18 @@ AGENTS_ROOT="$ROOT/agent-root"
 AGENTS_DIR="$AGENTS_ROOT/agents"
 DEFINITION="$AGENTS_DIR/IMPLEMENT-$EXPECTED_SLOT.md"
 
-# Cleanup state: what this run wrote, and what it displaced to write it.
+# The plan file this run writes lives inside the throwaway ROOT/plans.
 plan_file=""
-plan_backup=""
 
 cleanup() {
   # The per-dispatch agent definition lives inside the throwaway
-  # PI_CODING_AGENT_DIR, so removing $ROOT takes the allocation with it.
-  if [[ -n "$plan_backup" && -f "$plan_backup" ]]; then
-    # Puts back the plan file this run displaced, replacing whatever this run
-    # wrote there in one rename (so there is no window where the live
-    # dispatch's plan file is missing).
-    mv -f -- "$plan_backup" "$PREDICTED_PLAN_FILE"
-  elif [[ -n "$plan_file" && -f "$plan_file" ]]; then
-    rm -f -- "$plan_file"
-  fi
+  # PI_CODING_AGENT_DIR and the plan file inside the throwaway AGENT_PLAN_DIR,
+  # so removing $ROOT takes both with it.
   rm -rf -- "$ROOT"
 }
 trap cleanup EXIT
 
-mkdir -p "$FIXTURE_REPO/.git" "$AGENTS_DIR"
+mkdir -p "$FIXTURE_REPO/.git" "$AGENTS_DIR" "$PLAN_DIR"
 # notes.md matches no classified profile, so the required-tool preflight stays
 # the baseline set and the plan needs no file-type-specific tool.
 : >"$FIXTURE_REPO/notes.md"
@@ -185,11 +190,12 @@ definitions_count() {
 
 invoke_plan_create() {
   # invoke_plan_create <args...>: run the real script from the fixture repo,
-  # with the throwaway PI_CODING_AGENT_DIR and the placeholder-provided tools
-  # on PATH. The caller captures stdout/stderr.
+  # with the throwaway PI_CODING_AGENT_DIR and AGENT_PLAN_DIR and the
+  # placeholder-provided tools on PATH. The caller captures stdout/stderr.
   (
     cd "$FIXTURE_REPO" || exit 1
     PI_CODING_AGENT_DIR="$AGENTS_ROOT" \
+      AGENT_PLAN_DIR="$PLAN_DIR" \
       PATH="$TOOL_PATH:$PATH" \
       "$AGENT_PLAN_CREATE" "$@"
   )
@@ -229,7 +235,7 @@ scenario_allow_bash_requires_value() {
 # ends up with the always-on plain `agent-validate` rule plus every
 # --allow-bash rule, in the order given, all as single-line double-quoted
 # mapping keys (including a rule whose text needs escaping), and the plan file
-# lands in the shared plan directory with its path printed on its own line
+# lands in the fixture plan directory with its path printed on its own line
 # last (printing-and-output echoes status lines to stdout too, so stdout is not
 # just the path).
 scenario_grants() {
@@ -240,13 +246,6 @@ scenario_grants() {
   # double-quoted key, embedded double quotes escaped (independent of how the
   # script builds it).
   local quoted_rule_line='"git log --format=\"%H %s\"": allow'
-
-  # The plan directory is shared with live dispatches: preserve whatever is at
-  # the slot this run will allocate before the script renames over it.
-  if [[ -f "$PREDICTED_PLAN_FILE" ]]; then
-    plan_backup="$ROOT/plan-backup.md"
-    cp -p -- "$PREDICTED_PLAN_FILE" "$plan_backup"
-  fi
 
   if invoke_plan_create --paths "$FIXTURE_REPO/notes.md" \
     --context "fixture context" \
@@ -278,7 +277,7 @@ scenario_grants() {
   if [[ -z "$plan_file" || ! -f "$plan_file" ]]; then
     fail "grants: the plan file '$plan_file' printed on stdout was not written"
   else
-    assert_line_once "$plan_file" '# Plan' "grants: the plan file has a title"
+    assert_exact_line_once "$plan_file" '# Plan' "grants: the plan file has a title"
   fi
 
   # The per-dispatch definition: allocated, and granted exactly the validate

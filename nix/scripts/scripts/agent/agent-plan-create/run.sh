@@ -5,8 +5,21 @@
 
 set -euo pipefail
 
+# Where the plan files live. The default is the shared /tmp location, which is
+# what makes a plan file readable from the dispatched subagent's isolated
+# worktree (uncommitted repository files are not). AGENT_PLAN_DIR is a
+# test-only override: the flake check harnesses point both this script and
+# agent-slot-cleanup at a throwaway directory, because the live one is 0600 and
+# belongs to whoever dispatched -- a build user cannot read (or safely write)
+# another user's plan file there. Nothing but the tests should set it.
+readonly PLAN_DIR="${AGENT_PLAN_DIR:-/tmp/pi-agent-plans}"
+
 show_help() {
-  cat <<'EOF'
+  # The help text names the plan directory, so it is templated on the value this
+  # run actually uses (PLAN_DIR above) instead of restating the default.
+  local help
+  help="$(
+    cat <<'EOF'
 Usage:
   agent-plan-create --paths <list> --context <text> --steps <text> --out-of-scope <text> \
                      [--new-paths <list>] [--style-guide <text>] [--notes <text>] \
@@ -14,7 +27,7 @@ Usage:
                      [--allow-bash <cmd>]...
 
 Primary mode: writes a self-contained IMPLEMENT-subagent plan file to
-/tmp/pi-agent-plans/IMPLEMENT-<n>.md and prints ONLY that absolute path to
+__PLAN_DIR__/IMPLEMENT-<n>.md and prints ONLY that absolute path to
 stdout (status/diagnostics, plus the slot number n on its own line, go to
 stderr). The write is atomic (temporary file in the same directory, then
 rename), so a reader never sees a half-written plan. /tmp is shared with
@@ -23,7 +36,7 @@ though uncommitted repository files are not. Dispatch subagent_type
 IMPLEMENT-n with a short prompt telling it to read the printed path before
 doing anything else, e.g.:
 
-  Read /tmp/pi-agent-plans/IMPLEMENT-<n>.md before doing anything else. It
+  Read __PLAN_DIR__/IMPLEMENT-<n>.md before doing anything else. It
   contains your complete implementation plan and validation command.
 
 It also allocates a per-dispatch agent definition: it picks the first free
@@ -114,6 +127,8 @@ amendment mode: grants are planning metadata, so they belong in the same
 invocation that writes the plan, and only the per-dispatch definition this
 run allocated is ever written to.
 EOF
+  )"
+  printf '%s\n' "${help//__PLAN_DIR__/$PLAN_DIR}"
 }
 
 # --- per-dispatch agents dir ---------------------------------------------
@@ -371,12 +386,13 @@ run_create() {
 
   # --- write the plan file ---------------------------------------------------
 
-  # The complete plan goes to a fixed, shared path under /tmp (visible from
-  # the subagent's isolated worktree, unlike uncommitted repo files). Only
-  # that path is printed to stdout, so the dispatch prompt itself stays
-  # short. Written to a temp file in the same directory and then renamed, so
-  # a reader never sees a partially written plan.
-  local plan_dir="/tmp/pi-agent-plans"
+  # The complete plan goes to the shared plan directory (PLAN_DIR, /tmp by
+  # default and therefore visible from the subagent's isolated worktree, unlike
+  # uncommitted repo files). Only that path is printed to stdout, so the
+  # dispatch prompt itself stays short. Written to a temp file in the same
+  # directory and then renamed, so a reader never sees a partially written
+  # plan.
+  local plan_dir="$PLAN_DIR"
   local plan_file="$plan_dir/IMPLEMENT-$slot.md"
   local plan_tmp=""
 

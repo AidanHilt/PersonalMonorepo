@@ -10,12 +10,12 @@
 #   - PI_CODING_AGENT_DIR points at a throwaway tree, so the per-dispatch
 #     agent definitions the script targets are fixtures, never the live
 #     ~/.pi/agent/agents ones.
-#   - The plan directory is deliberately NOT redirected: /tmp/pi-agent-plans
-#     is hardcoded in the script, and "the plan file for that slot is
-#     removed" is part of the contract being tested. Because that directory
-#     is shared with live dispatches, a plan file this run would displace is
-#     backed up first and put back on exit in one rename, and a plan file it
-#     created is removed: a harness cleans up what it allocated.
+#   - The plan directory is redirected through the scripts' test-only
+#     AGENT_PLAN_DIR override: /tmp/pi-agent-plans is the LIVE directory for
+#     this machine's dispatches, its files are 0600 and owned by whoever
+#     dispatched, and a build user can neither read nor remove them. The plan
+#     file lives under the throwaway tree below instead, and "the plan file for
+#     that slot is removed" is still the contract being tested.
 #
 # Nothing here invokes Nix, Git, agent-validate, or a project formatter or
 # linter. Assertion helpers always return 0 and only count failures, so one
@@ -74,10 +74,9 @@ if [[ -z "${SCRIPT_PACKAGE:-}" ]]; then
 fi
 
 ROOT="$(mktemp -d)"
-PLAN_DIR="/tmp/pi-agent-plans"
-# The slot this harness exercises. It must stay in range, and it is chosen to
-# be a slot no live dispatch is expected to hold; whatever is at that plan
-# path is backed up below and restored on exit regardless.
+PLAN_DIR="$ROOT/plans"
+# The slot this harness exercises. Any in-range slot works: the plan directory
+# is a throwaway one created below, so there is no live dispatch to avoid.
 SLOT=10
 
 AGENTS_ROOT="$ROOT/agent-root"
@@ -92,21 +91,9 @@ SLOT_CLEANUP="${SCRIPT_PACKAGE:-}/bin/agent-slot-cleanup"
 
 mkdir -p "$AGENTS_DIR" "$PLAN_DIR"
 
-# Cleanup state: the plan file this run displaced, if any.
-plan_backup=""
-if [[ -f "$PLAN_FILE" ]]; then
-  plan_backup="$ROOT/plan-backup.md"
-  cp -p -- "$PLAN_FILE" "$plan_backup"
-fi
-
 cleanup() {
-  if [[ -n "$plan_backup" && -f "$plan_backup" ]]; then
-    # Puts back the plan file this run displaced, replacing whatever this run
-    # left there in one rename.
-    mv -f -- "$plan_backup" "$PLAN_FILE"
-  elif [[ -f "$PLAN_FILE" ]]; then
-    rm -f -- "$PLAN_FILE"
-  fi
+  # Everything this harness wrote lives under $ROOT -- the fixture agents dir
+  # and the AGENT_PLAN_DIR plan directory included -- so one removal is enough.
   rm -rf -- "$ROOT"
 }
 trap cleanup EXIT
@@ -139,13 +126,13 @@ assert_fixture_intact() {
 
 run_cleanup() {
   # run_cleanup <outfile> <errfile> [args...]: runs the real script with the
-  # throwaway PI_CODING_AGENT_DIR on stdout/stderr and prints its exit status.
-  # Both streams are captured because printing-and-output echoes status lines
-  # to stdout.
+  # throwaway PI_CODING_AGENT_DIR and AGENT_PLAN_DIR on stdout/stderr and prints
+  # its exit status. Both streams are captured because printing-and-output
+  # echoes status lines to stdout.
   local out="$1" err="$2"
   shift 2
   local status=0
-  if PI_CODING_AGENT_DIR="$AGENTS_ROOT" "$SLOT_CLEANUP" "$@" >"$out" 2>"$err"; then
+  if PI_CODING_AGENT_DIR="$AGENTS_ROOT" AGENT_PLAN_DIR="$PLAN_DIR" "$SLOT_CLEANUP" "$@" >"$out" 2>"$err"; then
     status=0
   else
     status=$?
@@ -229,8 +216,10 @@ scenario_help() {
   assert_status "$status" 0 "--help"
 
   # Both file targets the script manages, and the both-absent semantics, are
-  # part of what the help text has to state.
-  assert_output_contains "$out" "/tmp/pi-agent-plans/IMPLEMENT-<n>.md" "--help: the plan file target"
+  # part of what the help text has to state. The plan path is asserted against
+  # the redirected AGENT_PLAN_DIR, which is also what proves the help text is
+  # templated on the directory the script actually uses.
+  assert_output_contains "$out" "$PLAN_DIR/IMPLEMENT-<n>.md" "--help: the plan file target"
   assert_output_contains "$out" "already free" "--help: the both-absent success case"
 }
 

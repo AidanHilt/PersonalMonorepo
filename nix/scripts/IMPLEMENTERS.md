@@ -156,8 +156,13 @@ both colliding paths.
   or a project formatter/linter: the classify harness only calls the
   classification/emission functions, while the plan-create and
   slot-cleanup harnesses run the built script against a fixture agents dir
-  (and, for slot-cleanup, a backed-up-and-restored slot under the shared
-  `/tmp/pi-agent-plans`).
+  and a fixture plan dir. Nothing a harness does touches live state: the
+  agents dir is redirected with `PI_CODING_AGENT_DIR` and the plan dir with
+  the `AGENT_PLAN_DIR` override both scripts honor, so the LIVE
+  `/tmp/pi-agent-plans` (0600, owned by whoever dispatched) is never read,
+  written, displaced or removed by a build. Every harness therefore stays
+  runnable by a build user in a sandbox that has no access to another user's
+  files.
   Native Go `_test.go` discovery is **not** implemented: a Go leaf's
   tests have to be a `test.sh` harness too.
 - **Check dependency graph**: `leaves.<name>` never references a test;
@@ -532,7 +537,10 @@ scripts:
   removing exactly the two files `agent-plan-create` allocates for it:
   `${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/agents/IMPLEMENT-<n>.md` (the
   per-dispatch definition carrying that dispatch's permission rules) and
-  `/tmp/pi-agent-plans/IMPLEMENT-<n>.md` (the dispatch's plan file). It is
+  `${AGENT_PLAN_DIR:-/tmp/pi-agent-plans}/IMPLEMENT-<n>.md` (the dispatch's
+  plan file; the default is the live shared path, and the `AGENT_PLAN_DIR`
+  override exists only so a test harness can point both this script and
+  `agent-plan-create` at a throwaway directory). It is
   the same pair `agent-stage --slot <n>` removes as a side effect of a
   successful stage, exposed on its own for the cases where that side effect
   never ran: an interrupted pre-dispatch (slot allocated, dispatch never

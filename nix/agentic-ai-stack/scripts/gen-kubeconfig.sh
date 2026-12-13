@@ -3,9 +3,9 @@
 #
 # Kubeconfig context names are the BARE cluster name (`qa-cluster`,
 # `staging-cluster`): `cluster-setup` renames kind's own `kind-<name>`
-# cluster/user/context entries to `<name>` right after creating a cluster
-# (local) or fetching its admin kubeconfig (remote), so pass the stripped
-# context. This script itself just takes whatever context it is given —
+# cluster/user/context entries to `<name>` right after creating a cluster, and
+# `staging-cluster-setup` passes the RKE2 cluster's own name for the kubeconfig
+# it generates. This script itself just takes whatever context it is given —
 # it does no prefix handling of its own.
 #
 # Generates a dedicated, RBAC-scoped kubeconfig for the `pi` container.
@@ -23,7 +23,7 @@
 #     are `create` on the two diagnostic subresources pods/portforward and
 #     pods/exec (see the rule's own comment for why)
 #   - a ClusterRoleBinding
-#   - a short-lived (1h, auto-renew by re-running this script) token
+#   - a short-lived (12h, refreshed by re-running this script) token
 #     bound into a per-cluster kubeconfig at
 #     $PI_SANDBOX__KUBECONFIG_DIR/kubeconfig-<context>.yaml, plus a
 #     rebuilt merged view at <that directory>/agent-kubeconfig.yaml --
@@ -78,6 +78,17 @@
 #                              a SAN on the target API server's cert, when
 #                              --server doesn't match a name the cert was
 #                              issued for).
+#   --kubeconfig-file <path>   Run every kubectl call against this kubeconfig
+#                              file, and read the source cluster's API address
+#                              and CA from it, instead of the ambient
+#                              kubeconfig's <kube-context>. The file's OWN
+#                              current-context is what gets used -- so this is
+#                              how a kubeconfig fetched from another machine
+#                              (RKE2's /etc/rancher/rke2/rke2.yaml, whose
+#                              server: is 127.0.0.1) is consumed. Pair it with
+#                              --server (and --tls-server-name if the cert has
+#                              no SAN for the address a sandbox will dial):
+#                              the file only supplies credentials and the CA.
 #
 # Positional arguments (in order, after flags are stripped):
 #   <kube-context>             required; the bare cluster name
@@ -89,6 +100,7 @@ set -euo pipefail
 YES_FLAG=0
 SERVER_OVERRIDE=""
 TLS_SERVER_NAME=""
+KUBECONFIG_FILE=""
 POSITIONAL=()
 
 while [ $# -gt 0 ]; do
@@ -113,6 +125,15 @@ while [ $# -gt 0 ]; do
     ;;
   --tls-server-name=*)
     TLS_SERVER_NAME="${1#--tls-server-name=}"
+    shift
+    ;;
+  --kubeconfig-file)
+    shift
+    KUBECONFIG_FILE="${1:?--kubeconfig-file requires a PATH argument}"
+    shift
+    ;;
+  --kubeconfig-file=*)
+    KUBECONFIG_FILE="${1#--kubeconfig-file=}"
     shift
     ;;
   --)
@@ -147,6 +168,21 @@ LEGACY_FILE="${PI_SANDBOX__KUBECONFIG_PATH:-$HOME/.config/pi-sandbox/agent-kubec
 # in-cluster is still the literal SA_NAME.
 AGENT_CONTEXT="${SA_NAME}@${CONTEXT}"
 
+# Every kubectl call below goes through this array. Without --kubeconfig-file
+# it targets the ambient kubeconfig's <context>, exactly as before. With it,
+# kubectl reads that file directly and the FILE'S OWN current-context applies,
+# which is how a kubeconfig fetched off another machine (RKE2's rke2.yaml) is
+# used without ever importing it into this machine's kubeconfig.
+if [ -n "$KUBECONFIG_FILE" ]; then
+  if [ ! -f "$KUBECONFIG_FILE" ] || [ ! -r "$KUBECONFIG_FILE" ]; then
+    echo "error: --kubeconfig-file '$KUBECONFIG_FILE' is not a readable file" >&2
+    exit 1
+  fi
+  KUBECTL=(kubectl --kubeconfig "$KUBECONFIG_FILE")
+else
+  KUBECTL=(kubectl --context "$CONTEXT")
+fi
+
 echo "==> Target context: $CONTEXT   namespace: $NAMESPACE   service account: $SA_NAME"
 if [ "$YES_FLAG" = "1" ]; then
   echo "==> --yes/-y given, skipping the dev/staging confirmation prompt."
@@ -173,8 +209,8 @@ if [ "${#EXISTING_PER_CLUSTER[@]}" -eq 0 ] && [ -f "$LEGACY_FILE" ]; then
   echo "==> Seeded $SEED_FILE from the legacy kubeconfig $LEGACY_FILE (left in place, no longer used)."
 fi
 
-kubectl --context "$CONTEXT" -n "$NAMESPACE" create serviceaccount "$SA_NAME" \
-  --dry-run=client -o yaml | kubectl --context "$CONTEXT" apply -f -
+"${KUBECTL[@]}" -n "$NAMESPACE" create serviceaccount "$SA_NAME" \
+  --dry-run=client -o yaml | "${KUBECTL[@]}" apply -f -
 
 # CONVENTION: the YAML below is an UNQUOTED heredoc body, so the shell still
 # performs parameter expansion, command substitution and arithmetic expansion
@@ -183,7 +219,7 @@ kubectl --context "$CONTEXT" -n "$NAMESPACE" create serviceaccount "$SA_NAME" \
 # backtick-quoted fragment here is EXECUTED as a command and its stdout is
 # spliced into the manifest, which silently produces invalid YAML (this
 # happened on 2026-12-12 and cost the ClusterRole apply).
-cat <<EOF | kubectl --context "$CONTEXT" apply -f -
+cat <<EOF | "${KUBECTL[@]}" apply -f -
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -233,7 +269,7 @@ rules:
     verbs: ["get"]
 EOF
 
-cat <<EOF | kubectl --context "$CONTEXT" apply -f -
+cat <<EOF | "${KUBECTL[@]}" apply -f -
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
@@ -249,14 +285,35 @@ roleRef:
 EOF
 
 echo "==> Minting a short-lived token (12h) and building a standalone kubeconfig..."
-TOKEN="$(kubectl --context "$CONTEXT" -n "$NAMESPACE" create token "$SA_NAME" --duration=12h)"
+TOKEN="$("${KUBECTL[@]}" -n "$NAMESPACE" create token "$SA_NAME" --duration=12h)"
+
+# The cluster entry the generated kubeconfig is built FROM: the cluster of the
+# named context in the ambient kubeconfig, or -- with --kubeconfig-file -- the
+# cluster of that file's current-context (RKE2's rke2.yaml names it "default").
+if [ -n "$KUBECONFIG_FILE" ]; then
+  SOURCE_CONTEXT="$("${KUBECTL[@]}" config current-context)"
+  SOURCE_DESCRIPTION="$KUBECONFIG_FILE"
+else
+  SOURCE_CONTEXT="$CONTEXT"
+  SOURCE_DESCRIPTION="the ambient kubeconfig"
+fi
+SOURCE_CLUSTER="$("${KUBECTL[@]}" config view -o jsonpath="{.contexts[?(@.name=='$SOURCE_CONTEXT')].context.cluster}")"
+
 if [ -n "$SERVER_OVERRIDE" ]; then
-  echo "==> --server override given: $SERVER_OVERRIDE (ignoring the context's own API server address)"
+  echo "==> --server override given: $SERVER_OVERRIDE (ignoring the source kubeconfig's own API server address)"
   SERVER="$SERVER_OVERRIDE"
 else
-  SERVER="$(kubectl --context "$CONTEXT" config view --raw -o jsonpath="{.clusters[?(@.name=='$(kubectl --context "$CONTEXT" config view -o jsonpath="{.contexts[?(@.name=='$CONTEXT')].context.cluster}")')].cluster.server}")"
+  SERVER="$("${KUBECTL[@]}" config view --raw -o jsonpath="{.clusters[?(@.name=='$SOURCE_CLUSTER')].cluster.server}")"
 fi
-CA_DATA="$(kubectl --context "$CONTEXT" config view --raw -o jsonpath="{.clusters[?(@.name=='$(kubectl --context "$CONTEXT" config view -o jsonpath="{.contexts[?(@.name=='$CONTEXT')].context.cluster}")')].cluster.certificate-authority-data}")"
+CA_DATA="$("${KUBECTL[@]}" config view --raw -o jsonpath="{.clusters[?(@.name=='$SOURCE_CLUSTER')].cluster.certificate-authority-data}")"
+
+# A kubeconfig with no CA data cannot authenticate anything: fail here instead
+# of writing one that every kubectl call in the sandbox would reject.
+if [ -z "$SERVER" ] || [ -z "$CA_DATA" ]; then
+  echo "error: could not read the API server address and cluster CA for context '$SOURCE_CONTEXT' from $SOURCE_DESCRIPTION" >&2
+  echo "       both have to be present inline (server:, certificate-authority-data:)" >&2
+  exit 1
+fi
 
 TLS_SERVER_NAME_LINE=""
 if [ -n "$TLS_SERVER_NAME" ]; then
@@ -290,7 +347,7 @@ EOF
 # host owner/mode, and the sandbox's `pi` user (UID 10001) is never that
 # owner. Safe to widen because the token inside cannot write API objects
 # (its only `create` verbs are the pods/portforward + pods/exec diagnostic
-# tunnels) and is short-lived (1h) — though note it does read Secrets
+# tunnels) and is short-lived (12h) — though note it does read Secrets
 # cluster-wide.
 chmod 644 "$OUT_TMP"
 mv -f "$OUT_TMP" "$OUT_FILE"
@@ -326,4 +383,4 @@ mv -f "$MERGED_TMP" "$MERGED_FILE"
 
 echo "==> Wrote $OUT_FILE (this cluster only), and rebuilt $MERGED_FILE from every kubeconfig-*.yaml in $OUT_DIR."
 echo "    Entries are named $AGENT_CONTEXT; the sandbox's kubectl reads the merged file, so other clusters' contexts survive a refresh."
-echo "    Token expires in 1h — re-run this script to refresh it before a session that outlives that."
+echo "    Token expires in 12h — re-run this script to refresh it before a session that outlives that."
