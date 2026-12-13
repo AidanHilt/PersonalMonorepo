@@ -30,5 +30,11 @@ persistence:
 # Staging is a single node, so a second UI replica would only ever sit Pending.
 longhornUI:
   replicas: 1
+# The CSI sidecar Deployments default to 3 replicas each (1.7.0 key spellings); one node, so one each.
+csi:
+  attacherReplicaCount: 1
+  provisionerReplicaCount: 1
+  resizerReplicaCount: 1
+  snapshotterReplicaCount: 1
 preUpgradeChecker:
   jobEnabled: false
