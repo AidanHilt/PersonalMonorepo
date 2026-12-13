@@ -6,13 +6,19 @@
 
 set -euo pipefail
 
-# EXE_git and EXE_yq_go are flake runtime-dependency placeholders (see
+# EXE_git, EXE_jq and EXE_yq_go are flake runtime-dependency placeholders (see
 # nix/scripts/IMPLEMENTERS.md's "Runtime dependencies" section) substituted at
 # build time. The declarations below avoid a shellcheck SC2154 warning without
 # needing a disable directive.
 : "${EXE_git:=}"   # runtime-dependency placeholder, substituted at build time
+: "${EXE_jq:=}"    # runtime-dependency placeholder, substituted at build time
 : "${EXE_yq_go:=}" # runtime-dependency placeholder, substituted at build time
 readonly GIT="${EXE_git}"
+# jq counts the master-stack Application's sources locally (see
+# update_master_stack_branch): the count has to be computed on this side of the
+# ssh hop, because every argument the helper passes travels as a word the
+# remote shell re-tokenizes.
+readonly JQ="${EXE_jq}"
 # yq-go is mikefarah/yq (the `eval`-subcommand tool), not the jq-clone python
 # `yq` package of the same base name: only the former can rewrite a fetched
 # kubeconfig in place with a YAML expression.
@@ -636,10 +642,21 @@ update_master_stack_branch() {
     if helper_ssh kubectl get application master-stack --namespace argocd >/dev/null 2>&1; then
       # How many sources the Application has is asked of the Application
       # itself: the values repo can add or drop one without this script
-      # knowing. The go-template carries no quotation and no shell metacharacter,
-      # so it survives the trip through ssh's remote-shell re-parsing.
+      # knowing. The count is deliberately computed HERE rather than remotely:
+      # ssh joins its remaining arguments with spaces and hands the result to
+      # the remote user's shell, which re-tokenizes it -- so any single argument
+      # containing a space silently splits into two, the remote command fails,
+      # and the redirected stderr makes that failure invisible (which is exactly
+      # how this loop once burned its whole window with zero spec updates: a
+      # `-o 'go-template={{len .spec.sources}}'` arrived remotely as
+      # `go-template={{len` and `.spec.sources}}`). `-o json` keeps every
+      # argument the helper receives space-free, and the local jq does the
+      # counting, so nothing this line sends can be re-split. A failure here
+      # leaves the count empty, which the numeric guard below treats as "not
+      # ready yet" and retries.
       count=""
-      if ! count="$(helper_ssh kubectl get application master-stack --namespace argocd -o 'go-template={{len .spec.sources}}' 2>/dev/null)"; then
+      if ! count="$(helper_ssh kubectl get application master-stack --namespace argocd -o json 2>/dev/null |
+        "$JQ" -r '.spec.sources | length' 2>/dev/null)"; then
         count=""
       fi
       if [[ "$count" =~ ^[0-9]+$ ]] && [ "$count" -gt 0 ]; then
