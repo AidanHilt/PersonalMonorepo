@@ -495,6 +495,11 @@ let
       - containerPort: 443
         hostPort: 443
         protocol: TCP
+      # Longhorn storage engines need the host kernel modules (iscsi_tcp and
+      # friends) inside the node for iSCSI; NixOS keeps them at this path.
+      extraMounts:
+      - hostPath: /run/booted-system/kernel-modules/lib/modules
+        containerPath: /lib/modules
     EOF
 
       # The cluster exists now, so the plain-HTTP registry mirror can be
@@ -730,6 +735,11 @@ let
       - containerPort: 443
         hostPort: 443
         protocol: TCP
+      # Longhorn storage engines need the host kernel modules (iscsi_tcp and
+      # friends) inside the node for iSCSI; NixOS keeps them at this path.
+      extraMounts:
+      - hostPath: /run/booted-system/kernel-modules/lib/modules
+        containerPath: /lib/modules
     EOF
       } >"$KIND_CONFIG"
 

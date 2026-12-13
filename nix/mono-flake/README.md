@@ -215,6 +215,12 @@ the cluster comes up, so the cluster's nodes can pull what
 `operator-reconcile --registry-mode` pushes. It works in both local and
 remote mode; see [Registry mode](#registry-mode).
 
+Every node in the generated `kind` config also mounts the host's
+booted-kernel modules at `/lib/modules`, so a storage provider that
+attaches devices over iSCSI (Longhorn) finds `iscsi_tcp` and its
+companions instead of failing the attach the moment the kernel module
+lookup runs.
+
 ### Local mode (default)
 
 A bare `cluster-setup` creates the `qa-cluster` dev cluster locally with
