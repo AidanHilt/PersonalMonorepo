@@ -219,7 +219,10 @@ Every node in the generated `kind` config also mounts the host's
 booted-kernel modules at `/lib/modules`, so a storage provider that
 attaches devices over iSCSI (Longhorn) finds `iscsi_tcp` and its
 companions instead of failing the attach the moment the kernel module
-lookup runs.
+lookup runs. The host's `/nix/store` is mounted alongside it, because the
+NixOS kernel module tree is a web of symlinks into store paths and those
+symlinks only resolve inside the node if the store is present; the store
+mount is read-write, since `kind` extraMounts has no read-only flag.
 
 ### Local mode (default)
 

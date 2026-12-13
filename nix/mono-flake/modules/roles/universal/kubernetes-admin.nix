@@ -497,9 +497,14 @@ let
         protocol: TCP
       # Longhorn storage engines need the host kernel modules (iscsi_tcp and
       # friends) inside the node for iSCSI; NixOS keeps them at this path.
+      # NixOS kernel module packages are symlink webs into /nix/store, so the
+      # store itself must be mounted for those symlinks to resolve (mounted
+      # read-write; kind extraMounts has no read-only flag).
       extraMounts:
       - hostPath: /run/booted-system/kernel-modules/lib/modules
         containerPath: /lib/modules
+      - hostPath: /nix/store
+        containerPath: /nix/store
     EOF
 
       # The cluster exists now, so the plain-HTTP registry mirror can be
@@ -737,9 +742,14 @@ let
         protocol: TCP
       # Longhorn storage engines need the host kernel modules (iscsi_tcp and
       # friends) inside the node for iSCSI; NixOS keeps them at this path.
+      # NixOS kernel module packages are symlink webs into /nix/store, so the
+      # store itself must be mounted for those symlinks to resolve (mounted
+      # read-write; kind extraMounts has no read-only flag).
       extraMounts:
       - hostPath: /run/booted-system/kernel-modules/lib/modules
         containerPath: /lib/modules
+      - hostPath: /nix/store
+        containerPath: /nix/store
     EOF
       } >"$KIND_CONFIG"
 
