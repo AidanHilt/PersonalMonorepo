@@ -64,6 +64,15 @@ readonly YQ="${EXE_yq_go}"
 # decision that remains (the --cover overwrite in the ambient kubeconfig): this
 # script does not hand-roll writes into a user kubeconfig.
 #
+# That import also names its merge TARGET explicitly (`kubecm add --config`), at
+# the kubeconfig kubectl itself reads. Left to itself, kubecm resolves the target
+# through its own candidate selection (SelectKubeconfigFile) and silently chose
+# the temporary file handed to it as the merge SOURCE: the import then reported
+# success, naming that temp path, while writing nothing into the ambient file --
+# which is exactly how three setup generations left the context carrying a
+# three-generations-old admin certificate. Naming the target is what closes that
+# class of silent wrong-file write (see refresh_main_kubeconfig).
+#
 # Because every teardown + setup generation mints a NEW cluster CA, that import
 # also refreshes the CA and server of that one context; without it, `kctx
 # staging-cluster` (a kubecm switch, which refreshes nothing) would keep the
@@ -364,6 +373,25 @@ generate_sandbox_kubeconfig() {
   return 0
 }
 
+# The kubeconfig kubectl itself reads, which is therefore the file the import
+# has to write to: the first component of $KUBECONFIG when that is set and
+# non-empty (kubectl documents it as a ':'-separated list of files to merge, so
+# the first entry is the one a plain `kubectl config` write lands in, and the one
+# a running kubectl trace loads), otherwise kubectl's own per-user default,
+# ~/.kube/config. Shared by refresh_main_kubeconfig and
+# print_main_kubeconfig_hint so the import and the hand-run equivalent cannot
+# resolve different targets.
+main_kubeconfig_path() {
+  local path="${KUBECONFIG:-}"
+
+  path="${path%%:*}"
+  if [ -z "$path" ]; then
+    path="$HOME/.kube/config"
+  fi
+
+  printf '%s\n' "$path"
+}
+
 # Print the exact commands that perform the main-kubeconfig import by hand, for
 # the failure paths below. They mirror what refresh_main_kubeconfig does, one to
 # one, and the final line deletes the credential file again -- so the hint stays
@@ -378,6 +406,12 @@ generate_sandbox_kubeconfig() {
 print_main_kubeconfig_hint() {
   local host="${TARGET#*@}"
   local admin_kubeconfig="/tmp/${CLUSTER_NAME}-admin.yaml"
+  local main_kubeconfig
+
+  # Resolved, not spelled out: the hint has to pin the same merge target the
+  # script does, or a hand-run import reproduces the silent wrong-file write
+  # that --config exists to prevent (see main_kubeconfig_path).
+  main_kubeconfig="$(main_kubeconfig_path)"
 
   print_warning "import the full-admin $CLUSTER_NAME context into your own kubeconfig by hand with:"
   print_warning "  ssh $TARGET $SUDO_PATH -n $HELPER_PATH kubectl config view --raw > $admin_kubeconfig"
@@ -386,7 +420,7 @@ print_main_kubeconfig_hint() {
   print_warning "  kubectl config delete-context $CLUSTER_NAME 2>/dev/null || true"
   print_warning "  kubectl config delete-cluster $CLUSTER_NAME 2>/dev/null || true"
   print_warning "  kubectl config delete-credentials ${CLUSTER_NAME}-admin 2>/dev/null || true"
-  print_warning "  kubecm add -f $admin_kubeconfig --cover -s && rm -f $admin_kubeconfig"
+  print_warning "  kubecm add --config $main_kubeconfig -f $admin_kubeconfig --cover -s && rm -f $admin_kubeconfig"
 }
 
 # Import the FULL-admin context for this cluster into the caller's own (main,
@@ -395,7 +429,7 @@ print_main_kubeconfig_hint() {
 # to be unmediated; the sandbox's limited view is the other half of that design
 # and is unaffected by anything here.
 #
-# Three things are deliberate about how it is done:
+# Four things are deliberate about how it is done:
 #
 #   * the temporary file is rewritten FIRST, before kubecm ever reads it. That
 #     file is this run's own fetched artifact, not a user config, so editing it
@@ -418,8 +452,8 @@ print_main_kubeconfig_hint() {
 #   * the three entries this flow owns the names of are then deleted from the
 #     ambient kubeconfig, immediately before the import: `kubectl config
 #     delete-context`, `delete-cluster` and `delete-credentials`, exact names,
-#     and no --kubeconfig flag so they resolve the same ambient default the
-#     import does. That is what makes the import unattended -- `kubecm add` asks
+#     and no --kubeconfig flag so they resolve the ambient default themselves --
+#     the same file the --config on the import below pins. That is what makes the import unattended -- `kubecm add` asks
 #     an interactive rename question whenever the target file already holds a
 #     context of the incoming name, and --cover does not apply to that question
 #     (see the flag notes below), so the collision has to not exist rather than
@@ -435,7 +469,14 @@ print_main_kubeconfig_hint() {
 #     decision, rather than this script hand-rolling a subset of them with
 #     kubectl config writes into a user's kubeconfig. There is deliberately no
 #     --context-name: the fetched context already carries its final name after
-#     the rename, and naming it twice would be a second source of truth.
+#     the rename, and naming it twice would be a second source of truth;
+#   * the merge target is named explicitly (`kubecm add --config`, resolved by
+#     main_kubeconfig_path to the file kubectl itself reads). This is a fix, not
+#     a preference: with no --config, kubecm picked its target among candidate
+#     paths (upstream SelectKubeconfigFile) and chose the very temporary file it
+#     was handed as the merge SOURCE, so the import reported success against a
+#     file that was deleted moments later while the ambient kubeconfig kept its
+#     old credentials. The comment on the import below carries the evidence.
 #
 # Why the flags, and the restraint encoded here as behavior rather than
 # convention:
@@ -448,11 +489,14 @@ print_main_kubeconfig_hint() {
 #     collide with are left alone on purpose;
 #   * -s keeps kubecm's context table -- credential-adjacent output -- out of
 #     the transcript;
-#   * no --config at all: kubecm's default target IS the ambient main
-#     kubeconfig, the file kctx switches. The current context is never switched
-#     and never created (import does not switch), and nothing about any other
-#     cluster in that file (prod among them) is read, enumerated or printed --
-#     no kubeconfig content is ever echoed.
+#   * --config pins the merge target at the ambient main kubeconfig -- the file
+#     kctx switches, and the file kubectl reads (first KUBECONFIG component when
+#     set and non-empty, else kubectl's per-user default). Without it kubecm
+#     chose the temporary merge source as its target and wrote nothing where
+#     kubectl looks, success message and all. The current context is never
+#     switched and never created (import does not switch), and nothing about any
+#     other cluster in that file (prod among them) is read, enumerated or
+#     printed -- no kubeconfig content is ever echoed.
 #
 # A failure is never fatal: the cluster itself is up, exactly like
 # update_master_stack_branch below, so this warns, prints how to do it by hand
@@ -460,7 +504,7 @@ print_main_kubeconfig_hint() {
 refresh_main_kubeconfig() {
   local admin_kubeconfig="$1"
   local host="${TARGET#*@}"
-  local temp_context temp_cluster temp_user
+  local temp_context temp_cluster temp_user main_kubeconfig
 
   if ! command -v kubectl >/dev/null 2>&1; then
     print_warning "not importing the full-admin $CLUSTER_NAME context into your own kubeconfig: kubectl is not on PATH"
@@ -538,7 +582,8 @@ refresh_main_kubeconfig() {
   # different names by construction, so an exact-name delete cannot reach them;
   # kubecm still owns merge semantics, and anything left behind under some other
   # name is harmless clutter rather than a guess to make here. No --kubeconfig
-  # flag: these resolve the ambient default, exactly like the import below.
+  # flag: these resolve the ambient default themselves, which is the same file
+  # the --config on the import below pins (see main_kubeconfig_path).
   #
   # A cleanup failure does not abort the import -- kubecm may still succeed --
   # and the non-fatal accounting below plus the warning and hint path absorb a
@@ -549,9 +594,27 @@ refresh_main_kubeconfig() {
   kubectl config delete-cluster "$CLUSTER_NAME" 2>/dev/null || true
   kubectl config delete-credentials "${CLUSTER_NAME}-admin" 2>/dev/null || true
 
+  # The merge TARGET is named explicitly, because without it kubecm resolves one
+  # through its own candidate selection (upstream SelectKubeconfigFile) and
+  # silently landed on the very temporary file this script hands it as the merge
+  # SOURCE: the merged result was then written to that temp file, which is
+  # deleted before the script returns, while the file kubectl actually reads was
+  # never touched. The evidence for that was doubly visible -- kubecm's success
+  # line named the temp path as what it had written, and an inventory of the
+  # ambient file showed no entry holding the current generation's admin
+  # certificate at all (its staging-cluster context still carried one three
+  # generations old, so kubectl authenticated with a certificate the rebuilt API
+  # server rejects: 401 on a well-formed, TLS-valid request). The global --config
+  # flag (upstream cmd/root.go, cfgFile) is the documented knob that defines the
+  # target path; naming one explicit path leaves kubecm no candidates to pick
+  # among. The path is kubectl's own resolution (see main_kubeconfig_path), i.e.
+  # the file the deletes above and a plain `kubectl config` write land in, so
+  # every step of this import agrees on one file.
+  main_kubeconfig="$(main_kubeconfig_path)"
+
   # No --context-name: the context already carries the final name, so kubecm has
   # nothing to rename and no colliding names to suffix.
-  if ! kubecm add -f "$admin_kubeconfig" --cover -s; then
+  if ! kubecm add --config "$main_kubeconfig" -f "$admin_kubeconfig" --cover -s; then
     print_warning "kubecm could not import the $CLUSTER_NAME context into your own kubeconfig"
     print_main_kubeconfig_hint
     return 1
