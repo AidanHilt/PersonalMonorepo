@@ -34,11 +34,12 @@ rcloneBridge:
     vfsCacheMode: full
     # Per-pod cache budget. Each replica gets its own cache directory (rclone's VFS cache is not multi-process safe), so
     # keep this comfortably below half of `persistence.cache.size`. Tightened to 10Gi: the data-plane cache is ephemeral
-    # and rebuildable, so two replicas x 10Gi plus headroom is what the 25Gi PVC below is sized for.
+    # and rebuildable, so one replica x 10Gi plus headroom is what the 25Gi PVC below is sized for (the spare room covers
+    # orphaned per-pod cache directories from a rollout).
     vfsCacheMaxSize: 10Gi
     vfsCacheMaxAge: 24h
-    # How long a directory listing served from a process's VFS directory cache may be stale. Two replicas means two
-    # independent caches, so this bounds cross-instance staleness.
+    # How long a directory listing served from a process's VFS directory cache may be stale. One replica means one cache,
+    # so this only matters if the data plane is ever scaled back up to two or more.
     dirCacheTime: 1m
   backup:
     # Cache OFF: see the note at the top of this file.
@@ -104,7 +105,7 @@ controllers:
   #--------------------------------------------------------------------------------------------------------------------------------------------
   data:
     enabled: true
-    replicas: 2
+    replicas: 1
     containers:
       main:
         image:
@@ -248,7 +249,7 @@ persistence:
         readOnly: true
   # Data-plane VFS cache only. The backup plane does not mount it (cache off).
   #
-  # ReadWriteMany because both data-plane replicas mount it, but each replica uses its OWN subdirectory
+  # ReadWriteMany because a second data-plane replica would mount it too, but each replica uses its OWN subdirectory
   # (`/cache/$(POD_NAME)`): rclone's VFS cache is not safe to share between processes. That also means a cache directory
   # outlives the pod that wrote it, so a cache directory orphaned by a rollout stays behind - see the chart README's
   # runbook notes before pruning one by hand.
@@ -260,7 +261,7 @@ persistence:
     enabled: true
     type: pvc
     accessMode: ReadWriteMany
-    # Sized for two data-plane replicas x 10Gi `vfsCacheMaxSize` plus headroom (orphaned per-pod cache directories from
+    # Sized for one data-plane replica x 10Gi `vfsCacheMaxSize` plus headroom (orphaned per-pod cache directories from
     # a rollout stay behind - see the README runbook note). The cache is ephemeral and rebuildable from Drive.
     size: 25Gi
     # Defaults to the cluster's default StorageClass (Longhorn in each of our clusters). Longhorn serves RWX through its

@@ -7,7 +7,9 @@ image:
       repository: aidanhilt/longhorn-instance-manager-nixos
       tag: feat-full-release-beta-test
 defaultSettings:
-  defaultReplicaCount: 2
+  # Single node, single disk: Longhorn's replica disk anti-affinity keeps two replicas of one volume off the same disk,
+  # so the second replica of every volume is permanently unschedulable ("no available disk"). One replica throughout.
+  defaultReplicaCount: 1
   backupTarget: s3://longhorn-backups@local/
   backupTargetCredentialSecret: longhorn-backup-credentials
   allowCollectingLonghornUsageMetrics: false
@@ -22,7 +24,11 @@ defaultSettings:
   # Longhorn default 30 percent (this is a per-cluster override file).
   storageReservedPercentageForDefaultDisk: 10
 persistence:
-  defaultClassReplicaCount: 2
+  # Rendered into the default StorageClass's numberOfReplicas: same one-node/one-disk reasoning as defaultReplicaCount.
+  defaultClassReplicaCount: 1
   defaultClass: true
+# Staging is a single node, so a second UI replica would only ever sit Pending.
+longhornUI:
+  replicas: 1
 preUpgradeChecker:
   jobEnabled: false

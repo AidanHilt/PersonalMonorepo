@@ -11,7 +11,7 @@ It is not a backup system on its own: it is the storage endpoint that Longhorn's
 
 | Plane | Service | Replicas | VFS cache | Consumers |
 | --- | --- | --- | --- | --- |
-| data | `rclone-bridge-data.backup.svc.cluster.local:8080` | 2 | `full`, on a cache PVC | SeaweedFS (the live remote mount) |
+| data | `rclone-bridge-data.backup.svc.cluster.local:8080` | 1 | `full`, on a cache PVC | SeaweedFS (the live remote mount) |
 | backup | `rclone-bridge-backup.backup.svc.cluster.local:8080` | 1 | **off** | Longhorn, CNPG |
 
 The two planes differ only in that table: same image, same remote, same SigV4 auth scheme, different cache behaviour and
@@ -115,8 +115,10 @@ credentials for that remote come from the Secret's config file.
 
 ### A cache StorageClass that can do ReadWriteMany
 
-Both data-plane replicas mount the cache PVC, so `persistence.cache` needs an RWX-capable StorageClass (Longhorn's
-share-manager provides it). Set `persistence.cache.storageClass` if the cluster default is not RWX-capable.
+The data-plane replica mounts the cache PVC, so `persistence.cache` needs an RWX-capable StorageClass (Longhorn's
+share-manager provides it). The access mode stays RWX at a single replica because each replica writes its own
+`/cache/<pod name>` subdirectory, so scaling the data plane back up must not require a PVC change. Set
+`persistence.cache.storageClass` if the cluster default is not RWX-capable.
 
 ## Wiring the consumers
 
