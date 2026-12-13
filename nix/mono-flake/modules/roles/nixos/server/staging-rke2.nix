@@ -19,8 +19,17 @@
 #
 # The cluster NEVER starts at boot. This host is a shared desktop and gaming
 # machine, so services.rke2's default boot wiring is forced off below and the
-# helper's start/stop subcommands are plain systemctl start/stop: a reboot
+# helper's start/stop subcommands stay plain systemctl start/stop: a reboot
 # always leaves the cluster down until staging-cluster-setup is run again.
+#
+# A plain systemctl stop is NOT enough on its own, though. The rke2-server unit
+# ships KillMode=process, so stopping it kills only the main rke2 process and
+# leaves containerd, its runc shims, etcd and every control-plane pod alive as
+# orphans in the unit's cgroup -- which then poison the next start (see the
+# comment on the sweep in the helper below). The helper therefore sweeps those
+# orphans and waits until 2379/6443/9345 are actually free before it reports a
+# stop or a teardown as done, and refuses to start into ports a foreign process
+# is holding.
 #
 # DISABLED BY DEFAULT (see the option below): importing this module into a
 # machine's configuration.nix installs nothing until it is turned on.
@@ -261,6 +270,15 @@ let
     # subcommand dispatches to that instead; the admin kubeconfig stays
     # root-only and only this root helper reads it.
     readonly KUBECTL_BIN="/run/current-system/sw/bin/kubectl"
+    # Same reasoning as RKE2_BIN: the module puts pkgs.iproute2 and pkgs.procps
+    # into environment.systemPackages, so these land in the system profile, and
+    # spelling them out keeps the sweep below working whatever PATH an SSH
+    # session hands the helper. ss is how it sees which ports are listening and
+    # who owns them; pgrep/pkill are how it finds and kills the orphans that
+    # KillMode=process leaves behind.
+    readonly SS_BIN="/run/current-system/sw/bin/ss"
+    readonly PGREP_BIN="/run/current-system/sw/bin/pgrep"
+    readonly PKILL_BIN="/run/current-system/sw/bin/pkill"
 
     usage() {
       cat <<'EOF'
@@ -271,17 +289,26 @@ let
     naming this script's path.
 
     subcommands:
-      start      Write the RKE2 bootstrap manifests, then start the single-node
-                 server and the iSCSI socket Longhorn's V1 engine attaches its
-                 volume frontends through. The cluster never starts at boot:
-                 this subcommand is the only way to bring it up.
-      stop       Stop the server and the iSCSI socket, leaving the data
-                 directory intact so `start` resumes the cluster. Nothing is
-                 re-armed for boot, so a stopped cluster stays stopped until
-                 `start` runs again.
-      teardown   Stop the server, then delete /var/lib/rancher/rke2 and
-                 /var/lib/longhorn. The staging cluster is ephemeral: this
-                 destroys every Longhorn volume and every PVC's data on it.
+      start      Sweep any leftover rke2 processes, write the RKE2 bootstrap
+                 manifests, then start the single-node server and the iSCSI
+                 socket Longhorn's V1 engine attaches its volume frontends
+                 through. The cluster never starts at boot: this subcommand is
+                 the only way to bring it up. Because `stop` can be interrupted
+                 (or the host can lose the cluster some other way), a start
+                 after an unclean stop heals itself instead of wedging; if a
+                 process that is not rke2 holds one of the ports the server
+                 needs, it refuses and names the listener rather than starting.
+      stop       Stop the server and the iSCSI socket, then kill whatever the
+                 unit's KillMode=process left running and wait until 2379, 6443
+                 and 9345 are free, so this returns only once the cluster is
+                 really down. The data directory is left intact, so `start`
+                 resumes the cluster. Nothing is re-armed for boot, so a
+                 stopped cluster stays stopped until `start` runs again.
+      teardown   Stop the server the same way -- orphans gone, ports free -- and
+                 only then delete /var/lib/rancher/rke2 and /var/lib/longhorn,
+                 so the data is never wiped out from under a live process. The
+                 staging cluster is ephemeral: this destroys every Longhorn
+                 volume and every PVC's data on it.
       kubectl    Run the host's standalone `kubectl` against this node's admin
                  kubeconfig, e.g. `kubectl get nodes`. staging-cluster-setup
                  waits for the node to report Ready through this.
@@ -304,7 +331,107 @@ let
       systemctl start "$MANIFESTS_SERVICE"
     }
 
+    # KillMode=process is what the rke2-server unit ships, and it means a
+    # `systemctl stop` kills only the main rke2 process: containerd, its runc
+    # shims, etcd and every control-plane pod keep running as orphans in the
+    # unit's cgroup. That is not cosmetic. An orphaned etcd answers on 2379
+    # against a datastore whose disk a teardown has since deleted, so the next
+    # start logs "managed etcd cluster bootstrap already complete" and "bootstrap
+    # key already exists" without ever bootstrapping; an orphaned kube-apiserver
+    # still holds 6443, so the readiness poll gets a certificate from the old
+    # apiserver's CA, the new server exits before it signals READY to systemd
+    # (the unit is Type=notify, so that start job simply fails) and then spins
+    # on "runtime core not ready" forever after Restart=always brings it back.
+    #
+    # Everything rke2 starts runs out of the copy of the binaries it unpacks
+    # into $RKE2_DATA_DIR/data/<hash>/bin, so the data directory appearing in a
+    # command line is an exact marker for a leftover -- nothing else on the host
+    # names that path -- and pgrep/pkill never match themselves, so this cannot
+    # kill the helper.
+    #
+    # Ports are checked as well as processes, because a process that has not yet
+    # died and a listener someone else owns look the same in a socket table. The
+    # sweep kills the former (they were rke2's a moment ago) and refuses on the
+    # latter: a listener the sweep did not create is never killed.
+    sweep_rke2_leftovers() {
+      local found_leftovers=0
+      local round=0
+      local attempt=0
+      local held=""
+      local pids=""
+      local pid=""
+
+      if "$PGREP_BIN" -f -- "$RKE2_DATA_DIR" >/dev/null 2>&1; then
+        found_leftovers=1
+        echo "==> killing rke2 processes that outlived $RKE2_SERVICE (the unit's KillMode=process leaves them running)"
+      fi
+
+      # Ten rounds is far more than etcd and the control plane need to die; each
+      # round kills whatever the previous one still saw.
+      while [[ "$round" -lt 10 ]] && "$PGREP_BIN" -f -- "$RKE2_DATA_DIR" >/dev/null 2>&1; do
+        "$PKILL_BIN" -9 -f -- "$RKE2_DATA_DIR" 2>/dev/null || true
+        round=$((round + 1))
+        sleep 1
+      done
+
+      # 2379 is etcd, 6443 the API server (and its readiness probe) and 9345 the
+      # supervisor. A listener on any of them means the next start cannot own
+      # it. Bounded rather than a wait loop: the callers are SSH-driven scripts
+      # that must not hang.
+      attempt=0
+      while [[ "$attempt" -lt 15 ]]; do
+        held="$("$SS_BIN" -ltn | grep -e ':2379' -e ':6443' -e ':9345' || true)"
+        if [[ -z "$held" ]]; then
+          echo "==> ports 2379/6443/9345 are free and no rke2 processes remain"
+          return 0
+        fi
+        attempt=$((attempt + 1))
+        sleep 2
+      done
+
+      if [[ "$found_leftovers" -eq 0 ]]; then
+        # No rke2 process was ever running, so these listeners belong to some
+        # other service. Starting into them would fail confusingly and killing
+        # them could take out an unrelated workload, so refuse and show what is
+        # holding the ports.
+        echo "error: ports 2379/6443/9345 are held, but no rke2 process was running; refusing to start or tear down the cluster" >&2
+        echo "error: the listeners holding them are:" >&2
+        "$SS_BIN" -ltnp | grep -e ':2379' -e ':6443' -e ':9345' >&2 || true
+        exit 1
+      fi
+
+      # rke2 leftovers were found, so whatever still holds the ports is theirs:
+      # kill exactly the pids ss reports for those ports rather than every
+      # listener it lists.
+      pids="$("$SS_BIN" -ltnp | grep -e ':2379' -e ':6443' -e ':9345' | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u || true)"
+      if [[ -z "$pids" ]]; then
+        echo "error: ports 2379/6443/9345 are still held after killing the leftover rke2 processes, and no pid could be read for them" >&2
+        "$SS_BIN" -ltnp | grep -e ':2379' -e ':6443' -e ':9345' >&2 || true
+        exit 1
+      fi
+
+      for pid in $pids; do
+        echo "==> killing leftover process $pid, which still holds a port rke2 needs"
+        kill -9 "$pid" 2>/dev/null || true
+      done
+      sleep 2
+
+      held="$("$SS_BIN" -ltn | grep -e ':2379' -e ':6443' -e ':9345' || true)"
+      if [[ -n "$held" ]]; then
+        echo "error: ports 2379/6443/9345 are still held after killing the leftover rke2 processes:" >&2
+        "$SS_BIN" -ltnp | grep -e ':2379' -e ':6443' -e ':9345' >&2 || true
+        exit 1
+      fi
+
+      echo "==> ports 2379/6443/9345 are free and no rke2 processes remain"
+    }
+
     start_cluster() {
+      # The sweep runs first so a start that follows an unclean stop heals the
+      # environment instead of booting into somebody else's etcd and apiserver;
+      # if a foreign listener holds a port, it stops here with the listener named
+      # rather than after a failed Type=notify start.
+      sweep_rke2_leftovers
       # iSCSI first: Longhorn's V1 engine brings each volume's frontend up over an
       # iSCSI session, so iscsid has to be answering before the first volume is
       # attached. The socket is what activates the daemon.
@@ -322,12 +449,22 @@ let
       # Nothing will dial the iSCSI socket once the cluster is down, and leaving
       # the daemon up would only keep stale sessions around.
       systemctl stop iscsid.socket iscsid.service 2>/dev/null || true
-      echo "==> $RKE2_SERVICE stopped, iSCSI socket stopped"
+      # The stop above only reaches the main rke2 process (KillMode=process);
+      # see the comment on the sweep for why returning without clearing the rest
+      # is what wedged the previous cluster, and note teardown deletes the data
+      # directory right after this returns -- so the sweep has to confirm the
+      # orphans are gone and the ports free before that happens.
+      sweep_rke2_leftovers
+      echo "==> $RKE2_SERVICE stopped, iSCSI socket stopped, no rke2 processes remain"
     }
 
     teardown_cluster() {
       # Teardown implies stop, so this subcommand is safe on its own; the caller
       # also runs `stop` first (a no-op by then) so the output shows the order.
+      # That stop is what makes the wipe below safe: it returns only once the
+      # orphaned containerd/etcd/apiserver processes are dead (KillMode=process
+      # means systemd does not take them with it) and 2379/6443/9345 are free,
+      # so nothing is writing into the directories removed here.
       stop_cluster
       # Drop the oneshot's RemainAfterExit state as well, so the next `start`
       # re-creates the manifests rather than believing it already did.
@@ -445,10 +582,14 @@ in
     # openiscsi is the host half of Longhorn's V1 engine (see the comment on
     # config above); rke2 is the CLI to go with the daemon -- a human on the
     # host wants the same binary for `rke2 --help` and its etcd-snapshot and
-    # token subcommands, which the helper does not wrap.
+    # token subcommands, which the helper does not wrap. procps (pgrep/pkill)
+    # and iproute2 (ss) are what the helper's sweep needs to prove that no rke2
+    # process survived a stop and that 2379/6443/9345 are actually free.
     environment.systemPackages = [
       pkgs.openiscsi
       pkgs.rke2
+      pkgs.procps
+      pkgs.iproute2
     ];
 
     networking.firewall = {
@@ -498,7 +639,7 @@ in
     # above still builds it, and the helper and this module still own its
     # config) while leaving it out of the boot set entirely. The lifecycle is
     # script-only: staging-cluster-setup starts it, staging-cluster-teardown
-    # stops it, and because nothing is ever enabled, a plain `stop` -- or a
+    # stops it, and because nothing is ever enabled, the helper's `stop` -- or a
     # reboot -- is enough to keep it down without a matching disable step.
     systemd.services.rke2-server.wantedBy = lib.mkForce [ ];
 
