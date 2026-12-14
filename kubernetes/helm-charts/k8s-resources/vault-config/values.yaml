@@ -487,6 +487,11 @@ rclone-bridge:
   # istio out of it (this annotation is kyverno's `default-istio-injection` opt-out).
   namespaceAnnotations:
     istio.io/injection-policy: "disabled"
+  # Required: the rclone-bridge chart mounts its `config` volume from `rcloneBridge.configSecret`, which is
+  # `rclone-bridge-config` (applications/rclone-bridge/values.yaml line 25), while this chart's fallback for an entry named
+  # `rclone-bridge` renders `rclone-bridge-config-secret`. Without the override both plane Deployments fail their secret
+  # mount and stay Pending, which leaves both plane Services with no endpoints.
+  secretName: rclone-bridge-config
   mount: rclone-bridge
   namespaces: backup
   serviceAccounts: rclone-bridge
