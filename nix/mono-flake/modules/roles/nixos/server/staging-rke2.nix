@@ -580,13 +580,17 @@ in
     };
 
     # openiscsi is the host half of Longhorn's V1 engine (see the comment on
-    # config above); rke2 is the CLI to go with the daemon -- a human on the
+    # config above), and nfs-utils is its NFS twin -- the host half of
+    # Longhorn's RWX share-manager path, whose mount runs through the node's
+    # own mount binary and so needs mount.nfs (same rationale as
+    # ./_longhorn.nix); rke2 is the CLI to go with the daemon -- a human on the
     # host wants the same binary for `rke2 --help` and its etcd-snapshot and
     # token subcommands, which the helper does not wrap. procps (pgrep/pkill)
     # and iproute2 (ss) are what the helper's sweep needs to prove that no rke2
     # process survived a stop and that 2379/6443/9345 are actually free.
     environment.systemPackages = [
       pkgs.openiscsi
+      pkgs.nfs-utils
       pkgs.rke2
       pkgs.procps
       pkgs.iproute2
