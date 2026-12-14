@@ -117,6 +117,12 @@ controllers:
           - name: s3
             containerPort: 8080
             protocol: TCP
+        # Both planes' startup/readiness probes are this same shell one-liner: a GET carrying a parseable but dummy SigV4
+        # Authorization header has to be refused with `403 Forbidden`. The header is REQUIRED: rclone 1.75's gofakes3
+        # answers a header-LESS unauthenticated GET with `400 UnsupportedAlgorithm`, so a header-less probe can never match
+        # the 403 and the pod sits Running-but-not-Ready forever. The dummy credential is never validated: it only has to
+        # parse to route the request into signature verification, which then fails closed with 403 -- the readiness signal
+        # (listener up AND auth wired). No key of any kind is involved.
         probes:
           startup:
             enabled: true
@@ -126,7 +132,11 @@ controllers:
                 command:
                   - /bin/sh
                   - -c
-                  - wget -S -t 1 -T 5 -O /dev/null http://127.0.0.1:8080/ 2>&1 | grep -qE '(403|Forbidden)'
+                  - |-
+                    wget -S -t 1 -T 5 \
+                      --header \
+                        "Authorization: AWS4-HMAC-SHA256 Credential=probe/19700101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=00" \
+                      -O /dev/null http://127.0.0.1:8080/ 2>&1 | grep -qE '(403|Forbidden)'
               periodSeconds: 10
               timeoutSeconds: 10
               failureThreshold: 30
@@ -143,13 +153,18 @@ controllers:
             enabled: true
             custom: true
             spec:
-              # An unauthenticated request has to be refused by SigV4 with a 403: that proves the S3 listener is up AND
-              # that auth is wired (kubelet treats 403 as a failed httpGet, so this is an exec probe on purpose).
+              # An unauthenticated (dummy-signed) request has to be refused by SigV4 with a 403: that proves the S3
+              # listener is up AND that auth is wired (kubelet treats 403 as a failed httpGet, so this is an exec probe on
+              # purpose). See the probes comment above for why the header is not optional.
               exec:
                 command:
                   - /bin/sh
                   - -c
-                  - wget -S -t 1 -T 5 -O /dev/null http://127.0.0.1:8080/ 2>&1 | grep -qE '(403|Forbidden)'
+                  - |-
+                    wget -S -t 1 -T 5 \
+                      --header \
+                        "Authorization: AWS4-HMAC-SHA256 Credential=probe/19700101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=00" \
+                      -O /dev/null http://127.0.0.1:8080/ 2>&1 | grep -qE '(403|Forbidden)'
               periodSeconds: 15
               timeoutSeconds: 10
               failureThreshold: 3
@@ -190,7 +205,11 @@ controllers:
                 command:
                   - /bin/sh
                   - -c
-                  - wget -S -t 1 -T 5 -O /dev/null http://127.0.0.1:8080/ 2>&1 | grep -qE '(403|Forbidden)'
+                  - |-
+                    wget -S -t 1 -T 5 \
+                      --header \
+                        "Authorization: AWS4-HMAC-SHA256 Credential=probe/19700101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=00" \
+                      -O /dev/null http://127.0.0.1:8080/ 2>&1 | grep -qE '(403|Forbidden)'
               periodSeconds: 5
               timeoutSeconds: 10
               failureThreshold: 30
@@ -211,7 +230,11 @@ controllers:
                 command:
                   - /bin/sh
                   - -c
-                  - wget -S -t 1 -T 5 -O /dev/null http://127.0.0.1:8080/ 2>&1 | grep -qE '(403|Forbidden)'
+                  - |-
+                    wget -S -t 1 -T 5 \
+                      --header \
+                        "Authorization: AWS4-HMAC-SHA256 Credential=probe/19700101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=00" \
+                      -O /dev/null http://127.0.0.1:8080/ 2>&1 | grep -qE '(403|Forbidden)'
               periodSeconds: 10
               timeoutSeconds: 10
               failureThreshold: 3
