@@ -624,7 +624,10 @@ copy-paste, with the output left in a file the agent can read back.
   generated header (a single `# DESCRIPTION: <text>` line, the suggestion
   date, and the fact the pi-sandbox agent suggested it), `set -euo pipefail`,
   and the `--body` text verbatim. It prints the path, then the description,
-  then the `agent-command-run <NNN>` instruction.
+  then the `agent-command-run <NNN>` instruction. The runner also accepts no
+  argument at all: it then picks the highest-numbered script in the directory
+  and names it in a status line before the review banner, which is the common
+  case when only one suggestion is outstanding.
 - **Results.** `agent-command-run` tees `bash -x <file>` (stdout and stderr,
   with the trace) into `<NNN>-<slug>.out` under `umask 022`, so the result is
   mode `0644` and readable by the agent, and appends a final

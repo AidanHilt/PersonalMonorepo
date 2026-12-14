@@ -31,7 +31,7 @@ show_help() {
   local help
   help="$(
     cat <<'EOF'
-Usage: agent-command-run <NNN | path> [--yes]
+Usage: agent-command-run [<NNN | path>] [--yes]
 
 Shows a command script from __COMMAND_DIR__ for review, asks for confirmation,
 then runs it with bash and captures everything it printed.
@@ -41,13 +41,16 @@ SUGGESTS commands (agent-command-suggest) and YOU review and execute them.
 Nothing is ever run without the script being printed first, and nothing is run
 without an explicit confirmation unless --yes is given.
 
-  <NNN | path>  Required. Which command script to run:
+  <NNN | path>  Optional. Which command script to run:
                   <NNN>   a number, one to three digits, e.g. 1 or 001 --
                           selects __COMMAND_DIR__/001-<slug>.sh
                   <name>  a file name inside __COMMAND_DIR__, e.g.
                           001-fix-dns.sh (the .sh suffix is optional)
                   <path>  any path containing a '/', taken as-is
                 Exactly one file must match; zero or several is an error.
+                When omitted, the highest-numbered command script in
+                __COMMAND_DIR__ (NNN-<slug>.sh) is selected, and named in a
+                status line before the review.
 
   --yes         Optional. Skip the confirmation prompt. Intended for scripted
                 flows; the review output is still printed either way.
@@ -101,6 +104,39 @@ resolve_candidates() {
     printf '%s\n' "$COMMAND_DIR/$arg.sh"
   fi
   return 0
+}
+
+# Prints the highest-numbered command script in COMMAND_DIR, or nothing when
+# there is none. Suggestions are numbered 001..999 by agent-command-suggest, so
+# the leading three digits are compared numerically (zero-padding would make a
+# lexical sort work too, but a numeric compare does not depend on the locale).
+# Result (.out) files and hand-written scripts without a number are ignored.
+resolve_latest() {
+  local -a files=("$COMMAND_DIR/"*.sh)
+  local f base number best="" best_number=-1
+
+  # With no match the pattern stays literal, so -e is what rejects it.
+  if [[ ! -e "${files[0]}" ]]; then
+    return 0
+  fi
+
+  for f in "${files[@]}"; do
+    base="$(basename -- "$f")"
+    # Only the numbered NNN-<slug>.sh shape counts; a hand-written script is
+    # never picked automatically, and .out result files are not matched above.
+    if [[ ! "$base" =~ ^[0-9]{3}- ]]; then
+      continue
+    fi
+    number=$((10#${base:0:3}))
+    if [[ -z "$best" ]] || ((number > best_number)); then
+      best_number="$number"
+      best="$f"
+    fi
+  done
+
+  if [[ -n "$best" ]]; then
+    printf '%s\n' "$best"
+  fi
 }
 
 # Prints the command files that do exist, so a failed lookup is actionable.
@@ -190,15 +226,23 @@ main() {
     esac
   done
 
-  if [[ -z "$arg" ]]; then
-    print_error "Missing required <NNN | path> argument"
-    show_help
-    exit 1
-  fi
-
   if [[ ! -d "$COMMAND_DIR" ]]; then
     print_error "The handoff directory '$COMMAND_DIR' does not exist yet: no command script has been suggested"
     exit 1
+  fi
+
+  # No argument means "the latest suggestion": the highest-numbered command
+  # script. The pick is always announced, so the review banner never shows a
+  # file the human did not ask for without saying why.
+  if [[ -z "$arg" ]]; then
+    arg="$(resolve_latest)"
+    if [[ -z "$arg" ]]; then
+      print_error "No numbered command script in $COMMAND_DIR, so there is no latest one to run"
+      print_status "Available command scripts:"
+      list_available
+      exit 1
+    fi
+    print_status "No argument given; picked the latest command script: $(basename -- "$arg")"
   fi
 
   local -a candidates=()
