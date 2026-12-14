@@ -473,10 +473,15 @@ your-spotify:
 # (plus the environment), so declaring the same `key_name` in another entry's `data` points at the same resource, and the
 # duplicate definitions merge (identical length/special/override_special) exactly like duplicate `tfVar` blocks used to.
 #
-# The bridge's two CSVs are `template` values: rclone's `--auth-key` takes a comma-separated `access_id:secret_access_key`
-# list, so each CSV is several generated values in one string, and `{{<dataKey>}}` in a `template` is replaced by that
-# data key's resolved value. Both separators are safe by construction -- the generator's `override_special`
-# (`!@#$%&*-_=+<>:?`) contains neither `,` nor `:`.
+# The bridge's two CSVs are `template` values: `--auth-key`/`RCLONE_AUTH_KEY` is a stringArray option, so rclone's env
+# encoding for it is RFC 4180 CSV -- one field per credential, each field exactly `<access_key>,<secret_key>` (a single
+# comma between the two halves, not a colon), and the field itself CSV-quoted so its comma cannot be mistaken for a field
+# separator. Each CSV is therefore several generated values in one string, and `{{<dataKey>}}` in a `template` is
+# replaced by that data key's resolved value. The comma-and-quote shaping is safe by construction -- the generator's
+# `override_special` (`!@#$%&*-_=+<>:?`) contains neither `,` nor `"` -- and the colon form that this used to render does
+# not work: rclone's `authlistResolver` (cmd/serve/s3/utils.go) splits the value into CSV fields and requires exactly one
+# comma in each, so an `access_id:secret_access_key` pair fails with `parsing auth list failed: "invalid auth pair:
+# expecting a single comma"` and `rclone serve s3` exits 1 at startup.
 rclone-bridge:
   enabled: false
   secretDestinationNamespace: backup
@@ -527,12 +532,14 @@ rclone-bridge:
     authKeySeaweedfs:
       key_name: rclone-seaweedfs-secret-key
     # The two CSVs each plane accepts (rclone's `RCLONE_AUTH_KEY`, mapped from the Secret by the chart's
-    # `authKeyDataPlane`/`authKeyBackupPlane`). Each pair is `<generated access id>:<generated secret>`; the data plane
-    # serves one consumer, the backup plane two, so its list is one longer.
+    # `authKeyDataPlane`/`authKeyBackupPlane`). Each field is one CSV-quoted `<generated access id>,<generated secret>`
+    # pair -- separated by a comma, not a colon, with the surrounding double quotes part of the value (hence the
+    # single-quoted YAML scalar); the data plane serves one consumer, the backup plane two, so its list is one field
+    # longer.
     authKeyDataPlane:
-      template: "{{accessKeySeaweedfs}}:{{authKeySeaweedfs}}"
+      template: '"{{accessKeySeaweedfs}},{{authKeySeaweedfs}}"'
     authKeyBackupPlane:
-      template: "{{accessKeyLonghorn}}:{{authKeyLonghorn}},{{accessKeyCnpg}}:{{authKeyCnpg}}"
+      template: '"{{accessKeyLonghorn}},{{authKeyLonghorn}}","{{accessKeyCnpg}},{{authKeyCnpg}}"'
     # Declared here (rather than only referenced by rclone.conf above) because a `tfVar` data key is the only thing that
     # makes mkVaultSecrets emit a `variable` block; these three keys are extras in the synced Secret and harmless.
     drive_client_id:

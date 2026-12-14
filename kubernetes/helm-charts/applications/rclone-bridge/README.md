@@ -32,8 +32,13 @@ Nothing secret is in this chart. The Deployment mounts one Secret, `rclone-bridg
 | Key | Contents |
 | --- | --- |
 | `rclone.conf` | the `[<remote>]` stanza: OAuth client id, client secret and token JSON |
-| `authKeyDataPlane` | the CSV of SigV4 `access_id:secret` pairs the data plane accepts |
-| `authKeyBackupPlane` | the CSV of SigV4 `access_id:secret` pairs the backup plane accepts |
+| `authKeyDataPlane` | the CSV of SigV4 `access_id,secret` pairs the data plane accepts (one CSV-quoted field per credential) |
+| `authKeyBackupPlane` | the CSV of SigV4 `access_id,secret` pairs the backup plane accepts (one CSV-quoted field per credential) |
+
+Each pair is written as a CSV-quoted field, `"<access_id>,<secret_access_key>"` - a comma between the two halves, not a
+colon - because `RCLONE_AUTH_KEY` is a stringArray option and rclone's env encoding for one is RFC 4180 CSV: it splits the
+value into fields, then requires exactly one comma per field. A colon-separated pair fails that check at startup
+(`parsing auth list failed: "invalid auth pair: expecting a single comma"`) and kills `rclone serve s3`.
 
 The Secret also carries a handful of extra keys (`drive_client_id`/`drive_client_secret`/`drive_token`, and the
 individual `accessKey*`/`authKey*` values the two CSVs are templated from). They are harmless: the chart reads only the
