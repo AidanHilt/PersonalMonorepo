@@ -325,8 +325,12 @@ delete)
   ;;
 purge)
   # Best-effort teardown of everything this run wrote under one prefix.
+  # `rclone lsf` on an already-missing directory also returns rc 0 through the
+  # bridge, with empty output (the same VFS dir-stat fallback behind the
+  # `"Size": -1` quirk noted in stat_size), so the exit code says nothing about
+  # what is left: only non-empty output proves the purge was incomplete.
   rclone purge "bridge:${BUCKET}/${KEY}" >/dev/null 2>&1 || true
-  if rclone lsf "bridge:${BUCKET}/${KEY}" >/dev/null 2>&1; then
+  if [ -n "$(rclone lsf "bridge:${BUCKET}/${KEY}" 2>/dev/null)" ]; then
     say "PURGE-INCOMPLETE"
     exit 1
   fi
