@@ -73,6 +73,36 @@ The remote name is set once, in `rcloneBridge.remote` below, and the `[<remote>]
 (written by the `rclone-bridge` vault-config entry) has to match it: the Deployment serves `<remote>:` while the
 credentials for that remote come from the Secret's config file.
 
+### The config file at runtime: a read-only source plus a writable working copy
+
+rclone rewrites `rclone.conf` at runtime: when it renews the Drive OAuth access token it saves the new token back into its
+config file. Mounting the Secret straight at `RCLONE_CONFIG`'s path therefore failed on every boot -
+`ERROR: Failed to save config after 10 tries: ... /config/..data/rclone.conf<n>: read-only file system` - and the renewed
+token only ever lived in the process's memory. Each plane's pod now gets:
+
+| Path | Backing | Role |
+| --- | --- | --- |
+| `/config-ro` | the `rclone-bridge-config` Secret, `readOnly` | the SOURCE the token was synced from |
+| `/config` | a per-plane `emptyDir`, writable | the working copy rclone reads and saves into |
+
+A `config-init` initContainer in each plane seeds the working copy only when it is missing or empty
+(`[ ! -s /config/rclone.conf ]`), so an existing copy - and the freshest token in it - is left alone. `RCLONE_CONFIG` still
+points at `/config/rclone.conf`, now the writable copy.
+
+What that buys, and what it does not:
+
+- **A container restart inside the same pod keeps the newest token** (a crashed `rclone` restarts, the seed is skipped and
+  the saved token is reused). That is the whole point of the layout.
+- **An `emptyDir` does not survive pod deletion.** A recreated pod (rollout, eviction, node drain) starts from the
+  Vault-synced token again and re-renews on first use. Nothing is lost: the refresh token - the part that actually
+  matters - never changes.
+- **Each plane has its OWN working copy** (`persistence.working-config-data` / `persistence.working-config-backup`). An
+  `emptyDir` volume is shared by everything that mounts it, so one copy per controller is what keeps the two planes from
+  ever writing the same `rclone.conf` concurrently.
+- **VSO still owns the source and keeps rewriting it** on its own sync interval; nothing here writes back to Vault, so a
+  token renewed at runtime is never persisted beyond the pod. A write-back path into Vault - the thing that would give
+  continuity across pod recreations - is a separate, future design, not part of this chart.
+
 ## Prerequisites
 
 ### A Google Drive OAuth client and token

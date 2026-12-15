@@ -19,7 +19,8 @@ rcloneBridge:
   # heading has to match this value.
   remote: gdrive
   # Secret (sync'd out of Vault by k8s-resources/vault-config's VaultStaticSecret, never created by this chart) holding:
-  #   rclone.conf        - the remote's credentials (OAuth client id/secret + token JSON), mounted read-only at /config
+  #   rclone.conf        - the remote's credentials (OAuth client id/secret + token JSON), mounted read-only at /config-ro
+  #                        as the SOURCE for each plane's writable /config working copy (see `persistence` below)
   #   authKeyDataPlane   - the SigV4 auth-key CSV the data plane accepts
   #   authKeyBackupPlane - the SigV4 auth-key CSV the backup plane accepts
   configSecret: rclone-bridge-config
@@ -126,6 +127,24 @@ controllers:
   data:
     enabled: true
     replicas: 1
+    # Seeds this plane's WRITABLE /config (the `working-config-data` emptyDir) from the read-only Secret at /config-ro,
+    # and ONLY when the copy is missing or empty: a container restart inside the same pod must keep the OAuth token rclone
+    # renewed and saved into that copy. Same pinned image as `main` (never a second place to bump the rclone version).
+    initContainers:
+      config-init:
+        image:
+          repository: rclone/rclone
+          pullPolicy: IfNotPresent
+          # Pin >= 1.75.1: earlier releases are vulnerable to CVE-2026-88018 (SigV4 auth bypass with empty secrets).
+          tag: "1.75.1"
+        command:
+          - /bin/sh
+        args:
+          - -c
+          - |-
+            if [ ! -s /config/rclone.conf ]; then
+              cp /config-ro/rclone.conf /config/rclone.conf
+            fi
     containers:
       main:
         image:
@@ -205,6 +224,22 @@ controllers:
     # enum itself (`Recreate`/`RollingUpdate`); the common v1 spelling `strategy.type: Recreate` is a map here and fails
     # the library's deployment validation.
     strategy: Recreate
+    # Same seeding initContainer as the data plane, against this plane's own `working-config-backup` working copy.
+    initContainers:
+      config-init:
+        image:
+          repository: rclone/rclone
+          pullPolicy: IfNotPresent
+          # Pin >= 1.75.1: earlier releases are vulnerable to CVE-2026-88018 (SigV4 auth bypass with empty secrets).
+          tag: "1.75.1"
+        command:
+          - /bin/sh
+        args:
+          - -c
+          - |-
+            if [ ! -s /config/rclone.conf ]; then
+              cp /config-ro/rclone.conf /config/rclone.conf
+            fi
     containers:
       main:
         image:
@@ -285,12 +320,52 @@ service:
 persistence:
   # rclone.conf, from the VSO-synced Secret. `name` is set from `rcloneBridge.configSecret` in templates/common.yaml so it
   # cannot drift from the env wiring.
+  #
+  # READ-ONLY SOURCE, mounted at /config-ro (never at /config): rclone renews the Drive OAuth access token at runtime and
+  # saves it back to its config file, so a read-only rclone.conf cannot be the file rclone actually uses. `main` reads the
+  # writable copy below and `config-init` seeds it from here; see the README's "config file at runtime" note for the
+  # continuity guarantee and its limits.
   config:
     enabled: true
     type: secret
-    globalMounts:
-      - path: /config
-        readOnly: true
+    advancedMounts:
+      data:
+        main:
+          - path: /config-ro
+            readOnly: true
+        config-init:
+          - path: /config-ro
+            readOnly: true
+      backup:
+        main:
+          - path: /config-ro
+            readOnly: true
+        config-init:
+          - path: /config-ro
+            readOnly: true
+  # The writable working copy each plane's rclone actually reads and saves its renewed token into. ONE emptyDir PER PLANE:
+  # an emptyDir volume is shared by everything that mounts it, and two rclone processes must never write the same config
+  # file. Seeded by the plane's `config-init` initContainer only when missing, so a container restart reuses the newest
+  # saved token. It does NOT survive pod deletion - a recreated pod starts again from the Vault-synced token (the
+  # Vault-synced Secret also keeps being rewritten by VSO; nothing here writes back to Vault).
+  working-config-data:
+    enabled: true
+    type: emptyDir
+    advancedMounts:
+      data:
+        main:
+          - path: /config
+        config-init:
+          - path: /config
+  working-config-backup:
+    enabled: true
+    type: emptyDir
+    advancedMounts:
+      backup:
+        main:
+          - path: /config
+        config-init:
+          - path: /config
   # Data-plane VFS cache only. The backup plane does not mount it (cache off).
   #
   # ReadWriteMany because a second data-plane replica would mount it too, but each replica uses its OWN subdirectory

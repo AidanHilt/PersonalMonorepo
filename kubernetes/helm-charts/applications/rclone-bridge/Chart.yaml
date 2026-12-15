@@ -3,7 +3,7 @@ name: rclone-bridge
 description: >-
   Two rclone `serve s3` gateways in front of one Google Drive remote (a VFS-cached data plane and a cache-less backup plane). Based on the bjw-s library chart
 type: application
-version: 0.1.3
+version: 0.1.4
 appVersion: "1.75.1"
 dependencies:
   - name: common
