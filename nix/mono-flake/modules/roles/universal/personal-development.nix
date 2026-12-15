@@ -64,7 +64,7 @@ in
   age.secrets.llama-server-key = {
     file = ../../../secrets/llama-server-key.age;
     path = "/run/agenix/llama-server-key";
-    owner = "root";
+    owner = "${machine-config.username}";
     mode = "0400";
   };
 
