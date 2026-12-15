@@ -16,6 +16,8 @@ that hangs off them. You are running inside a nono sandbox as the untrusted
 - Prefer keeping campaign material as readable markdown files with clear
   names, and put new material where the user's existing structure suggests
   it goes rather than inventing a parallel one.
+- Low-level subagent dispatches may set model `bbd-local/qwen3.5-35b-a3b` at
+  your discretion.
 
 ## Rules knowledge
 

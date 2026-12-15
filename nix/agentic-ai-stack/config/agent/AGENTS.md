@@ -9,6 +9,8 @@ When developing plans, focus on quick iterations, and avoid making your own judg
 
 Subagent dispatch is background-only. Every `subagent` call MUST set `run_in_background: true`; never make a foreground/blocking call, since it blocks the turn on interactive permission prompts. Wait for the completion notification, read results with `get_subagent_result`, and use `steer_subagent` for mid-run redirection. Independent work is done as multiple parallel background agents, not as a sequence of foreground calls.
 
+Low-level subagent dispatches may set model `bbd-local/qwen3.5-35b-a3b` at the main agent's discretion.
+
 Any comment you write or edit must be a terse, present-tense statement of domain fact. No change history, no rationale for the change, no workstream or ticket references, and no multi-line narrative blocks — anything past roughly five lines is too long.
 
 ### Planning Process and Responsibility Model

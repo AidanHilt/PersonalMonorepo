@@ -951,6 +951,57 @@ the user to relaunch with `start-agent.sh --add <path> --name
 or draft its own profile, since the untrusted `pi` user has no business
 applying its own sandbox policy.
 
+### Model configuration: `settings.json`, `models.json`, the failover router
+
+`settings.json`'s `defaultProvider`/`defaultModel` select
+`codex-failover/auto` for the work persona (the DM persona keeps
+`ollama-cloud/glm-5.3-flash`), and `enabledModels` scopes startup
+selection plus `/model` cycling — patterns are `provider/id`, resolved
+against the available catalogue at startup.
+
+`models.json` is the agent dir's own catalogue layer over the built-in
+providers: `config/agent/models.json` and the identical
+`config/agent-dm/models.json` add the `bbd-local` provider (llama.cpp on
+`big-boi-desktop.lan:8010`), whose `apiKey` is `$LLAMA_API_KEY`
+environment interpolation rather than a value. It is seeded by the same
+recursive copy as every other file in this tree, and Pi re-reads it when
+`/model` is opened.
+
+`config/agent/extensions/codex-failover-router/index.ts` is a LOCAL Pi
+extension (auto-discovered at `extensions/<name>/index.ts`, so no
+settings entry is involved) that registers exactly one VIRTUAL model,
+`codex-failover/auto`. It is routing logic, not a provider, so it never
+appears in `models.json`. The properties that make it correct:
+
+- **Router state** (`{ fallbackUntil }`, epoch seconds) rides the
+  session branch through the value `route()` returns, so it survives
+  compaction and follows forks and resumes. A returned state object is
+  stored before the request is sent, which is why only a real transition
+  (open the window, clear it) returns a new one.
+- **Zero primary contact while a window is open** — the open-window
+  check runs before any sticky/`previous` handling, so continuation and
+  tool-follow-up requests inside a window also go to the fallback.
+- **One failed probe per window** — an expired window is not retried on
+  a timer. The next user turn routes to the primary and returns cleared
+  state; if that fails, the following `retry` carries the failed
+  assistant message, whose `errorMessage` is parsed for the window
+  length (5 hours when it states none), and the request is answered on
+  the fallback.
+- **Credential degradation** — `ctx.modelRegistry.find()` returns a
+  catalogue entry whether or not its provider has credentials, so both
+  candidates are gated on `hasConfiguredAuth()`, and a side without
+  credentials simply stops being a candidate (fallback-only or
+  primary-only operation).
+- **Per-request lookups** — the physical models are resolved inside
+  `route()`, never at registration: the `ollama-cloud` provider is
+  contributed by the `pi-ollama-cloud` extension in the shared bundle
+  and its load order relative to this extension is not guaranteed.
+
+Nothing in either file holds a credential: the Codex side is Pi's own
+`auth.json` OAuth, the Ollama Cloud side its API key, and `bbd-local`
+resolves `$LLAMA_API_KEY` from the sandbox environment at request time
+(see "Credentials" above).
+
 ## Permission model (Pi-level)
 
 `@gotgenes/pi-permission-system`
@@ -1023,6 +1074,12 @@ committing, so it has no branch at all).
   `config/agent-dm/` for the DM persona) (see
   [config/agent/README.md](config/agent/README.md)) — never a deployed
   copy. Never add a secret here.
+- **Changing models or providers**: `config/agent/settings.json`
+  (default model, `enabledModels` cycling) and `config/agent/models.json`
+  (custom providers), plus their `config/agent-dm/` counterparts; the
+  automatic Codex→Ollama-Cloud fallback lives in
+  `config/agent/extensions/codex-failover-router/index.ts` (see "Model
+  configuration" above).
 - **Updating pinned extensions**: `nix run .#update-pi-extensions`
   (`scripts/update-pi-extensions.sh`) regenerates
   `extensions/package-lock.json`/`git-extensions.nix`; see
