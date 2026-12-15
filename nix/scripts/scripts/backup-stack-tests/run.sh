@@ -10,8 +10,10 @@
 # that secrets, Services, CRs and the restore-scanner Function exist and are
 # healthy, and it never deploys or repairs any of them. The only objects it
 # creates are its own test fixtures - a test namespace holding scratch PVCs and
-# marker data, and short-lived canary pods next to the Secret each one mounts -
-# and it removes them again unless --keep is given.
+# marker data, short-lived canary pods next to the Secret each one mounts, and
+# (only with --ephemeral-recurring-job) a short-lived RecurringJob standing in for
+# a group no chart-provisioned job covers - and it removes them again unless
+# --keep is given.
 #
 # Tiers (see this script's own README.md for the checklist):
 #   tier0  pipeline plumbing: Vault-synced Secrets, both bridge Services, the
@@ -49,6 +51,8 @@ TIER=""
 KEEP=false
 DESTRUCTIVE=false
 JOB_GROUP="standard"
+EPHEMERAL_JOB=false
+EPHEMERAL_JOB_CRON="*/5 * * * *"
 LONGHORN_NS="longhorn-system"
 TIMEOUT_MULTIPLIER="1"
 OUTAGE_SECONDS="30"
@@ -60,7 +64,9 @@ args_example "$(basename "$0") all --timeout-multiplier 3"
 args_example "$(basename "$0") tier3 --destructive --outage-seconds 60"
 args_positional "TIER" TIER "tier0 | tier1 | tier2 | tier3 | all" required
 args_value "-n" "--namespace" NAMESPACE "NAMESPACE" "Namespace for this script's own test fixtures (default: backup-test)"
-args_value "" "--job-group" JOB_GROUP "GROUP" "Longhorn recurring-job group the scratch PVC is labelled with. The rclone-bridge chart provisions 'standard' (daily, 14 kept) and 'frequent' (4-hourly, 7 kept); a PVC in a group with no enabled RecurringJob is never backed up (default: standard)"
+args_value "" "--job-group" JOB_GROUP "GROUP" "Longhorn recurring-job group the scratch PVC is labelled with. The rclone-bridge chart provisions 'standard' (daily, 14 kept) and 'frequent' (4-hourly, 7 kept); a PVC in a group with no enabled RecurringJob is never backed up, so with no chart-provisioned job for the group tier1 fails, unless --ephemeral-recurring-job is given, which applies a minutes-cadence fixture job for the group instead (default: standard)"
+args_flag "" "--ephemeral-recurring-job" EPHEMERAL_JOB "Let tier1 apply its own short-lived backup RecurringJob when no chart-provisioned one groups --job-group, so the scratch-PVC backup waits a few minutes instead of a cron interval; cleanup deletes it again"
+args_value "" "--ephemeral-job-cron" EPHEMERAL_JOB_CRON "CRON" "Cron schedule of the --ephemeral-recurring-job fixture job (default: */5 * * * *)"
 args_value "" "--longhorn-ns" LONGHORN_NS "NAMESPACE" "Namespace holding Longhorn's CRs (default: longhorn-system)"
 args_value "" "--timeout-multiplier" TIMEOUT_MULTIPLIER "N" "Multiply every built-in wait. Raise it when the Longhorn RecurringJob's cron interval is long or the restore-scanner's 5-minute tick needs more room (default: 1)"
 args_value "" "--outage-seconds" OUTAGE_SECONDS "N" "How long tier3 keeps the data plane scaled to zero (default: 30)"
@@ -111,6 +117,10 @@ readonly VOLUME_NAME_PREFIX="pvc-"
 
 readonly CNPG_CLUSTER="postgres-cluster"
 readonly CNPG_RECOVERY_CLUSTER="backup-stack-tests-recover"
+# The --ephemeral-recurring-job fixture. Deliberately NOT the chart's
+# `longhorn-backup-<group>` shape, so it can never be mistaken for (or deleted
+# as) a chart-provisioned job.
+readonly EPHEMERAL_JOB_NAME="backup-stack-tests-ephemeral"
 
 readonly RUN_ID_LABEL="backup-stack-tests/run-id"
 
@@ -879,6 +889,69 @@ recurring_job_for_group() {
   return 0
 }
 
+# ephemeral_recurring_job_enabled - read the --ephemeral-recurring-job fixture
+# back: it must exist and carry an enabled spec. A job longhorn-manager has
+# picked up but not yet reported on still counts (enabled defaults to true), the
+# same reading a chart-provisioned job gets in recurring_job_for_group.
+ephemeral_recurring_job_enabled() {
+  local name
+  # shellcheck disable=SC2016 # single-quoted on purpose: this is jq syntax, not shell
+  local query='select((.spec.enabled // true) != false) | .metadata.name'
+  name="$(kc -n "$LONGHORN_NS" get recurringjobs.longhorn.io "$EPHEMERAL_JOB_NAME" -o json 2>/dev/null |
+    "$JQ" -r "$query")" || return 1
+  [[ "$name" == "$EPHEMERAL_JOB_NAME" ]]
+}
+
+# ensure_recurring_job_for_group - tier1's Longhorn gate. An enabled backup job
+# already grouping $JOB_GROUP (normally a chart-provisioned one) is asserted and
+# nothing is created, which stays the consume-only behaviour. With
+# --ephemeral-recurring-job a missing job is not a failure: this script applies
+# its own minutes-cadence fixture instead, so the scratch PVC's first backup is
+# cron-bound for minutes rather than for the chart's daily or 4-hourly interval.
+# Cleanup deletes that fixture again; without the flag the failure is unchanged.
+ensure_recurring_job_for_group() {
+  if recurring_job_for_group >/dev/null 2>&1; then
+    return 0
+  fi
+  if [[ "$EPHEMERAL_JOB" != true ]]; then
+    # Re-run unsilenced, so the message is the one a consume-only run has always
+    # printed.
+    recurring_job_for_group
+    return 1
+  fi
+
+  print_warning "no enabled RecurringJob groups '${JOB_GROUP}'; --ephemeral-recurring-job: applying the fixture job ${LONGHORN_NS}/${EPHEMERAL_JOB_NAME} on cron '${EPHEMERAL_JOB_CRON}' instead"
+  kc apply -f - >/dev/null <<EOF
+apiVersion: longhorn.io/v1beta2
+kind: RecurringJob
+metadata:
+  name: ${EPHEMERAL_JOB_NAME}
+  namespace: ${LONGHORN_NS}
+  labels:
+    app.kubernetes.io/managed-by: backup-stack-tests
+    ${RUN_ID_LABEL}: ${RUN_ID}
+spec:
+  # A RecurringJob is namespaced, but Longhorn only ever reads them from its own
+  # namespace, exactly like the chart's own longhornRecurringJobs.
+  cron: $(yaml_str "$EPHEMERAL_JOB_CRON")
+  task: backup
+  # The label side of the contract: the scratch PVC carries
+  # ${JOB_GROUP_LABEL_PREFIX}/${JOB_GROUP}: enabled, so this job's group picks it up.
+  groups:
+    - $(yaml_str "$JOB_GROUP")
+  retain: 2
+  concurrency: 1
+  parameters: {}
+  enabled: true
+EOF
+
+  if ! ephemeral_recurring_job_enabled; then
+    print_error "could not apply the ephemeral RecurringJob ${LONGHORN_NS}/${EPHEMERAL_JOB_NAME}, or it came back disabled"
+    return 1
+  fi
+  return 0
+}
+
 # longhorn_backup_count VOLUME STATE - how many Backup CRs of VOLUME are in STATE
 # ("any" counts every state).
 longhorn_backup_count() {
@@ -1307,7 +1380,7 @@ tier1() {
     return 1
   fi
 
-  step "Longhorn has an enabled RecurringJob for backup group '${JOB_GROUP}'" recurring_job_for_group
+  step "Longhorn has an enabled RecurringJob for backup group '${JOB_GROUP}'" ensure_recurring_job_for_group
   step "scratch PVC ${NAMESPACE}/scratch is Longhorn-backed, filled with marker data and backed up" \
     ensure_backed_up_pvc scratch
   step "SeaweedFS filer has its Drive remote mounted at ${FILER_MOUNT_DIR}" check_filer_mount
@@ -2010,6 +2083,9 @@ cleanup() {
       print_warning "  marker table backup_stack_tests in the ${CNPG_CLUSTER} 'postgres' database, plus its ${RUN_ID} row"
     fi
     print_warning "  CNPG recovery cluster ${POSTGRES_NS}/${CNPG_RECOVERY_CLUSTER} (if this run created it)"
+    if [[ "$EPHEMERAL_JOB" == true ]]; then
+      print_warning "  Longhorn RecurringJob ${LONGHORN_NS}/${EPHEMERAL_JOB_NAME} (the --ephemeral-recurring-job fixture, if this run created it)"
+    fi
     print_warning "  test objects under ${OBJECT_PREFIX}/${RUN_ID}/ in ${BUCKET_LONGHORN}, ${BUCKET_CNPG} and ${BUCKET_SEAWEEDFS}"
     exit "$rc"
   fi
@@ -2018,6 +2094,11 @@ cleanup() {
   purge_canary_objects
 
   remove_cnpg_recovery_cluster
+  # The --ephemeral-recurring-job fixture, if this run (or an earlier --keep one)
+  # created it. Its name is never the chart's `longhorn-backup-<group>` shape, so
+  # this can only ever delete this script's own job.
+  kc -n "$LONGHORN_NS" delete recurringjobs.longhorn.io "$EPHEMERAL_JOB_NAME" \
+    --ignore-not-found --wait=false >/dev/null 2>&1
   if [[ -n "$CNPG_BACKUP_NAME" ]]; then
     print_warning "deleting CNPG Backup ${POSTGRES_NS}/${CNPG_BACKUP_NAME} also removes that backup from the object store"
     print_warning "the marker table backup_stack_tests stays in the ${CNPG_CLUSTER} 'postgres' database (it holds the row the recovery drill verifies)"
@@ -2063,6 +2144,10 @@ require_tools() {
 validate_options() {
   if [[ ! "$TIMEOUT_MULTIPLIER" =~ ^[0-9]+$ ]] || [[ "$TIMEOUT_MULTIPLIER" -lt 1 ]]; then
     print_error "--timeout-multiplier must be a positive integer, got '${TIMEOUT_MULTIPLIER}'"
+    return 1
+  fi
+  if [[ -z "$EPHEMERAL_JOB_CRON" ]]; then
+    print_error "--ephemeral-job-cron must not be empty: it is the schedule of the --ephemeral-recurring-job fixture"
     return 1
   fi
   if [[ ! "$OUTAGE_SECONDS" =~ ^[0-9]+$ ]]; then

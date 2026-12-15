@@ -26,11 +26,17 @@ never deploys, repairs, or reconfigures them:
   groups `standard` and `frequent`). tier1 only asserts that an enabled
   `task: backup` job exists for `--job-group`, labels a scratch PVC with
   `recurring-job-group.longhorn.io/<group>: enabled` and waits for the backup
-  that label triggers.
+  that label triggers. `--ephemeral-recurring-job` is the one opt-in
+  exception: when no chart-provisioned job groups `--job-group`, tier1 applies
+  its own minutes-cadence `RecurringJob` (`backup-stack-tests-ephemeral`,
+  deliberately not named like a chart job) so the backup happens within
+  minutes instead of within a cron interval, and cleanup deletes it again.
+  Without the flag the missing job is a FAIL, exactly as before.
 
 The only objects it creates are its own fixtures - the `--namespace`
-namespace holding scratch PVCs and marker data, and short-lived canary pods
-next to the Secret each one mounts - and it removes them again unless
+namespace holding scratch PVCs and marker data, short-lived canary pods
+next to the Secret each one mounts, and the `--ephemeral-recurring-job`
+`RecurringJob` - and it removes them again unless
 `--keep` is given. Consumer credentials reach a canary only as
 `secretKeyRef` env vars, so they are never written to disk: a Secret cannot
 be mounted across namespaces, which is why each canary runs in its
@@ -95,6 +101,15 @@ are dominated by cron rather than by the stack:
   `--timeout-multiplier` around 17, which stretches every wait enough for one
   four-hour cycle plus the upload, or run `standard` with a multiplier around
   the day.
+- **`--ephemeral-recurring-job` removes the cron-bound wait instead.** It
+  makes tier1 apply its own `RecurringJob` for `--job-group` when the chart
+  provisions none, scheduled every 5 minutes by default (`--ephemeral-job-cron`
+  overrides that), so the first backup of a fresh scratch volume comes within
+  minutes: `--timeout-multiplier 1` (the default) is enough. The fixture is
+  named `backup-stack-tests-ephemeral` so it can never be mistaken for a chart
+  job, and cleanup deletes it again unless `--keep` is given. When the chart's
+  job for the group *does* exist, tier1 keeps asserting that one and creates
+  nothing.
 - **`restore-scanner` ticks every 5 minutes** and its drills need two to
   three ticks each (record the claim, archive the vanished one, then stamp
   the re-created one). A full tier2 therefore takes tens of minutes by
@@ -109,12 +124,15 @@ are dominated by cron rather than by the stack:
   blast-radius operation in the stack a one-liner.
 - **No deployment of anything in the stack**, including the `RecurringJob`s
   a cluster needs for Longhorn backups (the rclone-bridge chart's
-  `longhornRecurringJobs` owns those).
+  `longhornRecurringJobs` owns those). The single exception is the
+  `--ephemeral-recurring-job` fixture, which exists only for the length of a
+  test run and only to shorten tier1's wait.
 - **No CI wiring**, and no in-cluster RBAC for the script itself.
 - **`--keep` leaves real state behind**: the test namespace, the CNPG
   `Backup` CR (deleting it later also removes that backup from the object
   store), the recovery cluster, the marker table in the `postgres`
-  database, and the test objects under `backup-stack-tests/<run id>/` in
-  all three buckets. The script prints each of them at exit. Without
+  database, the `--ephemeral-recurring-job` `RecurringJob`, and the test
+  objects under `backup-stack-tests/<run id>/` in all three buckets. The
+  script prints each of them at exit. Without
   `--keep` it removes all of it except the `backup_stack_tests` marker
   table, which holds the row a CNPG recovery drill verifies.
