@@ -510,16 +510,31 @@ Delivery from the operators side is described in
 ## Local model server (`llama-server`)
 
 `machines/x86_64-linux/big-boi-desktop/configuration.nix` imports
-`modules/roles/nixos/server/llama-server.nix`, which runs llama.cpp's
-`llama-server` on the RTX 5080 as a CUDA build (router mode, `--parallel
-1`, q8_0 KV cache, context default 65536). It is the model endpoint the
-`pi` sandbox dispatches low-level subagents to:
+`modules/roles/nixos/server/llama-server.nix`, which runs `llama-swap`
+(nixpkgs' `services.llama-swap`) in front of llama.cpp's `llama-server` on
+the RTX 5080 (CUDA build, `--parallel 1`, q8_0 KV cache, context default
+65536). It is the model endpoint the `pi` sandbox dispatches low-level
+subagents to:
 
 - base URL `http://big-boi-desktop.lan:8010/v1`
 - bearer token from the `llama-server-key` agenix secret
 - model alias `qwen3.5-35b-a3b` (GGUF `unsloth/Qwen3.5-35B-A3B`, Q3_K_S)
-- `-c` / `--port` via the role's `contextSize` / `port` options, anything
-  else via `extraFlags`
+- `-c` / `--port` / idle eviction via the role's `contextSize` / `port` /
+  `idleTimeout` options, the remaining per-model flags via `extraFlags`
+
+llama-swap owns port 8010 and serves each request from a `llama-server`
+child on a private loopback port. The service itself is always on
+(`wantedBy multi-user.target`); the model is not. A request for a model
+that is not loaded swaps the child in, and `idleTimeout` (default 1800 s,
+llama-swap's per-model `ttl`) unloads it again, so VRAM is held only while
+something is actually being answered. `systemctl status llama-swap` and
+`journalctl -u llama-swap -f` show the swaps; `systemctl stop llama-swap`
+releases the GPU entirely and `systemctl start llama-swap` brings the
+endpoint back.
+
+llama-swap forwards client `Authorization` headers unmodified; the child
+`llama-server` is what validates them (its `--api-key` is read from the
+unit's credentials directory, so the token never reaches the Nix store).
 
 One-time actions after the first deploy (the `.age` file is created
 interactively, so it is not in the repo):
@@ -534,21 +549,13 @@ interactively, so it is not in the repo):
    `/run/agenix/llama-server-key` at boot. The launchers in `nix/scripts`
    read that file for `LLAMA_API_KEY`; big-boi-desktop's unit loads the
    same file via `LoadCredential`.
-3. Pull the model once (it lands in `LLAMA_CACHE`,
-   `/var/lib/llama-server`, and survives restarts):
-
-   ```sh
-   curl -X POST http://big-boi-desktop.lan:8010/models \
-     -H "Authorization: Bearer $LLAMA_API_KEY" \
-     -H 'Content-Type: application/json' \
-     -d '{"model":"unsloth/Qwen3.5-35B-A3B-GGUF:Q3_K_S"}'
-   ```
-
-   Progress streams from `GET /models/sse`.
-
-The service is not started at boot: `llama-server.socket` holds port 8010
-and a first connection starts the unit, so the model endpoint is only up
-when something is using it.
+3. Nothing else: the child fetches the model itself (`-hf
+   unsloth/Qwen3.5-35B-A3B-GGUF:Q3_K_S`) on its first spawn, into
+   `LLAMA_CACHE`, `/var/lib/llama-server`, which survives restarts and
+   swaps. That first request therefore pulls ~17 GB before it answers —
+   llama-swap waits on it (its health-check budget is an hour for exactly
+   this) — so send one and leave it running; every later request loads the
+   quant from disk instead.
 
 ## Common tasks
 

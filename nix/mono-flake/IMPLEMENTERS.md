@@ -121,14 +121,22 @@ discovers and builds every host.
 - `roles/nixos/server/llama-server.nix` is not part of any bundle: only
   `machines/x86_64-linux/big-boi-desktop` imports it, because it needs the
   NVIDIA GPU. It owns the `services.llama-server.*` options (`enable`,
-  `port`, `contextSize`, `extraFlags`), builds `pkgs.llama-cpp` with
-  `cudaSupport = true`, and starts the unit from
-  `llama-server.socket` rather than at boot. Its `--api-key` comes from
-  `config.age.secrets.llama-server-key.path` via `LoadCredential`, so the
-  role assumes that secret is declared — currently by
+  `port`, `contextSize`, `idleTimeout`, `extraFlags`), builds
+  `pkgs.llama-cpp` with `cudaSupport = true`, and is a thin facade over
+  nixpkgs' `services.llama-swap`: the module's unit is always on and owns
+  port `port`, while the role's `settings` describe one model whose `cmd`
+  spawns that CUDA `llama-server` on a private loopback port with the
+  flags the role fixes (`--parallel 1`, q8_0 KV, `-ngl 99`, `-c` =
+  `contextSize`) plus `extraFlags`. `idleTimeout` is llama-swap's
+  per-model `ttl`. The child's `--api-key` comes from the
+  `config.age.secrets.llama-server-key.path` credential the unit loads via
+  `LoadCredential`, through a wrapper script so the token stays out of the
+  store; the role assumes that secret is declared — currently by
   `roles/universal/personal-development.nix`, which every host importing
-  the role also imports. The user-facing side (base URL, alias, one-time
-  model pull) is in the README's "Local model server" section.
+  the role also imports. `PrivateUsers` and `MemoryDenyWriteExecute` are
+  `mkForce`d off for the CUDA child. The user-facing side (base URL, alias,
+  first-request model pull) is in the README's "Local model server"
+  section.
 - Darwin hosts import `roles/darwin/darwin-universal.nix` plus a
   "flavor" module (`personal.nix` or `work.nix`) that adds
   machine-specific packages/Homebrew casks/etc. The casks every Mac gets
@@ -266,8 +274,9 @@ secret's `publicKeys` list (e.g. `hosts.age`, `github-config.age`,
 `llama-server-key.age`, and one `rke-config-<cluster>.age` per cluster).
 
 `llama-server-key.age` holds one bare bearer token, shared by both ends of
-one connection: `roles/nixos/server/llama-server.nix` loads it as
-llama-server's `--api-key` on big-boi-desktop, and the `nix/scripts`
+one connection: `roles/nixos/server/llama-server.nix` loads it into the
+`llama-swap` unit's credentials directory and the `llama-server` child
+underneath takes it as `--api-key` on big-boi-desktop, and the `nix/scripts`
 launchers read the same decrypted file for `LLAMA_API_KEY` (that one
 launcher secret is the deliberate exception to the KeePass convention —
 see `nix/scripts/IMPLEMENTERS.md`).
