@@ -129,11 +129,40 @@ share-manager provides it). The access mode stays RWX at a single replica becaus
 
 - **Longhorn**: `defaultSettings.backupTarget: s3://longhorn-backups@local/` and
   `defaultSettings.backupTargetCredentialSecret: longhorn-backup-credentials` in the cluster's `configuration-data`
-  Longhorn values. The bucket name is the directory `longhorn-backups` in the Drive remote, so it has to exist (or be
-  creatable) there.
+  Longhorn values. The bucket name is the directory `longhorn-backups` in the Drive remote; this chart's bucket-init Job
+  creates it (see "Bucket init" below).
 - **CNPG**: a `barmanObjectStore` whose endpoint is `http://rclone-bridge-backup.backup.svc.cluster.local:8080` and whose
   `s3Credentials` reference `ACCESS_KEY_ID`/`ACCESS_SECRET_KEY` in `postgres-backup-credentials`.
 - **SeaweedFS**: its remote mount reads `seaweedfs-remote-credentials`, whose `AWS_ENDPOINTS` points at the **data** plane.
+
+## Bucket init
+
+A remote's buckets are its top-level directories, and the consumers above expect theirs to exist. This chart creates them
+from a helm hook Job, `<release>-bucket-init`, so neither a human nor a test harness has to (`backup-stack-tests` is
+deliberately consume-only):
+
+- **It talks to the remote directly**, `rclone mkdir <remote>:<bucket>`, using the same mounted `rclone.conf` and the same
+  pinned rclone image the planes run. It does **not** go through either S3 plane, so it does not depend on a plane being
+  up. That is also why it is a hook Job and not an initContainer: an initContainer on a plane's pod would wait on a Service
+  that pod itself has to answer.
+- **It is a `post-install,post-upgrade` helm hook** with `helm.sh/hook-delete-policy: before-hook-creation`, i.e. it
+  re-runs on every upgrade and replaces its previous run. `rclone mkdir` on an existing directory succeeds, so re-running
+  it on a healthy remote is a no-op, and nothing is ever deleted.
+- **It waits for its Secret, but not forever.** `rclone-bridge-config` is synced by Vault, which can lag the chart apply,
+  so the Job polls for `/config/rclone.conf` to appear and be non-empty; after ~100s (10 x 10s) it gives up. A failure - a
+  Secret that never syncs, or an `mkdir` the remote rejects - fails the hook Job, which is meant to be loud: check
+  `kubectl -n backup logs job/rclone-bridge-bucket-init` (the Job is kept until the next upgrade replaces it).
+
+Override it in the cluster's `configuration-data` overrides:
+
+```yaml
+rcloneBridge:
+  bucketInit:
+    enabled: true          # false drops the Job from the release
+    buckets:               # one top-level directory per consumer here
+      - longhorn-backups
+      - cnpg-backups
+```
 
 ## Restore scanner RBAC
 

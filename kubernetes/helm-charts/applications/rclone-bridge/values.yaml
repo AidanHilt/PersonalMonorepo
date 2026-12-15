@@ -24,6 +24,26 @@ rcloneBridge:
   #   authKeyBackupPlane - the SigV4 auth-key CSV the backup plane accepts
   configSecret: rclone-bridge-config
   #--------------------------------------------------------------------------------------------------------------------------------------------
+  # Bucket init: the consumers' backup buckets are top-level directories in the remote, so something has to create them.
+  # This release does, from a helm post-install/post-upgrade hook Job (templates/bucket-init.yaml,
+  # `<release>-bucket-init`) that runs `rclone mkdir` for each name below DIRECTLY against the remote (`<remote>:<bucket>`,
+  # never through one of the S3 planes).
+  #
+  # A hook Job rather than an initContainer on the planes on purpose: an initContainer would run inside the pod whose own
+  # Service has to answer the request, so it could never succeed.
+  #
+  # `mkdir` on an existing directory is a no-op, so every upgrade re-running this is safe. `buckets` is a plain list, so a
+  # cluster can add its own consumer's bucket (or drop one) in its `configuration-data` overrides; `enabled: false`
+  # removes the Job from the release entirely.
+  #--------------------------------------------------------------------------------------------------------------------------------------------
+  bucketInit:
+    enabled: true
+    # One entry per consumer: Longhorn's `backupTarget` and CNPG's `barmanObjectStore` destinationPath both name a
+    # top-level directory in this remote.
+    buckets:
+      - longhorn-backups
+      - cnpg-backups
+  #--------------------------------------------------------------------------------------------------------------------------------------------
   # Per-plane rclone flags. `serve s3 <remote>:` and `--addr` are not configurable here: the port has to stay 8080 to match
   # the fixed Service names/ports the rest of the backup stack dials.
   #--------------------------------------------------------------------------------------------------------------------------------------------
