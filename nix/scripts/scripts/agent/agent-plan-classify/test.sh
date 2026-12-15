@@ -41,6 +41,8 @@ reset_state() {
   # this reset as the array's only appearance.
   #shellcheck disable=SC2034
   UNKNOWN_PATHS=()
+  #shellcheck disable=SC2034
+  DOCS_FILES=()
   NIX_SYSTEM=""
 }
 
@@ -282,6 +284,12 @@ mkfile "$FLAKED/README.md"
 mkfile "$FLAKED/nested/flake.nix"
 mkfile "$FLAKED/nested/notes.md"
 
+# Documentation, and a file type that only looks like one (.txt): Markdown is
+# recognized as check-free docs, everything else stays unknown.
+mkfile "$PLAIN/docs/README.md"
+mkfile "$PLAIN/docs/notes.markdown"
+mkfile "$PLAIN/docs/README.txt"
+
 # --- scenarios ------------------------------------------------------------
 
 # Chart layout: Chart.yaml/values/crds are plain YAML, only *.yaml/*.yml/
@@ -347,8 +355,11 @@ scenario_array_safety() {
   assert_contains YAML_FILES "$spaces/$NEWLINE_YAML_NAME" "spaces: a filename with a newline survives NUL-safe traversal"
 }
 
-# A docs-only change still registers its enclosing flake and is reported as
-# unknown, but emits no legacy checks.
+# A docs-only change still registers its enclosing flake and emits no legacy
+# checks -- and, because Markdown is recognized as check-free documentation, it
+# is recorded as docs rather than reported as an unrecognized file type (that
+# report is what produced the "No checks generated for: README.md" warning on
+# every plan allocation touching a README).
 scenario_file_docs_flake_ownership() {
   reset_state
 
@@ -356,7 +367,8 @@ scenario_file_docs_flake_ownership() {
   classify_paths "$ROOT" "$doc"
 
   assert_contains AFFECTED_FLAKE_DIRS "$FLAKED" "docs: a changed README still makes its flake affected"
-  assert_contains UNKNOWN_PATHS "$doc" "docs: an unrecognized file is reported as unknown"
+  assert_contains DOCS_FILES "$doc" "docs: a Markdown file is classified as check-free documentation"
+  assert_not_contains UNKNOWN_PATHS "$doc" "docs: a Markdown file must not be reported as unknown"
 
   if ! any_checks_emitted; then
     fail "docs: a flake-owned docs-only change must still count as checkable"
@@ -367,6 +379,36 @@ scenario_file_docs_flake_ownership() {
   if [[ -n "$lint" ]]; then
     fail "docs: a flake-owned docs-only change must emit no legacy LINT, got: $lint"
   fi
+}
+
+# Docs classification: both Markdown extensions are docs, a non-Markdown file
+# that merely looks like documentation stays unknown, and docs paths ask for no
+# tools and emit no checks.
+scenario_docs_classification() {
+  reset_state
+
+  local docs="$PLAIN/docs"
+  classify_paths "$ROOT" "$docs/README.md" "$docs/notes.markdown" "$docs/README.txt"
+
+  assert_contains DOCS_FILES "$docs/README.md" "docs: *.md is documentation"
+  assert_contains DOCS_FILES "$docs/notes.markdown" "docs: *.markdown is documentation"
+  assert_not_contains UNKNOWN_PATHS "$docs/README.md" "docs: *.md is not an unknown path"
+  assert_not_contains UNKNOWN_PATHS "$docs/notes.markdown" "docs: *.markdown is not an unknown path"
+  assert_count DOCS_FILES 2 "docs: only the two Markdown fixtures are documentation"
+  assert_contains UNKNOWN_PATHS "$docs/README.txt" "docs: README.txt is still an unrecognized file type"
+  assert_not_contains DOCS_FILES "$docs/README.txt" "docs: an unrecognized file type is not documentation"
+
+  local lint build tool_list
+  lint="$(emit_lint_phase)"
+  build="$(emit_build_test_phase)"
+  if [[ -n "$lint" || -n "$build" ]]; then
+    fail "docs: docs paths must emit no LINT/BUILD_TEST checks, got: $lint$build"
+  fi
+
+  tool_list="$(required_tools_for_profiles)"
+  assert_tool_not_required "$tool_list" nix "docs: no affected flake, so no nix"
+  assert_tool_not_required "$tool_list" shfmt "docs: docs paths need no formatter"
+  assert_tool_not_required "$tool_list" shellcheck "docs: docs paths need no legacy linter"
 }
 
 # An explicit directory override discovers every nested flake root, including
@@ -714,6 +756,7 @@ scenario_helm_no_dependency_build() {
 scenario_chart_profiles
 scenario_array_safety
 scenario_file_docs_flake_ownership
+scenario_docs_classification
 scenario_directory_override_flakes
 scenario_format_and_legacy_split
 scenario_tf_or_tofu

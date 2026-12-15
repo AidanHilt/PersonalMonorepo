@@ -31,16 +31,25 @@
 : "${EXE_git:=}"   # runtime-dependency placeholder, substituted at build time
 : "${EXE_jq:=}"    # runtime-dependency placeholder, substituted at build time
 : "${EXE_yq_go:=}" # runtime-dependency placeholder, substituted at build time
+# A .sh in --paths makes the required-tool preflight ask for the bash profile's
+# tools (shfmt for FORMAT, shellcheck for legacy LINT), so the fixture's PATH
+# has to provide them exactly as it provides git/jq/yq.
+: "${EXE_shfmt:=}"      # runtime-dependency placeholder, substituted at build time
+: "${EXE_shellcheck:=}" # runtime-dependency placeholder, substituted at build time
 GIT="${EXE_git}"
 JQ="${EXE_jq}"
 YQ="${EXE_yq_go}"
+SHFMT="${EXE_shfmt}"
+SHELLCHECK="${EXE_shellcheck}"
 
 # The script preflights its baseline tools (git, jq, yq, and coreutils) with
 # `command -v`, so those binaries must be on PATH for it. The check's own
 # build environment already provides the coreutils ones; git/jq/yq are
 # provided through the placeholders above, which is also how they end up used
-# for real (yq does the frontmatter merge).
-TOOL_PATH="$(dirname "$GIT"):$(dirname "$JQ"):$(dirname "$YQ")"
+# for real (yq does the frontmatter merge). shfmt and shellcheck are needed
+# only because one fixture passes a .sh in --paths, which makes the file-type
+# preflight require the bash profile's tools; they are never executed here.
+TOOL_PATH="$(dirname "$GIT"):$(dirname "$JQ"):$(dirname "$YQ"):$(dirname "$SHFMT"):$(dirname "$SHELLCHECK")"
 
 failures=0
 shopt -s nullglob
@@ -158,9 +167,11 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$FIXTURE_REPO/.git" "$AGENTS_DIR" "$PLAN_DIR"
-# notes.md matches no classified profile, so the required-tool preflight stays
-# the baseline set and the plan needs no file-type-specific tool.
+# notes.md is documentation, and script.sh is a classified shell file, so the
+# preflight needs the bash profile's tools (provided through the placeholders
+# above) and nothing else.
 : >"$FIXTURE_REPO/notes.md"
+: >"$FIXTURE_REPO/script.sh"
 
 # A minimal dispatch template, shaped like the global IMPLEMENT.md: a
 # frontmatter block carrying an existing permission rule (which the merge must
@@ -303,8 +314,52 @@ scenario_grants() {
     "grants: user rules keep the order they were given in"
 }
 
+# A Markdown path in --paths must be recognized as check-free documentation
+# rather than reported as an unrecognized file type. Without that, every plan
+# allocation that touches a README printed "No checks generated for:
+# <path>/README.md" -- and docs paths are deliberately check-free, so the
+# warning said nothing about the change. The .sh is there to prove the docs line
+# is not merely the "no recognized file types" path: real checks are in play and
+# the unknown-path warning still stays silent.
+scenario_docs_paths_status() {
+  local out="$ROOT/docs.out" err="$ROOT/docs.err" status=0 docs_line
+
+  if invoke_plan_create --paths "$FIXTURE_REPO/notes.md,$FIXTURE_REPO/script.sh" \
+    --context context --steps steps --out-of-scope scope >"$out" 2>"$err"; then
+    status=0
+  else
+    status=$?
+  fi
+
+  if [[ "$status" -ne 0 ]]; then
+    fail "docs paths: agent-plan-create exited $status; output was:"
+    cat "$out" "$err" >&2
+    return 0
+  fi
+
+  # The status line names the docs paths, and only them.
+  docs_line="$(grep -m 1 -F -- 'docs paths (no checks apply):' "$out" || true)"
+  if [[ -z "$docs_line" ]]; then
+    fail "docs paths: expected a docs status line; output was:"
+    cat "$out" "$err" >&2
+    return 0
+  fi
+  if [[ "$docs_line" != *notes.md* ]]; then
+    fail "docs paths: the docs status line must name the Markdown path, got '$docs_line'"
+  fi
+  if [[ "$docs_line" == *script.sh* ]]; then
+    fail "docs paths: a classified shell file must not be listed as docs, got '$docs_line'"
+  fi
+
+  if grep -q -F -- 'No checks generated for' "$out" "$err"; then
+    fail "docs paths: a docs path must not be reported as an unrecognized file type; output was:"
+    cat "$out" "$err" >&2
+  fi
+}
+
 scenario_allow_bash_requires_value
 scenario_grants
+scenario_docs_paths_status
 
 if [[ "$failures" -ne 0 ]]; then
   printf '%s assertion(s) failed\n' "$failures" >&2

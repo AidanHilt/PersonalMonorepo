@@ -3,10 +3,10 @@
 # (pre-dispatch required-tools check and planning metadata) and agent-validate
 # (actual runtime check execution). Classifies a list of files/directories
 # into file-type "profiles" (bash, go, plain yaml, helm chart templates, helm
-# charts, nix, lua, terraform, dockerfiles, terragrunt HCL), derives the tools
-# each profile needs, and emits the concrete per-profile LINT/BUILD_TEST
-# commands as `run_check PHASE "name" cmd...` lines of shell text that a
-# caller defining `run_check` can `eval`.
+# charts, nix, lua, terraform, dockerfiles, terragrunt HCL, Markdown docs),
+# derives the tools each profile needs, and emits the concrete per-profile
+# LINT/BUILD_TEST commands as `run_check PHASE "name" cmd...` lines of shell
+# text that a caller defining `run_check` can `eval`.
 #
 # YAML_FILES holds plain YAML only -- it is exactly what yamlfmt/yamllint are
 # handed, so Helm template sources (.yaml/.yml/.tpl/.gotmpl below a chart's
@@ -14,6 +14,13 @@
 # HELM_TEMPLATE_FILES, which helmfmt formats, while HELM_CHART_DIRS records
 # the chart roots needing helm lint -- and, when such a chart declares
 # dependencies it can resolve, a `helm dependency build` before that lint.
+#
+# Markdown (*.md, *.markdown) is the one recognized profile that has no checks
+# at all: documentation is legitimate on its own (this group's per-script
+# README.md convention is documented in IMPLEMENTERS.md), so it is recorded in
+# DOCS_FILES and reported as a docs path instead of falling through to
+# UNKNOWN_PATHS and warning "No checks generated for:". Everything genuinely
+# unrecognized still lands in UNKNOWN_PATHS.
 #
 # Flake ownership is tracked separately from file type. AFFECTED_FLAKE_DIRS
 # holds the nearest flake.nix root (inside the repo) enclosing every
@@ -66,6 +73,10 @@ TF_DIRS=()
 HCL_FILES=()
 DOCKERFILES=()
 AFFECTED_FLAKE_DIRS=()
+# Only ever written by the lib (callers read it), so shellcheck would see this
+# as the array's only appearance.
+#shellcheck disable=SC2034
+DOCS_FILES=()
 FLAKE_CHECK_DIRS=()
 NIX_SYSTEM=""
 #shellcheck disable=SC2034
@@ -291,6 +302,14 @@ classify_file() {
     add_unique DOCKERFILES "$f"
     return
     ;;
+  *.md | *.markdown)
+    # Documentation: deliberately check-free, so it is recorded as docs and
+    # never warned about (see the header). record_flake_ownership above has
+    # already made the enclosing flake affected, exactly as for every other
+    # file, so a docs-only change still owns its flake's aggregate.
+    add_unique DOCS_FILES "$f"
+    return
+    ;;
   *)
     # Fall back to shebang sniffing for extensionless scripts.
     if [[ -f "$f" ]] && head -c 64 -- "$f" 2>/dev/null | head -1 | grep -qE '^#!.*\b(bash|sh)\b'; then
@@ -371,7 +390,7 @@ relativize_array() {
 #shellcheck disable=SC2329
 relativize_paths() {
   local repo_root="$1" name
-  for name in BASH_FILES GO_MODULE_DIRS YAML_FILES HELM_TEMPLATE_FILES HELM_CHART_DIRS NIX_FILES LUA_FILES AFFECTED_FLAKE_DIRS TF_DIRS HCL_FILES DOCKERFILES; do
+  for name in BASH_FILES GO_MODULE_DIRS YAML_FILES HELM_TEMPLATE_FILES HELM_CHART_DIRS NIX_FILES LUA_FILES AFFECTED_FLAKE_DIRS TF_DIRS HCL_FILES DOCKERFILES DOCS_FILES; do
     relativize_array "$name" "$repo_root"
   done
 }

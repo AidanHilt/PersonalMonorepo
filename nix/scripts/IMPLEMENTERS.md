@@ -454,6 +454,21 @@ scripts:
   (one invocation per file, labelled with the file it covers). This repo's
   only Lua file is flake-owned, so its `luacheck` coverage comes from the
   mono-flake's `lua-config` check instead — see that flake's IMPLEMENTERS.md.
+- **Markdown is recognized as check-free documentation.** `*.md` and
+  `*.markdown` classify into `DOCS_FILES` instead of `UNKNOWN_PATHS`, and
+  `agent-plan-create` reports them as `docs paths (no checks apply): <list>`
+  rather than warning `No checks generated for: ...`. Docs get no checks by
+  design — the per-script `README.md` convention documented in this file makes
+  documentation a normal part of a change, so treating it as an unrecognized
+  file type made every docs-touching plan allocation noisy. Nothing else about
+  the docs profile is special: `record_flake_ownership` runs for every file
+  before the extension `case`, so a changed `README.md` still makes its flake
+  affected and its aggregate still covers it. Truly unrecognized files (e.g.
+  `README.txt`) still land in `UNKNOWN_PATHS` and keep the warning, and the
+  "no recognized file types" warning for a `--paths` list that emits no checks
+  is unchanged. Directory overrides are unaffected: `classify_dir`'s `find`
+  visits only the check-bearing extensions, so Markdown below a directory is
+  neither classified as docs nor reported as unknown.
 - **Terraform-or-OpenTofu.** `.tf` directories are formatted and validated
   by whichever of `terraform` or OpenTofu's `tofu` is on `PATH`:
   `tf_binary` prefers `terraform` and falls back to `tofu` (printing

@@ -269,6 +269,15 @@ run_create() {
     print_warning "No checks generated for: ${UNKNOWN_PATHS[*]}"
   fi
 
+  # Markdown is recognized as check-free documentation, not as an unrecognized
+  # file type: a docs path in --paths is reported here for visibility and never
+  # reaches the UNKNOWN_PATHS warning above. Docs paths emit no checks by
+  # design, so nothing else about them changes -- their enclosing flake is
+  # still recorded as affected.
+  if [[ ${#DOCS_FILES[@]} -gt 0 ]]; then
+    print_status "docs paths (no checks apply): ${DOCS_FILES[*]}"
+  fi
+
   if ! any_checks_emitted; then
     print_warning "No recognized file types in --paths; the dispatched agent-validate run will have no checks beyond the artifact write unless the actual changes differ."
   fi
