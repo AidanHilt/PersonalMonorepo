@@ -58,6 +58,16 @@ in
     mode = "0400";
   };
 
+  # Bearer token for the llama-server router on big-boi-desktop. The same file
+  # is what that host's unit loads as its --api-key, so the sandbox and the
+  # server share one copy.
+  age.secrets.llama-server-key = {
+    file = ../../../secrets/llama-server-key.age;
+    path = "/run/agenix/llama-server-key";
+    owner = "root";
+    mode = "0400";
+  };
+
   nix.extraOptions = ''
     !include ${config.age.secrets.github-token.path}
   '';

@@ -118,6 +118,17 @@ discovers and builds every host.
   `roles/nixos/fixed-ip-machine.nix`, plus
   `roles/nixos/server/keepalived.nix` when the host's
   `machine-config.networking.loadBalancerIp` is set.
+- `roles/nixos/server/llama-server.nix` is not part of any bundle: only
+  `machines/x86_64-linux/big-boi-desktop` imports it, because it needs the
+  NVIDIA GPU. It owns the `services.llama-server.*` options (`enable`,
+  `port`, `contextSize`, `extraFlags`), builds `pkgs.llama-cpp` with
+  `cudaSupport = true`, and starts the unit from
+  `llama-server.socket` rather than at boot. Its `--api-key` comes from
+  `config.age.secrets.llama-server-key.path` via `LoadCredential`, so the
+  role assumes that secret is declared — currently by
+  `roles/universal/personal-development.nix`, which every host importing
+  the role also imports. The user-facing side (base URL, alias, one-time
+  model pull) is in the README's "Local model server" section.
 - Darwin hosts import `roles/darwin/darwin-universal.nix` plus a
   "flavor" module (`personal.nix` or `work.nix`) that adds
   machine-specific packages/Homebrew casks/etc. The casks every Mac gets
@@ -251,8 +262,15 @@ keys) and, at the bottom, which group can decrypt each `*.age` file:
 per-user/dev machines (`user-machines`), and per-cluster machine groups
 (`prod-cluster-machines`, `external-user-1-machines`) composed into each
 secret's `publicKeys` list (e.g. `hosts.age`, `github-config.age`,
-`rclone-config.age`, `kubeconfig.age`, `adguardhome.age`, and one
-`rke-config-<cluster>.age` per cluster).
+`rclone-config.age`, `kubeconfig.age`, `adguardhome.age`,
+`llama-server-key.age`, and one `rke-config-<cluster>.age` per cluster).
+
+`llama-server-key.age` holds one bare bearer token, shared by both ends of
+one connection: `roles/nixos/server/llama-server.nix` loads it as
+llama-server's `--api-key` on big-boi-desktop, and the `nix/scripts`
+launchers read the same decrypted file for `LLAMA_API_KEY` (that one
+launcher secret is the deliberate exception to the KeePass convention —
+see `nix/scripts/IMPLEMENTERS.md`).
 
 - **Adding a new host's key and rekeying** (the common case — installing
   a new machine, or rotating a key): use

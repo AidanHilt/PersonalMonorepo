@@ -62,6 +62,8 @@ in
 
   "adguardhome.age".publicKeys = user-machines ++ prod-cluster-machines;
 
+  "llama-server-key.age".publicKeys = user-machines;
+
   "rke-config-prod-cluster.age".publicKeys = user-machines ++ prod-cluster-machines;
 
   "rke-config-external-user-1-cluster.age".publicKeys = user-machines ++ external-user-1-machines;

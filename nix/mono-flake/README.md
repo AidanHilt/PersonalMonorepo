@@ -507,6 +507,49 @@ holds, has to be recreated that way before
 Delivery from the operators side is described in
 [`kubernetes/operators/README.md`'s "Local dev loop"](../../kubernetes/operators/README.md#local-dev-loop).
 
+## Local model server (`llama-server`)
+
+`machines/x86_64-linux/big-boi-desktop/configuration.nix` imports
+`modules/roles/nixos/server/llama-server.nix`, which runs llama.cpp's
+`llama-server` on the RTX 5080 as a CUDA build (router mode, `--parallel
+1`, q8_0 KV cache, context default 65536). It is the model endpoint the
+`pi` sandbox dispatches low-level subagents to:
+
+- base URL `http://big-boi-desktop.lan:8010/v1`
+- bearer token from the `llama-server-key` agenix secret
+- model alias `qwen3.5-35b-a3b` (GGUF `unsloth/Qwen3.5-35B-A3B`, Q3_K_S)
+- `-c` / `--port` via the role's `contextSize` / `port` options, anything
+  else via `extraFlags`
+
+One-time actions after the first deploy (the `.age` file is created
+interactively, so it is not in the repo):
+
+1. `openssl rand -hex 32` for the token, then `agenix -e
+   llama-server-key.age` from `nix/mono-flake/secrets/` with that value
+   (bare token, no `KEY=` prefix — `--api-key` takes one value).
+2. Deploy big-boi-desktop and every pi host (hyperion included):
+   `secrets.nix` grants the file to `user-machines`, and
+   `modules/roles/universal/personal-development.nix` declares
+   `age.secrets.llama-server-key`, so each host decrypts it to
+   `/run/agenix/llama-server-key` at boot. The launchers in `nix/scripts`
+   read that file for `LLAMA_API_KEY`; big-boi-desktop's unit loads the
+   same file via `LoadCredential`.
+3. Pull the model once (it lands in `LLAMA_CACHE`,
+   `/var/lib/llama-server`, and survives restarts):
+
+   ```sh
+   curl -X POST http://big-boi-desktop.lan:8010/models \
+     -H "Authorization: Bearer $LLAMA_API_KEY" \
+     -H 'Content-Type: application/json' \
+     -d '{"model":"unsloth/Qwen3.5-35B-A3B-GGUF:Q3_K_S"}'
+   ```
+
+   Progress streams from `GET /models/sse`.
+
+The service is not started at boot: `llama-server.socket` holds port 8010
+and a first connection starts the unit, so the model endpoint is only up
+when something is using it.
+
 ## Common tasks
 
 Prefer these scripts (all under `nix/scripts/scripts/`, all require
