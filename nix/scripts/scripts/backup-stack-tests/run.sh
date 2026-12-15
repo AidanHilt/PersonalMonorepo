@@ -181,6 +181,14 @@ PAYLOAD_FILE=/tmp/backup-stack-tests-payload
 say() { echo "$*"; }
 now() { date +%s; }
 
+# Size field of an `rclone lsjson --stat` document. rclone prints it as
+# `"Size": <n>`, with a space after the colon, and reports an object that does
+# not exist as an empty inode/directory entry with `"Size": -1` (rc 0) rather
+# than failing, so both checks below key off this number, never the exit code.
+stat_size() {
+  printf '%s' "$1" | grep -oE '"Size": *-?[0-9]+' | grep -oE '[-0-9]+'
+}
+
 write_payload() {
   printf '%s\n' "$PAYLOAD" > "$PAYLOAD_FILE"
 }
@@ -213,7 +221,9 @@ wait_visible() {
 wait_gone() {
   started="$(now)"
   while :; do
-    if ! rclone lsjson --stat "$TARGET" >/dev/null 2>&1; then
+    metadata="$(rclone lsjson --stat "$TARGET" 2>/dev/null || true)"
+    size="$(stat_size "$metadata" || true)"
+    if [ -z "$size" ] || [ "$size" = "-1" ]; then
       say "GONE after $(($(now) - started))s"
       return 0
     fi
@@ -291,7 +301,7 @@ cycle)
   say "STEP head"
   metadata="$(rclone lsjson --stat "$TARGET")"
   expected_size="$(wc -c < "$PAYLOAD_FILE" | tr -d ' ')"
-  actual_size="$(printf '%s' "$metadata" | grep -o '"Size":[0-9]*' | grep -o '[0-9]*')"
+  actual_size="$(stat_size "$metadata" || true)"
   if [ "$actual_size" != "$expected_size" ]; then
     say "HEAD-SIZE-MISMATCH expected=${expected_size} actual=${actual_size:-none}"
     exit 1
