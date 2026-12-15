@@ -942,7 +942,6 @@ spec:
   retain: 2
   concurrency: 1
   parameters: {}
-  enabled: true
 EOF
 
   if ! ephemeral_recurring_job_enabled; then
