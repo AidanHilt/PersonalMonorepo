@@ -61,10 +61,15 @@ let
       # `{{<dataKey>}}` occurrence (no spaces inside the braces) becomes that data key's resolved
       # value -- a literal, a `tfVar` reference, or a generated `random_password` reference. It
       # exists for compound credentials, where one string has to carry several values: rclone's
-      # `--auth-key` is a comma-separated `<access_id>:<secret>` list, so a generated credential
-      # can reach it without that credential being spelled out here (and without hardcoding an
-      # environment into a resource name). Templates may reference other templates; a template
-      # that references itself is an evaluation-time infinite recursion.
+      # `--auth-key` (`RCLONE_AUTH_KEY`) is a stringArray option whose env encoding is RFC 4180
+      # CSV -- one field per credential, each field exactly `<access>,<secret>` (a single comma
+      # and no colon), CSV-quoted as soon as it has to carry more than one field -- so a generated
+      # credential can reach it without that credential being spelled out here (and without
+      # hardcoding an environment into a resource name). A credential rendered into such a
+      # template must avoid `,` and `"` (the CSV encoding), `=` (it travels inside SigV4's
+      # `Credential=<access>/...` field) and `:` (the separator of the auth-list form this is not);
+      # narrow `override_special` on those entries. Templates may reference other templates; a
+      # template that references itself is an evaluation-time infinite recursion.
       resolveTemplate =
         template:
         let

@@ -471,17 +471,37 @@ your-spotify:
 #
 # `key_name` is what makes that sharing work across entries: the generator names a generated `random_password` after it
 # (plus the environment), so declaring the same `key_name` in another entry's `data` points at the same resource, and the
-# duplicate definitions merge (identical length/special/override_special) exactly like duplicate `tfVar` blocks used to.
+# duplicate definitions merge (a plain recursive update, so they have to agree on `length`/`special`/`override_special`)
+# exactly like duplicate `tfVar` blocks used to -- which is why `overrideSpecial` below is repeated on both sides of every
+# shared `key_name` instead of being declared once.
 #
 # The bridge's two CSVs are `template` values: `--auth-key`/`RCLONE_AUTH_KEY` is a stringArray option, so rclone's env
 # encoding for it is RFC 4180 CSV -- one field per credential, each field exactly `<access_key>,<secret_key>` (a single
 # comma between the two halves, not a colon), and the field itself CSV-quoted so its comma cannot be mistaken for a field
 # separator. Each CSV is therefore several generated values in one string, and `{{<dataKey>}}` in a `template` is
-# replaced by that data key's resolved value. The comma-and-quote shaping is safe by construction -- the generator's
-# `override_special` (`!@#$%&*-_=+<>:?`) contains neither `,` nor `"` -- and the colon form that this used to render does
-# not work: rclone's `authlistResolver` (cmd/serve/s3/utils.go) splits the value into CSV fields and requires exactly one
-# comma in each, so an `access_id:secret_access_key` pair fails with `parsing auth list failed: "invalid auth pair:
-# expecting a single comma"` and `rclone serve s3` exits 1 at startup.
+# replaced by that data key's resolved value. The colon form that this used to render does not work: rclone's
+# `authlistResolver` (cmd/serve/s3/utils.go) splits the value into CSV fields and requires exactly one comma in each, so
+# an `access_id:secret_access_key` pair fails with `parsing auth list failed: "invalid auth pair: expecting a single
+# comma"` and `rclone serve s3` exits 1 at startup.
+#
+# The generator's default `override_special` (`!@#$%&*-_=+<>:?`) narrows the CSV hazard to `,` and `"` only -- neither of
+# which it contains -- but it fails this family on two other characters, so all six generated values set
+# `overrideSpecial: "!@#$%^&*-+?"` instead:
+#
+#   * `=` breaks every signed request. An access key id travels in SigV4's `Authorization` header, in the
+#     `Credential=<access>/<date>/<region>/<service>/aws4_request` field, and gofakes3 (the S3 server `rclone serve s3`
+#     runs) splits that field on `=` and requires exactly two parts (`ParseSignV4` in signature/parse, via
+#     extractFields). A key containing a second `=` therefore yields `400 Bad Request: MissingFields: Missing fields in
+#     request.` for every signed operation -- PUT/GET/HEAD/DELETE alike -- while the same client works with a key that has
+#     none. Secret access keys are narrowed too, so both halves of a pair are safe wherever they are handled.
+#   * `:` does not break that parse but is excluded anyway: it is the separator of the auth-list form this stack
+#     deliberately does not use, and nothing in the chain needs it.
+#
+# Rotation is required once for that change: keys generated before the charset was narrowed can contain `=`, and a
+# `random_password` never re-rolls on its own, so the first `terragrunt apply` after this lands has to replace the six
+# `random_password.rclone-*-{access,secret}-key-<environment>` resources (`override_special` changed, which recomputes
+# them). The new values then reach the bridge's CSVs and the consumer Secrets in that same apply; the rclone-bridge
+# Deployments still need a rollout restart afterwards to re-read `RCLONE_AUTH_KEY`.
 rclone-bridge:
   enabled: false
   secretDestinationNamespace: backup
@@ -519,18 +539,27 @@ rclone-bridge:
     # both entries resolve to one `random_password` per environment and the consumer's Secret carries the exact value the
     # bridge's CSV lists. The extra keys this leaves in the bridge's own Secret are harmless: the chart reads only
     # `rclone.conf` and the two CSVs.
+    #
+    # `overrideSpecial` (see the block above) is set here and repeated on every consumer entry that names the same
+    # `key_name`: an access key id must not contain `=` or `:`, and the merged definition has to agree.
     accessKeyLonghorn:
       key_name: rclone-longhorn-access-key
+      overrideSpecial: "!@#$%^&*-+?"
     authKeyLonghorn:
       key_name: rclone-longhorn-secret-key
+      overrideSpecial: "!@#$%^&*-+?"
     accessKeyCnpg:
       key_name: rclone-cnpg-access-key
+      overrideSpecial: "!@#$%^&*-+?"
     authKeyCnpg:
       key_name: rclone-cnpg-secret-key
+      overrideSpecial: "!@#$%^&*-+?"
     accessKeySeaweedfs:
       key_name: rclone-seaweedfs-access-key
+      overrideSpecial: "!@#$%^&*-+?"
     authKeySeaweedfs:
       key_name: rclone-seaweedfs-secret-key
+      overrideSpecial: "!@#$%^&*-+?"
     # The two CSVs each plane accepts (rclone's `RCLONE_AUTH_KEY`, mapped from the Secret by the chart's
     # `authKeyDataPlane`/`authKeyBackupPlane`). Each field is one CSV-quoted `<generated access id>,<generated secret>`
     # pair -- separated by a comma, not a colon, with the surrounding double quotes part of the value (hence the
@@ -580,8 +609,10 @@ longhorn-backup:
     # signs with the same values everywhere it appears. Longhorn reads the AWS-standard key names.
     AWS_ACCESS_KEY_ID:
       key_name: rclone-longhorn-access-key
+      overrideSpecial: "!@#$%^&*-+?"
     AWS_SECRET_ACCESS_KEY:
       key_name: rclone-longhorn-secret-key
+      overrideSpecial: "!@#$%^&*-+?"
     # The backup plane: CNPG/Longhorn backups must not be cache-local (see the chart's README).
     AWS_ENDPOINTS: http://rclone-bridge-backup.backup.svc.cluster.local:8080
 postgres-backup:
@@ -600,8 +631,10 @@ postgres-backup:
     # generated credentials the bridge entry names in `accessKeyCnpg`/`authKeyCnpg`.
     ACCESS_KEY_ID:
       key_name: rclone-cnpg-access-key
+      overrideSpecial: "!@#$%^&*-+?"
     ACCESS_SECRET_KEY:
       key_name: rclone-cnpg-secret-key
+      overrideSpecial: "!@#$%^&*-+?"
     AWS_ENDPOINTS: http://rclone-bridge-backup.backup.svc.cluster.local:8080
 seaweedfs-remote:
   enabled: false
@@ -618,7 +651,9 @@ seaweedfs-remote:
     # Same generated credentials the bridge entry names in `accessKeySeaweedfs`/`authKeySeaweedfs`.
     AWS_ACCESS_KEY_ID:
       key_name: rclone-seaweedfs-access-key
+      overrideSpecial: "!@#$%^&*-+?"
     AWS_SECRET_ACCESS_KEY:
       key_name: rclone-seaweedfs-secret-key
+      overrideSpecial: "!@#$%^&*-+?"
     # The data plane: this is the live remote mount, so it reads through the VFS cache.
     AWS_ENDPOINTS: http://rclone-bridge-data.backup.svc.cluster.local:8080
