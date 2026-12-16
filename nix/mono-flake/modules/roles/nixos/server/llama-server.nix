@@ -23,6 +23,10 @@
 # --parallel 1 is not negotiable for this model: llama-server allocates one
 # recurrent-state buffer per parallel slot, and this hybrid GDN architecture
 # drops from ~120 tok/s to ~9 tok/s on the RTX 5080 at the default of 4.
+#
+# GPU offload is deliberately unpinned: leaving --n-gpu-layers unset lets
+# llama.cpp fit as many layers into free VRAM as the allocation budget allows,
+# while an explicit count makes the load fail outright when it does not fit.
 {
   config,
   lib,
@@ -92,7 +96,7 @@ in
         healthCheckTimeout = 3600;
         models."qwen3.5-35b-a3b" = {
           ttl = cfg.idleTimeout;
-          cmd = "${llamaServer} --port \${PORT} --alias qwen3.5-35b-a3b -hf unsloth/Qwen3.5-35B-A3B-GGUF:Q3_K_S -c ${toString cfg.contextSize} --n-gpu-layers 99 --parallel 1 --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --jinja ${lib.escapeShellArgs cfg.extraFlags}";
+          cmd = "${llamaServer} --port \${PORT} --alias qwen3.5-35b-a3b -hf unsloth/Qwen3.5-35B-A3B-GGUF:Q3_K_S -c ${toString cfg.contextSize} --parallel 1 --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --jinja ${lib.escapeShellArgs cfg.extraFlags}";
         };
       };
     };

@@ -126,8 +126,10 @@ discovers and builds every host.
   nixpkgs' `services.llama-swap`: the module's unit is always on and owns
   port `port`, while the role's `settings` describe one model whose `cmd`
   spawns that CUDA `llama-server` on a private loopback port with the
-  flags the role fixes (`--parallel 1`, q8_0 KV, `-ngl 99`, `-c` =
-  `contextSize`) plus `extraFlags`. `idleTimeout` is llama-swap's
+  flags the role fixes (`--parallel 1`, q8_0 KV, `-c` = `contextSize`) plus
+  `extraFlags`. The role passes no `--n-gpu-layers`, so GPU offload is
+  what llama.cpp's automatic fitting decides for the free VRAM at load
+  time rather than a fixed layer count. `idleTimeout` is llama-swap's
   per-model `ttl`. The child's `--api-key` comes from the
   `config.age.secrets.llama-server-key.path` credential the unit loads via
   `LoadCredential`, through a wrapper script so the token stays out of the

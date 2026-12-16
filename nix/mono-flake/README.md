@@ -512,15 +512,19 @@ Delivery from the operators side is described in
 `machines/x86_64-linux/big-boi-desktop/configuration.nix` imports
 `modules/roles/nixos/server/llama-server.nix`, which runs `llama-swap`
 (nixpkgs' `services.llama-swap`) in front of llama.cpp's `llama-server` on
-the RTX 5080 (CUDA build, `--parallel 1`, q8_0 KV cache, context default
-65536). It is the model endpoint the `pi` sandbox dispatches low-level
-subagents to:
+the RTX 5080 (CUDA build, `--parallel 1`, q8_0 KV cache, GPU offload fitted
+by llama.cpp, context default 65536). It is the model endpoint the `pi` sandbox
+dispatches low-level subagents to:
 
 - base URL `http://big-boi-desktop.lan:8010/v1`
 - bearer token from the `llama-server-key` agenix secret
 - model alias `qwen3.5-35b-a3b` (GGUF `unsloth/Qwen3.5-35B-A3B`, Q3_K_S)
 - `-c` / `--port` / idle eviction via the role's `contextSize` / `port` /
   `idleTimeout` options, the remaining per-model flags via `extraFlags`
+
+GPU layer offload is not pinned: the role passes no `--n-gpu-layers`, so
+llama.cpp fits as many layers as the free VRAM allows and a model that no
+longer fits loads partly on CPU instead of failing the allocation outright.
 
 llama-swap owns port 8010 and serves each request from a `llama-server`
 child on a private loopback port. The service itself is always on
