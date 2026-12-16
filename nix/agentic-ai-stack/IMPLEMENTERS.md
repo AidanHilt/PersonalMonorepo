@@ -1039,6 +1039,22 @@ environment interpolation rather than a value. It is seeded by the same
 recursive copy as every other file in this tree, and Pi re-reads it when
 `/model` is opened.
 
+A dispatch that needs a different model from its template gets it written
+into its own agent file, never passed at dispatch time: `IMPLEMENT` and
+its per-dispatch copies carry `locked: true`, and Pi ignores a
+dispatch-time model override for a locked agent, so `subagent`'s own
+`model` parameter changes nothing there. `agent-plan-create --model <id>`
+is the supported route. It validates `<id>` against its allow-list
+(`ollama-cloud/deepseek-v4.1-flash`, `bbd-local/qwen3.5-35b-a3b`) before
+allocating a slot, then rewrites only `.model` in
+`${agents_dir}/IMPLEMENT-<n>.md`, keeping the lock and the permission
+rules, and leaves the base `IMPLEMENT.md` alone. `bbd-local` is
+deliberately outside `enabledModels` (it is not part of `/model`
+cycling), so pinning a dispatch to `bbd-local/qwen3.5-35b-a3b` is how that
+model gets used at all. The script's list is the source of truth for what
+is pinnable; see nix/scripts IMPLEMENTERS.md's "Agent dispatch scripts"
+section for the validation and cleanup rules.
+
 `config/agent/extensions/codex-failover-router/index.ts` is a LOCAL Pi
 extension (auto-discovered at `extensions/<name>/index.ts`, so no
 settings entry is involved) that registers exactly one VIRTUAL model,
@@ -1200,9 +1216,11 @@ committing, so it has no branch at all).
   its per-dispatch `IMPLEMENT-1`..`IMPLEMENT-10` slot copies into isolated
   git worktrees via `@gotgenes/pi-subagents-worktrees`; this slot count
   must stay in sync with `MAX_SLOTS` in
-  `nix/scripts/scripts/agent/agent-plan-create/run.sh`. See
-  `config/agent/AGENTS.md`'s "Worktrees" section for how dispatch/
-  validate/stage fits together.
+  `nix/scripts/scripts/agent/agent-plan-create/run.sh`. Per-dispatch model
+  selection is `agent-plan-create --model <id>`, which pins `.model` in the
+  copy and leaves the template's model and lock alone (see "Model
+  configuration" above). See `config/agent/AGENTS.md`'s "Worktrees"
+  section for how dispatch/validate/stage fits together.
 
 ## Composing long tool arguments (`agent-plan-create` and
 `agent-command-suggest`)

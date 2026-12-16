@@ -9,7 +9,7 @@ When developing plans, focus on quick iterations, and avoid making your own judg
 
 Subagent dispatch is background-only. Every `subagent` call MUST set `run_in_background: true`; never make a foreground/blocking call, since it blocks the turn on interactive permission prompts. Wait for the completion notification, read results with `get_subagent_result`, and use `steer_subagent` for mid-run redirection. Independent work is done as multiple parallel background agents, not as a sequence of foreground calls.
 
-Low-level subagent dispatches may set model `bbd-local/qwen3.5-35b-a3b` at the main agent's discretion.
+Low-level subagent dispatches may run on `bbd-local/qwen3.5-35b-a3b` at the main agent's discretion, selected with `--model bbd-local/qwen3.5-35b-a3b` on `agent-plan-create` (step 2 below). The `subagent` tool's own `model` parameter does nothing for these dispatches: their agent definitions are `locked: true`, and a locked agent ignores a dispatch-time model override.
 
 Any comment you write or edit must be a terse, present-tense statement of domain fact. No change history, no rationale for the change, no workstream or ticket references, and no multi-line narrative blocks — anything past roughly five lines is too long.
 
@@ -45,12 +45,12 @@ In order, once the plan is agreed:
     agent-plan-create --paths <touched-files-or-dirs> [--new-paths <to-be-created>] \
       --context <text> --steps <text> --out-of-scope <text> \
       [--style-guide <text>] [--notes <text>] [--research <text>] [--tools <comma-list>] \
-      [--allow-bash <cmd>]...
+      [--allow-bash <cmd>]... [--model <id>]
     ```
 
     --paths, --context, --steps and --out-of-scope are required; the optional ones only add their section (and, for --tools, the required-tool preflight) when given. Every --paths entry must exist on disk (resolved cwd-relative or absolute), so declare anything the subagent is expected to create with --new-paths instead. The script picks the first free slot in 1..10, grants the per-dispatch copy exactly the plain `agent-validate` allow rule, and atomically writes the plan file. It prints ONLY the plan path on stdout — the slot number and all diagnostics go to stderr — so capture that one line for the dispatch prompt below.
 
-    Plan correctness is the planning agent's own discipline: every --paths entry must exist on disk, every to-be-created entry must be declared via --new-paths, and any tool the plan's checks need must be listed in --tools. Plan-specific permissions are planning metadata too — decide them while writing the plan, and declare them inline on the allocating call with `--allow-bash <cmd>`, repeated once per verbatim command. Each rule is an exact string match on the whole command, merged into the per-dispatch definition in the order given, so specific allows land after the template's broad denies; there is no separate after-the-fact amendment mode.
+    Plan correctness is the planning agent's own discipline: every --paths entry must exist on disk, every to-be-created entry must be declared via --new-paths, and any tool the plan's checks need must be listed in --tools. Plan-specific permissions are planning metadata too — decide them while writing the plan, and declare them inline on the allocating call with `--allow-bash <cmd>`, repeated once per verbatim command. Each rule is an exact string match on the whole command, merged into the per-dispatch definition in the order given, so specific allows land after the template's broad denies; there is no separate after-the-fact amendment mode. The model is the same kind of metadata: `--model <id>` pins the dispatch to an id from the script's allow-list, and omitting it keeps the template's model.
 3. Dispatch IMPLEMENT-<n> with the short prompt below, always with run_in_background true — background-only, never a foreground call. Use the plan path agent-plan-create printed on stdout. Worktree isolation is automatic; nothing extra to do for it. The prompt:
 
     ```
@@ -110,7 +110,7 @@ SUGGEST, the human REVIEWS and EXECUTES.
    containing quotes, backslashes or backticks must be composed with the
    same heredoc-to-variable pattern -- canonical write-up and worked example
    in `nix/agentic-ai-stack/IMPLEMENTERS.md`, section Composing long tool
-   arguments, lines `1150-1227` (fall back to the heading if they have
+   arguments, lines `1225-1302` (fall back to the heading if they have
    drifted).
 2. Tell the user to run `agent-command-run <NNN>`. The runner always prints the
    complete script for review and asks for confirmation before executing it, so

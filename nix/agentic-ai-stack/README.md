@@ -131,9 +131,10 @@ the final redirect URL or authorization code back at the prompt.
 provider, `bbd-local`, pointing at the `llama-server` router on
 `http://big-boi-desktop.lan:8010/v1` with the single model alias
 `qwen3.5-35b-a3b`. It sits deliberately outside `enabledModels` — it is
-not part of model cycling, it is chosen per dispatch, e.g. the
-`subagent` tool's own `model` parameter set to
-`bbd-local/qwen3.5-35b-a3b`.
+not part of model cycling, it is chosen per dispatch, with
+`agent-plan-create --model bbd-local/qwen3.5-35b-a3b` (the dispatch's
+agent definition is `locked: true`, so the `subagent` tool's own `model`
+parameter cannot override it).
 
 Its `apiKey` is `$LLAMA_API_KEY`, environment interpolation, never a
 value in this repo: the host decrypts the `llama-server-key` agenix

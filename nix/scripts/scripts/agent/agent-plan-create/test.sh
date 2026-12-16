@@ -140,6 +140,38 @@ assert_before() {
   return 0
 }
 
+assert_frontmatter_scalar() {
+  # assert_frontmatter_scalar <file> <key> <expected> <label>: reads one
+  # `key: value` pair out of the frontmatter block only (the body may carry
+  # anything), tolerating the optional double quotes yq may put around a
+  # scalar.
+  local file="$1" key="$2" expected="$3" label="$4" actual
+  actual="$(awk -v key="$key" '
+    NR == 1 { next }
+    $0 == "---" { exit }
+    index($0, key ":") == 1 { sub("^[^:]*:[ ]*", ""); print; exit }
+  ' "$file")"
+  actual="${actual%\"}"
+  actual="${actual#\"}"
+  if [[ "$actual" != "$expected" ]]; then
+    fail "$label: expected '${key}: ${expected}' in $file, got '${actual}'"
+  fi
+  return 0
+}
+
+assert_nothing_allocated() {
+  # assert_nothing_allocated <label> <definitions-before> <plans-before>: an
+  # argument error must neither leak a slot nor leave a plan file behind.
+  local label="$1" definitions_before="$2" plans_before="$3"
+  if [[ "$(definitions_count)" != "$definitions_before" ]]; then
+    fail "$label: no dispatch slot may be allocated, found $(definitions_count) definition(s) (was $definitions_before)"
+  fi
+  if [[ "$(plan_files_count)" != "$plans_before" ]]; then
+    fail "$label: no plan file may be written, found $(plan_files_count) plan file(s) (was $plans_before)"
+  fi
+  return 0
+}
+
 # --- fixture ---------------------------------------------------------------
 
 ROOT="$(mktemp -d)"
@@ -173,13 +205,20 @@ mkdir -p "$FIXTURE_REPO/.git" "$AGENTS_DIR" "$PLAN_DIR"
 : >"$FIXTURE_REPO/notes.md"
 : >"$FIXTURE_REPO/script.sh"
 
+# The model the fixture template carries. --model has to land on top of an
+# existing, allow-listed template model, because omitting it is the path that
+# must leave that value (and the lock) strictly alone.
+TEMPLATE_MODEL="ollama-cloud/deepseek-v4.1-flash"
+
 # A minimal dispatch template, shaped like the global IMPLEMENT.md: a
-# frontmatter block carrying an existing permission rule (which the merge must
-# leave alone) plus a body.
+# frontmatter block carrying a model, its lock, and an existing permission rule
+# (which the merge must leave alone), plus a body.
 printf '%s\n' \
   '---' \
   'name: IMPLEMENT' \
   'description: fixture dispatch template' \
+  "model: ${TEMPLATE_MODEL}" \
+  'locked: true' \
   'permission:' \
   '  bash:' \
   '    "some-other-command": allow' \
@@ -197,6 +236,32 @@ definitions_count() {
     fi
   done
   printf '%s\n' "$count"
+}
+
+plan_files_count() {
+  # Prints how many dispatch plan files exist in the fixture plan dir.
+  local count=0 f
+  for f in "$PLAN_DIR"/IMPLEMENT-*.md; do
+    count=$((count + 1))
+  done
+  printf '%s\n' "$count"
+}
+
+latest_definition() {
+  # Prints the per-dispatch definition with the highest slot number: a run
+  # takes the first free slot, so that is the one the most recent successful
+  # invocation allocated.
+  local f name n latest="" latest_n=0
+  for f in "$AGENTS_DIR"/IMPLEMENT-*.md; do
+    name="${f##*/}"
+    [[ "$name" =~ ^IMPLEMENT-([0-9]+)\.md$ ]] || continue
+    n="${BASH_REMATCH[1]}"
+    if [[ "$n" -gt "$latest_n" ]]; then
+      latest_n="$n"
+      latest="$f"
+    fi
+  done
+  printf '%s\n' "$latest"
 }
 
 invoke_plan_create() {
@@ -357,9 +422,145 @@ scenario_docs_paths_status() {
   fi
 }
 
+# Without --model the per-dispatch copy must keep the template's model and its
+# lock exactly: omission is the unchanged-behaviour path, and a copy rewritten
+# there would silently change what every default dispatch runs.
+scenario_model_default() {
+  local out="$ROOT/model-default.out" err="$ROOT/model-default.err" status=0 definition
+
+  if invoke_plan_create --paths "$FIXTURE_REPO/notes.md" \
+    --context context --steps steps --out-of-scope scope >"$out" 2>"$err"; then
+    status=0
+  else
+    status=$?
+  fi
+
+  if [[ "$status" -ne 0 ]]; then
+    fail "model default: agent-plan-create exited $status; output was:"
+    cat "$out" "$err" >&2
+    return 0
+  fi
+
+  definition="$(latest_definition)"
+  if [[ -z "$definition" || ! -f "$definition" ]]; then
+    fail "model default: no per-dispatch definition was allocated"
+    return 0
+  fi
+  assert_frontmatter_scalar "$definition" model "$TEMPLATE_MODEL" \
+    "model default: omitting --model keeps the template's model"
+  assert_frontmatter_scalar "$definition" locked true \
+    "model default: omitting --model keeps the template's lock"
+  assert_line_once "$definition" '"agent-validate": allow' \
+    "model default: the validate rule is still merged"
+  assert_line_once "$definition" 'some-other-command' \
+    "model default: the template's own rules are still preserved"
+}
+
+# An allowed --model is written into the per-dispatch definition -- the only
+# place a locked agent can be given one -- while the lock and every permission
+# rule survive untouched.
+scenario_model_override() {
+  local model="$1" label="$2"
+  local out="$ROOT/model-override-$label.out" err="$ROOT/model-override-$label.err" status=0 definition
+
+  if invoke_plan_create --paths "$FIXTURE_REPO/notes.md" \
+    --context context --steps steps --out-of-scope scope \
+    --model "$model" >"$out" 2>"$err"; then
+    status=0
+  else
+    status=$?
+  fi
+
+  if [[ "$status" -ne 0 ]]; then
+    fail "model override ($label): agent-plan-create exited $status; output was:"
+    cat "$out" "$err" >&2
+    return 0
+  fi
+
+  definition="$(latest_definition)"
+  if [[ -z "$definition" || ! -f "$definition" ]]; then
+    fail "model override ($label): no per-dispatch definition was allocated"
+    return 0
+  fi
+  assert_frontmatter_scalar "$definition" model "$model" \
+    "model override ($label): the requested model is written into the definition"
+  assert_frontmatter_scalar "$definition" locked true \
+    "model override ($label): the lock survives the model pin"
+  assert_line_once "$definition" '"agent-validate": allow' \
+    "model override ($label): the validate rule is still merged"
+  assert_line_once "$definition" 'some-other-command' \
+    "model override ($label): the template's own rules are still preserved"
+  assert_no_explicit_key "$definition" "model override ($label): no YAML explicit-key line"
+}
+
+# A model outside the allow-list is rejected before a slot exists, so nothing is
+# left behind -- a slot leaked on a typo would stay leaked until someone
+# cleaned it up by hand.
+scenario_model_invalid() {
+  local out="$ROOT/model-invalid.out" err="$ROOT/model-invalid.err" status=0
+  local unlisted="some-provider/some-model"
+  local definitions_before plans_before
+  definitions_before="$(definitions_count)"
+  plans_before="$(plan_files_count)"
+
+  if invoke_plan_create --paths "$FIXTURE_REPO/notes.md" \
+    --context context --steps steps --out-of-scope scope \
+    --model "$unlisted" >"$out" 2>"$err"; then
+    status=0
+  else
+    status=$?
+  fi
+
+  if [[ "$status" -eq 0 ]]; then
+    fail "model invalid: an unlisted --model must exit non-zero"
+  fi
+  if ! grep -q -F -- "$unlisted" "$out" "$err"; then
+    fail "model invalid: the error must name the rejected value; output was:"
+    cat "$out" "$err" >&2
+  fi
+  if ! grep -q -F -- "Allowed models:" "$out" "$err"; then
+    fail "model invalid: the error must list the allowed models; output was:"
+    cat "$out" "$err" >&2
+  fi
+  assert_nothing_allocated "model invalid" "$definitions_before" "$plans_before"
+}
+
+# --model with no value is an argument error too, and like the allow-list
+# rejection it must not allocate anything.
+scenario_model_requires_value() {
+  local out="$ROOT/model-missing-value.out" err="$ROOT/model-missing-value.err" status=0
+  local definitions_before plans_before
+  definitions_before="$(definitions_count)"
+  plans_before="$(plan_files_count)"
+
+  if invoke_plan_create --paths "$FIXTURE_REPO/notes.md" \
+    --context context --steps steps --out-of-scope scope \
+    --model >"$out" 2>"$err"; then
+    status=0
+  else
+    status=$?
+  fi
+
+  if [[ "$status" -eq 0 ]]; then
+    fail "model missing value: --model with no value must exit non-zero"
+  fi
+  # The script's status/error lines come from printing-and-output, which
+  # echoes to stdout, so the message may be on either stream.
+  if ! grep -q -F -- "--model" "$out" "$err"; then
+    fail "model missing value: the error must name --model; output was:"
+    cat "$out" "$err" >&2
+  fi
+  assert_nothing_allocated "model missing value" "$definitions_before" "$plans_before"
+}
+
 scenario_allow_bash_requires_value
 scenario_grants
 scenario_docs_paths_status
+scenario_model_default
+scenario_model_override "$TEMPLATE_MODEL" "template"
+scenario_model_override "bbd-local/qwen3.5-35b-a3b" "bbd-local"
+scenario_model_invalid
+scenario_model_requires_value
 
 if [[ "$failures" -ne 0 ]]; then
   printf '%s assertion(s) failed\n' "$failures" >&2

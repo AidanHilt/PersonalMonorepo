@@ -548,6 +548,22 @@ scripts:
   plan as repo-relative lists. They are never turned into `agent-validate`
   arguments and never appear in the allow rules, so the plan file's
   `## Planning paths` section is descriptive, not executable.
+- **The dispatch model is chosen on the same call.** `IMPLEMENT.md` carries
+  `locked: true`, and pi ignores a dispatch-time model override for a locked
+  agent, so `subagent`'s own `model` parameter cannot change what an
+  `IMPLEMENT-<n>` dispatch runs on. `agent-plan-create --model <id>` is the
+  supported way to pick one: it validates `<id>` against an explicit
+  allow-list (`ollama-cloud/deepseek-v4.1-flash`, `bbd-local/qwen3.5-35b-a3b`)
+  before any slot is allocated, then rewrites only `.model` in the per-dispatch
+  definition via `yq` (with the value passed through `strenv`, never into the
+  expression text), so `locked: true` and the template's permission rules are
+  kept and the base template itself is never touched. A rejected or missing
+  value exits non-zero with no definition and no plan file written; a failed
+  frontmatter rewrite releases the slot instead of leaking it. Omitting the
+  flag changes nothing, so the default dispatch keeps the template's model
+  exactly as before. A model added here must exist in the provider config
+  first -- an id the provider does not serve fails at dispatch, not at flag
+  validation.
 - **`agent-slot-cleanup`** frees one dispatch slot at the file level,
   removing exactly the two files `agent-plan-create` allocates for it:
   `${PI_CODING_AGENT_DIR:-/var/lib/pi/.pi/agent}/agents/IMPLEMENT-<n>.md` (the
