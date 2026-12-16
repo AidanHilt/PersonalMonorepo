@@ -217,7 +217,8 @@ Both are `task: backup` (incremental: Longhorn takes one full backup of a volume
 tick cannot stampede the cache-less backup plane, and both write through the backup plane's S3 endpoint
 (`s3://longhorn-backups@local/` in the cluster's Longhorn values). Being `longhorn.io` CRs in `longhorn-system`, they
 require Longhorn's CRDs to exist first; that ordering is what the master-stack sync waves give (Longhorn is wave `-10`,
-this app wave `9`).
+this app wave `9`). Each job also carries `spec.name`, equal to its `metadata.name`: Longhorn 1.8's datastore validation
+rejects a `RecurringJob` whose `spec.name` is empty or differs from `metadata.name` (`invalid job Name empty`).
 
 ### Opting a volume in
 

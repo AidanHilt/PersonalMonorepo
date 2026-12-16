@@ -42,7 +42,9 @@ set -euo pipefail
 # keep SC2154 quiet and are rewritten at build time.
 : "${EXE_kubectl:=}" # runtime-dependency placeholder, substituted at build time
 : "${EXE_jq:=}"      # runtime-dependency placeholder, substituted at build time
-readonly KUBECTL="${EXE_kubectl}"
+# BACKUP_STACK_TESTS_KUBECTL redirects every API call at a stub, which is how the
+# sibling test.sh harness drives the tiers without a cluster.
+readonly KUBECTL="${BACKUP_STACK_TESTS_KUBECTL:-${EXE_kubectl}}"
 readonly JQ="${EXE_jq}"
 
 #--- Options ----------------------------------------------------------------
@@ -147,6 +149,9 @@ readonly DIR_CACHE_BOUND=60
 # cleanup can find exactly its own fixtures.
 RUN_ID="$(date +%Y%m%d%H%M%S)-${RANDOM}"
 readonly RUN_ID
+# The recorded marker digests are the only state this script keeps on disk;
+# TMPDIR keeps the test harness's copies out of a shared /tmp.
+readonly MARKER_DIR="${TMPDIR:-/tmp}"
 
 PASSED=()
 FAILED=()
@@ -778,10 +783,14 @@ run_pvc_pod() {
   local script="$4"
   local marker="${5:--}"
 
-  local pod="backup-stack-tests-${suffix}"
+  # The run id in the name is what keeps a leftover fixture from an earlier run
+  # (--keep, or an interrupted one) harmless: it can never share a name with
+  # this run's pod, and a Pod's env is immutable, so an apply onto an existing
+  # pod is rejected rather than turned into an update.
+  local pod="backup-stack-tests-${RUN_ID}-${suffix}"
   PVC_POD_LOGS=""
 
-  kc apply -f - >/dev/null <<EOF
+  if ! kc apply -f - >/dev/null <<EOF; then
 apiVersion: v1
 kind: Pod
 metadata:
@@ -825,9 +834,7 @@ spec:
       persistentVolumeClaim:
         claimName: ${pvc}
 EOF
-
-  if ! kc -n "$ns" get pod "$pod" >/dev/null 2>&1; then
-    print_error "could not create the fixture pod ${ns}/${pod} for PVC ${pvc}"
+    print_error "could not apply the fixture pod ${ns}/${pod} for PVC ${pvc}"
     return 1
   fi
   if ! wait_pod_terminal "$ns" "$pod" "$(scaled "$POD_WAIT")" "using PVC ${pvc}"; then
@@ -921,7 +928,7 @@ ensure_recurring_job_for_group() {
   fi
 
   print_warning "no enabled RecurringJob groups '${JOB_GROUP}'; --ephemeral-recurring-job: applying the fixture job ${LONGHORN_NS}/${EPHEMERAL_JOB_NAME} on cron '${EPHEMERAL_JOB_CRON}' instead"
-  kc apply -f - >/dev/null <<EOF
+  if ! kc apply -f - >/dev/null <<EOF; then
 apiVersion: longhorn.io/v1beta2
 kind: RecurringJob
 metadata:
@@ -933,6 +940,9 @@ metadata:
 spec:
   # A RecurringJob is namespaced, but Longhorn only ever reads them from its own
   # namespace, exactly like the chart's own longhornRecurringJobs.
+  # Longhorn 1.8's datastore validation rejects a job whose spec.name is empty or
+  # differs from metadata.name ("invalid job Name empty"), so both carry it.
+  name: ${EPHEMERAL_JOB_NAME}
   cron: $(yaml_str "$EPHEMERAL_JOB_CRON")
   task: backup
   # The label side of the contract: the scratch PVC carries
@@ -943,9 +953,12 @@ spec:
   concurrency: 1
   parameters: {}
 EOF
+    print_error "the API server rejected the ephemeral RecurringJob ${LONGHORN_NS}/${EPHEMERAL_JOB_NAME} (its error is above), and nothing else groups '${JOB_GROUP}', so no backup can start"
+    return 1
+  fi
 
   if ! ephemeral_recurring_job_enabled; then
-    print_error "could not apply the ephemeral RecurringJob ${LONGHORN_NS}/${EPHEMERAL_JOB_NAME}, or it came back disabled"
+    print_error "the ephemeral RecurringJob ${LONGHORN_NS}/${EPHEMERAL_JOB_NAME} is unreadable or came back disabled"
     return 1
   fi
   return 0
@@ -1208,7 +1221,7 @@ write_marker() {
     print_error "the writer pod for ${name} did not report the marker data"
     return 1
   fi
-  printf '%s\n%s\n' "$blob" "$marker_line" >"/tmp/${RUN_ID}-${name}.marker"
+  printf '%s\n%s\n' "$blob" "$marker_line" >"${MARKER_DIR}/${RUN_ID}-${name}.marker"
   return 0
 }
 
@@ -1216,12 +1229,12 @@ write_marker() {
 verify_marker() {
   local name="$1"
   local expect_blob expect_marker want_marker
-  if [[ ! -f "/tmp/${RUN_ID}-${name}.marker" ]]; then
+  if [[ ! -f "${MARKER_DIR}/${RUN_ID}-${name}.marker" ]]; then
     print_error "no recorded marker for ${name}; it was never written in this run"
     return 1
   fi
-  expect_blob="$(grep -o '^BLOB-SHA256=[0-9a-f]*' "/tmp/${RUN_ID}-${name}.marker")"
-  expect_marker="$(grep -o '^MARKER=.*' "/tmp/${RUN_ID}-${name}.marker")"
+  expect_blob="$(grep -o '^BLOB-SHA256=[0-9a-f]*' "${MARKER_DIR}/${RUN_ID}-${name}.marker")"
+  expect_marker="$(grep -o '^MARKER=.*' "${MARKER_DIR}/${RUN_ID}-${name}.marker")"
   want_marker="${expect_marker#MARKER=}"
 
   if ! run_pvc_pod "$NAMESPACE" "$name" "reader-${name}" "$READER_SCRIPT" "$want_marker"; then
@@ -1379,9 +1392,16 @@ tier1() {
     return 1
   fi
 
-  step "Longhorn has an enabled RecurringJob for backup group '${JOB_GROUP}'" ensure_recurring_job_for_group
-  step "scratch PVC ${NAMESPACE}/scratch is Longhorn-backed, filled with marker data and backed up" \
-    ensure_backed_up_pvc scratch
+  # The scratch-PVC backup drill depends on a job that actually groups
+  # $JOB_GROUP: without one no backup ever starts, so a failed gate skips that
+  # drill instead of burning BACKUP_WAIT on a wait that cannot succeed. The
+  # consumer checks below are independent of Longhorn and always run.
+  if step "Longhorn has an enabled RecurringJob for backup group '${JOB_GROUP}'" ensure_recurring_job_for_group; then
+    step "scratch PVC ${NAMESPACE}/scratch is Longhorn-backed, filled with marker data and backed up" \
+      ensure_backed_up_pvc scratch
+  else
+    check_skip "scratch PVC ${NAMESPACE}/scratch backup drill (it depends on the Longhorn gate above: no enabled RecurringJob groups '${JOB_GROUP}', so no backup can start)"
+  fi
   step "SeaweedFS filer has its Drive remote mounted at ${FILER_MOUNT_DIR}" check_filer_mount
   step "SeaweedFS data plane accepts a write and reads it back (bucket ${BUCKET_SEAWEEDFS})" \
     canary_run "$SEAWEEDFS_NS" "$SECRET_SEAWEEDFS" AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY \

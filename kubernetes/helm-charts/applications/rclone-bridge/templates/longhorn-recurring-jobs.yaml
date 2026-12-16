@@ -36,6 +36,9 @@ metadata:
     app.kubernetes.io/managed-by: {{ $.Release.Service }}
     backup.aidanhilt.com/recurring-job-group: {{ $group }}
 spec:
+  # Longhorn 1.8's datastore validation rejects a job whose `spec.name` is empty or differs from `metadata.name` ("invalid
+  # job Name empty"), so the job's own copy of the name is derived from the group exactly like the name above.
+  name: {{ printf "longhorn-backup-%s" $group }}
   # A backup job (Longhorn's other tasks are `snapshot` and `filesystem-trim`).
   task: backup
   cron: {{ $job.cron | quote }}

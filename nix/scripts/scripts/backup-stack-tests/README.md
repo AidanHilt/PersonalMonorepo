@@ -31,13 +31,24 @@ never deploys, repairs, or reconfigures them:
   its own minutes-cadence `RecurringJob` (`backup-stack-tests-ephemeral`,
   deliberately not named like a chart job) so the backup happens within
   minutes instead of within a cron interval, and cleanup deletes it again.
-  Without the flag the missing job is a FAIL, exactly as before.
+  Without the flag the missing job is a FAIL, exactly as before. The fixture
+  carries `spec.name` equal to its `metadata.name`, because Longhorn 1.8's
+  datastore validation rejects a `RecurringJob` without it (`invalid job Name
+  empty`); if the API still rejects the apply, the gate records that FAIL and
+  the tier skips its dependent scratch-PVC backup drill instead of waiting for
+  a backup nothing would start. The SeaweedFS and CNPG checks in tier1 do not
+  depend on Longhorn and run either way.
 
 The only objects it creates are its own fixtures - the `--namespace`
 namespace holding scratch PVCs and marker data, short-lived canary pods
 next to the Secret each one mounts, and the `--ephemeral-recurring-job`
 `RecurringJob` - and it removes them again unless
-`--keep` is given. Consumer credentials reach a canary only as
+`--keep` is given. Fixture pods carry the run id in their name, so a pod a
+previous run left behind (a `--keep` run, or an interrupted one) can never
+collide with this run's: a Pod's env is immutable, and an apply onto an
+existing pod would be rejected rather than updated. Cleanup deletes fixtures
+by the `backup-stack-tests/run-id` label, so it never touches another run's.
+Consumer credentials reach a canary only as
 `secretKeyRef` env vars, so they are never written to disk: a Secret cannot
 be mounted across namespaces, which is why each canary runs in its
 consumer's own namespace (`longhorn-system`, `postgres`, `seaweedfs`)
@@ -114,6 +125,16 @@ are dominated by cron rather than by the stack:
   three ticks each (record the claim, archive the vanished one, then stamp
   the re-created one). A full tier2 therefore takes tens of minutes by
   design; the multiplier is the knob.
+
+## Tests
+
+The script has a `test.sh` harness (`nix build .#checks.<system>.backup-stack-tests-test`
+from `nix/scripts`). It runs the built script against a stub `kubectl`, handed
+over through `BACKUP_STACK_TESTS_KUBECTL`, so it needs no cluster: it asserts
+that a `RecurringJob` the API rejects fails the Longhorn gate and skips the
+dependent backup drill while the independent SeaweedFS and CNPG checks still
+run, and that a fixture pod left behind by an earlier run is never updated in
+place nor deleted.
 
 ## What this deliberately does not do
 
