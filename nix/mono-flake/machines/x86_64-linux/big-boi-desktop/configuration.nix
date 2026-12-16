@@ -21,11 +21,14 @@
 
     ../../../modules/roles/nixos/fixed-ip-machine.nix
     ../../../modules/roles/nixos/nvidia.nix
+    ../../../modules/roles/nixos/server/llama-server.nix
     ../../../modules/roles/nixos/vscode-server.nix
     ../../../modules/roles/nixos/desktop/virtual-machine.nix
 
     ../../../modules/roles/universal/personal-development.nix
   ];
+
+  services.llama-server.enable = true;
 
   boot.loader.grub = {
     enable = true;

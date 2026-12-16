@@ -41,6 +41,29 @@ fi
 readonly GITHUB_TOKEN="${github_token}"
 readonly EXA_API_KEY="${exa_api_key}"
 
+# LLAMA_API_KEY is the one launcher secret that does NOT come from KeePass. It
+# is the agenix secret llama-server-key, which the mono-flake deployment
+# already decrypts on this host (agenix's default secret path, /run/agenix/,
+# is the same for nix-darwin and NixOS), and the launchers read that file
+# directly instead of holding a second copy -- so this script and
+# big-boi-desktop's systemd llama-server unit share exactly one token.
+# LLAMA_API_KEY_FILE overrides the path for a host with a nonstandard agenix
+# mount.
+readonly LLAMA_API_KEY_FILE="${LLAMA_API_KEY_FILE:-/run/agenix/llama-server-key}"
+
+print_debug "Reading LLAMA_API_KEY from ${LLAMA_API_KEY_FILE}"
+llama_api_key=""
+if [[ -f "${LLAMA_API_KEY_FILE}" ]] && [[ -r "${LLAMA_API_KEY_FILE}" ]]; then
+  llama_api_key="$(<"${LLAMA_API_KEY_FILE}")"
+fi
+if [[ -z "${llama_api_key}" ]]; then
+  print_error "LLAMA_API_KEY unavailable: '${LLAMA_API_KEY_FILE}' is missing, unreadable, or empty"
+  print_error "Fix: declare age.secrets.llama-server-key in nix/mono-flake/modules/roles/universal/personal-development.nix, deploy this host, then rerun (nonstandard agenix path: set LLAMA_API_KEY_FILE)"
+  exit 1
+fi
+
+readonly LLAMA_API_KEY="${llama_api_key}"
+
 print_status "Launching pi agent sandbox"
 
 # KUBECONFIG points at the MERGED view gen-kubeconfig rebuilds on every
@@ -50,6 +73,7 @@ print_status "Launching pi agent sandbox"
 exec "${NIX}" run "${PERSONAL_MONOREPO_LOCATION}/nix/agentic-ai-stack#start-agent" -- \
   --secret "GITHUB_TOKEN=${GITHUB_TOKEN}" \
   --secret "EXA_API_KEY=${EXA_API_KEY}" \
+  --secret "LLAMA_API_KEY=${LLAMA_API_KEY}" \
   --secret "KUBECONFIG=${HOME}/.config/pi-sandbox/kubeconfigs/agent-kubeconfig.yaml" \
   --add "${PERSONAL_MONOREPO_LOCATION}" \
   --add "$HOME/.config/pi-sandbox/kubeconfigs" \

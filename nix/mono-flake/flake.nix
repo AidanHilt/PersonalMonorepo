@@ -93,10 +93,7 @@
       allSystems = import inputs.systems;
       systems = nixpkgs.lib.filter (sys: builtins.pathExists (./machines + "/${sys}")) allSystems;
 
-      # The single place new, extra (unoverlaid) package sets are declared.
-      # Each entry gets built for every system and threaded into specialArgs
-      # (and home-manager's extraSpecialArgs) as `pkgs-<name>` -- see
-      # lib-internal/packages.nix's genExtraPkgsFor and lib-internal/builders.nix.
+      # Lets us build extra pkg objects from inputs, to easily manage multiple pins
       extraPkgsInputs = {
         unstable = inputs.nixpkgs-unstable;
       };
@@ -130,25 +127,6 @@
         inherit platformOverlays;
       };
 
-<<<<<<< HEAD
-      # Every host this flake defines, NixOS and Darwin alike, keyed by
-      # hostname. Reading `config.system.build.toplevel.name` for each one is
-      # what forces that host's complete module evaluation (option fixpoint,
-      # every imported module, every package reference), so a host that cannot
-      # evaluate fails the `host-evaluation` check below. A derivation's `name`
-      # is a plain string, not a store path, so this report carries no build
-      # dependency on any toplevel output: this check evaluates every host, it
-      # never builds one.
-=======
-      # ---- checks -------------------------------------------------------
-      # `checks.<system>.agent-validate` is the attribute name agent-validate's
-      # flake contract requires for any path at or below this flake's root; the
-      # derivation it points at is deliberately named `aggregate-check` (same
-      # convention as nix/scripts and nix/agentic-ai-stack) so it is never
-      # confused with the `agent-validate` script package from the scripts
-      # flake. See the "Checks" section of IMPLEMENTERS.md.
-
->>>>>>> pi-agent-ee944046-865d-42b
       hostReport = builtins.toJSON (
         lib.mapAttrs (_hostname: hostConfig: hostConfig.config.system.build.toplevel.name) (
           allConfigs.nixosConfigurations // allConfigs.darwinConfigurations
@@ -160,10 +138,6 @@
         let
           pkgs = pkgsFor.${system};
 
-          # Explicit fixtures, each independently buildable
-          # (`nix build .#checks.<system>.<name>`) -- no marker-file
-          # test-discovery framework. Every check the aggregate covers is
-          # named here.
           fixtureChecks = {
             host-evaluation = pkgs.runCommand "host-evaluation" { } ''
               mkdir -p $out
