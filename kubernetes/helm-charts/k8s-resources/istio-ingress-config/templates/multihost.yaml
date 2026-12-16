@@ -1,19 +1,3 @@
-{{- /* Every ingress with `multiHost: true` renders one VirtualService per
-       hostname, and all of them bind to the single `internal-gateway` below —
-       but nothing else in the repository defines that Gateway, so this template
-       has to. The hostname each VirtualService serves is computed once, here,
-       and collected into three dicts: $ingressHosts (per ingress),
-       $gatewayHosts (the union across ingresses, which backs the Gateway's
-       port-80 server) and $rootHosts (the same hosts grouped by root hostname,
-       which backs the per-root port-443 servers and their aggregated
-       Issuer/Certificate). The Gateway's `hosts:`, the Certificates' `dnsNames:`
-       and the VirtualServices' `hosts:` therefore all read from the same
-       expressions and cannot drift apart. A subdomain-qualified ingress cannot
-       serve a bare IP address hostname, so those are dropped for it — and even
-       for an ingress without a subdomain a bare-IP root is left out of
-       $rootHosts, because a Vault PKI dNSName entry that is an IP literal is
-       rejected (main.yaml likewise mints no Issuer/Certificate for its IP-only
-       gateways), so such a host stays on the plaintext port-80 server. */ -}}
 {{- $gatewayHosts := dict }}
 {{- $ingressHosts := dict }}
 {{- $rootHosts := dict }}

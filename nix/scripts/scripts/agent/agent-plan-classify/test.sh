@@ -695,19 +695,6 @@ scenario_flake_build_phase() {
   fi
 }
 
-# A chart that declares dependencies is dependency-built before it is linted.
-# Dispatch worktrees never hold the gitignored charts/*.tgz subcharts, so
-# linting first fails on a missing subchart template ("no template ...
-# associated with template") instead of on anything in the change. The
-# dependency build is its own check entry, ahead of the lint, so its failure is
-# recorded against "helm dependency build(...)" rather than surfacing as a
-# confusing lint error -- which is what makes an unresolvable dependency
-# attributable. The resolution itself is helm's to run and is deliberately not
-# executed here: a harness only exercises the classification/emission
-# functions and never a project linter (see "Adding a test for a script, lib,
-# or source function" in IMPLEMENTERS.md), so what is asserted is that the
-# checks are emitted, labelled, and ordered the way a resolution failure needs
-# them to be.
 scenario_helm_dependency_build() {
   reset_state
 

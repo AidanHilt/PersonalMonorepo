@@ -436,6 +436,60 @@ Known gaps, left to follow-up work:
 - teardown runs without a confirmation prompt, matching `cluster-teardown`'s
   behaviour.
 
+## Local model server (`llama-server`)
+
+`machines/x86_64-linux/big-boi-desktop/configuration.nix` imports
+`modules/roles/nixos/server/llama-server.nix`, which runs `llama-swap`
+(nixpkgs' `services.llama-swap`) in front of llama.cpp's `llama-server` on
+the RTX 5080 (CUDA build, `--parallel 1`, q8_0 KV cache, GPU offload fitted
+by llama.cpp, context default 65536). It is the model endpoint the `pi` sandbox
+dispatches low-level subagents to:
+
+- base URL `http://big-boi-desktop.lan:8010/v1`
+- bearer token from the `llama-server-key` agenix secret
+- model alias `qwen3.5-35b-a3b` (GGUF `unsloth/Qwen3.5-35B-A3B`, Q3_K_S)
+- `-c` / `--port` / idle eviction via the role's `contextSize` / `port` /
+  `idleTimeout` options, the remaining per-model flags via `extraFlags`
+
+GPU layer offload is not pinned: the role passes no `--n-gpu-layers`, so
+llama.cpp fits as many layers as the free VRAM allows and a model that no
+longer fits loads partly on CPU instead of failing the allocation outright.
+
+llama-swap owns port 8010 and serves each request from a `llama-server`
+child on a private loopback port. The service itself is always on
+(`wantedBy multi-user.target`); the model is not. A request for a model
+that is not loaded swaps the child in, and `idleTimeout` (default 1800 s,
+llama-swap's per-model `ttl`) unloads it again, so VRAM is held only while
+something is actually being answered. `systemctl status llama-swap` and
+`journalctl -u llama-swap -f` show the swaps; `systemctl stop llama-swap`
+releases the GPU entirely and `systemctl start llama-swap` brings the
+endpoint back.
+
+llama-swap forwards client `Authorization` headers unmodified; the child
+`llama-server` is what validates them (its `--api-key` is read from the
+unit's credentials directory, so the token never reaches the Nix store).
+
+One-time actions after the first deploy (the `.age` file is created
+interactively, so it is not in the repo):
+
+1. `openssl rand -hex 32` for the token, then `agenix -e
+   llama-server-key.age` from `nix/mono-flake/secrets/` with that value
+   (bare token, no `KEY=` prefix — `--api-key` takes one value).
+2. Deploy big-boi-desktop and every pi host (hyperion included):
+   `secrets.nix` grants the file to `user-machines`, and
+   `modules/roles/universal/personal-development.nix` declares
+   `age.secrets.llama-server-key`, so each host decrypts it to
+   `/run/agenix/llama-server-key` at boot. The launchers in `nix/scripts`
+   read that file for `LLAMA_API_KEY`; big-boi-desktop's unit loads the
+   same file via `LoadCredential`.
+3. Nothing else: the child fetches the model itself (`-hf
+   unsloth/Qwen3.5-35B-A3B-GGUF:Q3_K_S`) on its first spawn, into
+   `LLAMA_CACHE`, `/var/lib/llama-server`, which survives restarts and
+   swaps. That first request therefore pulls ~17 GB before it answers —
+   llama-swap waits on it (its health-check budget is an hour for exactly
+   this) — so send one and leave it running; every later request loads the
+   quant from disk instead.
+
 ## Common tasks
 
 Prefer these scripts (all under `nix/scripts/scripts/`, all require

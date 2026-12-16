@@ -236,18 +236,6 @@ run_create() {
     exit 1
   fi
 
-  # --paths entries are resolved relative to the CURRENT WORKING DIRECTORY
-  # (or taken as-is if absolute) -- see resolve_path -- NOT relative to the
-  # repo root. A planner invoking this from somewhere other than the repo
-  # root can easily pass a path that doesn't actually exist once resolved;
-  # that used to only produce a classify_paths "not found on disk" warning,
-  # which let a broken tool preflight get generated and dispatched anyway.
-  # Treat it as a hard error instead, before anything (including a dispatch
-  # slot) gets allocated.
-  #
-  # --paths is a planning-time CLI list, so it is split exactly once here,
-  # into an array, and passed to classify_paths verbatim from then on:
-  # classification never rejoins paths into a string and never re-splits one.
   local -a path_args=()
   read -r -a path_args <<<"${paths//,/ }"
   local missing_paths=() p resolved
@@ -312,14 +300,6 @@ run_create() {
   fi
 
   print_status "Required tools: ${all_tools[*]+"${all_tools[*]}"}"
-
-  # --- repo-relative path metadata recorded in the plan --------------------
-  #
-  # These lists are planning metadata only. They selected the required-tool
-  # preflight above and are written into the plan so the dispatch states where
-  # the work is expected to happen; they are NOT turned into agent-validate
-  # arguments. The dispatched subagent runs plain `agent-validate`, which asks
-  # Git for the actual changed files (including ones created during the work).
 
   local ordered_paths=() rel
   for p in "${path_args[@]+"${path_args[@]}"}"; do

@@ -33,15 +33,6 @@ const (
 	defaultRuntimePort = 8080
 )
 
-// reconcileServing creates or updates fn's Knative Service once a built
-// image is known (fn.Status.Image is set); it is a no-op before the
-// first successful build. It also copies the Service's own routing state onto
-// the Function (see applyServingStatus in status.go): net-istio, not miura,
-// authors the external route since 2026-12-12. A custom host that differs
-// from the route host net-istio derives gets a Knative DomainMapping instead
-// (reconcileDomainMappings, domainmapping.go), called from here rather than
-// doReconcile because the mapping binds exactly the Service this function
-// reconciles and inherits its built-image gate.
 func (r *FunctionReconciler) reconcileServing(ctx context.Context, fn *miurav1alpha1.Function) error {
 	if fn.Status.Image == "" {
 		return nil
@@ -77,19 +68,6 @@ func (r *FunctionReconciler) reconcileServing(ctx context.Context, fn *miurav1al
 	return nil
 }
 
-// applyKnativeService syncs svc (the live object, or an empty one on create)
-// with fn, but writes spec.template only when the desired template actually
-// differs from the live one. spec.template is what creates Revisions, so
-// rewriting a template that is already correct is revision churn — and when
-// the difference is a field some other writer injects (Knative's webhook
-// defaulting a field, say), rewriting it also strips that field so the other
-// writer has to put it back, on every reconcile. Labels live on the Knative
-// Service's own metadata, create no Revisions, and are cheap, so they are
-// always synced.
-//
-// The comparison is against the live template with Knative's webhook-defaulted
-// values stripped (stripWebhookDefaults, unstructured.go), so only the
-// differences a Function's spec explains count as drift.
 func (r *FunctionReconciler) applyKnativeService(ctx context.Context, fn *miurav1alpha1.Function, svc *unstructured.Unstructured) error {
 	// The desired template is assembled on a copy of the live object so it
 	// can be compared with the live template before anything is written.
@@ -136,12 +114,6 @@ func (r *FunctionReconciler) applyKnativeService(ctx context.Context, fn *miurav
 	return unstructured.SetNestedMap(svc.Object, desiredTemplate, "spec", "template")
 }
 
-// populateKnativeService fills in svc's labels and spec.template from
-// fn. If triggers.http is unset, the Service is labeled cluster-local so
-// it receives no ingress traffic. With triggers.http set the Service is left
-// public: net-istio generates the ingress route for it from the Knative Serving
-// instance miura owns (platform.go), which is the only reason its public host
-// resolves at all.
 func (r *FunctionReconciler) populateKnativeService(fn *miurav1alpha1.Function, svc *unstructured.Unstructured) error {
 	labels := svc.GetLabels()
 	if labels == nil {
@@ -206,25 +178,6 @@ func (r *FunctionReconciler) populateKnativeService(fn *miurav1alpha1.Function, 
 	templateSpec := map[string]interface{}{
 		"containers": []interface{}{container},
 	}
-	// Attach the build's push Secret as the runtime image pull Secret:
-	// the credential that could push to the configured registry can
-	// generally pull from it, and nothing else grants ghcr.io private
-	// packages access. Live evidence: ko build Jobs (pushing via
-	// $DOCKER_CONFIG) complete, then the revision Pods sit in
-	// ImagePullBackOff with `401 Unauthorized` from
-	// ghcr.io/token?scope=repository:...:pull -- ghcr answers 401 to
-	// unauthenticated pulls of private packages, and only the one package
-	// someone made public by hand ever pulled anonymously.
-	//
-	// effectivePushSecret is build.go's resolver, shared deliberately so
-	// the Secret the build pushes with and the one serving pulls with
-	// cannot disagree. It is attached by name, unconditionally, with no
-	// in-cluster existence check: build's push-secret preflight already
-	// guarantees the Secret exists before anything reaches
-	// status.image, and if it is deleted later the pull fails exactly as
-	// it does today. Setting the field only when non-empty (rather than
-	// always) keeps a Service with no push Secret byte-identical to what
-	// this reconciler wrote before the field existed.
 	if pushSecret := r.effectivePushSecret(fn); pushSecret != "" {
 		templateSpec["imagePullSecrets"] = []interface{}{
 			map[string]interface{}{"name": pushSecret},

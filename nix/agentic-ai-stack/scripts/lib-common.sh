@@ -25,56 +25,13 @@
 # this file, not by this file itself.
 STACK_DIR="$PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack"
 
-# SESSIONS_ROOT: per-session TRANSIENT bookkeeping only (profile.json,
-# shell-profile.json, shared-paths, workdir-path, state/sessions,
-# supervisor.sh/.log, approval-helper-info.json) -- nothing here is relied
-# on surviving a reboot/tmp-cleaner sweep; a session that's still live is
-# always discoverable via `nono ps` against the single shared nono state
-# dir (see nono_state_dir below), never by this directory existing.
-# Overridable via PI_STACK_SESSIONS_ROOT (e.g. for tests). Replaces the
-# old /var/lib/pi/runs -- see IMPLEMENTERS.md's "Per-session state layout"
-# section.
 SESSIONS_ROOT="${PI_STACK_SESSIONS_ROOT:-/tmp/pi-sessions}"
 
-# PI_USER_HOME: the `pi` user's actual home directory -- pi's real, pi-owned
-# /var/lib/pi (see nix/mono-flake's `_pi-user.nix`, which sets
-# `users.users.pi.home` to exactly this on both Linux and nix-darwin).
-# This is what every SANDBOXED process's $HOME must be set to
-# explicitly: `sudo -u pi` does not reset $HOME on its own, so without
-# this the sandboxed `pi`/(shell) process inherits the INVOKING user's
-# home (e.g. /Users/aidan) -- a directory `pi` cannot read, which also
-# makes Nix warn about a home directory it doesn't own. Distinct from
-# FIXED_PI_HOME below, which is pi's own `.pi` state dir WITHIN this
-# home, and from NIX_COMMAND_HOME below, the dedicated scratch home the
-# `nix` command's mediated sandbox uses instead. Host-side work (the
-# launcher's own clone cache, the share_path_check "your entire $HOME"
-# guard, git credentials, ACL handling) must keep using the INVOKING
-# user's $HOME, never this.
-# NOT overridable via env -- pi's home is a flake-owned fact, not a
-# per-launch choice.
 # shellcheck disable=SC2034 # used by scripts that `source` this file
 # (start-agent.sh, shell.sh), not by this file itself.
 PI_USER_HOME="/var/lib/pi"
 
-# NIX_COMMAND_HOME: the THIRD home in this stack, used ONLY by the `nix`
-# command's own mediated sandbox (`profiles/work.base.json`'s
-# command_policies nix sandbox, via `environment.set_vars.HOME`) -- never
-# exported to `pi`, to `shell.sh`'s bash, or to the `--detached`
-# supervisor. Distinct from PI_USER_HOME (the payload's real home, above)
-# and from the invoking user's inherited HOME (which nono itself keeps).
-# Rationale: a nono COMMAND sandbox does not inherit the session's CWD
-# access, broad profile groups, or filesystem grants -- it starts from a
-# minimal runtime baseline -- so a nix process there can neither stat
-# /var/lib/pi nor getcwd() when working inside an implementation worktree
-# under /tmp. Pointing its HOME at a dedicated, pi-owned scratch dir (and
-# granting exactly that path, see work.base.json) keeps the flake
-# evaluator away from pi's real home (auth state, agent config) while
-# giving it somewhere writable to exist. Created by start-agent.sh
-# alongside its other pi-owned dirs, and re-created by shell.sh so a
-# shell session stays usable after /tmp was cleaned. NOT overridable via
-# env -- a flake-owned path, like PI_USER_HOME.
 # shellcheck disable=SC2034 # used by scripts that `source` this file
-# (start-agent.sh, shell.sh), not by this file itself.
 NIX_COMMAND_HOME="/tmp/pi-nix-home"
 
 # HELM_HOME_ROOT and the HELM_* locations below: helm's config, cache and
@@ -146,12 +103,6 @@ FIXED_AGENT_DIR="$FIXED_PI_HOME/agent"
 # itself.
 FIXED_WEB_SEARCH_FILE="$FIXED_PI_HOME/web-search.json"
 
-# agent_dir_for PROFILE: prints the PI_CODING_AGENT_DIR belonging to
-# PROFILE -- the work profile's FIXED_AGENT_DIR, or the DM profile's own
-# sibling tree (see FIXED_AGENT_DIR above for why they sit side by side
-# under FIXED_PI_HOME). An unknown profile is a hard error rather than a
-# silent fall back to work: a typo must never point a launch at the wrong
-# persona's agent tree, since that directory is never deleted.
 # shellcheck disable=SC2329 # called from the scripts that `source` this file
 agent_dir_for() {
   local profile="${1:?agent_dir_for requires a PROFILE}"
@@ -176,12 +127,6 @@ resolve_or_die() {
   readlink -f "$path"
 }
 
-# resolve_stack_bin: prefers the absolute store path exported by the flake
-# wrapper (PI_STACK_*_BIN -- see flake.nix's app wrappers, mirroring
-# start-agent.sh's own resolve_stack_bin). Falls back to `command -v
-# $name` on the invoking user's PATH ONLY when run directly outside the
-# flake, with a warning pointing at the supported `nix run .#<app>`
-# entrypoint.
 resolve_stack_bin() {
   local env_var="$1" name="$2" value="${!1:-}"
   if [ -n "$value" ]; then
@@ -207,13 +152,6 @@ validate_run_name() {
   fi
 }
 
-# require_run_dir: validates $1 as a run name and prints its (transient,
-# /tmp-based -- see SESSIONS_ROOT above) bookkeeping directory on stdout,
-# or exits with an error if that directory doesn't exist. NOTE: whether a
-# session is actually LIVE is never determined by this directory's
-# existence -- only by `nono ps` against nono_state_dir (see below) --
-# this is purely for scripts (shell.sh, stop.sh) that need this session's
-# own recorded profile.json/shared-paths/workdir-path.
 require_run_dir() {
   local name="$1" run_dir
   validate_run_name "$name"
@@ -225,28 +163,6 @@ require_run_dir() {
   printf '%s\n' "$run_dir"
 }
 
-# nono_state_dir: prints the single, canonical path for the ONE shared
-# nono XDG_STATE_HOME every session in this stack now uses --
-# /var/lib/pi/nono-xdg-state on Linux. There is no per-name suffix any
-# more (see IMPLEMENTERS.md's "Single nono state dir" section) -- every
-# start-agent.sh/shell.sh session, whatever its --name, shares this one
-# directory, and `nono ps` against it lists every live session (main and
-# "<name>-shell") at once. start-agent.sh is the one authority that wipes
-# this dir (only when nothing is live -- see nono_any_session_running),
-# and ps.sh/attach.sh/stop.sh/shell.sh must all agree with it exactly, or
-# they end up pointed at an empty/wrong XDG_STATE_HOME while the real nono
-# session state sits elsewhere (the bug this function exists to prevent).
-#
-# macOS: the state root must NOT live under /var (== /private/var).
-# nono refuses to start when one of the profile's grants overlaps its own
-# protected state root ($XDG_STATE_HOME/nono), and the system_read_macos
-# group grants read on /private/var as a whole ("Refusing to grant
-# '/private/var' ... overlaps protected nono state root"). So on Darwin
-# this lives under /Users/Shared by default instead.
-# Override the root on either OS with PI_STACK_NONO_STATE_ROOT. `sudo -u
-# pi mkdir -p` creates it on first use (/Users/Shared is 1777), and it
-# must stay traversable by the invoking user (nono_session_running tests
-# -d on it), so don't chmod it to 700.
 nono_state_dir() {
   case "$(uname -s)" in
   Darwin) printf '%s\n' "${PI_STACK_NONO_STATE_ROOT:-/Users/Shared/pi-nono-state}" ;;
@@ -254,14 +170,6 @@ nono_state_dir() {
   esac
 }
 
-# nono_state_wipe_preserving_audit STATE_DIR: deletes everything directly
-# under STATE_DIR except the `nono` directory itself, then within `nono/`
-# deletes everything except `audit` -- net effect: keep only
-# STATE_DIR/nono/audit, delete everything else. Shared by start-agent.sh
-# (pre-launch wipe, only when no session at all is live -- see
-# nono_any_session_running) and stop.sh (post-stop wipe, same "preserve
-# audit" rule it always used). A no-op if STATE_DIR doesn't exist; removes
-# STATE_DIR outright if it has no nono/audit subtree to preserve.
 nono_state_wipe_preserving_audit() {
   local state_dir="${1:?nono_state_wipe_preserving_audit requires a STATE_DIR}"
   sudo -u pi test -d "$state_dir" || return 0
@@ -273,14 +181,6 @@ nono_state_wipe_preserving_audit() {
   fi
 }
 
-# nono_any_session_running NONO_BIN STATE_DIR: true (0) if `nono ps`
-# against STATE_DIR prints ANY output at all, false otherwise (including
-# when STATE_DIR doesn't exist, or the `nono ps` call itself fails). nono
-# ps's exact "nothing running" output (empty stdout vs. some fixed
-# placeholder line) isn't documented in this checkout -- treating any
-# non-empty output as "something's running" is the conservative choice
-# here (a false positive just skips a wipe that would have been safe; a
-# false negative would wipe out from under a live session).
 nono_any_session_running() {
   local nono_bin="$1" state_dir="$2" output
   [ -d "$state_dir" ] || return 1
@@ -288,14 +188,6 @@ nono_any_session_running() {
   [ -n "$output" ]
 }
 
-# nono_list_live_sessions NONO_BIN STATE_DIR: prints one session name per
-# line from `nono ps`'s output, best-effort -- nono ps's exact output
-# schema isn't documented in this checkout. Takes the
-# first whitespace-delimited field of every non-empty line and keeps only
-# tokens that look like a session name (same charset validate_run_name
-# accepts, plus the "-shell" suffix this stack appends itself) -- this
-# silently (and harmlessly) drops anything that looks like a table header
-# instead of a session name/row.
 nono_list_live_sessions() {
   local nono_bin="$1" state_dir="$2"
   [ -d "$state_dir" ] || return 0
@@ -312,12 +204,6 @@ nono_list_live_main_sessions() {
   nono_list_live_sessions "$nono_bin" "$state_dir" | grep -v -- '-shell$' || true
 }
 
-# resolve_name_or_auto NAME_ARG NONO_BIN STATE_DIR: if NAME_ARG is
-# non-empty, validates and prints it unchanged. Otherwise lists live MAIN
-# sessions (nono_list_live_main_sessions) and: exactly one -> prints it;
-# zero or several -> prints nothing and returns non-zero after printing a
-# clear, listing error to stderr. Shared by attach.sh/shell.sh/stop.sh so
-# <name> can be omitted when exactly one session is live.
 resolve_name_or_auto() {
   local name_arg="$1" nono_bin="$2" state_dir="$3"
   if [ -n "$name_arg" ]; then
@@ -347,25 +233,6 @@ resolve_name_or_auto() {
   esac
 }
 
-# resolve_ca_bundle: prints the fully resolved (realpath, all symlinks
-# followed) path of the host's CA bundle -- the sandbox has no default CA
-# trust store reachable inside it (no SSL_CERT_FILE/NIX_SSL_CERT_FILE/
-# NODE_EXTRA_CA_CERTS survive the profile's environment.allow_vars
-# stripping, and the usual system bundle path lives behind a symlink chain
-# into /nix/store that isn't covered by the sandbox's read grants on its
-# own -- see IMPLEMENTERS.md's "CA trust-store handling" note). Tries, in
-# order:
-#   1. $PI_STACK_CA_BUNDLE (explicit override)
-#   2. the caller's $NIX_SSL_CERT_FILE, then $SSL_CERT_FILE (preserves any
-#      custom-CA setup already in effect, e.g. from
-#      system-tasks-add-trust-certs)
-#   3. /etc/ssl/certs/ca-certificates.crt (NixOS / Debian-likes)
-#   4. /etc/pki/tls/certs/ca-bundle.crt
-#   5. /etc/ssl/cert.pem (macOS)
-# Fails loudly if none of these exist, or (unless $1 is the literal string
-# "dry-run") if the resolved file isn't readable by the `pi` user --
-# checked via `sudo -u pi test -r <path>`, skipped entirely in dry-run
-# mode since --dry-run callers must not shell out to sudo.
 resolve_ca_bundle() {
   local mode="${1:-}" candidate resolved
   for candidate in \
@@ -391,30 +258,6 @@ resolve_ca_bundle() {
   exit 1
 }
 
-# resolve_shell_env_grants: prints, one per line, the real (symlink-
-# resolved) paths that need to be `--add`ed so a sandboxed shell can read
-# the host's own shell-environment setup (PATH/env setup normally done by
-# a login shell -- see start-agent.sh's/shell.sh's own callers). Resolved
-# at launch time rather than hardcoded, since nix-darwin lays /etc/profile
-# and /etc/bashrc as symlinks (via /etc/static) into content-addressed
-# /nix/store paths (e.g. a `...-etc-profile` derivation) that churn on
-# every `update` -- a hardcoded store path breaks silently the next time
-# nixpkgs is bumped.
-#
-# For each of /etc/profile and /etc/bashrc that exists:
-#   1. Grants the file's own fully-resolved realpath (its /etc/static ->
-#      /nix/store target on nix-darwin; just itself on a plain Linux
-#      distro that doesn't symlink it into the store at all).
-#   2. Best-effort scans its contents for `. <path>`/`source <path>`
-#      lines naming another file that actually exists (nix-darwin's
-#      generated profile/bashrc source a separate, sibling
-#      `...-set-environment` store path this way for early PATH setup),
-#      and grants THAT file's realpath too. This is a plain grep, not a
-#      shell parse -- it can miss an unusual sourcing style, but never
-#      grants a path that doesn't exist.
-# Prints nothing (not an error) if neither file exists. Callers are
-# expected to dedupe the combined output themselves (e.g. `awk
-# '!seen[$0]++'`, the same order-preserving dedupe gen-profile.sh uses).
 resolve_shell_env_grants() {
   local f real sourced_path
   for f in /etc/profile /etc/bashrc; do
@@ -429,39 +272,11 @@ resolve_shell_env_grants() {
   done
 }
 
-# nono_session_running: returns success (0) if a nono session named $3
-# appears to be running against the XDG_STATE_HOME at $2 (queried via
-# `nono ps`, run as the `pi` user), failure (1) otherwise. Shared by
-# shell.sh's "one shell per run" refusal and stop.sh's refusal to tear
-# down a run's state while its shell session is still open -- see both
-# scripts and IMPLEMENTERS.md's "scripts/shell.sh" section.
-#
-# If the state directory doesn't exist at all, there is nothing to query
-# -- treated as "not running" without ever invoking nono (same shortcut
-# ps.sh already takes for a run with no nono state dir yet).
-#
-# Does a plain substring grep for the session name against the whole
-# `nono ps` output (same approach start-agent.sh's supervisor.sh
-# detached-mode poll loop uses), which could in principle false-positive
-# against an unrelated session name that happens to contain this one as a
-# substring (e.g. "<name>-shell" vs. "<name>-shell-2") -- no narrower
-# matching is available without parsing nono ps's output structurally.
 nono_session_running() {
   local nono_bin="$1" state_dir="$2" session_name="$3"
   [ -d "$state_dir" ] || return 1
   sudo -u pi env XDG_STATE_HOME="$state_dir" "$nono_bin" ps 2>/dev/null | grep -q "$session_name"
 }
-
-# --- Live file sharing (start-agent.sh --add/--clone/workdir, shell.sh) ---
-#
-# The invoking user's workdir and every --add/--clone extra are shared
-# LIVE, read-write, at their real host path, via POSIX ACLs on Linux
-# (`setfacl`) or NFSv4-style ACLs on macOS (`chmod +a`), plus a
-# traverse-only grant on parent directories where `pi` would otherwise be
-# unable to reach the shared path at all -- see share_ensure_parent_traverse
-# for the exact, ownership-gated rule (never sudo, never a parent not owned
-# by the invoking user). Shared by start-agent.sh and shell.sh; stop.sh
-# and both scripts' teardown paths call share_release to reverse it.
 
 # share_stat_uid PATH: prints PATH's owning uid, Linux (`stat -c`) or
 # macOS (`stat -f`) flavoured, whichever works.
@@ -470,12 +285,6 @@ share_stat_uid() {
   stat -c '%u' "$path" 2>/dev/null || stat -f '%u' "$path" 2>/dev/null
 }
 
-# share_path_check PATH: resolves PATH to a realpath and refuses to
-# share it if it doesn't exist, resolves to "/", resolves to the
-# invoking user's own $HOME, or isn't owned by the invoking user.
-# Prints the resolved path on stdout on success. Callers must run this
-# for EVERY path up front, before granting anything, so a late refusal
-# never leaves a partial set of grants behind.
 share_path_check() {
   local raw="${1:?share_path_check requires a PATH}"
   local resolved home_resolved owner_uid my_uid
@@ -506,30 +315,6 @@ share_path_check() {
   printf '%s\n' "$resolved"
 }
 
-# share_ensure_parent_traverse PATH: grants `pi` bare traverse (x/
-# search) access on every parent directory of PATH up to (excluding)
-# "/", but ONLY where it's actually needed and actually ours to grant:
-#   - if `pi` can already traverse a parent (e.g. a world-traversable
-#     /home at 755), it's left completely untouched -- no entry added.
-#   - else, if the parent is owned by the invoking user, a traverse
-#     entry is added (Linux: `setfacl -m u:pi:x`; macOS: `chmod +a
-#     "user:pi allow search"`).
-#   - else (pi can't traverse it AND the invoking user doesn't own it,
-#     e.g. a root-owned /home at 750), this fails loudly with a clear
-#     error instead of ever escalating with sudo -- the invoking user
-#     cannot grant access to a directory they don't own, and `pi`
-#     running as a shared system user must not depend on root-owned
-#     system directories being made writable/ACL-able by whoever
-#     happens to be sharing a path. The fix in that case is for the
-#     directory's actual owner to widen it (e.g. chmod o+x) or for the
-#     caller to share a path that doesn't sit under it.
-# Computes the FULL list of parents that need a NEW entry before
-# touching anything, and returns non-zero before any modification at
-# all if any of them isn't owned by the invoking user -- so a failure
-# on a high parent never leaves a lower parent (which would have been
-# fine on its own) half-modified. Idempotent: a parent that already has
-# the entry from a previous call (or already lets `pi` traverse it some
-# other way) is simply skipped again.
 share_ensure_parent_traverse() {
   local path="${1:?share_ensure_parent_traverse requires a PATH}"
   local my_uid parent owner_uid
@@ -572,27 +357,6 @@ share_ensure_parent_traverse() {
   done
 }
 
-# share_darwin_acl OP PATH USER: macOS-only. OP is "+a" (add) or "-a"
-# (remove). Applies ACL entries for USER to PATH, split by type because
-# macOS rejects inheritance flags (file_inherit/directory_inherit) on
-# regular files with "Invalid argument", and directory-only permission
-# names don't belong on files.
-#   - regular files: one plain entry.
-#   - directories: one entry for the directory itself + subdirectories
-#     (directory_inherit), and a SEPARATE only_inherit entry that new
-#     files pick up (file_inherit). Two entries because a file inherits
-#     the whole entry it matches: with a single combined entry, `search`
-#     (== `execute`) would land on every new file.
-# The INVOKING user's file entries deliberately omit `execute`: ACLs are
-# honoured by access(2), so an `allow execute` on every file makes tools
-# that test os.access(path, X_OK) -- e.g. pre-commit's identify /
-# check-executables-have-shebangs -- see every file as executable even
-# though `ls -l` shows no x bits. Only `pi` gets execute on files.
-# `find -type d/-type f` skips symlinks, so chmod never follows a link out
-# of the shared tree; `{} +` batches the calls so large trees (.git,
-# node_modules) stay fast. Uses /bin/chmod explicitly: under `nix run`
-# GNU coreutils' chmod is first on PATH, and it has no ACL support
-# ("invalid mode: '+a'").
 share_darwin_acl() {
   local op="$1" path="$2" acl_user="$3"
   local base="delete,readattr,writeattr,readextattr,writeextattr,readsecurity"
@@ -609,17 +373,6 @@ share_darwin_acl() {
   fi
 }
 
-# share_grant PATH: grants the `pi` user (and, on directories, a
-# default/inherited entry for both `pi` and the invoking user) live
-# read-write-execute access to PATH at its real host location, plus
-# (via share_ensure_parent_traverse) bare traverse (x/search) access on
-# every parent directory of PATH up to (excluding) "/" so `pi` can
-# actually reach it -- but ONLY on parents that actually need it and
-# are owned by the invoking user; see share_ensure_parent_traverse's
-# own comment for the exact rule and why this never escalates with
-# sudo. Idempotent: safe to call again on an already-granted PATH.
-# Assumes PATH has already been through share_path_check -- this
-# function does not re-check it.
 share_grant() {
   local path="${1:?share_grant requires a PATH}"
   local invoking_user
@@ -708,12 +461,6 @@ share_release_blocked() {
   return 1
 }
 
-# share_parent_still_needed PARENT SELF_RUN TREAT_SELF_MAIN_LIVE: true
-# (0) if some live run's own recorded share lies under PARENT, so
-# PARENT's traverse (x/search) entry is still needed by that other
-# share and must not be removed. Same liveness rule as
-# share_release_blocked (SELF_RUN is only considered live for this
-# purpose when TREAT_SELF_MAIN_LIVE=1, via its main session).
 share_parent_still_needed() {
   local parent="$1" self_run="$2" treat_self_main_live="$3"
   local nono_bin run_dir run_name state_dir shared_file line is_live
@@ -747,23 +494,6 @@ share_parent_still_needed() {
   return 1
 }
 
-# share_release PATH [--self-run NAME] [--treat-self-main-live]
-#                [--noninteractive]
-# Reverses share_grant: normalizes ownership of anything `pi` left
-# behind under PATH back to the invoking user (interactive `sudo` by
-# default; --noninteractive uses `sudo -n` and returns non-zero with a
-# clear message instead of ever prompting), then removes the ACL
-# entries share_grant added -- on PATH itself, and on each parent
-# directory where no other live run's own share still needs it (see
-# share_parent_still_needed) AND that parent is owned by the invoking
-# user -- share_grant (via share_ensure_parent_traverse) never added an
-# entry on a parent it didn't own, so a not-owned parent is skipped
-# silently here too; there is nothing of ours to remove on it, and this
-# never escalates with sudo to attempt one anyway. Skips PATH entirely
-# (logging why, as a no-op success) if share_release_blocked says some
-# other live run (or, with --treat-self-main-live, NAME's own main
-# session) still needs it. Idempotent and tolerant of already-removed
-# entries -- every ACL removal here is best-effort.
 share_release() {
   local path="${1:?share_release requires a PATH}"
   shift
@@ -835,12 +565,6 @@ share_release() {
     if share_parent_still_needed "$parent" "$self_run" "$treat_self_main_live"; then
       continue
     fi
-    # share_grant only ever added an entry on a parent owned by the
-    # invoking user (see share_ensure_parent_traverse) -- a parent not
-    # owned by them either never got an entry at all, or `pi` could
-    # already traverse it some other way, so there's nothing of ours to
-    # remove. Skip silently rather than attempting (and best-effort
-    # swallowing a failure on) a removal that was never ours to make.
     parent_owner_uid="$(share_stat_uid "$parent")"
     [ "$parent_owner_uid" = "$my_uid" ] || continue
     case "$(uname -s)" in
@@ -850,13 +574,6 @@ share_release() {
   done
 }
 
-# --- per-run bookkeeping: which profile a run was launched with ------
-# The profile a run was launched with is recorded in
-# RUN_DIR/profile-flag so sibling scripts that REUSE that run's own setup
-# (shell.sh) can resolve the same per-profile agent dir and make the same
-# profile-specific decisions, instead of assuming every run is a work
-# run. Same pi-owned write path as the other per-run files below.
-
 # profile_flag_write RUN_DIR FLAG: records FLAG in RUN_DIR/profile-flag
 # (written as `pi`). Callers pass a flag they have already validated.
 profile_flag_write() {
@@ -864,14 +581,6 @@ profile_flag_write() {
   printf '%s\n' "$flag" | sudo -u pi tee "$run_dir/profile-flag" >/dev/null
 }
 
-# profile_flag_read RUN_DIR: prints the profile flag recorded for RUN_DIR,
-# falling back to "work" when RUN_DIR/profile-flag doesn't exist. That
-# fallback is deliberate and is what keeps a run whose bookkeeping
-# directory predates this file (an in-flight session launched by an
-# older start-agent.sh, or any run from before the DM profile existed)
-# behaving exactly as it did instead of failing outright. A recorded
-# value that isn't a known profile IS a hard error (validated through
-# agent_dir_for, so the accepted set is defined in exactly one place).
 profile_flag_read() {
   local run_dir="$1" flag
   flag="$(sudo -u pi cat "$run_dir/profile-flag" 2>/dev/null || true)"
@@ -885,13 +594,6 @@ profile_flag_read() {
   fi
   printf '%s\n' "$flag"
 }
-
-# --- RUN_DIR/shared-paths, RUN_DIR/workdir-path and RUN_DIR/profile-flag
-# bookkeeping ----------------------------------------------------------
-# All three files live inside the pi-owned per-run directory (RUN_DIR
-# itself is created `sudo -u pi mkdir -p ...` by start-agent.sh), so every
-# read/write here goes through `sudo -u pi`, same as profile.json
-# elsewhere in this stack.
 
 # share_record_paths RUN_DIR PATH...: appends every PATH (deduped,
 # order-preserving, one realpath per line) to RUN_DIR/shared-paths.
@@ -940,26 +642,6 @@ share_read_workdir_path() {
   sudo -u pi cat "$run_dir/workdir-path" 2>/dev/null || true
 }
 
-# --- git config plumbing (safe.directory + forwarded author identity) --
-# Two separate problems, both solved the same way: config fed to git via
-# GIT_CONFIG_* environment variables, never a written .gitconfig (which
-# would need its own grant/ownership story), and never by editing either
-# user's actual git config.
-#
-#   1. `pi` and the invoking user are different uids sharing the same live
-#      path, which trips git's ownership mismatch guard ("detected
-#      dubious ownership") on the `pi` side (the path is owned by the
-#      invoking user, not `pi`) -- `safe.directory` entries sidestep that
-#      (git_safe_dir_env).
-#   2. Every sandboxed process runs with HOME=$PI_USER_HOME (see
-#      IMPLEMENTERS.md's "Sandbox HOME and the Go toolchain env"
-#      section), so the INVOKING user's global git config is not visible
-#      inside the sandbox and a commit in a shared worktree would fail
-#      with "Author identity unknown". The invoking repository's effective
-#      user.name/user.email are therefore resolved host-side, as the
-#      invoking user and BEFORE sudo/nono, and forwarded the same way
-#      (git_author_identity_env).
-
 # GIT_SAFE_DIR_ENV_VARS: every GIT_CONFIG_* variable name exported by the
 # helpers below (deduped), so callers can fold them into a
 # `sudo --preserve-env=...` list. Despite the name (kept for its original,
@@ -992,12 +674,6 @@ _git_config_env_pair() {
   _git_env_var_track GIT_CONFIG_COUNT
 }
 
-# git_safe_dir_env PATH...: exports one GIT_CONFIG_KEY_i=safe.directory /
-# GIT_CONFIG_VALUE_i=<path> pair per PATH, starting AFTER any
-# GIT_CONFIG_COUNT already exported on this process (so repeated/combined
-# calls never clobber each other), and exposes every var name it exported
-# via the global array GIT_SAFE_DIR_ENV_VARS, so callers can fold them
-# into a `sudo --preserve-env=...` list.
 git_safe_dir_env() {
   local path
   GIT_SAFE_DIR_ENV_VARS=()
@@ -1007,26 +683,6 @@ git_safe_dir_env() {
   done
 }
 
-# git_author_identity_env REPO_PATH [--optional]: resolves REPO_PATH's
-# EFFECTIVE git author identity (repo-local user.name/user.email first,
-# then the invoking user's global/system config -- which is only readable
-# because this runs as the invoking user, host-side, before sudo/nono) and
-# exports it as the next GIT_CONFIG_KEY_i/VALUE_i pairs, tracked in
-# GIT_SAFE_DIR_ENV_VARS alongside safe.directory. Must be called AFTER
-# git_safe_dir_env (which resets that array) and after any caller-supplied
-# GIT_CONFIG_* state, so its entries come last and win.
-#
-# Fails early and loudly if either value is missing, instead of letting a
-# later `git commit` inside the sandbox die with "Author identity
-# unknown": with the sandbox's HOME being the pi user's own, the invoking
-# user's ~/.gitconfig simply isn't visible there, so an identity that
-# exists only in global config would never reach the sandbox.
-#
-# --optional demotes that hard failure to a warning and exports nothing:
-# the DM profile's workdir is a campaign folder, not a git repository, so
-# commits are not part of that persona's usage and launching must not
-# depend on an identity being configured for it. The work profile keeps
-# the hard fail.
 git_author_identity_env() {
   local repo="${1:?git_author_identity_env requires a REPO_PATH}"
   local mode="${2:-}" name email

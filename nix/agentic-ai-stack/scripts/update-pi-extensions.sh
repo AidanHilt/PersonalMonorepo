@@ -1,53 +1,6 @@
 #!/usr/bin/env bash
 # nix run .#update-pi-extensions -- keeps the "pre-built npm/git extensions"
-# convenience path (../extra-extensions.nix, ../extensions/) in sync:
-#
-#   1. Regenerates extensions/package-lock.json from extensions/package.json
-#      via `npm install --package-lock-only`. Requires both `npm` on PATH
-#      and network access to the npm registry -- if either is unavailable
-#      this step fails loudly, which is expected/fine (this whole path is
-#      an opt-in convenience mechanism, not part of the reproducible build).
-#
-#   1b. Backfills any lockfile entries that have a `resolved` registry
-#       tarball URL but no `integrity` hash. npm sometimes writes `resolved`
-#       without `integrity` for some entries when it regenerates a lock (in
-#       this repo it shows up on the nested subtree of a dependency that
-#       ships its own npm-shrinkwrap.json, e.g. @earendil-works/
-#       pi-coding-agent). Whatever the cause, both fetchNpmDeps and
-#       importNpmLock require `integrity` on every registry entry to build a
-#       fixed-output fetch, so a lock with this gap fails the Nix build with
-#       "attribute 'integrity' missing" even though the packages are
-#       perfectly normal registry publishes. This step re-queries the
-#       registry for the missing hash and writes it back into the lock.
-#       Requires network access to the npm registry. Skips (with a warning)
-#       any entry whose `resolved` isn't a plain registry tarball URL (e.g.
-#       a git/tarball dependency), since those need a different fix -- see
-#       git-extensions.nix / packageSourceOverrides, not this script.
-#
-#   1c. Recomputes the npm-dependency fixed-output hash (`npmDepsHash` in
-#       ../extra-extensions.nix) needed by pkgs.buildNpmPackage/fetchNpmDeps.
-#       It resets that line to the placeholder, then builds
-#       `.#pi-extra-extensions` and reads the real hash out of the resulting
-#       fixed-output mismatch. Driving the actual flake fetcher (rather than
-#       a standalone prefetch-npm-deps CLI) guarantees the hash matches
-#       whatever npmDepsFetcherVersion extra-extensions.nix pins -- a
-#       standalone tool can produce a v1 hash that silently mismatches a v2
-#       fetcher. The FOD hash changes whenever the dependency tree changes,
-#       so it's regenerated here, making a package.json edit + this script
-#       all that's required. Requires network (the fetch runs). Non-fatal:
-#       if the hash can't be extracted, the placeholder is left in place and
-#       the next real build fails with a mismatch that prints the value.
-#
-#   2. Fills in any unset ("fake") hashes in extensions/git-extensions.nix
-#      by prefetching the pinned owner/repo@rev via `nix-prefetch-github`
-#      and rewriting that entry's hash in place. Requires network access to
-#      GitHub. Already-correctly-hashed entries (i.e. lines that don't
-#      contain the placeholder fakeHash) are left untouched, so re-running
-#      this is idempotent and doesn't needlessly re-fetch everything.
-#
-# This script edits extensions/package-lock.json, extensions/
-# git-extensions.nix, and the single `npmDepsHash` line in
-# extra-extensions.nix. It does not touch anything else.
+# convenience path (../extra-extensions.nix, ../extensions/) in sync.
 set -euo pipefail
 
 AGENTIC_AI_STACK="$PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack"

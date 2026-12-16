@@ -206,19 +206,6 @@ detect_os() {
   esac
 }
 
-# build_profile: writes the composed profile to $1, given:
-#   $2 = base profile path
-#   $3 = webhook url
-#   $4 = os (linux|darwin)
-#   $5 = workdir
-#   $6 = state dir (may be empty)
-#   $7+ = --read paths, then a literal "--" separator, then add paths,
-#         then a literal "--" separator, then clone paths, then a third
-#         literal "--" separator (optional), then --allow-var names, then
-#         a fourth literal "--" separator (optional), then --exec-dir
-#         paths
-# This positional interface is only used internally (by main and
-# self_test) so a literal "--" separator is acceptable here.
 build_profile() {
   local out="$1" base="$2" webhook_url="$3" os="$4" workdir="$5" state_dir="$6"
   shift 6
@@ -274,13 +261,6 @@ build_profile() {
   exec_dirs_profile="$(mktemp)"
   trap 'rm -f "${tmp_profile:-}" "${reads_file:-}" "${merged_file:-}" "${cp_file:-}" "${allow_vars_file:-}" "${exec_dirs_file:-}" "${exec_dirs_profile:-}"; trap - RETURN' RETURN
 
-  # process_read_arg: prints the grant(s) for one --read argument.
-  #   - /nix/store/* paths: closure-expand via closure_of; on failure,
-  #     fall back to granting just that path itself (today's behaviour
-  #     silently swallowed closure failures with `|| true` and granted
-  #     nothing at all for that root -- this now degrades to a narrower,
-  #     but still-granted, single-path fallback instead).
-  #   - any other path: granted as-is, no closure lookup at all.
   process_read_arg() {
     local rp="$1" closure_out
     if [[ "$rp" == /nix/store/* ]]; then
@@ -360,19 +340,6 @@ build_profile() {
     else . end
   ' "$merged_file" >"$cp_file"
 
-  # Step 6: --allow-var NAMEs land in the top-level environment.allow_vars,
-  # appended after whatever the base profile already lists there. This is
-  # what lets a BARE, dynamically-named secret variable (start-agent.sh
-  # exports PI_SANDBOX__SECRET__<NAME> as plain <NAME>) survive nono's own
-  # allow_vars filter -- work.base.json can only allow-list static
-  # patterns (PI_SANDBOX__SECRET__*, PATH, ...), never the bare name of a
-  # secret it has never heard of. Names only: a secret VALUE never reaches
-  # this script, this JSON, or any argv.
-  #
-  # Guarded on a non-empty list so a base profile WITHOUT an environment
-  # block never grows a bare `"environment": {"allow_vars": []}` -- an
-  # explicit, empty allow_vars could plausibly read as "inherit nothing",
-  # which is not what "this launch has no secrets" means.
   local allow_vars_json
   allow_vars_json="$(printf '%s\n' "${allow_var_names[@]:-}" | jq -R -s -c 'split("\n") | map(select(length > 0))')"
   jq --argjson extra "$allow_vars_json" '
@@ -381,26 +348,6 @@ build_profile() {
     else . end
   ' "$cp_file" >"$allow_vars_file"
 
-  # Step 7: --exec-dir paths land in the top-level
-  # command_policies.executable_dirs array. nono's tool sandbox builds the
-  # session's EXECUTE grant from the directories on PATH: a binary that
-  # lives outside PATH is denied unless it is reachable through PATH or
-  # listed in command_policies.executable_dirs. Multi-call tools re-exec
-  # their own helpers by ABSOLUTE path (git runs
-  # <pkg>/libexec/git-core/git), so those libexec directories have to be
-  # granted here explicitly -- without it, `git worktree add` fails with
-  # "fatal: cannot exec reset: Permission denied" whenever nono command
-  # mediation is active (it always is for this stack: work.base.json
-  # declares command_policies.commands). The directories are resolved by
-  # start-agent.sh at every launch, since store paths churn on `update`.
-  #
-  # Any executable_dirs the base profile already lists are kept, in order,
-  # and the new paths are appended after them -- the whole merged list goes
-  # through the same order-preserving dedupe as the store-path closure
-  # above, so re-listing an existing entry never duplicates it. Guarded on
-  # a non-empty --exec-dir list so a base profile WITHOUT the field never
-  # grows an empty `executable_dirs: []` (the base profile's own value, if
-  # any, is passed through untouched).
   if [[ "${#exec_dir_paths[@]}" -gt 0 ]]; then
     {
       jq -r '(.command_policies.executable_dirs // []) | .[]' "$allow_vars_file"
@@ -433,18 +380,6 @@ self_test() {
   tmp_dir="$(mktemp -d)"
   trap 'rm -rf "${tmp_dir:-}"; trap - RETURN' RETURN
 
-  # Base fixture includes a command_policies block (mirroring
-  # profiles/work.base.json's "nix" command) so the non-/nix/store --read
-  # -> fs_read append path has something real to exercise, plus a
-  # deny-only command (a bare "deny" string, like "update"/
-  # "nixos-rebuild") to prove that shape is left untouched. It also
-  # carries a pre-populated environment.allow_vars (the static patterns
-  # work.base.json really lists), so the --allow-var append has
-  # something to append AFTER and to prove it never clobbers. It
-  # deliberately carries NO command_policies.executable_dirs (again like
-  # work.base.json), so the --exec-dir path has to CREATE that array; the
-  # already-populated case is covered by a jq-derived copy of this
-  # fixture further below.
   local base="$tmp_dir/base.json"
   cat >"$base" <<'EOF'
 {
@@ -473,23 +408,6 @@ self_test() {
 }
 EOF
 
-  # Fixture closure generator:
-  #   - /run/current-system/sw: deliberately out-of-order and
-  #     duplicate-laden, so the dedupe step has something real to prove
-  #     it preserves first-seen order.
-  #   - /nix/store/good-closure-root: a --read store path whose closure
-  #     lookup succeeds.
-  #   - /nix/store/bad-closure-root: a --read store path whose closure
-  #     lookup deliberately fails, to exercise the fallback-to-itself
-  #     path.
-  #   - anything else (in particular a non-/nix/store --read path, which
-  #     should never even reach this script): a sentinel value, so that
-  #     if a non-store --read path were ever wrongly closure-looked-up,
-  #     the sentinel would leak into filesystem.read and fail this
-  #     self-test's assertions below.
-  # Note: invoked as "bash $fake_closure" (via GEN_PROFILE_CLOSURE_CMD, see
-  # closure_of's own comment above) rather than relying on its own +x bit
-  # -- this self-test must also work under a noexec tmpdir.
   local fake_closure="$tmp_dir/fake-closure.sh"
   cat >"$fake_closure" <<'EOF'
 #!/usr/bin/env bash

@@ -10,14 +10,6 @@ import (
 
 var stdinReader = bufio.NewReader(os.Stdin)
 
-// Note: the numbered-list selectPrompt that used to live here for commit
-// type selection was replaced by the bubbletea list TUI in tui.go
-// (resolveCommitType/runListSelect), per plan step 1. textPrompt is kept
-// around for the preset scope fallback (main.go/runPresetCommit), which
-// is intentionally left as free text rather than ported to the TUI --
-// the plan's generalized scope-inference TUI fallback (tui.go's
-// resolveScopeTUI) only applies to the main (non-preset) commit path.
-
 func textPrompt(label, defaultVal string) (string, error) {
 	if defaultVal != "" {
 		fmt.Printf("%s [%s]: ", label, defaultVal)

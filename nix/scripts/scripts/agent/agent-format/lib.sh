@@ -28,14 +28,6 @@
 
 #include agent-plan-classify
 
-# The classified path arrays (BASH_FILES, GO_MODULE_DIRS, NIX_FILES,
-# LUA_FILES, TF_DIRS, YAML_FILES, HELM_TEMPLATE_FILES) and the
-# quote_list/tf_binary helpers are provided by agent-plan-classify -- shellcheck
-# sees this file on its own, so those cross-lib references are not assigned
-# here. YAML_FILES is plain
-# YAML only, so yamlfmt and yamllint see the same set; Helm chart templates
-# are in HELM_TEMPLATE_FILES and are formatted by helmfmt alone. Flake ownership is
-# irrelevant here: formatters run over flake-owned files too.
 #shellcheck disable=SC2154
 
 # Emits the concrete `run_check FORMAT "name" cmd...` lines for every
@@ -56,13 +48,6 @@ agent_format_emit_phase() {
     printf 'run_check FORMAT "nixfmt" nixfmt %s\n' "$(quote_list "${NIX_FILES[@]}")"
   fi
   if [[ ${#LUA_FILES[@]} -gt 0 ]]; then
-    # stylua rewrites files in place by default (`--check` is the read-only
-    # mode), so the bare invocation is the mutating FORMAT step, exactly like
-    # shfmt/nixfmt. Formatting config discovery applies as usual: stylua reads
-    # the nearest stylua.toml -- today the one at nix/mono-flake's root, which
-    # pins indent_type = "Spaces", indent_width = 2 and column_width = 120 --
-    # and only falls back to its own defaults where no config exists. That 120
-    # is the number luacheck's max_line_length is kept aligned with.
     printf 'run_check FORMAT "stylua" stylua %s\n' "$(quote_list "${LUA_FILES[@]}")"
   fi
   if [[ ${#TF_DIRS[@]} -gt 0 ]]; then

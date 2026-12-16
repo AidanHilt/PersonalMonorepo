@@ -572,12 +572,6 @@ func desiredKnativeTemplate(t *testing.T, fn *miurav1alpha1.Function, cfg *confi
 	return template
 }
 
-// applyWebhookDefaults writes every field in knativeWebhookDefaults into
-// template, at the paths those entries name ("*" meaning every element of the
-// list there), producing the shape the API server stores after Knative's
-// webhook has defaulted a template miura wrote. It reads the same table the
-// strip reads, so a newly documented default is covered on both sides of the
-// tests automatically.
 func applyWebhookDefaults(t *testing.T, template map[string]interface{}) {
 	t.Helper()
 	for _, def := range knativeWebhookDefaults {

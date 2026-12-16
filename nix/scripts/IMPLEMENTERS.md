@@ -712,6 +712,19 @@ copy-paste, with the output left in a file the agent can read back.
 - Scripts that only work in a specific environment (e.g. the agent
   sandbox, NixOS hosts) should document that constraint in their own
   `README.md`.
+- The agent launchers (`start-pi-agent`, `start-dm-agent`) pull their
+  secrets from KeePass via `keepass-retrieve-secret`, with one deliberate
+  exception: `LLAMA_API_KEY` is read straight from the host's
+  agenix-decrypted secret file (`/run/agenix/llama-server-key`, overridable
+  with `LLAMA_API_KEY_FILE`), because `big-boi-desktop`'s `llama-server`
+  unit consumes that same agenix secret and the token must stay one copy.
+  A new launcher secret follows KeePass unless it is also consumed on the
+  server side of a service, in which case declare it in
+  `nix/mono-flake/modules/roles/universal/personal-development.nix` and
+  read the agenix-decrypted file at an overridable `*_FILE` path (as
+  `LLAMA_API_KEY_FILE` does) instead. A missing or empty secret file is a
+  hard error naming the fix, never a KeePass fallback or a generated
+  placeholder.
 - Known `source.sh` files that don't follow the rules above:
   `context-cd` and `context-activate-context` call `exit` instead of
   `return` (and `context-activate-context`'s function isn't namespaced

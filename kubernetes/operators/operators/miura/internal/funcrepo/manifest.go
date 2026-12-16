@@ -1,18 +1,3 @@
-// Package funcrepo holds the pure, client-free layout logic behind the
-// FunctionRepository reconciler: parsing repository documents, scanning the
-// listing bundle into function directories, cascading defaults, validating
-// the resolved layout, and generating the managed Function objects — see
-// docs/funcrepo.md (authoritative spec). The controller
-// (internal/controller/funcrepo_controller.go) drives it; correctness lives
-// here, so there are no Kubernetes API clients of any kind in this package
-// and no import of internal/controller (the controller imports this
-// package, so the import direction is one-way by design).
-//
-// Everything exported is table-testable pure data shaping: given the bundle
-// a listing Job recorded and the funcrepo's spec, Resolve produces either
-// the complete set of generated Functions (to be applied by the caller) or
-// the complete, sorted list of problems in the layout — validate-then-apply
-// semantics, docs/funcrepo.md's "Sync mechanics" step 3.
 package funcrepo
 
 import (
@@ -24,13 +9,6 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-// The label scheme every generated Function carries. They are what backs
-// the controller's sweep List selector and its child watch (an owner
-// reference cannot back either) — the same label-sweep, no-finalizer
-// contract as every other miura-owned child. The constants live here rather
-// than in the controller package so the pure package can stamp the labels
-// without an import cycle; the controller references these, and does not
-// declare its own. (The listing Job's bundle ConfigMap carries them too.)
 const (
 	// LabelManaged marks every object miura generated.
 	LabelManaged = "miura.io/managed"
@@ -136,15 +114,6 @@ func ParseLayoutFile(kind FileKind, path, content string) (Manifest, []string) {
 		problems = append(problems, path+": "+fmt.Sprintf(format, args...))
 	}
 
-	// The strict decode's target is Manifest plus the two fields a
-	// repository file may never set. Manifest itself excludes them (see
-	// its doc comment: they are not its fields), so they are captured
-	// here — embedded Manifest is flattened, its keys stay top-level —
-	// which is what lets their presence be reported as a named
-	// ownership error rather than as a generic unknown-field error. This
-	// ONE pass is the unknown-key authority: UnmarshalStrict's
-	// DisallowUnknownFields rejects everything Manifest and this
-	// wrapper do not declare, so a typo like `minsale` still fails.
 	document := struct {
 		Manifest
 		// Source is captured only to detect and reject it: which

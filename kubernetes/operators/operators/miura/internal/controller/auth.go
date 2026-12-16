@@ -17,29 +17,6 @@ import (
 	miurav1alpha1 "miura/api/v1alpha1"
 )
 
-// The operator owns JWT authentication for its Functions: one
-// RequestAuthentication (the validation rule) and one DENY AuthorizationPolicy
-// (the enforcement rule) per `auth.mode: Jwt` Function, both in the edge gateway
-// workloads' namespace next to the always-present miura-allow-* ALLOW policy from
-// gateway.go. That namespace is the DEDICATED miura gateway's
-// (--default-gateway-namespace, `miura-gateway` by default), not the shared edge
-// the rest of the cluster ingresses through — see IMPLEMENTERS.md, "Dedicated
-// function gateway", for why a workload-scoped RequestAuthentication forces a
-// proxy of its own.
-//
-// They live in the gateway namespace, not the Function's, for the same reason the
-// allow policy does: an Istio security object only attaches to workloads in its
-// own namespace, and the workloads that terminate requests are the edge gateway's.
-// A cross-namespace object cannot carry an owner reference, so the same label
-// scheme and label sweep that gateway.go uses is what garbage-collects these (see
-// setManagedLabels/sweepJWTAuth below and IMPLEMENTERS.md "Edge allow policies").
-//
-// Two objects, not one, and never folded into the ALLOW policy: Istio unions ALLOW
-// policies, so another ALLOW on the same host would let a request past that miura's
-// own ALLOW matched — a JWT requirement expressed as an ALLOW clause is only as
-// strong as the weakest ALLOW policy on the workload. DENY wins over any ALLOW, and
-// DENY rules union too (a request is denied when *any* rule matches), which is what
-// makes the layered rule set below work.
 var istioRequestAuthenticationGVK = schema.GroupVersionKind{
 	Group:   "security.istio.io",
 	Version: "v1",
@@ -47,12 +24,6 @@ var istioRequestAuthenticationGVK = schema.GroupVersionKind{
 }
 
 const (
-	// Deterministic name prefixes for the two auth objects. Function names are
-	// capped at 40 characters and namespaces at 63, so the longest of these
-	// ("miura-jwt-deny-" + 40 + "-" + 63 = 119 characters) is comfortably inside
-	// the 253-character object-name limit, exactly like ingressPolicyName. Deriving
-	// the names rather than recording them is what lets ensure and delete address
-	// the objects without a lookup (see IMPLEMENTERS.md "Deterministic names").
 	jwtRequestAuthenticationPrefix = "miura-jwt-"
 	jwtDenyPolicyPrefix            = "miura-jwt-deny-"
 
@@ -65,33 +36,8 @@ const (
 	jwtScopeClaim  = "request.auth.claims[scope]"
 )
 
-// reconcileJWTAuth reconciles the operator's JWT enforcement objects for fn:
-// fn's RequestAuthentication + DENY AuthorizationPolicy (including deleting them
-// when triggers.http is gone, the mode is not Jwt, or fn moved to another
-// gateway), and the sweep of orphaned objects left by Functions that no longer
-// exist or no longer ask for JWT.
-//
-// Everything here is gated on --ensure-function-gateway, the same flag that owns
-// the ALLOW policies: one flag owns everything miura writes into the gateway
-// namespace, so a deployment supplying its own edge objects opts out of all of
-// them at once. With the flag off this performs no read or write there at all; a
-// Jwt Function still reports AuthConfigured=False (with the flag named in the
-// message) rather than Ready=True for an enforcement rule miura did not write.
-//
-// A Function whose effective issuer/JWKS pair is incomplete is a settled,
-// user-visible failure rather than an error: no object is written (or left
-// behind), AuthConfigured is set False with reason IssuerMissing, and Ready reads
-// False through the condition AND. Requeueing would only repeat the same answer
-// until the spec or the operator's flags change, and the next poll-triggered
-// reconcile (or a spec edit) picks it up.
 func (r *FunctionReconciler) reconcileJWTAuth(ctx context.Context, fn *miurav1alpha1.Function) error {
 	if !r.Config.EnsureFunctionGateway {
-		// The opt-out covers everything miura writes into the gateway namespace, these
-		// two objects included, and touches no client at all (see
-		// TestReconcileJWTAuthGatedOff's nil Client). A Function that still asks for Jwt
-		// is not silently reported healthy, though: AuthConfigured is present in Ready's
-		// AND for every Jwt spec, so it is set False here with an explanation rather than
-		// left absent and misleadingly worded "has not been reconciled yet".
 		if r.jwtAuthDesired(fn) {
 			meta.SetStatusCondition(&fn.Status.Conditions, metav1.Condition{
 				Type:               miurav1alpha1.ConditionAuthConfigured,
@@ -229,30 +175,6 @@ func (r *FunctionReconciler) ensureRequestAuthentication(ctx context.Context, fn
 	return nil
 }
 
-// populateRequestAuthentication fills ra with a RequestAuthentication whose single
-// jwtRule validates tokens for fn: the resolved issuer and JWKS URI, plus the
-// Function's audiences. The rule deliberately leaves the token location at Istio's
-// default, the standard `Authorization: Bearer <token>` header, so the client
-// contract is the ordinary one.
-//
-// That is only safe because this object attaches to the DEDICATED miura gateway
-// (--default-gateway-selector/-namespace), whose envoy serves nothing but function
-// hosts: a RequestAuthentication is workload-scoped — istio has no host or
-// listener scoping for it, and the Gateway API targetRef variant needs CRDs this
-// cluster does not install — so on shared pods it would parse every request's
-// standard header, and reject the bearer tokens of the hosts it knows nothing
-// about. That is exactly what happened on staging on 2026-12-06 (vault and the IdP
-// became unreachable), and it is why the stack installs a second gateway instead of
-// moving the token to a custom header: see IMPLEMENTERS.md, "Dedicated function
-// gateway".
-//
-// Audiences belong in the jwtRule rather than in a DENY clause because Istio
-// enforces them during authentication ("a JWT containing any of these audiences
-// will be accepted") — a wrong-audience token is simply not a valid token, so it
-// yields no principal and is caught by the DENY policy's unauthenticated rule. The
-// same is true of signature and issuer checks. Everything the API models as an
-// any-of/all-of over *claims* has no jwtRule equivalent and therefore lives in the
-// DENY policy.
 func populateRequestAuthentication(ra *unstructured.Unstructured, fn *miurav1alpha1.Function, host, issuer, jwksURI string, selector map[string]string) error {
 	setManagedLabels(ra, map[string]string{
 		labelFunction:          fn.Name,
@@ -296,50 +218,6 @@ func (r *FunctionReconciler) ensureJWTDenyPolicy(ctx context.Context, fn *miurav
 	return nil
 }
 
-// populateJWTDenyPolicy fills ap with an action: DENY policy, host-scoped to fn's
-// single external host, that rejects anything the RequestAuthentication above did
-// not authenticate and anything whose claims miss the Function's requirements.
-//
-// The rules union (Istio denies when any rule matches), which is what lets each
-// requirement be one independent rule:
-//
-//   - no principal at all (a request with no token, an invalid one, or one whose
-//     issuer/audience/signature/jwks lookup failed — RequestAuthentication turns
-//     all of those into "no principal" rather than a rejection of its own);
-//   - requiredGroups: the token's groups claim carries none of the listed groups
-//     (any-of, i.e. one notValues clause listing them all);
-//   - requiredScopes: one rule per scope, because requiredScopes is all-of — every
-//     scope must be present, so a missing one is enough to deny, and folding them
-//     into one rule would need *all* of them to be missing (clauses within a rule
-//     are ANDed).
-//
-// The notValues clauses are the intended reading of Istio's negative match: a
-// claim whose value is not in the list fails the rule, and an absent claim reads
-// as "not in the list" and is denied too. That second half is the case no claim
-// clause can otherwise cover: an authenticated token that simply omits the
-// groups/scope claim has a principal, so the unauthenticated rule above lets it
-// through, and only the notValues clause can reject it. The two layers therefore
-// split cleanly — notRequestPrincipals catches "no valid token", the notValues
-// clauses catch "valid token, insufficient claims" — and together they deny every
-// request that fails either. Istio's conditions reference is the authority for the
-// absent-attribute case; it is recorded here so a future change has to re-read it
-// rather than infer the semantics from the object shape.
-//
-// Path prefix plays no part: net-istio routes a Function's whole host to its
-// Knative Service (see IMPLEMENTERS.md "Routing: why miura publishes none"), so a
-// host-scoped rule covers every path the Function can answer on.
-//
-// Host scoping is per-rule and load-bearing, not policy-level: every rule below
-// carries to[].operation.hosts = [host]. These policies attach to the dedicated
-// miura gateway's pods (--default-gateway-selector), which serve function hosts
-// only — but the host clause is what keeps the rule correct rather than merely
-// convenient: any Istio rule without to matches all of that proxy's traffic, and a
-// hostless DENY would deny the Function's neighbours (observed live on the shared
-// edge on 2026-12-06: vault and the IdP on staging), not just this Function's host.
-// Pointing the flags back at a shared edge makes that difference the difference
-// between working and not, which is why the clause survives the dedicated gateway.
-// The ALLOW policy in gateway.go has always carried the same clause for the same
-// reason.
 func populateJWTDenyPolicy(ap *unstructured.Unstructured, fn *miurav1alpha1.Function, host string, selector map[string]string) error {
 	setManagedLabels(ap, map[string]string{
 		labelFunction:          fn.Name,
@@ -467,17 +345,6 @@ func (r *FunctionReconciler) deleteJWTManagedObject(ctx context.Context, obj *un
 	return nil
 }
 
-// sweepJWTAuth deletes managed JWT objects that no longer describe a live,
-// Jwt-authenticated Function on the managed gateway — the same eventual-cleanup
-// contract as sweepFunctionIngressPolicies, for the same reason (no owner reference
-// across namespaces, and no finalizer on Function).
-//
-// Two kinds are swept separately because the two object kinds are named apart:
-// RequestAuthentication objects all start with jwtRequestAuthenticationPrefix,
-// while the gateway namespace also holds the ALLOW policies from gateway.go, so
-// the AuthorizationPolicy sweep must only look at names starting with
-// jwtDenyPolicyPrefix — the allow policies carry the identical miura.io/* labels
-// and must not be judged by a Jwt-only predicate.
 func (r *FunctionReconciler) sweepJWTAuth(ctx context.Context, current *miurav1alpha1.Function) error {
 	if err := r.sweepJWTAuthKind(ctx, current, istioRequestAuthenticationGVK, jwtRequestAuthenticationPrefix, requestAuthenticationName); err != nil {
 		return err

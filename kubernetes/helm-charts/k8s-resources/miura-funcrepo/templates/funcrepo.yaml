@@ -1,9 +1,3 @@
-{{- /*
-  The single FunctionRepository this chart renders. Optional fields are emitted
-  only when set, so an unset value falls through to the operator-wide default
-  (--default-domain, --default-registry, --default-push-secret) instead of
-  being asserted as an empty string.
-*/ -}}
 apiVersion: miura.io/v1alpha1
 kind: FunctionRepository
 metadata:

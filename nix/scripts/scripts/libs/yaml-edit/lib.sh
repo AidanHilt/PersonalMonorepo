@@ -10,15 +10,6 @@ yaml-edit-apply() {
   yq -P eval "$YQ_EXPR" -i "$FILE_NAME"
 }
 
-# yaml-edit-reorder rewrites FILE_NAME as:
-#   HEADER_LITERAL (optional literal first line)
-#   HEADER_EXPR evaluated against FILE_NAME (optional; "" to skip),
-#     indented by two spaces when HEADER_INDENT is non-empty
-#   two blank lines
-#   REST_EXPR evaluated against FILE_NAME
-# If STRIP_LITERAL is non-empty, any line exactly matching it is dropped
-# from both the header and rest blocks (used to strip a literal header
-# comment that a pick()-based header expression may itself echo back).
 yaml-edit-reorder() {
   local FILE_NAME="$1"
   local HEADER_LITERAL="$2"

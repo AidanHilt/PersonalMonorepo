@@ -73,14 +73,6 @@ func (r *FunctionRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.R
 	return result, reconcileErr
 }
 
-// doReconcile holds the actual reconciliation steps, kept separate from
-// Reconcile so the status patch happens exactly once per reconcile.
-//
-// The steps map onto docs/funcrepo.md's "Sync mechanics": paused check,
-// ref resolution, listing, validate, apply. Atomicity is the governing
-// rule — nothing is applied or pruned until (a) the ref resolves, (b) the
-// listing succeeded for the resolved commit, and (c) the layout validates
-// clean and its names are not owned by someone else.
 func (r *FunctionRepositoryReconciler) doReconcile(ctx context.Context, fr *miurav1alpha1.FunctionRepository) (ctrl.Result, error) {
 	if fr.Spec.Paused {
 		setFuncrepoPaused(fr)
@@ -188,17 +180,6 @@ func (r *FunctionRepositoryReconciler) doReconcile(ctx context.Context, fr *miur
 	return ctrl.Result{RequeueAfter: soonest(pollRequeue)}, nil
 }
 
-// resolveFuncrepoSource resolves fr.Spec.Source.Ref against the remote
-// repository — the same in-process `git ls-remote` machinery a Function's
-// source resolution uses, reporting through SourceResolved with the
-// package-level reason constants (identical semantics, documented as
-// mirrored) — and returns how soon to requeue to notice a new commit
-// (0 when the funcrepo is pinned, i.e. its ref resolved to a tag or a
-// full SHA, or polling is disabled). A failed lookup is reported via the
-// condition, not a returned error: an ordinary "ref not found yet" is not
-// a reconcile failure. Status fields status.resolvedCommit and
-// status.lastPolledTime are maintained exactly as a Function's
-// status.source is.
 func (r *FunctionRepositoryReconciler) resolveFuncrepoSource(ctx context.Context, fr *miurav1alpha1.FunctionRepository) time.Duration {
 	logger := log.FromContext(ctx)
 
@@ -272,13 +253,6 @@ func (r *FunctionRepositoryReconciler) effectivePollInterval(fr *miurav1alpha1.F
 	return r.Config.DefaultPollInterval
 }
 
-// funcrepoRegistry, funcrepoImageRepository and funcrepoPushSecret return
-// the build-infrastructure fields every generated Function inherits, with
-// the same operator-wide fallbacks the Function controller applies
-// (r.Config). The imageRepository default is resolved here — at generate
-// time, where the funcrepo's namespace and name are known — rather than
-// via a CRD default, which is how the Function controller resolves its
-// equivalent default too.
 func (r *FunctionRepositoryReconciler) funcrepoRegistry(fr *miurav1alpha1.FunctionRepository) string {
 	if fr.Spec.Build.Registry != "" {
 		return fr.Spec.Build.Registry

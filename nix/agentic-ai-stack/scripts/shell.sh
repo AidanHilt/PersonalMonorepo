@@ -1,43 +1,5 @@
 #!/usr/bin/env bash
 # nix run $PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#shell [-- <name>]
-#
-# Opens a separate, interactive bash shell inside a nono sandbox for the
-# run at $SESSIONS_ROOT/<name>/ (transient bookkeeping -- see
-# lib-common.sh), using the single SHARED nono XDG_STATE_HOME
-# (lib-common.sh's nono_state_dir) and a COPY of that run's own
-# profile.json (only the webhook approval URL rewritten -- never
-# regenerated from scratch via gen-profile.sh).
-#
-# Why this exists: `nix run .#attach -- <name>` attaches to pi's own TUI
-# PTY, not a plain shell, and fails outright for a foreground run
-# ("Session <name> already has an active attached client"). This script
-# instead starts its OWN nono session ("<name>-shell") with its OWN
-# approval helper (started as the invoking user), so it works whether or
-# not the run's own pi session/helper is still alive.
-#
-# <name> is optional: when exactly one MAIN session is live, it's
-# auto-selected (see lib-common.sh's resolve_name_or_auto) -- pass a name
-# explicitly when zero or several are live. Not available in --dry-run
-# mode (auto-select requires a `sudo -u pi nono ps` call, which --dry-run
-# must never make) -- pass <name> explicitly for a --dry-run.
-#
-# One shell per run: refuses to start if a "<name>-shell" session is
-# already running. `nix run .#stop -- <name>` also refuses to stop/delete
-# this run's state while its shell session is still open -- see stop.sh.
-#
-# Live file sharing: re-shares (lib-common.sh's share_grant, not a
-# re-copy) the run's own recorded workdir and --add/--clone extras for
-# the lifetime of this shell session, releasing them again on exit --
-# but never while the run's own main ("<name>") session is still live
-# and also shares that path.
-#
-# Profile-following: this shell reuses the run's own setup, so it reads
-# the profile that run was launched with back out of its bookkeeping
-# directory (lib-common.sh's profile_flag_read, falling back to "work"
-# for a run that predates the file) and uses it for everything
-# profile-dependent here: which PI_CODING_AGENT_DIR to point at, whether
-# the mediated-nix scratch HOME needs creating, and whether the git
-# author-identity lookup is a hard requirement or only a warning.
 set -euo pipefail
 
 print_help() {
@@ -192,15 +154,6 @@ RUN_DIR="$(require_run_dir "$NAME")"
 SESSION_NAME="${NAME}-shell"
 RUN_PROFILE="$RUN_DIR/profile.json"
 SHELL_PROFILE="$RUN_DIR/shell-profile.json"
-# PROFILE_FLAG/AGENT_DIR (which profile this run was launched with, and
-# its agent dir) are resolved below, AFTER the --dry-run early exit:
-# lib-common.sh's profile_flag_read is a `sudo -u pi cat`.
-# WORKDIR/SHARED_PATHS: the run's own live-shared workdir and
-# --add/--clone extras, as recorded by start-agent.sh (lib-common.sh's
-# share_write_workdir_path/share_record_paths) -- both require a
-# `sudo -u pi cat`, so they're read below, AFTER the --dry-run early
-# exit (same convention as the "already running"/profile.json existence
-# checks this script already skips under --dry-run).
 WORKDIR=""
 SHARED_PATHS=()
 
@@ -208,12 +161,6 @@ JQ_BIN="$(resolve_stack_bin PI_STACK_JQ_BIN jq)"
 APPROVAL_HELPER_BIN="$(resolve_stack_bin PI_STACK_APPROVAL_HELPER_BIN approval-helper)"
 BASH_BIN="$(resolve_stack_bin PI_STACK_BASH_BIN bash)"
 
-# PI_STACK_EXTRA_PATH: bin/ PATH for flake.nix's ad-hoc `extraPackages`
-# list (currently just coreutils, see flake.nix/start-agent.sh/
-# IMPLEMENTERS.md), set automatically by flake.nix's apps.shell wrapper.
-# No read-grant change here -- this shell reuses the run's own existing
-# profile.json, unmodified; only the sandboxed process's own PATH is
-# prepended, below. Tolerated unset/empty.
 EXTRA_PATH="${PI_STACK_EXTRA_PATH:-}"
 
 CA_MODE=""
@@ -257,16 +204,6 @@ fi
 PROFILE_FLAG="$(profile_flag_read "$RUN_DIR")"
 AGENT_DIR="$(agent_dir_for "$PROFILE_FLAG")"
 
-# NIX_COMMAND_HOME: the HOME (and the one exact fs_write grant) of the
-# `nix` command's own mediated sandbox inside a session -- see
-# profiles/work.base.json and IMPLEMENTERS.md's "Nix daemon access".
-# start-agent.sh creates it too, but its location is under /tmp, so a
-# tmp-cleaner sweep between the main launch and this shell would leave the
-# sandboxed nix command with a HOME that doesn't exist and (worse) a
-# getcwd() it can't resolve. Creating it here keeps a shell session usable
-# on its own; `mkdir -p` is idempotent, so the normal path is a no-op.
-# Skipped for a run of a profile with no mediated `nix` command at all
-# (dm) -- same skip start-agent.sh makes, keyed off the same flag.
 if [ "$PROFILE_FLAG" != "dm" ]; then
   sudo -u pi mkdir -p "$NIX_COMMAND_HOME"
 fi
@@ -311,18 +248,6 @@ fi
 for shared_path in "${SHARED_PATHS[@]}"; do
   share_path_check "$shared_path" >/dev/null
 done
-# git_safe_dir_env/git_author_identity_env: register every shared path as
-# a git safe.directory for `pi`, and forward this run's repository author
-# identity (user.name/user.email) the same way -- the sandboxed process
-# runs with the pi user's own $HOME, so the invoking user's global git
-# config is not visible there, and without the identity a commit inside
-# the sandbox fails with "Author identity unknown". Resolved here as the
-# invoking user, before sudo, and threaded through `sudo --preserve-env`
-# below (GIT_CONFIG_* is already allow-listed in the profile). Deliberately
-# BEFORE the grants below, so a missing identity fails without leaving any
-# ACL entry behind -- except under a dm run, where the campaign folder is
-# not a git repository and a missing identity only warns (same --optional
-# demotion start-agent.sh applies).
 git_safe_dir_env "${SHARED_PATHS[@]}"
 GIT_IDENTITY_MODE=""
 [ "$PROFILE_FLAG" = "dm" ] && GIT_IDENTITY_MODE="--optional"
@@ -333,12 +258,6 @@ for git_safe_dir_var in "${GIT_SAFE_DIR_ENV_VARS[@]:-}"; do
   [ -n "$git_safe_dir_var" ] || continue
   PRESERVE_LIST="$PRESERVE_LIST,$git_safe_dir_var"
 done
-# Granted in order; if any grant fails partway through, everything
-# granted so far for this shell session is released again
-# (best-effort, interactive sudo allowed -- this script still owns a
-# controlling terminal at this point) before exiting non-zero, mirroring
-# start-agent.sh's own grant-rollback loop. The stop_helper EXIT trap is
-# installed below, after this loop, so it never double-releases these.
 GRANTED_PATHS=()
 for shared_path in "${SHARED_PATHS[@]}"; do
   if ! share_grant "$shared_path"; then
@@ -364,12 +283,6 @@ stop_helper() {
     kill "$HELPER_PID" 2>/dev/null || true
   fi
   rm -f "$INFO_FILE"
-  # Release every path re-shared above for this shell session.
-  # --self-run "$NAME" --treat-self-main-live: never release a path
-  # while the run's own MAIN session ("$NAME", not this shell) is still
-  # live and also shares it -- closing this shell must never pull
-  # access out from under a still-running agent session. Interactive
-  # sudo is fine here, this script still owns a controlling terminal.
   local shared_path
   for shared_path in "${SHARED_PATHS[@]:-}"; do
     [ -n "$shared_path" ] || continue
@@ -453,21 +366,6 @@ export NIX_SSL_CERT_FILE="$CA_BUNDLE"
 export NODE_EXTRA_CA_CERTS="$CA_BUNDLE"
 
 echo "==> Starting a bash shell inside nono as 'pi' (session: $SESSION_NAME, nono HOME: $HOME, payload HOME: $PI_USER_HOME)..." >&2
-# The OUTER wrapper deliberately does NOT touch HOME: nono itself must keep
-# inheriting the invoking user's $HOME. nono protects BOTH its legacy
-# $HOME/.nono root and its current $XDG_STATE_HOME/nono root, so assigning
-# HOME="$PI_USER_HOME" before nono starts would also create the legacy
-# protected root /var/lib/pi/.nono (/private/var/lib/pi/.nono on macOS),
-# which overlaps system_read_macos' /private/var grant and makes nono
-# refuse to initialize. allow_parent_of_protected is not an acceptable fix
-# (macOS-only). The INNER wrapper below therefore assigns HOME only to the
-# bash payload nono launches -- so the sandboxed shell still sees the
-# pi-owned home (`sudo -u pi` does not reset $HOME on its own), while
-# nothing on the invoking-user side exports it either: this script's own
-# host-side work (share_path_check's "entire $HOME" guard in particular)
-# still sees the invoking user's real $HOME. See IMPLEMENTERS.md's
-# "Sandbox HOME and the Go toolchain env" section, and start-agent.sh's
-# foreground launch for the same split.
 sudo -u pi --preserve-env="$PRESERVE_LIST" -- \
   sh -c "cd \"\$1\"; shift; export PATH=\"${EXTRA_PATH:+$EXTRA_PATH:}\$PATH\"; exec \"\$@\"" sh "$WORKDIR" \
   "$NONO_BIN" run --profile "$SHELL_PROFILE" --allow-cwd --name "$SESSION_NAME" -- \

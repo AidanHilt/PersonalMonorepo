@@ -63,15 +63,6 @@ let
           inputs.agenix.${moduleType}.default
           { nixpkgs.pkgs = pkgsFor.${system}; }
           inputs.comin.${moduleType}.comin
-          # home-manager modules get their special args from
-          # `home-manager.extraSpecialArgs`, not from the host's own
-          # specialArgs above, so the pkgs-<name> extra package sets have to be
-          # threaded in here too. This is a second place `extraSpecialArgs` gets
-          # assembled (the other is `_home-manager.nix`); it's kept inline and
-          # separate rather than threaded through that one because both are
-          # plain attrsets that NixOS merges harmlessly by key, and this is the
-          # one place a new extraPkgsInputs entry needs to be wired up without
-          # touching every host's module.
           { home-manager.extraSpecialArgs = extraSpecialArgs; }
         ]
         ++ platformModules;

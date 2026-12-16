@@ -54,7 +54,7 @@ persistent agent dir under `/var/lib/pi/.pi/`.
 | Go toolchain env (`GOCACHE`/`GOPATH`) | yes | **no** |
 | helm config/cache (`HELM_*`) | `/tmp/pi-helm`, seeded from this repo's `Chart.lock` files | same — see "Helm in the sandbox" (persona-independent) |
 | Kubernetes API `open_port` | 6443 | **none** |
-| allow-listed egress | Ollama Cloud, GitHub, Go proxy, exa.ai, Nix caches, LAN, helm chart repos | Ollama Cloud, exa.ai, `auth.openai.com`, `aonprd.com`, `2e.aonprd.com`, `paizo.com`, helm chart repos |
+| allow-listed egress | Ollama Cloud, GitHub, Go proxy, exa.ai, Nix caches, LAN, helm chart repos | Ollama Cloud, exa.ai, `auth.openai.com`, `aonprd.com`, `2e.aonprd.com`, `paizo.com`, helm chart repos, LAN (`big-boi-desktop.lan`) |
 
 The work persona is unchanged: coding sessions in the monorepo, with the Nix
 daemon, the mediated `nix` command, GitHub/Go egress and the plan/dispatch/
@@ -82,6 +82,66 @@ what lets `start-dm-agent` run nix from the stack flake's directory while
 `pi` still opens in the campaign folder. See
 the "Idempotent per-run seeding / --resume" note below for how the two
 agent dirs relate to each other.
+
+## Models and providers
+
+The work persona starts on a router virtual model, `codex-failover/auto`
+(`config/agent/settings.json`), backed by ChatGPT Plus through Pi's
+own `openai-codex` provider. The DM persona keeps
+`ollama-cloud/glm-5.3-flash`.
+
+`config/agent/extensions/codex-failover-router/` registers that virtual
+model (auto-discovered from the agent dir's `extensions/`) and routes
+each turn to `openai-codex/gpt-6.1-terra`, falling back to
+`ollama-cloud/glm-5.3-flash` while ChatGPT's usage window is exhausted:
+
+- The fallback opens on the retry that follows a `You have hit your
+  ChatGPT usage limit` response, and lasts the `Try again in ~X min.`
+  the provider states (5 hours when it states none).
+- Every request inside an open window goes to `glm-5.3-flash` with no
+  contact with the Codex endpoint at all, continuation and tool-follow-up
+  requests included.
+- Once the window closes, the next user turn probes `gpt-6.1-terra`
+  exactly once: success clears the fallback for good, another usage-limit
+  response opens a fresh window. At most one failed probe per usage
+  window.
+- Without Codex credentials the router goes straight to
+  `glm-5.3-flash`; without Ollama Cloud credentials it stays on Codex.
+
+`enabledModels` scopes startup selection and `/model` cycling to the
+router plus the physical models it can reach:
+`openai-codex/gpt-6.1-terra`, `openai-codex/gpt-6.1-sol`,
+`openai-codex/gpt-6-luna`, `ollama-cloud/glm-5.3-flash`.
+
+### Codex login (one time per OAuth store)
+
+`/login` → `OpenAI (ChatGPT Plus/Pro)` asks for a login method. Take
+**Device code login (headless)**: it shows a user code plus
+`https://auth.openai.com/codex/device` to open wherever you like, and
+completes by polling, so nothing has to reach the sandbox. The default
+browser method is what `open_urls` brokering hands to the host browser
+(macOS: Safari) and it only completes if the loopback callback on
+`127.0.0.1:1455` reaches `pi` inside the sandbox — when it can't, paste
+the final redirect URL or authorization code back at the prompt.
+
+### `bbd-local` (llama.cpp on big-boi-desktop)
+
+`config/agent/models.json` (and the identical
+`config/agent-dm/models.json`) adds one custom OpenAI-compatible
+provider, `bbd-local`, pointing at the `llama-server` router on
+`http://big-boi-desktop.lan:8010/v1` with the single model alias
+`qwen3.5-35b-a3b`. It sits deliberately outside `enabledModels` — it is
+not part of model cycling, it is chosen per dispatch, e.g. the
+`subagent` tool's own `model` parameter set to
+`bbd-local/qwen3.5-35b-a3b`.
+
+Its `apiKey` is `$LLAMA_API_KEY`, environment interpolation, never a
+value in this repo: the host decrypts the `llama-server-key` agenix
+secret and injects it as `LLAMA_API_KEY` when `start-pi-agent` /
+`start-dm-agent` launch `pi` (the same `--secret` plumbing described
+under "Credentials / secrets"). Both personas' base profiles
+allow-list `big-boi-desktop.lan` and `192.168.86.40`, so reaching the
+router never needs an approval prompt.
 
 ## Quickstart
 

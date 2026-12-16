@@ -26,13 +26,6 @@ import (
 // be retried.
 const refResolutionRetryInterval = 30 * time.Second
 
-// isFullSHA reports whether ref looks like a full, 40-character
-// hexadecimal git commit SHA. Full SHAs are resolved directly, without a
-// remote lookup: docs/function.md says pollInterval is ignored for both
-// tags and SHAs since neither can produce a new commit to detect, and
-// unlike a branch/tag name there is no ref to list a SHA against in the
-// first place (`git ls-remote` only advertises refs, not arbitrary
-// reachable commits).
 func isFullSHA(ref string) bool {
 	if len(ref) != 40 {
 		return false
@@ -100,12 +93,6 @@ func lsRemote(url, ref string) (commit string, isBranch bool, err error) {
 	return "", false, fmt.Errorf("ref %q not found in %s", ref, url)
 }
 
-// resolveSource resolves fn.Spec.Source.Ref against the remote
-// repository, updates fn.Status.Source and the SourceResolved condition,
-// and returns how soon to requeue to notice a new commit (0 when no
-// polling is needed). A failed lookup is reported via the condition, not
-// a returned error, so the reconciler's normal error-backoff path isn't
-// used for an ordinary "ref not found yet" state.
 func (r *FunctionReconciler) resolveSource(ctx context.Context, fn *miurav1alpha1.Function) (time.Duration, error) {
 	logger := log.FromContext(ctx)
 

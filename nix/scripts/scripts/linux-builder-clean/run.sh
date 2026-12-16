@@ -5,28 +5,6 @@
 
 set -euo pipefail
 
-# linux-builder on nix-darwin is a persistent QEMU VM (`ephemeral = false`),
-# so its disk image is never recreated on its own and the Nix store inside it
-# grows until the image fills the disk. This script is the maintenance half of
-# that trade-off: by default it garbage-collects inside the running VM, and
-# with --reset it throws the VM away so it comes back with a fresh image.
-#
-# The mechanics below are what nix-darwin actually installs on macOS, verified
-# against nix-darwin d31953cf55f9027a56e9be938daf5db8c5655663
-# (modules/nix/linux-builder.nix):
-#
-#   - a SYSTEM launchd daemon, label org.nixos.linux-builder, whose plist is
-#     $BUILDER_PLIST (KeepAlive = true, RunAtLoad = true, and
-#     WorkingDirectory = /var/lib/linux-builder);
-#   - ssh access through /etc/ssh/ssh_config.d/100-linux-builder.conf, i.e.
-#     plain `ssh linux-builder` (user builder, port 31022), authenticating
-#     with /etc/nix/builder_ed25519 -- installed root-only, which is why this
-#     script needs root and why the scheduled run is a system daemon;
-#   - inside the VM the builder user is a normal, non-sudo user that IS in
-#     nix.settings.trusted-users, so in-VM garbage collection needs no sudo;
-#   - because KeepAlive = true, a booted-out or crashed daemon relaunches
-#     immediately and recreates the VM image from scratch on its own.
-
 readonly BUILDER_LABEL="org.nixos.linux-builder"
 readonly BUILDER_PLIST="/Library/LaunchDaemons/${BUILDER_LABEL}.plist"
 readonly BUILDER_DISK="/var/lib/linux-builder/nixos.qcow2"

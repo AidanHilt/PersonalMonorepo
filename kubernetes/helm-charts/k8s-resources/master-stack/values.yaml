@@ -76,6 +76,7 @@ hashi-vault:
   chart: vault
   version: 0.32.0
   destinationNamespace: vault
+  syncWave: "8"
   dependentApps:
     vault-secrets-operator:
       repo: https://helm.releases.hashicorp.com

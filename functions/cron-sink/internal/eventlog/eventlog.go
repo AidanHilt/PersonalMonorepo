@@ -1,12 +1,3 @@
-// Package eventlog implements the shared behavior of the event-sink and
-// cron-sink test fixtures: an HTTP server that logs every request it
-// receives as a CloudEvent delivery (Knative Eventing Triggers and
-// PingSources both deliver as POST requests carrying a CloudEvent) and
-// replies 204 No Content. The two fixtures differ only in which miura
-// trigger invokes them (triggers.events vs triggers.schedules), not in
-// behavior, so they share this implementation. This is the self-contained
-// copy under functions/ that backs the events-sink and cron-sink
-// functions (each function directory is its own module root).
 package eventlog
 
 import (

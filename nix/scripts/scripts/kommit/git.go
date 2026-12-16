@@ -136,20 +136,6 @@ func addFiles(files []string) error {
 	return err
 }
 
-// commitWithMessage writes the message to a stable, discoverable path
-// under the repo's .git dir (rather than an os.CreateTemp auto-named
-// file) and only removes it once git commit has actually succeeded, so a
-// pre-commit hook failure leaves a resumable file behind instead of
-// silently deleting the user's composed message (plan step 5).
-//
-// If the initial commit fails, the working tree is snapshotted before and
-// after: if a pre-commit hook modified/reformatted tracked files (the
-// snapshot differs), those paths are re-staged (git add -A, acceptable
-// here since this is hook-recovery, not the original user-staging path)
-// and the commit is retried exactly once. If nothing changed, or the
-// retry also fails, the error and the message file's path are surfaced to
-// the caller and the file is left in place for manual resume via
-// `git commit -F <path>`.
 func commitWithMessage(message string) error {
 	root, err := repoRoot()
 	if err != nil {

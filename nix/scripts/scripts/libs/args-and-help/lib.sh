@@ -202,11 +202,6 @@ args_rc() {
   fi
 }
 
-# args_parse "$@"
-# Consumes declared options/positionals, assigning caller variables via
-# namerefs. Returns 64 if -h/--help was handled (help already printed to
-# stdout), 2 on any parse error (message already printed), 0 on success.
-# Always clears declaration state before returning, regardless of outcome.
 #shellcheck disable=SC2329
 args_parse() {
   local -a positionals=()
