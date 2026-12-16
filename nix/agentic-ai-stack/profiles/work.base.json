@@ -60,7 +60,8 @@
       "192.168.86.40",
       "bjw-s-labs.github.io",
       "valkey.io",
-      "registry-1.docker.io"
+      "registry-1.docker.io",
+      "chatgpt.com"
     ],
     "approval_backends": {
       "dialog": {
