@@ -68,7 +68,7 @@ in
 
     contextSize = lib.mkOption {
       type = lib.types.int;
-      default = 32768;
+      default = 65536;
       description = "Context window per request (--ctx-size of the llama-server child).";
     };
 
