@@ -91,6 +91,7 @@
       "uniq *": "allow",
       "bash -n *": "allow",
       "luacheck *": "allow",
+      "read -r -d *": "allow",
       "helm install *": "deny",
       "helm upgrade *": "deny",
       "python3": "deny",
