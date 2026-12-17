@@ -13,6 +13,8 @@ defaultSettings:
   backupTarget: s3://longhorn-backups@local/
   backupTargetCredentialSecret: longhorn-backup-credentials
   allowCollectingLonghornUsageMetrics: false
+  # Recurring jobs attach a detached volume to run instead of skipping the job.
+  allowRecurringJobWhileVolumeDetached: true
   # Longhorn 1.7 validates pull-policy enums in lowercase and rejects the entire customized set if any single
   # value is invalid, so keep this lowercase; re-check casing when re-upgrading to 1.8.x (1.8-style "Always").
   systemManagedPodsImagePullPolicy: always
