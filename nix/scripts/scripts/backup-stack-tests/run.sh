@@ -13,15 +13,17 @@
 # marker data, short-lived canary pods next to the Secret each one mounts, and
 # (only with --ephemeral-recurring-job) a short-lived RecurringJob standing in for
 # a group no chart-provisioned job covers - and it removes them again unless
-# --keep is given.
+# --keep is given. The one stack-owned field it sets is the recurring-job group
+# label on the Longhorn volume of its own scratch claim, which is what makes a
+# backup of that claim happen at all (see label_recurring_job_group_on_volume).
 #
 # Tiers (see this script's own README.md for the checklist):
 #   tier0  pipeline plumbing: Vault-synced Secrets, both bridge Services, the
 #          restore-scanner Function, and S3 PUT/GET/HEAD/DELETE canaries against
 #          each plane with each consumer's own SigV4 pair.
 #   tier1  per-consumer backup happy paths: a Longhorn scratch-PVC backup through
-#          the recurring-job group label, an on-demand CNPG Backup, and the
-#          SeaweedFS filer's remote mount plus a data-plane write/read.
+#          the recurring-job group label on its volume, an on-demand CNPG Backup,
+#          and the SeaweedFS filer's remote mount plus a data-plane write/read.
 #   tier2  restore drills: PVC delete/re-create auto-restore, opt-out label skip,
 #          no-backup-history skip, a CNPG scratch cluster bootstrapped from the
 #          backup store, and (with --destructive) a filer metadata rebuild.
@@ -66,7 +68,7 @@ args_example "$(basename "$0") all --timeout-multiplier 3"
 args_example "$(basename "$0") tier3 --destructive --outage-seconds 60"
 args_positional "TIER" TIER "tier0 | tier1 | tier2 | tier3 | all" required
 args_value "-n" "--namespace" NAMESPACE "NAMESPACE" "Namespace for this script's own test fixtures (default: backup-test)"
-args_value "" "--job-group" JOB_GROUP "GROUP" "Longhorn recurring-job group the scratch PVC is labelled with. The rclone-bridge chart provisions 'standard' (daily, 14 kept) and 'frequent' (4-hourly, 7 kept); a PVC in a group with no enabled RecurringJob is never backed up, so with no chart-provisioned job for the group tier1 fails, unless --ephemeral-recurring-job is given, which applies a minutes-cadence fixture job for the group instead (default: standard)"
+args_value "" "--job-group" JOB_GROUP "GROUP" "Longhorn recurring-job group the scratch PVC's Longhorn volume is labelled with. The rclone-bridge chart provisions 'standard' (daily, 14 kept) and 'frequent' (4-hourly, 7 kept); a PVC in a group with no enabled RecurringJob is never backed up, so with no chart-provisioned job for the group tier1 fails, unless --ephemeral-recurring-job is given, which applies a minutes-cadence fixture job for the group instead (default: standard)"
 args_flag "" "--ephemeral-recurring-job" EPHEMERAL_JOB "Let tier1 apply its own short-lived backup RecurringJob when no chart-provisioned one groups --job-group, so the scratch-PVC backup waits a few minutes instead of a cron interval; cleanup deletes it again"
 args_value "" "--ephemeral-job-cron" EPHEMERAL_JOB_CRON "CRON" "Cron schedule of the --ephemeral-recurring-job fixture job (default: */5 * * * *)"
 args_value "" "--longhorn-ns" LONGHORN_NS "NAMESPACE" "Namespace holding Longhorn's CRs (default: longhorn-system)"
@@ -409,27 +411,31 @@ readonly READER_SCRIPT
 
 #--- Output helpers ---------------------------------------------------------
 
+# The color constants come from printing-and-output as literal `\033[..m` text,
+# so they reach a terminal through %b rather than %s: %s would print the escape
+# text itself, and the harness that strips color from this script's verdicts
+# expects the escape character.
 section() {
-  printf '\n%s== %s ==%s\n' "$BLUE" "$1" "$NC"
+  printf '\n%b== %s ==%b\n' "$BLUE" "$1" "$NC"
 }
 
 check_pass() {
-  printf '%sPASS%s %s\n' "$GREEN" "$NC" "$1"
+  printf '%bPASS%b %s\n' "$GREEN" "$NC" "$1"
   PASSED+=("$1")
 }
 
 check_fail() {
-  printf '%sFAIL%s %s\n' "$RED" "$NC" "$1"
+  printf '%bFAIL%b %s\n' "$RED" "$NC" "$1"
   FAILED+=("$1")
 }
 
 check_warn() {
-  printf '%sWARN%s %s\n' "$YELLOW" "$NC" "$1"
+  printf '%bWARN%b %s\n' "$YELLOW" "$NC" "$1"
   WARNED+=("$1")
 }
 
 check_skip() {
-  printf '%sSKIP%s %s\n' "$YELLOW" "$NC" "$1"
+  printf '%bSKIP%b %s\n' "$YELLOW" "$NC" "$1"
   SKIPPED+=("$1")
 }
 
@@ -1012,6 +1018,47 @@ volume_from_backup() {
     "$JQ" -r '.spec.fromBackup // ""'
 }
 
+# recurring_job_group_label_value VOLUME - the value of the --job-group label on
+# one Longhorn Volume CR, or "" when the volume carries none.
+recurring_job_group_label_value() {
+  local key="${JOB_GROUP_LABEL_PREFIX}/${JOB_GROUP}"
+  # shellcheck disable=SC2016 # single-quoted on purpose: this is jq syntax, not shell
+  local query='.metadata.labels[$key] // ""'
+  kc -n "$LONGHORN_NS" get volumes.longhorn.io "$1" -o json 2>/dev/null |
+    "$JQ" -r --arg key "$key" "$query"
+}
+
+# label_recurring_job_group_on_volume NAMESPACE PVC - attach --job-group to the
+# claim's Longhorn Volume CR, then read it back. Longhorn's RecurringJobs select
+# volumes, not claims: the group has to be on the volume, and a claim labelled
+# on its own leaves its volume ungrouped, so no backup ever starts. Both the
+# patch and the readback failing are reported here and now, before anything
+# waits on a backup that would never come.
+label_recurring_job_group_on_volume() {
+  local ns="$1"
+  local name="$2"
+  local key="${JOB_GROUP_LABEL_PREFIX}/${JOB_GROUP}"
+  local volume value
+
+  # The CR is named after the claim's own uid (CSI's external-provisioner
+  # naming, see volume_cr_name_for_pvc), so this can only ever address the
+  # volume of the claim it was given - never a plain or unrelated one.
+  if ! volume="$(volume_cr_name_for_pvc "$ns" "$name")" || [[ -z "$volume" ]]; then
+    print_error "could not resolve the Longhorn volume of ${ns}/${name} (${VOLUME_NAME_PREFIX}<claim uid>), so ${key}=enabled cannot be attached and no RecurringJob in group '${JOB_GROUP}' will back the claim up"
+    return 1
+  fi
+  if ! kc -n "$LONGHORN_NS" label volumes.longhorn.io "$volume" --overwrite "${key}=enabled" >/dev/null; then
+    print_error "the API server rejected labelling Longhorn volume ${LONGHORN_NS}/${volume} with ${key}=enabled, so no RecurringJob in group '${JOB_GROUP}' will back it up"
+    return 1
+  fi
+  value="$(recurring_job_group_label_value "$volume" || true)"
+  if [[ "$value" != "enabled" ]]; then
+    print_error "Longhorn volume ${LONGHORN_NS}/${volume} reads back ${key}='${value}' instead of 'enabled' after being labelled, so no RecurringJob in group '${JOB_GROUP}' will back up its claim"
+    return 1
+  fi
+  return 0
+}
+
 # volume_of_pvc_has_from_backup NAMESPACE PVC - the assertion every restore drill
 # is built on: the volume a re-created claim will be bound to carries a non-empty
 # spec.fromBackup. It is resolved by the CSI name `pvc-<claim uid>` rather than
@@ -1173,6 +1220,10 @@ create_namespace() {
 }
 
 # create_scratch_pvc NAME [recurring|plain] [auto-restore-value]
+# The group label here records intent on the claim and keeps a fixture
+# self-describing; it is not the association Longhorn acts on. The volume the
+# claim binds to is labelled separately, by
+# label_recurring_job_group_on_volume, once it exists.
 create_scratch_pvc() {
   local name="$1"
   local kind="${2:-recurring}"
@@ -1293,6 +1344,13 @@ ensure_backed_up_pvc() {
   fi
 
   if ! write_marker "$name"; then
+    return 1
+  fi
+  # Marker first, then the group label, then the wait: the backup the label
+  # triggers is therefore guaranteed to cover the marker the drills compare
+  # against, and a label that cannot be applied fails the drill immediately
+  # rather than after BACKUP_WAIT.
+  if ! label_recurring_job_group_on_volume "$NAMESPACE" "$name"; then
     return 1
   fi
   print_status "waiting for a completed Longhorn backup of volume ${handle} (cron-driven: raise --timeout-multiplier when the RecurringJob's interval is longer than the wait)"

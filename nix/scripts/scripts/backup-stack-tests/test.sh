@@ -5,15 +5,19 @@
 # It runs the REAL built script ($SCRIPT_PACKAGE/bin/backup-stack-tests), and
 # the only thing faked is the cluster: BACKUP_STACK_TESTS_KUBECTL points the
 # script at the kubectl stand-in assembled below, which logs every API call,
-# keeps every manifest it is applied, and models the two API behaviours the
-# script has to survive:
+# keeps every manifest it is applied, and models the API behaviours the script
+# has to survive:
 #
 #   - a RecurringJob the Longhorn 1.8 datastore rejects ("invalid job Name
 #     empty"), which must fail tier1's gate and skip the dependent scratch-PVC
 #     backup drill instead of waiting for a backup nothing will start;
 #   - a Pod applied onto an existing name, which the API rejects because a
 #     pod's env is immutable - so a fixture pod has to be named per run, or a
-#     leftover one from an earlier run fails the run instead of being reused.
+#     leftover one from an earlier run fails the run instead of being reused;
+#   - a Longhorn volume label patch (and the readback that follows it), which
+#     is how the scratch claim is associated with a recurring-job group: Longhorn
+#     selects volumes, not claims, so a run that only labels the claim backs
+#     nothing up.
 #
 # Nothing here needs a cluster, network, Nix, Git, agent-validate, or a
 # project formatter or linter. Assertion helpers always return 0 and only
@@ -44,8 +48,10 @@ STUB="$WORK/kubectl"
 cat >"$STUB" <<'STUB_BODY'
 #!/bin/bash
 # A kubectl stand-in for the harness. STUB_LOG, STUB_OBJECTS, STUB_STATE,
-# STUB_COUNTER and STUB_APPLIES are set by the harness; STUB_REJECT_RECURRING_JOB
-# decides whether a RecurringJob apply comes back rejected.
+# STUB_COUNTER, STUB_APPLIES and STUB_LABELS are set by the harness;
+# STUB_REJECT_RECURRING_JOB decides whether a RecurringJob apply comes back
+# rejected, STUB_REJECT_LABEL whether a volume label patch is rejected, and
+# STUB_DROP_LABEL whether an accepted patch fails to show up in the readback.
 set -uo pipefail
 
 args=()
@@ -96,6 +102,23 @@ apply)
   fi
   printf '%s\n' "$kind/$objns/$objname" >>"$STUB_OBJECTS"
   ;;
+label)
+  # kubectl label <resource> <name> [--overwrite] key=value...
+  if [[ "${STUB_REJECT_LABEL:-false}" == true ]]; then
+    echo "Error from server (Forbidden): volumes.longhorn.io \"$name\" is forbidden: cannot patch resource" >&2
+    exit 1
+  fi
+  if [[ "${STUB_DROP_LABEL:-false}" == true ]]; then
+    # Accepted but never visible on a read back, i.e. the label did not stick.
+    exit 0
+  fi
+  for assignment in "${args[@]:3}"; do
+    case "$assignment" in
+    *=*) printf '%s\t%s\t%s\n' "$name" "${assignment%%=*}" "${assignment#*=}" >>"$STUB_LABELS" ;;
+    *) ;;
+    esac
+  done
+  ;;
 get)
   case "$resource" in
   namespace)
@@ -110,10 +133,22 @@ get)
     ;;
   pvc)
     case "$*" in
+    # The volume CR of a claim is named after the CLAIM's uid, so the stand-in
+    # derives a distinct uid per claim: two fixtures must never share a volume.
+    *metadata.uid*) echo "uid-${name}" ;;
     *volumeName*) echo "pvc-claim-uid" ;;
-    *metadata.uid*) echo "claim-uid" ;;
     *) echo "Bound" ;;
     esac
+    ;;
+  volumes.longhorn.io)
+    labels=""
+    if [[ -f "$STUB_LABELS" ]]; then
+      while IFS=$'\t' read -r labelled_volume label_key label_value; do
+        [[ "$labelled_volume" == "$name" ]] || continue
+        labels+="${labels:+,}\"${label_key}\":\"${label_value}\""
+      done <"$STUB_LABELS"
+    fi
+    printf '{"metadata":{"name":"%s","labels":{%s}}}\n' "$name" "$labels"
     ;;
   pv)
     case "$*" in
@@ -238,11 +273,15 @@ stub_reset() {
   sc_state="$WORK/$tag.state"
   sc_counter="$WORK/$tag.counter"
   sc_applies="$WORK/$tag.applies"
+  sc_labels="$WORK/$tag.labels"
   sc_reject_recurring_job=false
+  sc_reject_label=false
+  sc_drop_label=false
   : >"$sc_log"
   : >"$sc_objects"
   : >"$sc_state"
   : >"$sc_plain"
+  : >"$sc_labels"
   printf '0\n' >"$sc_counter"
   mkdir -p "$sc_applies"
 }
@@ -256,7 +295,10 @@ invoke() {
     STUB_STATE="$sc_state" \
     STUB_COUNTER="$sc_counter" \
     STUB_APPLIES="$sc_applies" \
+    STUB_LABELS="$sc_labels" \
     STUB_REJECT_RECURRING_JOB="$sc_reject_recurring_job" \
+    STUB_REJECT_LABEL="$sc_reject_label" \
+    STUB_DROP_LABEL="$sc_drop_label" \
     BACKUP_STACK_TESTS_KUBECTL="$STUB" \
     "$SCRIPT" "$@" >"$sc_out" 2>&1 || status=$?
   sed -e "s/${ESC}\\[[0-9;]*m//g" "$sc_out" >"$sc_plain"
@@ -296,6 +338,53 @@ scenario_manifest_names() {
   if [[ "${names:-0}" -ne 2 ]]; then
     fail "manifest names: expected metadata.name and spec.name to both be backup-stack-tests-ephemeral, found ${names:-0} such line(s)"
     show "$manifest"
+  fi
+}
+
+# Longhorn's RecurringJobs select volumes by label, so the scratch claim's group
+# association has to land on the claim's own Longhorn Volume CR - the claim's
+# label is not what selects a volume. Exactly one volume may be labelled: the run
+# labels the volume of the recurring scratch PVC it created and nothing else, and
+# it does so after the marker data is written, so the backup it triggers covers
+# that data. The harness drives tier1 only (tier2's plain no-backup drill waits on
+# a real restore-scanner), so the "no association for a plain volume" side is
+# covered by scope rather than by a run: only the recurring scratch path labels,
+# the volume name is derived from the claim's own uid, and the single-call
+# assertion below fails any implementation that labels more than that one volume.
+scenario_volume_label_association() {
+  stub_reset volume-label
+  local ns="backup-test-volume-label"
+
+  if ! invoke tier1 --namespace "$ns" --ephemeral-recurring-job; then
+    fail "volume label: tier1 should pass when the stub accepts the label patch"
+    show "$sc_plain"
+  fi
+
+  expect_in_log "verb=label resource=volumes.longhorn.io name=pvc-uid-scratch " \
+    "volume label: the scratch claim's Longhorn volume is labelled"
+  expect_in_log "recurring-job-group.longhorn.io/standard=enabled" \
+    "volume label: the patch names the selected recurring-job group"
+
+  local labels
+  labels="$(grep -c '^call .*verb=label ' "$sc_log" || true)"
+  if [[ "${labels:-0}" -ne 1 ]]; then
+    fail "volume label: expected exactly one label patch (the run's own recurring scratch volume), got ${labels:-0}"
+    show "$sc_log"
+  fi
+
+  local marker_line label_line
+  marker_line="$({
+    grep -n "applied Pod $ns " "$sc_log" | grep -F -- "-writer-scratch " | head -n 1 | cut -d: -f1
+  } || true)"
+  label_line="$(grep -n -F "verb=label resource=volumes.longhorn.io " "$sc_log" | head -n 1 | cut -d: -f1 || true)"
+  if [[ -z "$marker_line" || -z "$label_line" ]]; then
+    fail "volume label: expected a marker-writing pod and a label patch in the stub log (marker line ${marker_line:-none}, label line ${label_line:-none})"
+    show "$sc_log"
+    return 0
+  fi
+  if [[ "$marker_line" -ge "$label_line" ]]; then
+    fail "volume label: the volume was labelled before the marker was written (marker line ${marker_line}, label line ${label_line})"
+    show "$sc_log"
   fi
 }
 
@@ -363,8 +452,50 @@ scenario_stale_writer_pod() {
     "stale writer: cleanup deletes fixtures by this run's own label"
 }
 
+# A label patch the API rejects has to fail the scratch-PVC drill on the spot:
+# nothing would ever back that volume up, so burning BACKUP_WAIT would report a
+# timeout instead of the real cause.
+scenario_label_patch_rejected() {
+  stub_reset label-rejected
+  local ns="backup-test-label-rejected"
+  sc_reject_label=true
+
+  if invoke tier1 --namespace "$ns" --ephemeral-recurring-job; then
+    fail "label patch rejected: the run recorded a failure, so it must not exit 0"
+  fi
+
+  expect_in_output "[ERROR] the API server rejected labelling Longhorn volume longhorn-system/pvc-uid-scratch with recurring-job-group.longhorn.io/standard=enabled" \
+    "label patch rejected: the rejection names the volume and the label"
+  expect_in_output "FAIL scratch PVC $ns/scratch is Longhorn-backed, filled with marker data and backed up" \
+    "label patch rejected: the scratch-PVC drill records the failure"
+  reject_in_output "waiting for a completed Longhorn backup" \
+    "label patch rejected: the run fails instead of waiting for a backup nothing would start"
+}
+
+# An accepted patch the readback does not show is just as useless: the group
+# association has to be verified, not assumed.
+scenario_label_readback_missing() {
+  stub_reset label-readback
+  local ns="backup-test-label-readback"
+  sc_drop_label=true
+
+  if invoke tier1 --namespace "$ns" --ephemeral-recurring-job; then
+    fail "label readback: the run recorded a failure, so it must not exit 0"
+  fi
+
+  expect_in_output "[ERROR] Longhorn volume longhorn-system/pvc-uid-scratch reads back recurring-job-group.longhorn.io/standard='' instead of 'enabled'" \
+    "label readback: a label that did not stick is reported as such"
+  expect_in_output "FAIL scratch PVC $ns/scratch is Longhorn-backed, filled with marker data and backed up" \
+    "label readback: the scratch-PVC drill records the failure"
+  reject_in_output "waiting for a completed Longhorn backup" \
+    "label readback: the run fails instead of waiting for a backup nothing would start"
+}
+
 scenario_manifest_names
+scenario_volume_label_association
 scenario_rejected_job
+scenario_label_patch_rejected
+scenario_label_readback_missing
 scenario_stale_writer_pod
 
 if [[ "$failures" -ne 0 ]]; then
