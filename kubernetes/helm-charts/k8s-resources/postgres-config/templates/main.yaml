@@ -47,7 +47,7 @@ spec:
   backup:
     retentionPolicy: {{ $cluster.backup.retention | default "14d" }}
     barmanObjectStore:
-      destinationPath: s3://cnpg-backups@local/
+      destinationPath: s3://cnpg-backups/
       endpointURL: http://rclone-bridge-backup.backup.svc.cluster.local:8080
       # Created outside this chart (the rclone bridge dispatch owns it); both
       # keys are ordinary S3 access key pairs.

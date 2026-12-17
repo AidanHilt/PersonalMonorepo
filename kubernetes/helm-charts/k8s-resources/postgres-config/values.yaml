@@ -88,7 +88,7 @@ qa-cluster:
   # templates/main.yaml hardcodes what is a contract with that bridge and not a
   # per-environment knob: the endpoint URL
   # (http://rclone-bridge-backup.backup.svc.cluster.local:8080), the destination
-  # (s3://cnpg-backups@local/), the credentials Secret and its two keys
+  # (s3://cnpg-backups/), the credentials Secret and its two keys
   # (`postgres-backup-credentials` in namespace postgres, keys ACCESS_KEY_ID and
   # ACCESS_SECRET_KEY). That Secret is created outside this chart and is only
   # referenced here, so a cluster with backup disabled needs nothing extra.
