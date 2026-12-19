@@ -28,6 +28,13 @@
 #     is Ready and the state ConfigMap stays the empty map the chart renders.
 #     The scanner waits have to report the delivery path and the scanner's own log
 #     then, not just a ConfigMap that never changed.
+#   - object deletion, which a one-shot fixture pod needs (a finished pod still
+#     references its claim, so kubernetes.io/pvc-protection keeps the claim from
+#     being deleted until the pod is gone), a namespace probe that starts absent,
+#     a PVC list that can hold another run's claims, and a claim deletion the
+#     cluster accepts but never completes (pvc-protection holding it): the run has
+#     to bound that wait, name what still references the claim, and fail the drill
+#     instead of waiting forever.
 #
 # The selection scenarios then drive the same stub in both modes: a default run
 # exercises every consumer, and a --longhorn-only run has to reach Longhorn's
@@ -65,10 +72,14 @@ STUB="$WORK/kubectl"
 cat >"$STUB" <<'STUB_BODY'
 #!/bin/bash
 # A kubectl stand-in for the harness. STUB_LOG, STUB_OBJECTS, STUB_STATE,
-# STUB_COUNTER, STUB_APPLIES and STUB_LABELS are set by the harness;
-# STUB_REJECT_RECURRING_JOB decides whether a RecurringJob apply comes back
-# rejected, STUB_REJECT_LABEL whether a volume label patch is rejected, and
-# STUB_DROP_LABEL whether an accepted patch fails to show up in the readback.
+# STUB_COUNTER, STUB_APPLIES, STUB_LABELS and STUB_DELETED are set by the
+# harness; STUB_REJECT_RECURRING_JOB decides whether a RecurringJob apply comes
+# back rejected, STUB_REJECT_LABEL whether a volume label patch is rejected,
+# STUB_DROP_LABEL whether an accepted patch fails to show up in the readback,
+# STUB_NAMESPACE_EXISTS whether the fixture namespace already exists,
+# STUB_POD_PHASE the phase a pod reads back as, STUB_PODS_JSON/STUB_PVC_LIST_JSON
+# the pod and claim list reads, and STUB_PVC_STUCK whether a claim deletion is
+# accepted but never completes (kubernetes.io/pvc-protection).
 set -uo pipefail
 
 args=()
@@ -118,6 +129,27 @@ apply)
     exit 1
   fi
   printf '%s\n' "$kind/$objns/$objname" >>"$STUB_OBJECTS"
+  # An apply takes the object back: a claim that was deleted and re-created by a
+  # restore drill is present again.
+  grep -vxF "$kind/$objns/$objname" "$STUB_DELETED" >"$STUB_DELETED.tmp" 2>/dev/null || true
+  mv "$STUB_DELETED.tmp" "$STUB_DELETED" 2>/dev/null || true
+  ;;
+delete)
+  # kubectl delete <resource> <name> [--ignore-not-found] [--wait=true|false]
+  if [[ "$resource" == pvc && "${STUB_PVC_STUCK:-false}" == true ]]; then
+    # Accepted, and the claim stays: kubernetes.io/pvc-protection, or a storage
+    # finalizer. The request is what the script has to bound.
+    exit 0
+  fi
+  if [[ -n "$name" ]]; then
+    case "$resource" in
+    pvc) kind="PersistentVolumeClaim" ;;
+    pod) kind="Pod" ;;
+    namespace) kind="Namespace" ;;
+    *) kind="$resource" ;;
+    esac
+    printf '%s/%s/%s\n' "$kind" "$ns" "$name" >>"$STUB_DELETED"
+  fi
   ;;
 label)
   # kubectl label <resource> <name> [--overwrite] key=value...
@@ -139,7 +171,15 @@ label)
 get)
   case "$resource" in
   namespace)
-    printf '%s\n' "${name:-$ns}"
+    # create_namespace probes it first; a namespace the script has to create
+    # itself is the default, and cleanup's namespace deletion then has something
+    # to remove.
+    if [[ "${STUB_NAMESPACE_EXISTS:-false}" == true ]]; then
+      printf '%s\n' "${name:-$ns}"
+    else
+      echo "Error from server (NotFound): namespaces \"${name:-$ns}\" not found" >&2
+      exit 1
+    fi
     ;;
   secret)
     # Every key any consumer's Secret is asserted to carry, in one object:
@@ -199,6 +239,20 @@ get)
     fi
     ;;
   pvc)
+    if [[ -z "$name" ]]; then
+      # A list read: the namespace's existing claims, which is what the
+      # foreign-run fixture check looks at. Empty unless a scenario seeds one.
+      if [[ -n "${STUB_PVC_LIST_JSON:-}" ]]; then
+        printf '%s\n' "$STUB_PVC_LIST_JSON"
+      else
+        echo '{"items":[]}'
+      fi
+      exit 0
+    fi
+    if grep -qxF "PersistentVolumeClaim/$ns/$name" "$STUB_DELETED" 2>/dev/null; then
+      echo "Error from server (NotFound): persistentvolumeclaims \"$name\" not found" >&2
+      exit 1
+    fi
     case "$*" in
     # The volume CR of a claim is named after the CLAIM's uid, so the stand-in
     # derives a distinct uid per claim: two fixtures must never share a volume.
@@ -245,6 +299,11 @@ get)
     printf '{"items":[%s]}\n' "$items"
     ;;
   pods)
+    if [[ -n "${STUB_PODS_JSON:-}" ]]; then
+      # A seeded pod list, used to model a pod that still references a claim.
+      printf '%s\n' "$STUB_PODS_JSON"
+      exit 0
+    fi
     case "$ns" in
     seaweedfs) echo '{"items":[{"metadata":{"name":"seaweedfs-filer-0"}}]}' ;;
     postgres)
@@ -254,7 +313,11 @@ get)
     esac
     ;;
   pod)
-    echo "Succeeded"
+    if grep -qxF "Pod/$ns/$name" "$STUB_DELETED" 2>/dev/null; then
+      echo "Error from server (NotFound): pods \"$name\" not found" >&2
+      exit 1
+    fi
+    echo "${STUB_POD_PHASE:-Succeeded}"
     ;;
   cluster.postgresql.cnpg.io)
     echo '{"spec":{"backup":{"barmanObjectStore":{"destinationPath":"s3://cnpg-backups/cluster"}}}}'
@@ -362,6 +425,11 @@ run_id_of() {
   grep -m1 -oE 'run [0-9]{14}-[0-9]+' "$1" | cut -d' ' -f2 || true
 }
 
+line_of() {
+  # line_of FILE NEEDLE: the 1-based line of the first fixed-string match, or "".
+  grep -nF -- "$2" "$1" | head -n 1 | cut -d: -f1 || true
+}
+
 # --- running the script against the stub -----------------------------------
 
 # stub_reset TAG: clean per-scenario stub state. The scenario's files are what
@@ -376,17 +444,25 @@ stub_reset() {
   sc_counter="$WORK/$tag.counter"
   sc_applies="$WORK/$tag.applies"
   sc_labels="$WORK/$tag.labels"
+  sc_deleted="$WORK/$tag.deleted"
   sc_reject_recurring_job=false
   sc_reject_label=false
   sc_drop_label=false
   sc_empty_configmap=false
   sc_noisy_scanner_log=false
   sc_scanner_wait=""
+  sc_namespace_exists=false
+  sc_pod_phase=Succeeded
+  sc_pods_json=""
+  sc_pvc_list_json=""
+  sc_pvc_stuck=false
+  sc_pvc_delete_wait=""
   : >"$sc_log"
   : >"$sc_objects"
   : >"$sc_state"
   : >"$sc_plain"
   : >"$sc_labels"
+  : >"$sc_deleted"
   printf '0\n' >"$sc_counter"
   mkdir -p "$sc_applies"
 }
@@ -401,12 +477,19 @@ invoke() {
     STUB_COUNTER="$sc_counter" \
     STUB_APPLIES="$sc_applies" \
     STUB_LABELS="$sc_labels" \
+    STUB_DELETED="$sc_deleted" \
     STUB_REJECT_RECURRING_JOB="$sc_reject_recurring_job" \
     STUB_REJECT_LABEL="$sc_reject_label" \
     STUB_DROP_LABEL="$sc_drop_label" \
     STUB_EMPTY_CONFIGMAP="$sc_empty_configmap" \
     STUB_NOISY_SCANNER_LOG="$sc_noisy_scanner_log" \
+    STUB_NAMESPACE_EXISTS="$sc_namespace_exists" \
+    STUB_POD_PHASE="$sc_pod_phase" \
+    STUB_PODS_JSON="$sc_pods_json" \
+    STUB_PVC_LIST_JSON="$sc_pvc_list_json" \
+    STUB_PVC_STUCK="$sc_pvc_stuck" \
     BACKUP_STACK_TESTS_SCANNER_WAIT="$sc_scanner_wait" \
+    BACKUP_STACK_TESTS_PVC_DELETE_WAIT="$sc_pvc_delete_wait" \
     BACKUP_STACK_TESTS_KUBECTL="$STUB" \
     "$SCRIPT" "$@" >"$sc_out" 2>&1 || status=$?
   sed -e "s/${ESC}\\[[0-9;]*m//g" "$sc_out" >"$sc_plain"
@@ -597,6 +680,167 @@ scenario_label_readback_missing() {
     "label readback: the scratch-PVC drill records the failure"
   reject_in_output "waiting for a completed Longhorn backup" \
     "label readback: the run fails instead of waiting for a backup nothing would start"
+}
+
+# A one-shot fixture pod is deleted as soon as its log has been captured, and the
+# claim it mounted is deleted without an unbounded kubectl wait: a finished pod
+# still references its claim, and kubernetes.io/pvc-protection then keeps the claim
+# in Terminating, which is exactly what stalled a live tier2 run at its first
+# delete and re-create drill.
+scenario_fixture_pod_cleanup() {
+  stub_reset fixture-pod-cleanup
+  local ns="backup-test-fixture-pod-cleanup"
+
+  invoke tier2 --longhorn-only --namespace "$ns" --ephemeral-recurring-job || true
+
+  local run_id pod logs_line delete_line claim_line
+  run_id="$(run_id_of "$sc_plain")"
+  if [[ -z "$run_id" ]]; then
+    fail "fixture pod cleanup: could not read the run id from the script's own status line"
+    show "$sc_plain"
+    return 0
+  fi
+  pod="backup-stack-tests-$run_id-writer-scratch-restore"
+
+  expect_in_output "PASS re-created PVC $ns/scratch-restore:" \
+    "fixture pod cleanup: the delete and re-create drill reached its verdict"
+
+  logs_line="$(line_of "$sc_log" "verb=logs resource=$pod ")"
+  delete_line="$(line_of "$sc_log" "ns=$ns verb=delete resource=pod name=$pod ")"
+  if [[ -z "$logs_line" || -z "$delete_line" ]]; then
+    fail "fixture pod cleanup: expected a log read and a bounded pod deletion for $pod (log line ${logs_line:-none}, delete line ${delete_line:-none})"
+    show "$sc_log"
+  elif [[ "$logs_line" -ge "$delete_line" ]]; then
+    fail "fixture pod cleanup: the fixture pod was deleted before its log was read (log line $logs_line, delete line $delete_line)"
+  fi
+
+  claim_line="$(line_of "$sc_log" "ns=$ns verb=delete resource=pvc name=scratch-restore ")"
+  if [[ -z "$claim_line" ]]; then
+    fail "fixture pod cleanup: the claim was not deleted with a bounded, wait-free request"
+    show "$sc_log"
+  elif [[ -n "$delete_line" && "$delete_line" -ge "$claim_line" ]]; then
+    fail "fixture pod cleanup: the claim was deleted before the pod holding it was gone (pod line $delete_line, claim line $claim_line)"
+  fi
+
+  reject_in_log "--wait=true" \
+    "fixture pod cleanup: no deletion may use an unbounded kubectl wait"
+}
+
+# A fixture pod that fails keeps both its log and its failure, and it is still
+# removed: a failed writer pod holds its claim exactly as a successful one does.
+scenario_fixture_pod_failure_log() {
+  stub_reset fixture-pod-failure
+  local ns="backup-test-fixture-pod-failure"
+  sc_pod_phase=Failed
+
+  if invoke tier1 --longhorn-only --namespace "$ns" --ephemeral-recurring-job; then
+    fail "fixture pod failure: the run recorded a failure, so it must not exit 0"
+  fi
+
+  local run_id pod
+  run_id="$(run_id_of "$sc_plain")"
+  if [[ -z "$run_id" ]]; then
+    fail "fixture pod failure: could not read the run id from the script's own status line"
+    show "$sc_plain"
+    return 0
+  fi
+  pod="backup-stack-tests-$run_id-writer-scratch"
+
+  expect_in_output "pod $ns/$pod failed while using PVC scratch" \
+    "fixture pod failure: the pod's failure is reported"
+  expect_in_output "fixture pod $ns/$pod failed; its log follows" \
+    "fixture pod failure: the run says the log follows"
+  expect_in_output "WRITER-OK" \
+    "fixture pod failure: the captured log is still printed"
+  expect_in_output "FAIL scratch PVC $ns/scratch is Longhorn-backed" \
+    "fixture pod failure: the drill records the failure"
+  expect_in_log "ns=$ns verb=delete resource=pod name=$pod " \
+    "fixture pod failure: the failed pod is still removed, so it cannot hold the claim"
+}
+
+# A claim whose deletion the cluster accepts and never completes (pvc-protection,
+# or a storage finalizer) must not stall the run: the wait is bounded, the pods
+# that still reference the claim are named, and the drill fails instead of hanging.
+# No finalizer is removed and nothing is force-deleted.
+scenario_claim_deletion_blocked() {
+  stub_reset claim-deletion-blocked
+  local ns="backup-test-claim-deletion-blocked"
+  sc_pvc_stuck=true
+  sc_pvc_delete_wait=0
+  sc_pods_json='{"items":[{"metadata":{"name":"leftover-writer"},"spec":{"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"scratch-restore"}}]}}]}'
+
+  if invoke tier2 --longhorn-only --namespace "$ns" --ephemeral-recurring-job; then
+    fail "claim deletion blocked: the run recorded a failure, so it must not exit 0"
+  fi
+
+  expect_in_output "timed out after 0s waiting for: PVC $ns/scratch-restore to be deleted" \
+    "claim deletion blocked: the wait times out instead of hanging"
+  expect_in_output "FAIL PVC auto-restore: could not delete $ns/scratch-restore" \
+    "claim deletion blocked: the drill records the failure"
+  expect_in_output "still present because pod(s) still reference it: leftover-writer" \
+    "claim deletion blocked: the pod still referencing the claim is named"
+  expect_in_output "kubernetes.io/pvc-protection" \
+    "claim deletion blocked: the reason the claim is held is named"
+
+  reject_in_log "finalizer" "claim deletion blocked: no finalizer is touched"
+  reject_in_log "verb=patch resource=pvc" "claim deletion blocked: the claim is never patched"
+
+  local creates
+  creates="$(grep -cF "applied PersistentVolumeClaim $ns scratch-restore " "$sc_log" || true)"
+  if [[ "${creates:-0}" -ne 1 ]]; then
+    fail "claim deletion blocked: the drill re-created a claim it could not delete (applies: ${creates:-0})"
+    show "$sc_log"
+  fi
+}
+
+# A namespace that already holds another run's fixture claims is refused, not
+# adopted: the fixture claim names are fixed, so an apply would otherwise relabel
+# - and later cleanup delete - a --keep or interrupted run's claim.
+scenario_foreign_run_fixtures() {
+  stub_reset foreign-fixtures
+  local ns="backup-test-foreign-fixtures"
+  sc_namespace_exists=true
+  sc_pvc_list_json='{"items":[{"metadata":{"name":"scratch","labels":{"backup-stack-tests/run-id":"20240101000000-1"}}}]}'
+
+  if invoke tier1 --longhorn-only --namespace "$ns" --ephemeral-recurring-job; then
+    fail "foreign fixtures: another run's claims must fail the run, not be adopted"
+  fi
+
+  expect_in_output "FAIL fixture namespace $ns holds no fixture PVC from another run" \
+    "foreign fixtures: the guard records the failure"
+  expect_in_output "already holds fixture PVC(s) from another run: scratch (run 20240101000000-1)" \
+    "foreign fixtures: the foreign claim and its run id are named"
+  expect_in_output "will not adopt, relabel or delete them" \
+    "foreign fixtures: the refusal states what it never does"
+  expect_in_output "different --namespace" \
+    "foreign fixtures: the message names the way out"
+
+  local run_id
+  run_id="$(run_id_of "$sc_plain")"
+  if [[ -z "$run_id" ]]; then
+    fail "foreign fixtures: could not read the run id from the script's own status line"
+    show "$sc_plain"
+    return 0
+  fi
+
+  expect_in_log "ns=$ns verb=get resource=pvc name= " \
+    "foreign fixtures: the namespace's claims are listed before anything is created"
+  reject_in_log "applied PersistentVolumeClaim" \
+    "foreign fixtures: no fixture claim is applied onto another run's"
+  reject_in_log "applied RecurringJob" \
+    "foreign fixtures: the run stops before creating its own fixtures"
+  reject_in_log "verb=label" \
+    "foreign fixtures: another run's claim is never relabelled"
+  reject_in_log "delete pvc scratch" \
+    "foreign fixtures: another run's claim is never deleted"
+  expect_in_log "ns=$ns verb=delete resource=pvc name= " \
+    "foreign fixtures: cleanup deletes claims by label in this run's namespace"
+  expect_in_log "-l backup-stack-tests/run-id=$run_id" \
+    "foreign fixtures: cleanup still removes only this run's own labelled claims"
+  reject_in_log "verb=delete resource=namespace" \
+    "foreign fixtures: the namespace that still holds another run's claim is left in place"
+  expect_in_output "still holds fixture PVC(s) from another run" \
+    "foreign fixtures: leaving the namespace in place is reported"
 }
 
 # Without --longhorn-only every consumer is still exercised, which is the
@@ -860,6 +1104,10 @@ scenario_rejected_job
 scenario_label_patch_rejected
 scenario_label_readback_missing
 scenario_stale_writer_pod
+scenario_fixture_pod_cleanup
+scenario_fixture_pod_failure_log
+scenario_claim_deletion_blocked
+scenario_foreign_run_fixtures
 scenario_default_selection
 scenario_longhorn_only_plumbing
 scenario_longhorn_only_backup

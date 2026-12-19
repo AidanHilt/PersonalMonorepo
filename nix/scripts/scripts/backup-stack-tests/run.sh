@@ -81,7 +81,7 @@ args_example "$(basename "$0") all --timeout-multiplier 3"
 args_example "$(basename "$0") tier3 --destructive --outage-seconds 60"
 args_example "$(basename "$0") all --longhorn-only --ephemeral-recurring-job"
 args_positional "TIER" TIER "tier0 | tier1 | tier2 | tier3 | all" required
-args_value "-n" "--namespace" NAMESPACE "NAMESPACE" "Namespace for this script's own test fixtures (default: backup-test)"
+args_value "-n" "--namespace" NAMESPACE "NAMESPACE" "Namespace for this script's own test fixtures (default: backup-test). A second, concurrent run needs its own: a namespace that already holds another run's fixture claims is refused rather than adopted"
 args_value "" "--job-group" JOB_GROUP "GROUP" "Longhorn recurring-job group the scratch PVC's Longhorn volume is labelled with. The rclone-bridge chart provisions 'standard' (daily, 14 kept) and 'frequent' (4-hourly, 7 kept); a PVC in a group with no enabled RecurringJob is never backed up, so with no chart-provisioned job for the group the recurring-job gate fails, unless --ephemeral-recurring-job is given, which applies a minutes-cadence fixture job for the group instead (default: standard)"
 args_flag "" "--ephemeral-recurring-job" EPHEMERAL_JOB "Let the recurring-job gate apply its own short-lived backup RecurringJob when no chart-provisioned one groups --job-group, so a drill's first backup waits a few minutes instead of a cron interval; cleanup deletes it again"
 args_value "" "--ephemeral-job-cron" EPHEMERAL_JOB_CRON "CRON" "Cron schedule of the --ephemeral-recurring-job fixture job (default: */5 * * * *)"
@@ -90,7 +90,7 @@ args_value "" "--timeout-multiplier" TIMEOUT_MULTIPLIER "N" "Multiply every buil
 args_value "" "--outage-seconds" OUTAGE_SECONDS "N" "How long tier3 keeps the data plane scaled to zero (default: 30)"
 args_value "" "--filer-metadata-pvc" FILER_METADATA_PVC "NAME" "PVC the tier2 filer-metadata drill deletes; discovered from the filer pod's own volumes when unset"
 args_flag "" "--longhorn-only" LONGHORN_ONLY "Limit the run to the Longhorn consumer: the bridge backup plane, Longhorn's credentials, backup and PVC restore drills, and (with --destructive) the backup-plane interruption drill, which kills a pod on the plane CNPG's barman uploads also go through. CNPG and SeaweedFS resources are never read, created or cleaned up, so Longhorn can be exercised while either of them is broken"
-args_flag "-k" "--keep" KEEP "Leave every test fixture and object behind for inspection instead of cleaning up"
+args_flag "-k" "--keep" KEEP "Leave every test fixture and object behind for inspection instead of cleaning up. One-shot fixture pods are still deleted as their logs are captured: a pod that still references a claim keeps kubernetes.io/pvc-protection from letting that claim be deleted or re-created"
 args_flag "-d" "--destructive" DESTRUCTIVE "Allow the drills that delete or scale live stack pods and volumes (required for tier3, and for tier2's filer-metadata drill)"
 
 args_parse "$@" || {
@@ -167,6 +167,10 @@ readonly DIAG_MAX_LINES=60
 readonly BASE_WAIT=180
 readonly PVC_BIND_WAIT=300
 readonly POD_WAIT=300
+# The one claim-deletion wait the sibling test.sh harness has to be able to
+# expire, for the same reason as SCANNER_WAIT: a deletion held open by
+# kubernetes.io/pvc-protection is a diagnostic path of its own.
+readonly PVC_DELETE_WAIT="${BACKUP_STACK_TESTS_PVC_DELETE_WAIT:-300}"
 readonly BACKUP_WAIT=900
 # The one wait the sibling test.sh harness has to be able to expire: a scanner
 # timeout is a diagnostic path of its own, and the harness cannot spend the real
@@ -921,14 +925,53 @@ EOF
     print_error "could not apply the fixture pod ${ns}/${pod} for PVC ${pvc}"
     return 1
   fi
+  local status=0
   if ! wait_pod_terminal "$ns" "$pod" "$(scaled "$POD_WAIT")" "using PVC ${pvc}"; then
+    # Read before the pod goes away: its log only exists while it does.
     PVC_POD_LOGS="$(kc -n "$ns" logs "$pod" 2>&1 || true)"
     print_error "fixture pod ${ns}/${pod} failed; its log follows"
     printf '%s\n' "$PVC_POD_LOGS"
+    status=1
+  else
+    PVC_POD_LOGS="$(kc -n "$ns" logs "$pod" 2>&1 || true)"
+  fi
+
+  # A finished pod still references its claim, and kubernetes.io/pvc-protection
+  # holds a claim in Terminating for as long as it does -- so a restore drill that
+  # deletes and re-creates the claim would wait forever on a leftover writer pod.
+  # This pod's name carries this run id, so it is this run's own fixture, and it is
+  # removed here rather than left to cleanup. --keep does not keep it for the same
+  # reason: a kept pod would block every later claim deletion in the namespace.
+  if ! delete_fixture_pod "$ns" "$pod" "the fixture pod for PVC ${pvc}"; then
+    print_error "PVC ${pvc} stays in use while ${ns}/${pod} exists, so no drill can delete or re-create it"
     return 1
   fi
-  PVC_POD_LOGS="$(kc -n "$ns" logs "$pod" 2>&1 || true)"
-  return 0
+  return "$status"
+}
+
+# pod_absent NAMESPACE POD - true once a pod is gone from the API.
+pod_absent() {
+  ! kc -n "$1" get pod "$2" >/dev/null 2>&1
+}
+
+# pvc_absent NAMESPACE PVC - true once a claim is gone from the API.
+pvc_absent() {
+  ! kc -n "$1" get pvc "$2" >/dev/null 2>&1
+}
+
+# delete_fixture_pod NAMESPACE POD DESCRIPTION - remove one of this run's own
+# one-shot fixture pods and wait, bounded, until it is gone. Never given another
+# run's pod: every fixture pod name carries this run id.
+delete_fixture_pod() {
+  local ns="$1"
+  local pod="$2"
+  local description="$3"
+  if ! kc -n "$ns" delete pod "$pod" --ignore-not-found --wait=false >/dev/null; then
+    print_error "could not request deletion of ${description} ${ns}/${pod}"
+    return 1
+  fi
+  wait_for "${description} ${ns}/${pod} to be gone" "$(scaled "$POD_WAIT")" \
+    "$ns" "pod/${pod}" pod_absent "$ns" "$pod"
 }
 
 #--- Longhorn ---------------------------------------------------------------
@@ -1363,6 +1406,39 @@ create_namespace() {
   kc create namespace "$NAMESPACE" >/dev/null
 }
 
+# foreign_fixture_claims NAMESPACE - the claim(s) in NAMESPACE that this run did
+# not create, as `"<name> (run <run id|unknown>)"`. The fixture claim names are
+# fixed, so a --keep or interrupted run leaves claims that a later run's
+# `kubectl apply` would otherwise adopt, relabel, and later delete as its own.
+foreign_fixture_claims() {
+  # shellcheck disable=SC2016 # single-quoted on purpose: this is jq syntax, not shell
+  local query='
+      [ .items[]
+        | select((.metadata.labels[$label] // "") != $run)
+        | .metadata.name + " (run " + (.metadata.labels[$label] // "unknown") + ")" ]
+      | join(", ")'
+  kc -n "$1" get pvc -o json 2>/dev/null |
+    "$JQ" -r --arg label "$RUN_ID_LABEL" --arg run "$RUN_ID" "$query"
+}
+
+# assert_no_foreign_fixtures NAMESPACE - refuse to run in a namespace that
+# already holds another run's claims. Nothing about them is modified: a
+# concurrent run gets its own --namespace instead, and a --keep or interrupted
+# run's fixtures are left for a human to remove.
+assert_no_foreign_fixtures() {
+  local ns="$1"
+  local foreign
+  if ! foreign="$(foreign_fixture_claims "$ns")"; then
+    print_error "could not list the PVCs of ${ns}, so another run's fixtures cannot be ruled out"
+    return 1
+  fi
+  if [[ -z "$foreign" ]]; then
+    return 0
+  fi
+  print_error "namespace ${ns} already holds fixture PVC(s) from another run: ${foreign}. A --keep run or an interrupted one leaves its claims behind, and this run will not adopt, relabel or delete them. Rerun with a different --namespace, or delete them yourself first: kubectl -n ${ns} delete pvc <name>"
+  return 1
+}
+
 # create_scratch_pvc NAME [recurring|plain] [auto-restore-value]
 # The group label here records intent on the claim and keeps a fixture
 # self-describing; it is not the association Longhorn acts on. The volume the
@@ -1611,6 +1687,10 @@ tier1() {
     check_fail "could not create the test namespace ${NAMESPACE}"
     return 1
   fi
+  if ! step "fixture namespace ${NAMESPACE} holds no fixture PVC from another run" \
+    assert_no_foreign_fixtures "$NAMESPACE"; then
+    return 1
+  fi
 
   # The scratch-PVC backup drill depends on a job that actually groups
   # $JOB_GROUP: without one no backup ever starts, so a failed gate skips that
@@ -1673,13 +1753,49 @@ check_filer_mount() {
   return 0
 }
 
-# delete_pvc NAME - delete a fixture PVC and wait for it to be gone.
-delete_pvc() {
-  if ! kc -n "$NAMESPACE" delete pvc "$1" --wait=true >/dev/null; then
-    print_error "could not delete PVC ${NAMESPACE}/$1"
+# pvc_pods_referencing NAMESPACE PVC - the pods still mounting the claim, which
+# is what kubernetes.io/pvc-protection holds a terminating claim open for.
+pvc_pods_referencing() {
+  # shellcheck disable=SC2016 # single-quoted on purpose: this is jq syntax, not shell
+  local query='
+      [ .items[]
+        | select([ (.spec.volumes // [])[]
+            | select(.persistentVolumeClaim.claimName == $claim) ] | length > 0)
+        | .metadata.name ] | join(", ")'
+  kc -n "$1" get pods -o json 2>/dev/null |
+    "$JQ" -r --arg claim "$2" "$query"
+}
+
+# delete_claim_bounded NAMESPACE PVC - delete a claim without an unbounded
+# kubectl wait: the request is asynchronous and the wait is bounded, and a wait
+# that expires reports what still holds the claim. No finalizer is removed and
+# nothing is force-deleted, so a claim the cluster refuses to drop stays for a
+# human.
+delete_claim_bounded() {
+  local ns="$1"
+  local name="$2"
+  if ! kc -n "$ns" delete pvc "$name" --ignore-not-found --wait=false >/dev/null; then
+    print_error "could not request deletion of PVC ${ns}/${name}"
     return 1
   fi
-  return 0
+  if wait_for "PVC ${ns}/${name} to be deleted" "$(scaled "$PVC_DELETE_WAIT")" \
+    "$ns" "pvc/${name}" pvc_absent "$ns" "$name"; then
+    return 0
+  fi
+
+  local referencing
+  referencing="$(pvc_pods_referencing "$ns" "$name" || true)"
+  if [[ -n "$referencing" ]]; then
+    print_error "PVC ${ns}/${name} is still present because pod(s) still reference it: ${referencing}. kubernetes.io/pvc-protection holds a claim until they are gone; nothing here removes a finalizer or force-deletes storage"
+  else
+    print_error "PVC ${ns}/${name} is still present with no pod referencing it, so a storage-side finalizer or the volume itself is holding it; nothing here removes a finalizer or force-deletes storage"
+  fi
+  return 1
+}
+
+# delete_pvc NAME - delete one of this run's fixture claims in the test namespace.
+delete_pvc() {
+  delete_claim_bounded "$NAMESPACE" "$1"
 }
 
 # wait_for_archived_mapping NAME HANDLE - after a PVC is deleted, wait for the
@@ -1701,6 +1817,10 @@ tier2() {
 
   if ! create_namespace; then
     check_fail "could not create the test namespace ${NAMESPACE}"
+    return 1
+  fi
+  if ! step "fixture namespace ${NAMESPACE} holds no fixture PVC from another run" \
+    assert_no_foreign_fixtures "$NAMESPACE"; then
     return 1
   fi
   step "restore-scanner Function is Ready in ${MIURA_NS} with its ServiceAccount and state ConfigMap" \
@@ -2018,10 +2138,6 @@ workload_scaled_to() {
   [[ "${got:-0}" -eq "$2" ]]
 }
 
-pvc_absent() {
-  ! kc -n "$1" get pvc "$2" >/dev/null 2>&1
-}
-
 filer_reads_object() {
   local pod body
   pod="$(filer_pod)" || return 1
@@ -2083,7 +2199,11 @@ tier2_filer_metadata_recovery() {
     return 1
   fi
 
-  kc -n "$SEAWEEDFS_NS" delete pvc "$pvc" --wait=true >/dev/null
+  if ! delete_claim_bounded "$SEAWEEDFS_NS" "$pvc"; then
+    check_fail "filer metadata PVC ${SEAWEEDFS_NS}/${pvc} could not be deleted"
+    kc -n "$SEAWEEDFS_NS" scale "$workload" --replicas=1 >/dev/null || true
+    return 1
+  fi
   step "filer metadata PVC ${SEAWEEDFS_NS}/${pvc} deleted" pvc_absent "$SEAWEEDFS_NS" "$pvc"
 
   kc -n "$SEAWEEDFS_NS" scale "$workload" --replicas=1 >/dev/null
@@ -2147,6 +2267,10 @@ tier3() {
   fi
   if ! create_namespace; then
     check_fail "could not create the test namespace ${NAMESPACE}"
+    return 1
+  fi
+  if ! step "fixture namespace ${NAMESPACE} holds no fixture PVC from another run" \
+    assert_no_foreign_fixtures "$NAMESPACE"; then
     return 1
   fi
 
@@ -2366,7 +2490,7 @@ purge_canary_objects() {
 
 cleanup() {
   local rc=$?
-  local ns
+  local ns foreign
   local -a pod_namespaces=("$LONGHORN_NS" "$NAMESPACE")
   trap - EXIT
   set +e
@@ -2389,6 +2513,7 @@ cleanup() {
     else
       print_warning "  test objects under ${OBJECT_PREFIX}/${RUN_ID}/ in ${BUCKET_LONGHORN}, ${BUCKET_CNPG} and ${BUCKET_SEAWEEDFS}"
     fi
+    print_warning "  the one-shot fixture pods are not kept: each is deleted as soon as its log is captured, because a pod that still references a claim keeps kubernetes.io/pvc-protection from letting that claim go"
     exit "$rc"
   fi
 
@@ -2411,7 +2536,19 @@ cleanup() {
     kc -n "$POSTGRES_NS" delete backup.postgresql.cnpg.io "$CNPG_BACKUP_NAME" \
       --ignore-not-found --wait=false >/dev/null 2>&1
   fi
-  kc delete namespace "$NAMESPACE" --ignore-not-found --wait=false >/dev/null 2>&1
+  # Scoped by this run's own label, so a namespace that predates this run never
+  # loses a claim this run did not create (a concurrent or --keep run's fixture).
+  kc -n "$NAMESPACE" delete pvc -l "${RUN_ID_LABEL}=${RUN_ID}" \
+    --ignore-not-found --wait=false >/dev/null 2>&1
+  # The namespace goes only when nothing else lives in it. A claim another run
+  # left behind keeps it, because deleting the namespace would delete that
+  # fixture too - the one thing this script never does.
+  foreign="$(foreign_fixture_claims "$NAMESPACE" 2>/dev/null || true)"
+  if [[ -n "$foreign" ]]; then
+    print_warning "namespace ${NAMESPACE} still holds fixture PVC(s) from another run (${foreign}), so it is left in place; this run's own fixture claims were removed"
+  else
+    kc delete namespace "$NAMESPACE" --ignore-not-found --wait=false >/dev/null 2>&1
+  fi
 
   if ! longhorn_only; then
     pod_namespaces=("$BRIDGE_NS" "$LONGHORN_NS" "$POSTGRES_NS" "$SEAWEEDFS_NS" "$NAMESPACE")

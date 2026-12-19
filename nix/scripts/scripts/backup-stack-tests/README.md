@@ -59,6 +59,27 @@ be mounted across namespaces, which is why each canary runs in its
 consumer's own namespace (`longhorn-system`, `postgres`, `seaweedfs`)
 rather than in the test namespace.
 
+The one-shot fixture pods are deliberately not left for that cleanup: each is
+deleted as soon as its log has been captured, because a finished pod still
+references its claim and `kubernetes.io/pvc-protection` then keeps the claim in
+`Terminating`. A restore drill deletes and re-creates its own claim, so a
+leftover writer pod would stall that drill forever instead of releasing the
+volume. `--keep` does not keep them either, for exactly that reason; it keeps
+the namespace, the claims and the data. Claim deletion itself is bounded rather
+than an open-ended `kubectl delete --wait`: when the wait expires the drill
+names the claim and every pod still referencing it and fails, and nothing here
+removes a finalizer or force-deletes storage.
+
+Fixture claim names are fixed (`scratch`, `scratch-restore`, `scratch-optout`,
+`scratch-nobackup`, `scratch-tier3`), so a run refuses rather than adopts. If
+the `--namespace` already holds a claim this run did not create - the
+`--keep` run's, or an interrupted one's - the run fails naming that claim and
+its run id, and changes nothing: it never relabels or deletes another run's
+fixture. A concurrent run therefore needs its own `--namespace`. Cleanup
+removes this run's own claims by its own `run-id` label and removes the
+namespace itself only once nothing else lives in it, so a namespace that still
+holds another run's fixture claim is left standing.
+
 ## Backup opt-in, and what a restore looks like from outside
 
 Longhorn backs a volume up only when a `RecurringJob` applies to it, which it
@@ -238,8 +259,14 @@ fixture apply is rejected, skips those two while the independent no-backup drill
 still runs; that a scanner wait that never sees its ConfigMap state reports the
 PingSource, the adapter's rejected delivery and the scanner's own log (each
 bounded to the newest lines) on top of its own timeout error, while a passing
-scanner wait dumps none of that; and that `--longhorn-only` reaches Longhorn's
-own checks
+scanner wait dumps none of that; that a one-shot fixture pod is deleted only
+after its log is read, on the failure path as well, and that its claim is
+deleted with a bounded request rather than `--wait=true`; that a claim the
+cluster accepts and never drops times the drill out with the pods still
+referencing it named, without touching a finalizer or re-creating a claim it
+could not delete; that a namespace already holding another run's fixture claim
+is refused with nothing applied, relabelled or deleted there; and that
+`--longhorn-only` reaches Longhorn's own checks
 while never contacting the CNPG or SeaweedFS namespaces, cleanup included,
 with `tier3` still refused without `--destructive`, and that a run without the
 flag still exercises every consumer.
@@ -262,7 +289,10 @@ flag still exercises every consumer.
   store), the recovery cluster, the marker table in the `postgres`
   database, the `--ephemeral-recurring-job` `RecurringJob`, and the test
   objects under `backup-stack-tests/<run id>/` in all three buckets. The
-  script prints each of them at exit. Without
+  script prints each of them at exit. The one-shot fixture pods are the
+  exception: they are deleted during the run as their logs are captured,
+  because a pod that still references a claim keeps
+  `kubernetes.io/pvc-protection` from letting that claim go. Without
   `--keep` it removes all of it except the `backup_stack_tests` marker
   table, which holds the row a CNPG recovery drill verifies. A
   `--longhorn-only` run leaves and reports only the Longhorn side of that
