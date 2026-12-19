@@ -50,8 +50,10 @@ bar-assistant:
 bazarr:
   enabled: false
   secretDestinationNamespace: videos
+  postgresSecret: true
   data:
-    postgresUser: bazarr
+    # `postgresUsername` is the key bazarr's chart reads, and the key CNPG's role password Secret is templated from.
+    postgresUsername: bazarr
     postgresPassword:
       postgresPassword: true
     openSubtitlesUsername:
@@ -150,10 +152,27 @@ miura:
       tfVar:
         name: miura_password
         type: string
+# The n8n app's CNPG role is `n8n` (postgres-config's managed role list), so CNPG reads `n8n-postgres-user`; the entry
+# keeps its own key, which is also its Vault mount, KV path (`n8n-config/config`) and Kubernetes auth role.
+# `groupName` is what turns the entry on: master-stack mirrors the n8n app's switch into these values as
+# `n8n.enabled`, the same value the Terraform generator tests. The n8n chart authenticates as the namespace's
+# `default` ServiceAccount, so the auth role binds that instead of an entry-named one.
 n8n-config:
   enabled: false
+  groupName: n8n
   secretDestinationNamespace: n8n
   postgresSecret: true
+  postgresSecretName: n8n-postgres-user
+  mount: n8n-config
+  namespaces: n8n
+  serviceAccounts: default
+  serviceAccount:
+    name: default
+  namespace: n8n
+  data:
+    postgresUsername: n8n
+    postgresPassword:
+      postgresPassword: true
 nextcloud:
   enabled: false
   secretDestinationNamespace: nextcloud

@@ -74,19 +74,21 @@ metadata:
     {{- end }}
 
     {{- if $vaultConfig.postgresSecret | default false }}
+      {{- /* CNPG reads the role's password from `<role>-postgres-user`; `postgresSecretName` covers an entry keyed differently. */}}
+      {{- $postgresSecretName := $vaultConfig.postgresSecretName | default (printf "%s-postgres-user" $resourceName) }}
 ---
 apiVersion: secrets.hashicorp.com/v1beta1
 kind: VaultStaticSecret
 metadata:
-  name: {{ $resourceName }}-postgres-user
+  name: {{ $postgresSecretName }}
   namespace: {{ $vaultConfig.postgresSecretNamespace | default "postgres" }}
 spec:
   type: kv-v2
-  mount: {{ $vaultConfig.secretDestinationNamespace }}
-  path: {{ $resourceName }}/config
+  mount: {{ $vaultConfig.mount | default $vaultConfig.secretDestinationNamespace }}
+  path: {{ $vaultConfig.path | default (printf "%s/config" $resourceName) }}
 
   destination:
-    name: {{ $resourceName }}-postgres-user
+    name: {{ $postgresSecretName }}
     create: true
     type: kubernetes.io/basic-auth
     labels:

@@ -16,12 +16,15 @@ Two kinds of chart live here:
   support multiple apps, or use the configuration from an app.
 
 This directory generally does not document individual charts — see each
-chart's own `Chart.yaml`/`values.yaml` for that. One chart carries an
-`IMPLEMENTERS.md` because its behaviour is not obvious from those files:
+chart's own `Chart.yaml`/`values.yaml` for that. Two charts carry an
+`IMPLEMENTERS.md` because their behaviour is not obvious from those files:
 [`k8s-resources/istio-ingress-config/IMPLEMENTERS.md`](k8s-resources/istio-ingress-config/IMPLEMENTERS.md),
 which covers the shared `internal-gateway` that `multiHost` ingresses bind and
-the two gateway-rendering templates. What follows are the conventions shared
-across charts.
+the two gateway-rendering templates, and
+[`k8s-resources/vault-config/IMPLEMENTERS.md`](k8s-resources/vault-config/IMPLEMENTERS.md),
+which covers the entry contract that chart shares with the Terraform Vault
+generator (including the CNPG role-password `Secret` naming). What follows are
+the conventions shared across charts.
 
 The Knative control plane is **not** a chart here. The retired
 `k8s-resources/knative-config` chart (a comment-only stub as of 2026-12-12, see
