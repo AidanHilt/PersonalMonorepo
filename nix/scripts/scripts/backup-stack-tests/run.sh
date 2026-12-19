@@ -31,6 +31,12 @@
 #          backup, data-plane pod killed mid write, data plane scaled to zero and
 #          resumed, and a cross-replica read-your-write staleness measurement.
 #
+# --longhorn-only narrows every tier to the Longhorn consumer: the bridge backup
+# plane, Longhorn's own credentials, backup and PVC restore drills, and (with
+# --destructive) the backup-plane interruption drill. CNPG and SeaweedFS are then
+# never read, created or cleaned up, which is what lets the Longhorn tiers run
+# while either of them is broken.
+#
 # Full disaster recovery (an empty cluster rebuilt from Drive) is deliberately NOT
 # implemented here: it is a documented runbook, not a script.
 
@@ -54,6 +60,7 @@ NAMESPACE="backup-test"
 TIER=""
 KEEP=false
 DESTRUCTIVE=false
+LONGHORN_ONLY=false
 JOB_GROUP="standard"
 EPHEMERAL_JOB=false
 EPHEMERAL_JOB_CRON="*/5 * * * *"
@@ -66,6 +73,7 @@ args_description "Verify the Google Drive backup stack (rclone-bridge planes, Lo
 args_example "$(basename "$0") tier0"
 args_example "$(basename "$0") all --timeout-multiplier 3"
 args_example "$(basename "$0") tier3 --destructive --outage-seconds 60"
+args_example "$(basename "$0") all --longhorn-only --ephemeral-recurring-job"
 args_positional "TIER" TIER "tier0 | tier1 | tier2 | tier3 | all" required
 args_value "-n" "--namespace" NAMESPACE "NAMESPACE" "Namespace for this script's own test fixtures (default: backup-test)"
 args_value "" "--job-group" JOB_GROUP "GROUP" "Longhorn recurring-job group the scratch PVC's Longhorn volume is labelled with. The rclone-bridge chart provisions 'standard' (daily, 14 kept) and 'frequent' (4-hourly, 7 kept); a PVC in a group with no enabled RecurringJob is never backed up, so with no chart-provisioned job for the group tier1 fails, unless --ephemeral-recurring-job is given, which applies a minutes-cadence fixture job for the group instead (default: standard)"
@@ -75,6 +83,7 @@ args_value "" "--longhorn-ns" LONGHORN_NS "NAMESPACE" "Namespace holding Longhor
 args_value "" "--timeout-multiplier" TIMEOUT_MULTIPLIER "N" "Multiply every built-in wait. Raise it when the Longhorn RecurringJob's cron interval is long or the restore-scanner's 5-minute tick needs more room (default: 1)"
 args_value "" "--outage-seconds" OUTAGE_SECONDS "N" "How long tier3 keeps the data plane scaled to zero (default: 30)"
 args_value "" "--filer-metadata-pvc" FILER_METADATA_PVC "NAME" "PVC the tier2 filer-metadata drill deletes; discovered from the filer pod's own volumes when unset"
+args_flag "" "--longhorn-only" LONGHORN_ONLY "Limit the run to the Longhorn consumer: the bridge backup plane, Longhorn's credentials, backup and PVC restore drills, and (with --destructive) the backup-plane interruption drill, which kills a pod on the plane CNPG's barman uploads also go through. CNPG and SeaweedFS resources are never read, created or cleaned up, so Longhorn can be exercised while either of them is broken"
 args_flag "-k" "--keep" KEEP "Leave every test fixture and object behind for inspection instead of cleaning up"
 args_flag "-d" "--destructive" DESTRUCTIVE "Allow the drills that delete or scale live stack pods and volumes (required for tier3, and for tier2's filer-metadata drill)"
 
@@ -467,6 +476,16 @@ summary() {
     return 1
   fi
   return 0
+}
+
+#--- Consumer selection -----------------------------------------------------
+
+# longhorn_only - true when --longhorn-only narrowed this run to the Longhorn
+# consumer. Every CNPG- and SeaweedFS-touching step, fixture and cleanup target
+# is skipped, so neither consumer's Secret, canaries, backups, recovery cluster
+# or pods are read, created or removed by such a run.
+longhorn_only() {
+  [[ "$LONGHORN_ONLY" == true ]]
 }
 
 #--- kubectl plumbing -------------------------------------------------------
@@ -1370,15 +1389,24 @@ tier0() {
     assert_secret_keys "$BRIDGE_NS" "$SECRET_BRIDGE" rclone.conf authKeyDataPlane authKeyBackupPlane
   step "Secret ${LONGHORN_NS}/${SECRET_LONGHORN} carries the AWS key pair and AWS_ENDPOINTS" \
     assert_secret_keys "$LONGHORN_NS" "$SECRET_LONGHORN" AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_ENDPOINTS
-  step "Secret ${POSTGRES_NS}/${SECRET_CNPG} carries the CNPG key pair and AWS_ENDPOINTS" \
-    assert_secret_keys "$POSTGRES_NS" "$SECRET_CNPG" ACCESS_KEY_ID ACCESS_SECRET_KEY AWS_ENDPOINTS
-  step "Secret ${SEAWEEDFS_NS}/${SECRET_SEAWEEDFS} carries the AWS key pair and AWS_ENDPOINTS" \
-    assert_secret_keys "$SEAWEEDFS_NS" "$SECRET_SEAWEEDFS" AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_ENDPOINTS
+  if ! longhorn_only; then
+    step "Secret ${POSTGRES_NS}/${SECRET_CNPG} carries the CNPG key pair and AWS_ENDPOINTS" \
+      assert_secret_keys "$POSTGRES_NS" "$SECRET_CNPG" ACCESS_KEY_ID ACCESS_SECRET_KEY AWS_ENDPOINTS
+    step "Secret ${SEAWEEDFS_NS}/${SECRET_SEAWEEDFS} carries the AWS key pair and AWS_ENDPOINTS" \
+      assert_secret_keys "$SEAWEEDFS_NS" "$SECRET_SEAWEEDFS" AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_ENDPOINTS
+  fi
 
-  step "Service ${BRIDGE_NS}/${SERVICE_DATA} exists with ready endpoints" \
-    assert_service "$BRIDGE_NS" "$SERVICE_DATA"
-  step "Service ${BRIDGE_NS}/${SERVICE_BACKUP} exists with ready endpoints" \
-    assert_service "$BRIDGE_NS" "$SERVICE_BACKUP"
+  # Longhorn reaches the stack through the backup plane alone, so a
+  # --longhorn-only run does not assert the data plane's Service either.
+  if longhorn_only; then
+    step "Service ${BRIDGE_NS}/${SERVICE_BACKUP} exists with ready endpoints" \
+      assert_service "$BRIDGE_NS" "$SERVICE_BACKUP"
+  else
+    step "Service ${BRIDGE_NS}/${SERVICE_DATA} exists with ready endpoints" \
+      assert_service "$BRIDGE_NS" "$SERVICE_DATA"
+    step "Service ${BRIDGE_NS}/${SERVICE_BACKUP} exists with ready endpoints" \
+      assert_service "$BRIDGE_NS" "$SERVICE_BACKUP"
+  fi
 
   step "restore-scanner Function is Ready in ${MIURA_NS} with its ServiceAccount and state ConfigMap" \
     assert_restore_scanner
@@ -1387,6 +1415,11 @@ tier0() {
     canary_run "$LONGHORN_NS" "$SECRET_LONGHORN" AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY \
     "$BUCKET_LONGHORN" "${OBJECT_PREFIX}/${RUN_ID}/longhorn-canary.txt" \
     "backup-stack-tests ${RUN_ID} longhorn canary" cycle "$ENDPOINT_BACKUP"
+
+  if longhorn_only; then
+    return 0
+  fi
+
   step "backup plane accepts the CNPG SigV4 pair (PUT/GET/HEAD/DELETE in ${BUCKET_CNPG})" \
     canary_run "$POSTGRES_NS" "$SECRET_CNPG" ACCESS_KEY_ID ACCESS_SECRET_KEY \
     "$BUCKET_CNPG" "${OBJECT_PREFIX}/${RUN_ID}/cnpg-canary.txt" \
@@ -1443,7 +1476,11 @@ tier0_cross_plane() {
 }
 
 tier1() {
-  section "Tier 1: per-consumer backup happy paths"
+  if longhorn_only; then
+    section "Tier 1: Longhorn backup happy path"
+  else
+    section "Tier 1: per-consumer backup happy paths"
+  fi
 
   if ! create_namespace; then
     check_fail "could not create the test namespace ${NAMESPACE}"
@@ -1460,6 +1497,11 @@ tier1() {
   else
     check_skip "scratch PVC ${NAMESPACE}/scratch backup drill (it depends on the Longhorn gate above: no enabled RecurringJob groups '${JOB_GROUP}', so no backup can start)"
   fi
+
+  if longhorn_only; then
+    return 0
+  fi
+
   step "SeaweedFS filer has its Drive remote mounted at ${FILER_MOUNT_DIR}" check_filer_mount
   step "SeaweedFS data plane accepts a write and reads it back (bucket ${BUCKET_SEAWEEDFS})" \
     canary_run "$SEAWEEDFS_NS" "$SECRET_SEAWEEDFS" AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY \
@@ -1525,7 +1567,11 @@ wait_for_archived_mapping() {
 }
 
 tier2() {
-  section "Tier 2: restore drills"
+  if longhorn_only; then
+    section "Tier 2: Longhorn PVC restore drills"
+  else
+    section "Tier 2: restore drills"
+  fi
 
   if ! create_namespace; then
     check_fail "could not create the test namespace ${NAMESPACE}"
@@ -1537,6 +1583,11 @@ tier2() {
   tier2_pvc_auto_restore
   tier2_opt_out_skip
   tier2_no_history_skip
+
+  if longhorn_only; then
+    return 0
+  fi
+
   tier2_cnpg_recovery
   if [[ "$DESTRUCTIVE" == true ]]; then
     tier2_filer_metadata_recovery
@@ -1940,7 +1991,11 @@ canary_logged() {
 }
 
 tier3() {
-  section "Tier 3: failure drills"
+  if longhorn_only; then
+    section "Tier 3: Longhorn backup-plane interruption drill"
+  else
+    section "Tier 3: failure drills"
+  fi
 
   if [[ "$DESTRUCTIVE" != true ]]; then
     check_fail "tier3 needs --destructive: it deletes live bridge pods and scales the data plane to zero"
@@ -1949,6 +2004,18 @@ tier3() {
   if ! create_namespace; then
     check_fail "could not create the test namespace ${NAMESPACE}"
     return 1
+  fi
+
+  # Standalone: a --longhorn-only tier3 run never went through tier1's gate, and
+  # the drill needs a job that groups the scratch volume or no backup would ever
+  # start, so the gate is its own setup here.
+  if longhorn_only; then
+    if step "Longhorn has an enabled RecurringJob for backup group '${JOB_GROUP}'" ensure_recurring_job_for_group; then
+      tier3_backup_plane_kill
+    else
+      check_skip "tier3 backup-plane interruption drill (it depends on the Longhorn gate above: no enabled RecurringJob groups '${JOB_GROUP}', so no backup can start)"
+    fi
+    return 0
   fi
 
   tier3_backup_plane_kill
@@ -2117,12 +2184,23 @@ tier3_read_your_write() {
 #--- Cleanup ----------------------------------------------------------------
 
 # purge_canary_objects - best-effort removal of everything this run wrote into
-# the three buckets, one prefix per bucket. Runs a canary per bucket because the
-# credentials are per-consumer.
+# the buckets it used, one prefix per bucket. Runs a canary per bucket because the
+# credentials are per-consumer. A --longhorn-only run only ever wrote into
+# Longhorn's bucket, so the CNPG and SeaweedFS buckets are then never touched.
 purge_canary_objects() {
-  local bucket secret ns access_key secret_key pod
+  local bucket secret ns access_key secret_key pod target
+  local -a targets=(
+    "${BUCKET_LONGHORN}:${SECRET_LONGHORN}:${LONGHORN_NS}:AWS_ACCESS_KEY_ID:AWS_SECRET_ACCESS_KEY"
+  )
+  if ! longhorn_only; then
+    targets+=(
+      "${BUCKET_CNPG}:${SECRET_CNPG}:${POSTGRES_NS}:ACCESS_KEY_ID:ACCESS_SECRET_KEY"
+      "${BUCKET_SEAWEEDFS}:${SECRET_SEAWEEDFS}:${SEAWEEDFS_NS}:AWS_ACCESS_KEY_ID:AWS_SECRET_ACCESS_KEY"
+    )
+  fi
 
-  while IFS=: read -r bucket secret ns access_key secret_key; do
+  for target in "${targets[@]}"; do
+    IFS=: read -r bucket secret ns access_key secret_key <<<"$target"
     if [[ -z "$bucket" ]]; then
       continue
     fi
@@ -2139,44 +2217,51 @@ purge_canary_objects() {
     else
       print_warning "could not purge test objects under ${bucket}/${OBJECT_PREFIX}/${RUN_ID}; remove them by hand if the plane was down"
     fi
-  done <<EOF
-${BUCKET_LONGHORN}:${SECRET_LONGHORN}:${LONGHORN_NS}:AWS_ACCESS_KEY_ID:AWS_SECRET_ACCESS_KEY
-${BUCKET_CNPG}:${SECRET_CNPG}:${POSTGRES_NS}:ACCESS_KEY_ID:ACCESS_SECRET_KEY
-${BUCKET_SEAWEEDFS}:${SECRET_SEAWEEDFS}:${SEAWEEDFS_NS}:AWS_ACCESS_KEY_ID:AWS_SECRET_ACCESS_KEY
-EOF
+  done
 }
 
 cleanup() {
   local rc=$?
   local ns
+  local -a pod_namespaces=("$LONGHORN_NS" "$NAMESPACE")
   trap - EXIT
   set +e
 
   if [[ "$KEEP" == true ]]; then
     print_warning "--keep: leaving test fixtures and objects in place"
     print_warning "  namespace ${NAMESPACE}, run id ${RUN_ID}"
-    if [[ -n "$CNPG_BACKUP_NAME" ]]; then
-      print_warning "  CNPG Backup ${POSTGRES_NS}/${CNPG_BACKUP_NAME} (deleting it later also removes the backup from the object store)"
-      print_warning "  marker table backup_stack_tests in the ${CNPG_CLUSTER} 'postgres' database, plus its ${RUN_ID} row"
+    if ! longhorn_only; then
+      if [[ -n "$CNPG_BACKUP_NAME" ]]; then
+        print_warning "  CNPG Backup ${POSTGRES_NS}/${CNPG_BACKUP_NAME} (deleting it later also removes the backup from the object store)"
+        print_warning "  marker table backup_stack_tests in the ${CNPG_CLUSTER} 'postgres' database, plus its ${RUN_ID} row"
+      fi
+      print_warning "  CNPG recovery cluster ${POSTGRES_NS}/${CNPG_RECOVERY_CLUSTER} (if this run created it)"
     fi
-    print_warning "  CNPG recovery cluster ${POSTGRES_NS}/${CNPG_RECOVERY_CLUSTER} (if this run created it)"
     if [[ "$EPHEMERAL_JOB" == true ]]; then
       print_warning "  Longhorn RecurringJob ${LONGHORN_NS}/${EPHEMERAL_JOB_NAME} (the --ephemeral-recurring-job fixture, if this run created it)"
     fi
-    print_warning "  test objects under ${OBJECT_PREFIX}/${RUN_ID}/ in ${BUCKET_LONGHORN}, ${BUCKET_CNPG} and ${BUCKET_SEAWEEDFS}"
+    if longhorn_only; then
+      print_warning "  test objects under ${OBJECT_PREFIX}/${RUN_ID}/ in ${BUCKET_LONGHORN}"
+    else
+      print_warning "  test objects under ${OBJECT_PREFIX}/${RUN_ID}/ in ${BUCKET_LONGHORN}, ${BUCKET_CNPG} and ${BUCKET_SEAWEEDFS}"
+    fi
     exit "$rc"
   fi
 
   print_status "cleaning up test fixtures"
   purge_canary_objects
 
-  remove_cnpg_recovery_cluster
+  # A --longhorn-only run created none of the CNPG objects, so none of them is
+  # read or removed here either.
+  if ! longhorn_only; then
+    remove_cnpg_recovery_cluster
+  fi
   # The --ephemeral-recurring-job fixture, if this run (or an earlier --keep one)
   # created it. Its name is never the chart's `longhorn-backup-<group>` shape, so
   # this can only ever delete this script's own job.
   kc -n "$LONGHORN_NS" delete recurringjobs.longhorn.io "$EPHEMERAL_JOB_NAME" \
     --ignore-not-found --wait=false >/dev/null 2>&1
-  if [[ -n "$CNPG_BACKUP_NAME" ]]; then
+  if ! longhorn_only && [[ -n "$CNPG_BACKUP_NAME" ]]; then
     print_warning "deleting CNPG Backup ${POSTGRES_NS}/${CNPG_BACKUP_NAME} also removes that backup from the object store"
     print_warning "the marker table backup_stack_tests stays in the ${CNPG_CLUSTER} 'postgres' database (it holds the row the recovery drill verifies)"
     kc -n "$POSTGRES_NS" delete backup.postgresql.cnpg.io "$CNPG_BACKUP_NAME" \
@@ -2184,7 +2269,10 @@ cleanup() {
   fi
   kc delete namespace "$NAMESPACE" --ignore-not-found --wait=false >/dev/null 2>&1
 
-  for ns in "$BRIDGE_NS" "$LONGHORN_NS" "$POSTGRES_NS" "$SEAWEEDFS_NS" "$NAMESPACE"; do
+  if ! longhorn_only; then
+    pod_namespaces=("$BRIDGE_NS" "$LONGHORN_NS" "$POSTGRES_NS" "$SEAWEEDFS_NS" "$NAMESPACE")
+  fi
+  for ns in "${pod_namespaces[@]}"; do
     kc -n "$ns" delete pods -l "${RUN_ID_LABEL}=${RUN_ID}" --ignore-not-found --wait=false >/dev/null 2>&1
   done
 
@@ -2274,6 +2362,9 @@ main() {
   trap cleanup EXIT
 
   print_status "backup stack tests: tier ${TIER}, run ${RUN_ID}, fixtures in ${NAMESPACE}"
+  if longhorn_only; then
+    print_status "longhorn-only mode: CNPG and SeaweedFS resources are never read, created or cleaned up"
+  fi
   if [[ "$DESTRUCTIVE" != true ]]; then
     print_status "non-destructive mode: no live stack object is deleted or scaled"
   fi

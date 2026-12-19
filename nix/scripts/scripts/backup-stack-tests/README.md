@@ -102,6 +102,50 @@ labelled `backup.aidanhilt.com/auto-restore: "false"`.
 and stops at the first tier that records a failure, because the later tiers
 build on it.
 
+## Longhorn-only runs
+
+`--longhorn-only` narrows any tier to the Longhorn consumer, so the Longhorn
+tiers can be exercised while CNPG or SeaweedFS is broken. What it keeps:
+
+- tier0's bridge Secret (`rclone.conf` plus both plane auth key lists), the
+  backup-plane Service, Longhorn's own credentials, the `restore-scanner`, and
+  the backup-plane PUT/GET/HEAD/DELETE round trip with Longhorn's SigV4 pair;
+- tier1's recurring-job gate and scratch-PVC backup drill;
+- all three tier2 PVC drills (auto-restore, opt-out skip, no-backup skip);
+- with `--destructive`, tier3's backup-plane interruption drill alone.
+
+Everything that belongs to the other two consumers is left out of the run
+entirely rather than recorded as a skip:
+
+- no CNPG or SeaweedFS Secret, no filer-mount check, no data-plane Service and
+  no cross-plane probe, no CNPG `Backup`, no CNPG recovery cluster, and no
+  filer-metadata drill;
+- neither consumer's namespace is contacted at all, cleanup included, so a
+  `--longhorn-only` run creates, reads and removes only Longhorn's own
+  fixtures: the test namespace, its scratch PVCs, the canaries next to
+  Longhorn's Secret, the `--ephemeral-recurring-job` job, and the objects under
+  `backup-stack-tests/<run id>/` in the `longhorn-backups` bucket;
+- `--keep` reports only those, never a CNPG backup, the marker table or a
+  recovery cluster it did not create.
+
+Tier3 still requires `--destructive` in this mode, and it is the only drill the
+mode runs. Its backup-plane interruption drill needs a job that groups
+`--job-group`, so a standalone `tier3 --longhorn-only` run applies the same gate
+tier1 does (with `--ephemeral-recurring-job` covering a cluster that has no
+chart-provisioned job) instead of waiting for a backup nothing would start.
+That drill kills a pod on the backup plane, which is shared: CNPG's barman
+uploads go through it too, so the interruption can delay them even though this
+mode never looks at CNPG. It stays behind `--destructive` for that reason, and
+`--longhorn-only` does not relax that.
+
+```sh
+backup-stack-tests all --longhorn-only --ephemeral-recurring-job
+backup-stack-tests tier3 --longhorn-only --destructive
+```
+
+Without the flag nothing changes: every consumer, every drill, and cleanup
+across all of them.
+
 ## Prerequisites
 
 - `kubectl` and `jq` (both are flake runtime dependencies, so run the
@@ -153,8 +197,11 @@ dependent backup drill while the independent SeaweedFS and CNPG checks still
 run; that the scratch claim's Longhorn volume is labelled with the group -
 exactly once, after the marker is written - and that a rejected patch or a
 readback that does not show the label fails the drill instead of waiting for a
-backup; and that a fixture pod left behind by an earlier run is never updated in
-place nor deleted.
+backup; that a fixture pod left behind by an earlier run is never updated in
+place nor deleted; and that `--longhorn-only` reaches Longhorn's own checks
+while never contacting the CNPG or SeaweedFS namespaces, cleanup included,
+with `tier3` still refused without `--destructive`, and that a run without the
+flag still exercises every consumer.
 
 ## What this deliberately does not do
 
@@ -176,4 +223,6 @@ place nor deleted.
   objects under `backup-stack-tests/<run id>/` in all three buckets. The
   script prints each of them at exit. Without
   `--keep` it removes all of it except the `backup_stack_tests` marker
-  table, which holds the row a CNPG recovery drill verifies.
+  table, which holds the row a CNPG recovery drill verifies. A
+  `--longhorn-only` run leaves and reports only the Longhorn side of that
+  list.

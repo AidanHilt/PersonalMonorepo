@@ -19,6 +19,13 @@
 #     selects volumes, not claims, so a run that only labels the claim backs
 #     nothing up.
 #
+# The selection scenarios then drive the same stub in both modes: a default run
+# exercises every consumer, and a --longhorn-only run has to reach Longhorn's
+# own checks while never touching a CNPG or SeaweedFS namespace - no Secret, no
+# canary, no backup, no recovery cluster, no cleanup. Destructive gating is
+# checked through a --longhorn-only tier3 run without --destructive, which has
+# to be refused before any API call is made.
+#
 # Nothing here needs a cluster, network, Nix, Git, agent-validate, or a
 # project formatter or linter. Assertion helpers always return 0 and only
 # count failures, so one broken expectation cannot hide the rest under the
@@ -123,6 +130,23 @@ get)
   case "$resource" in
   namespace)
     printf '%s\n' "${name:-$ns}"
+    ;;
+  secret)
+    # Every key any consumer's Secret is asserted to carry, in one object:
+    # assert_secret_keys only reads key presence, never a value.
+    echo '{"data":{"rclone.conf":"","authKeyDataPlane":"","authKeyBackupPlane":"","AWS_ACCESS_KEY_ID":"","AWS_SECRET_ACCESS_KEY":"","AWS_ENDPOINTS":"","ACCESS_KEY_ID":"","ACCESS_SECRET_KEY":""}}'
+    ;;
+  endpoints)
+    echo '{"subsets":[{"addresses":[{"ip":"10.43.0.10"}]}]}'
+    ;;
+  functions.miura.io)
+    case "$*" in
+    *jsonpath*) echo "True" ;;
+    *) echo "{\"metadata\":{\"name\":\"${name}\"}}" ;;
+    esac
+    ;;
+  serviceaccount | configmap)
+    echo '{"metadata":{}}'
     ;;
   recurringjobs.longhorn.io)
     if [[ -n "$name" ]]; then
@@ -491,12 +515,143 @@ scenario_label_readback_missing() {
     "label readback: the run fails instead of waiting for a backup nothing would start"
 }
 
+# Without --longhorn-only every consumer is still exercised, which is the
+# behaviour the flag has to leave untouched: CNPG's and SeaweedFS' Secrets, their
+# canaries, the data plane's Service and the cross-plane check all still run, and
+# cleanup still reaches every consumer's namespace.
+scenario_default_selection() {
+  stub_reset default-selection
+  local ns="backup-test-default-selection"
+
+  if ! invoke tier0 --namespace "$ns"; then
+    fail "default selection: tier0 should pass when the stub answers every check"
+    show "$sc_plain"
+  fi
+
+  expect_in_output "PASS Secret postgres/postgres-backup-credentials carries the CNPG key pair and AWS_ENDPOINTS" \
+    "default selection: the CNPG Secret is asserted"
+  expect_in_output "PASS Secret seaweedfs/seaweedfs-remote-credentials carries the AWS key pair and AWS_ENDPOINTS" \
+    "default selection: the SeaweedFS Secret is asserted"
+  expect_in_output "PASS Service backup/rclone-bridge-data exists with ready endpoints" \
+    "default selection: the data plane's Service is asserted"
+  expect_in_output "PASS backup plane accepts the CNPG SigV4 pair" \
+    "default selection: the CNPG canary runs"
+  expect_in_output "PASS data plane accepts the SeaweedFS SigV4 pair" \
+    "default selection: the SeaweedFS canary runs"
+  expect_in_output "PASS an object written through the data plane is readable through the backup plane" \
+    "default selection: the cross-plane check runs"
+  expect_in_log "ns=postgres " "default selection: the CNPG namespace is used"
+  expect_in_log "ns=seaweedfs " "default selection: the SeaweedFS namespace is used"
+}
+
+# --longhorn-only narrows tier0 to the Longhorn consumer: the bridge Secret and
+# backup-plane Service it reaches through, Longhorn's own credentials, the
+# restore-scanner, and the backup-plane round trip. Neither other consumer's
+# Secret, canary or namespace may be touched, not even by cleanup.
+scenario_longhorn_only_plumbing() {
+  stub_reset longhorn-only-plumbing
+  local ns="backup-test-longhorn-only"
+
+  if ! invoke tier0 --longhorn-only --namespace "$ns"; then
+    fail "longhorn-only plumbing: tier0 should pass when the stub answers every Longhorn check"
+    show "$sc_plain"
+  fi
+
+  expect_in_output "longhorn-only mode: CNPG and SeaweedFS resources are never read, created or cleaned up" \
+    "longhorn-only plumbing: the run announces its scope"
+  expect_in_output "PASS Secret backup/rclone-bridge-config carries rclone.conf and both plane auth key lists" \
+    "longhorn-only plumbing: the bridge Secret is still asserted"
+  expect_in_output "PASS Secret longhorn-system/longhorn-backup-credentials carries the AWS key pair and AWS_ENDPOINTS" \
+    "longhorn-only plumbing: Longhorn's own Secret is asserted"
+  expect_in_output "PASS Service backup/rclone-bridge-backup exists with ready endpoints" \
+    "longhorn-only plumbing: the backup-plane Service is still asserted"
+  expect_in_output "PASS restore-scanner Function is Ready in miura" \
+    "longhorn-only plumbing: the restore-scanner is still asserted"
+  expect_in_output "PASS backup plane accepts the Longhorn SigV4 pair" \
+    "longhorn-only plumbing: the Longhorn round trip still runs"
+
+  reject_in_output "postgres-backup-credentials" \
+    "longhorn-only plumbing: the CNPG Secret is never read"
+  reject_in_output "seaweedfs-remote-credentials" \
+    "longhorn-only plumbing: the SeaweedFS Secret is never read"
+  reject_in_output "rclone-bridge-data" \
+    "longhorn-only plumbing: the data plane's Service is never read"
+  reject_in_output "CNPG SigV4 pair" \
+    "longhorn-only plumbing: the CNPG canary never runs"
+  reject_in_output "SeaweedFS SigV4 pair" \
+    "longhorn-only plumbing: the SeaweedFS canary never runs"
+  reject_in_output "cross-plane" \
+    "longhorn-only plumbing: the cross-plane check never runs"
+
+  reject_in_log "ns=postgres " "longhorn-only plumbing: nothing touches the postgres namespace"
+  reject_in_log "ns=seaweedfs " "longhorn-only plumbing: nothing touches the seaweedfs namespace"
+  expect_in_log "verb=delete resource=namespace" \
+    "longhorn-only plumbing: cleanup still removes this run's own fixture namespace"
+}
+
+# The same narrowing in tier1: the Longhorn gate and scratch-PVC backup drill run
+# and the SeaweedFS and CNPG checks do not, so a broken CNPG leaves Longhorn
+# coverage intact. Cleanup has to stay inside this run's own Longhorn fixtures:
+# no CNPG backup, recovery cluster or foreign canary is touched.
+scenario_longhorn_only_backup() {
+  stub_reset longhorn-only-backup
+  local ns="backup-test-longhorn-only-backup"
+
+  if ! invoke tier1 --longhorn-only --namespace "$ns" --ephemeral-recurring-job; then
+    fail "longhorn-only backup: tier1 should pass when the stub answers every Longhorn check"
+    show "$sc_plain"
+  fi
+
+  expect_in_output "PASS Longhorn has an enabled RecurringJob for backup group 'standard'" \
+    "longhorn-only backup: the Longhorn gate runs"
+  expect_in_output "PASS scratch PVC $ns/scratch is Longhorn-backed, filled with marker data and backed up" \
+    "longhorn-only backup: the scratch-PVC backup drill runs"
+
+  reject_in_output "SeaweedFS filer has its Drive remote mounted" \
+    "longhorn-only backup: the filer mount check never runs"
+  reject_in_output "SeaweedFS data plane accepts a write" \
+    "longhorn-only backup: the data-plane round trip never runs"
+  reject_in_output "CNPG cluster postgres/postgres-cluster" \
+    "longhorn-only backup: the CNPG backup never runs"
+
+  reject_in_log "ns=postgres " "longhorn-only backup: nothing touches the postgres namespace"
+  reject_in_log "ns=seaweedfs " "longhorn-only backup: nothing touches the seaweedfs namespace"
+  reject_in_log "resource=backup.postgresql.cnpg.io" \
+    "longhorn-only backup: no CNPG Backup is created or deleted"
+  reject_in_log "resource=cluster.postgresql.cnpg.io" \
+    "longhorn-only backup: no CNPG recovery cluster is created or deleted"
+  expect_in_log "verb=delete resource=namespace" \
+    "longhorn-only backup: cleanup still removes this run's own fixture namespace"
+  expect_log_matches "verb=delete resource=pods .*backup-stack-tests/run-id=" \
+    "longhorn-only backup: cleanup still removes this run's own fixture pods"
+}
+
+# tier3 is destructive by design, and longhorn-only does not relax that: it has
+# to be refused before a single API call, exactly as without the flag.
+scenario_longhorn_only_destructive_gate() {
+  stub_reset longhorn-only-destructive
+  local ns="backup-test-longhorn-only-destructive"
+
+  if invoke tier3 --longhorn-only --namespace "$ns"; then
+    fail "longhorn-only destructive gate: tier3 must not run without --destructive"
+  fi
+
+  expect_in_output "tier3 deletes live bridge pods and scales the data plane to zero, so it needs --destructive" \
+    "longhorn-only destructive gate: the refusal names the reason"
+  reject_in_log "call " \
+    "longhorn-only destructive gate: no API call is made before the refusal"
+}
+
 scenario_manifest_names
 scenario_volume_label_association
 scenario_rejected_job
 scenario_label_patch_rejected
 scenario_label_readback_missing
 scenario_stale_writer_pod
+scenario_default_selection
+scenario_longhorn_only_plumbing
+scenario_longhorn_only_backup
+scenario_longhorn_only_destructive_gate
 
 if [[ "$failures" -ne 0 ]]; then
   printf '%s assertion(s) failed\n' "$failures" >&2
