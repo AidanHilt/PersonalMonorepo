@@ -110,6 +110,24 @@ which produces a disabled `paperless` entry with the `paperless` role and databa
 script never flips `enabled`: whether an application runs in an environment is decided by
 master-stack.
 
+## CSI restore opt-out on the generated PVCs
+
+CNPG's per-instance PVCs are intended to carry `miura.io/auto-restore: "false"`, set
+through the Cluster's `spec.inheritedMetadata.labels`: CNPG documents copying inherited
+metadata onto every object it generates, PVCs included. `miura.io/auto-restore` is the
+agreed opt-out for the CSI restore path, and nothing running today reads it. The legacy
+scanner still deployed (`functions/restore-scanner`, `AutoRestoreLabel` in
+`internal/scanner/scanner.go`) matches its retired `backup.aidanhilt.com/auto-restore`
+spelling and not this label; it keeps that spelling until the cutover, and new code does
+not carry it. Until then the label protects nothing, so a Postgres volume depends on
+CNPG's own barman archive (`cluster.backup`) and never on a CSI volume backup.
+
+Neither the label nor its propagation is tested against a live cluster —
+`agent-validate` only lints and renders. After a sync, confirm it actually lands on the
+claims (`kubectl get pvc -n postgres --show-labels`) and check the same object the
+scanner reads (the per-instance PVC, not only the pod template) before relying on the
+label for anything.
+
 ## Migration and live-cluster safety
 
 - **Per-environment keys are gone.** `qa-cluster:`/`staging-cluster:`/`prod-cluster:` as

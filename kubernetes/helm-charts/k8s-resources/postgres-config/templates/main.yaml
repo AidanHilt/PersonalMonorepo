@@ -72,6 +72,14 @@ spec:
           name: {{ . }}-postgres-user
     {{- end }}
   {{- end }}
+  # Labels CNPG copies onto every object it generates, the per-instance PVCs included.
+  # `miura.io/auto-restore: "false"` is the CSI restore opt-out; the deployed legacy
+  # restore-scanner reads its retired `backup.aidanhilt.com/auto-restore` label
+  # instead, so a Postgres volume is only protected from it after that scanner is cut
+  # over. Postgres recovers from its own barman archive, never from a CSI volume backup.
+  inheritedMetadata:
+    labels:
+      miura.io/auto-restore: "false"
   storage:
     size: {{ $effective.storage | default "10Gi" }}
   {{- if $effective.backup }}
