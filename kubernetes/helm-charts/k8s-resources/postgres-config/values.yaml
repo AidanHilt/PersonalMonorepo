@@ -1,89 +1,39 @@
-qa-cluster:
-  enabled: false
-  postgresql:
-    shared_preload_libraries:
-      - "vchord.so"
-  image: ghcr.io/tensorchord/cloudnative-vectorchord:16.9-0.4.3
-  roles:
-    - prowlarr
-    - sonarr
-    - radarr
-    - paperless
-    - lidarr
-    - n8n
-    - firefly-iii
-    - romm
-    - immich
-    - nextcloud
-    - rxresu
-    - bazarr
-    - tandoor
-    - authentik
-  databases:
-    prowlarr-main:
-      dbName: prowlarr_main
-      owner: prowlarr
-    prowlarr-logs:
-      dbName: prowlarr_logs
-      owner: prowlarr
-    sonarr-main:
-      dbName: sonarr_main
-      owner: sonarr
-    sonarr-logs:
-      dbName: sonarr_logs
-      owner: sonarr
-    radarr-main:
-      dbName: radarr_main
-      owner: radarr
-    radarr-logs:
-      dbName: radarr_logs
-      owner: radarr
-    paperless:
-      owner: paperless
-    lidarr-main:
-      dbName: lidarr_main
-      owner: lidarr
-    lidarr-logs:
-      dbName: lidarr_logs
-      owner: lidarr
-    n8n:
-      owner: n8n
-    firefly:
-      owner: firefly-iii
-    romm:
-      owner: romm
-    immich:
-      owner: immich
-      extensions:
-        - name: vchord
-        - name: earthdistance
-        - name: vector
-        - name: cube
-    nextcloud:
-      owner: nextcloud
-    rxresu:
-      owner: rxresu
-    bazarr:
-      owner: bazarr
-    tandoor:
-      owner: tandoor
-    authentik:
-      owner: authentik
-  storage: 1Gi
-  # CNPG-owned Postgres backups: daily base backups plus a continuous WAL
-  # archive, both written to the rclone BACKUP-PLANE bridge's S3 bucket (Postgres
-  # backup data deliberately does NOT go through Longhorn). OFF everywhere by
-  # default -- an environment opts in from its configuration-data
-  # master-stack.yaml:
+# postgres-config renders one CNPG cluster, plus the roles and Database CRs of the
+# applications that are enabled in this environment.
+#
+# The chart is environment-independent: `cluster` below is the same for every
+# environment, and an environment file (configuration-data/<cluster>/) overrides only
+# the handful of things that actually differ -- cluster.storage, cluster.replicas and
+# cluster.backup.enabled.
+#
+# See IMPLEMENTERS.md in this directory for the schema, the requirement-merge rules,
+# the migration notes and live-cluster safety.
+cluster:
+  # The chart renders its Cluster whenever it is deployed; an environment file that
+  # sets this to false renders nothing at all.
+  enabled: true
+  # Longhorn and CNPG both grow a bound PVC in place, so raising this expands on sync
+  # without deleting the volume (unlike the cache PVCs, which shrink only by
+  # re-binding).
+  storage: 10Gi
+  replicas: 1
+  # Empty means the CNPG operator's own default image. An enabled application can
+  # require a specific image instead (see immich below); a value set here or in an
+  # environment file has to agree with every enabled application's requirement, or
+  # rendering fails.
+  image: ""
+  # Free-form CNPG `spec.postgresql` block (shared_preload_libraries, parameters, ...).
+  # Application requirements are merged into it: lists are unioned, a contradictory
+  # scalar aborts rendering.
+  postgresql: {}
+  # CNPG-owned Postgres backups: daily base backups plus a continuous WAL archive, both
+  # written to the rclone BACKUP-PLANE bridge's S3 bucket (Postgres backup data
+  # deliberately does NOT go through Longhorn). Off by default -- an environment opts in
+  # from its own configuration-data file:
   #
-  #   postgres:
-  #     dependentApps:
-  #       postgres-cluster:
-  #         defaultValues: |
-  #           {{ $.Values.env }}:
-  #             enabled: true
-  #             backup:
-  #               enabled: true
+  #   cluster:
+  #     backup:
+  #       enabled: true
   #
   # templates/main.yaml hardcodes what is a contract with that bridge and not a
   # per-environment knob: the endpoint URL
@@ -95,152 +45,155 @@ qa-cluster:
   # Encryption is off on both sides: `wal.encryption` is omitted entirely (the key
   # being absent is the no-encryption spelling this CNPG version accepts) and there
   # is no bucket-side encryption, because the bridge is plain HTTP onto a local
-  # bucket. It is deliberately NOT set to the empty string this used to carry in
-  # order to "clear" the AES256 default: CNPG's Cluster validation only accepts
-  # AES256, aws:kms or an absent value and rejects "", which made the Cluster
-  # invalid. The intent -- no WAL encryption -- is unchanged.
+  # bucket. It is deliberately NOT set to the empty string: CNPG's Cluster validation
+  # only accepts AES256, aws:kms or an absent value and rejects "", which made the
+  # Cluster invalid.
   backup:
     enabled: false
     # Six-field cron (seconds first, as CNPG's ScheduledBackup expects), so
     # "0 30 2 * * *" means 02:30 daily.
     schedule: "0 30 2 * * *"
-    # Recovery window kept for the base backups (`retentionPolicy`) and for the
-    # WAL archive (`wal.retention`), in Barman's <n><unit> form (14d, 4w, ...).
+    # Recovery window kept for the base backups (`retentionPolicy`) and for the WAL
+    # archive (`wal.retention`), in Barman's <n><unit> form (14d, 4w, ...).
     retention: "14d"
-staging-cluster:
+# ----------------------------------------------------------------------------------
+# Application catalog
+# ----------------------------------------------------------------------------------
+# One top-level entry per master-stack application that owns a Postgres role, keyed by
+# the master-stack app name: master-stack mirrors its enabled apps into this chart's
+# values (`followMasterConfig`), so `prowlarr: {enabled: true}` here means the prowlarr
+# ArgoCD application is enabled in this environment. Every entry is disabled by
+# default, and an entry is enabled by its own `enabled` flag or by the enabled flag of
+# the app named in its `groupName` -- lib/k8s-resources-common's `common.isItemEnabled`.
+# Only enabled entries contribute anything: their role, their Database CRs and their
+# cluster requirements.
+#
+# `role` is what makes a top-level key a catalog entry: a map without it is ignored, which
+# is how the keys master-stack mirrors in for apps that have no Postgres role (and any
+# leftover environment key) stay out of the catalog. Each entry accepts:
+#
+#   role       the CNPG managed role to create, as a string. Its password Secret is
+#              `<role>-postgres-user` in namespace postgres, synced out of Vault by the
+#              vault-config chart. "" means the entry owns databases through another
+#              app's role.
+#   databases  map of Database CR name -> { dbName, owner, extensions }. `dbName` is the
+#              SQL name and defaults to the CR name; `owner` defaults to the CR name.
+#              `dbName` is only needed where the two differ (see prowlarr-main).
+#   cluster    cluster requirements this application imposes while it is enabled: any
+#              subset of the `cluster` block above. See immich.
+authentik:
   enabled: false
-  roles:
-    - prowlarr
-    - sonarr
-    - radarr
-    - paperless
-    - lidarr
-    - n8n
-    - firefly-iii
-    - romm
-    - nextcloud
-    - rxresu
-    - bazarr
-    - tandoor
-    - authentik
+  role: authentik
   databases:
-    prowlarr-main:
-      dbName: prowlarr_main
-      owner: prowlarr
-    prowlarr-logs:
-      dbName: prowlarr_logs
-      owner: prowlarr
-    sonarr-main:
-      dbName: sonarr_main
-      owner: sonarr
-    sonarr-logs:
-      dbName: sonarr_logs
-      owner: sonarr
-    radarr-main:
-      dbName: radarr_main
-      owner: radarr
-    radarr-logs:
-      dbName: radarr_logs
-      owner: radarr
-    paperless:
-      owner: paperless
-    lidarr-main:
-      dbName: lidarr_main
-      owner: lidarr
-    lidarr-logs:
-      dbName: lidarr_logs
-      owner: lidarr
-    n8n:
-      owner: n8n
-    firefly:
-      owner: firefly
-    romm:
-      owner: romm
-    nextcloud:
-      owner: nextcloud
-    rxresu:
-      owner: rxresu
-    bazarr:
-      owner: bazarr
-    tandoor:
-      owner: tandoor
     authentik:
       owner: authentik
-  # Sized up per staging demand: Longhorn and CNPG both grow a bound PVC in
-  # place, so this expands on sync without deleting the volume (unlike the cache
-  # PVCs, which shrink only by re-binding).
-  storage: 5Gi
-  # Off in the chart defaults; staging enables this from
-  # configuration-data/staging-cluster/master-stack.yaml. See qa-cluster above
-  # for the full description of the block.
-  backup:
-    enabled: false
-    schedule: "0 30 2 * * *"
-    retention: "14d"
-prod-cluster:
+bazarr:
   enabled: false
-  replicas: 2
-  roles:
-    - prowlarr
-    - sonarr
-    - radarr
-    - paperless
-    - lidarr
-    - n8n
-    - firefly-iii
-    - romm
-    - nextcloud
-    - rxresu
-    - bazarr
-    - tandoor
-    - authentik
+  role: bazarr
   databases:
-    prowlarr-main:
-      dbName: prowlarr_main
-      owner: prowlarr
-    prowlarr-logs:
-      dbName: prowlarr_logs
-      owner: prowlarr
-    sonarr-main:
-      dbName: sonarr_main
-      owner: sonarr
-    sonarr-logs:
-      dbName: sonarr_logs
-      owner: sonarr
-    radarr-main:
-      dbName: radarr_main
-      owner: radarr
-    radarr-logs:
-      dbName: radarr_logs
-      owner: radarr
-    paperless:
-      owner: paperless
-    lidarr-main:
-      dbName: lidarr_main
-      owner: lidarr
-    lidarr-logs:
-      dbName: lidarr_logs
-      owner: lidarr
-    n8n:
-      owner: n8n
+    bazarr:
+      owner: bazarr
+# firefly-iii's DB_DATABASE is `firefly`, so the Database CR keeps that name while the
+# role that owns it is the app's own `firefly-iii`.
+firefly-iii:
+  enabled: false
+  role: firefly-iii
+  databases:
     firefly:
       owner: firefly-iii
-    romm:
-      owner: romm
+# Immich's cluster requirements, independent of environment: it needs VectorChord (vchord
+# is not in the CNPG image) and that image's preload library. Enabling immich therefore
+# also selects the cluster image; an environment that sets cluster.image must set this
+# exact image, or rendering fails.
+immich:
+  enabled: false
+  role: immich
+  databases:
+    immich:
+      owner: immich
+      extensions:
+        - name: vchord
+        - name: earthdistance
+        - name: vector
+        - name: cube
+  cluster:
+    image: ghcr.io/tensorchord/cloudnative-vectorchord:16.9-0.4.3
+    postgresql:
+      shared_preload_libraries:
+        - vchord.so
+lidarr:
+  enabled: false
+  role: lidarr
+  databases:
+    lidarr-main:
+      dbName: lidarr_main
+      owner: lidarr
+    lidarr-logs:
+      dbName: lidarr_logs
+      owner: lidarr
+n8n:
+  enabled: false
+  role: n8n
+  databases:
+    n8n:
+      owner: n8n
+nextcloud:
+  enabled: false
+  role: nextcloud
+  databases:
     nextcloud:
       owner: nextcloud
+paperless:
+  enabled: false
+  role: paperless
+  databases:
+    paperless:
+      owner: paperless
+prowlarr:
+  enabled: false
+  role: prowlarr
+  databases:
+    prowlarr-main:
+      dbName: prowlarr_main
+      owner: prowlarr
+    prowlarr-logs:
+      dbName: prowlarr_logs
+      owner: prowlarr
+radarr:
+  enabled: false
+  role: radarr
+  databases:
+    radarr-main:
+      dbName: radarr_main
+      owner: radarr
+    radarr-logs:
+      dbName: radarr_logs
+      owner: radarr
+romm:
+  enabled: false
+  role: romm
+  databases:
+    romm:
+      owner: romm
+rxresu:
+  enabled: false
+  role: rxresu
+  databases:
     rxresu:
       owner: rxresu
-    bazarr:
-      owner: bazarr
+sonarr:
+  enabled: false
+  role: sonarr
+  databases:
+    sonarr-main:
+      dbName: sonarr_main
+      owner: sonarr
+    sonarr-logs:
+      dbName: sonarr_logs
+      owner: sonarr
+tandoor:
+  enabled: false
+  role: tandoor
+  databases:
     tandoor:
       owner: tandoor
-    authentik:
-      owner: authentik
-  storage: 50Gi
-  # Off in the chart defaults; see qa-cluster above for the full description of
-  # the block.
-  backup:
-    enabled: false
-    schedule: "0 30 2 * * *"
-    retention: "14d"

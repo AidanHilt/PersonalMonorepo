@@ -16,15 +16,18 @@ Two kinds of chart live here:
   support multiple apps, or use the configuration from an app.
 
 This directory generally does not document individual charts — see each
-chart's own `Chart.yaml`/`values.yaml` for that. Two charts carry an
+chart's own `Chart.yaml`/`values.yaml` for that. Three charts carry an
 `IMPLEMENTERS.md` because their behaviour is not obvious from those files:
 [`k8s-resources/istio-ingress-config/IMPLEMENTERS.md`](k8s-resources/istio-ingress-config/IMPLEMENTERS.md),
 which covers the shared `internal-gateway` that `multiHost` ingresses bind and
 the two gateway-rendering templates, and
 [`k8s-resources/vault-config/IMPLEMENTERS.md`](k8s-resources/vault-config/IMPLEMENTERS.md),
 which covers the entry contract that chart shares with the Terraform Vault
-generator (including the CNPG role-password `Secret` naming). What follows are
-the conventions shared across charts.
+generator (including the CNPG role-password `Secret` naming), and
+[`k8s-resources/postgres-config/IMPLEMENTERS.md`](k8s-resources/postgres-config/IMPLEMENTERS.md),
+which covers the environment-independent cluster block, the application catalog
+and the requirement-merge rules. What follows are the conventions shared
+across charts.
 
 The Knative control plane is **not** a chart here. The retired
 `k8s-resources/knative-config` chart (a comment-only stub as of 2026-12-12, see
@@ -107,8 +110,8 @@ across `k8s-resources` charts and provides two template functions
   over the item, falling back to `.Values.<groupName>.default` if no
   item-specific override exists.
 
-Only `master-stack` and `istio-ingress-config` currently declare
-`k8s-resources-common` as a dependency — the rest predate it. New
+Only `master-stack`, `istio-ingress-config` and `postgres-config` currently
+declare `k8s-resources-common` as a dependency — the rest predate it. New
 `k8s-resources` charts should adopt it rather than reimplementing the
 enablement/override pattern locally.
 
@@ -277,6 +280,6 @@ slated for deletion.
   [kubernetes/README.md](../README.md#secrets) for why it uses AVP instead
   of VSO.
 - **Most `k8s-resources` charts don't use `k8s-resources-common` yet** —
-  only `master-stack` and `istio-ingress-config` have adopted it so far
-  (see "k8s-resources-common" above).
+  only `master-stack`, `istio-ingress-config` and `postgres-config` have
+  adopted it so far (see "k8s-resources-common" above).
 - **`Chart.lock` inconsistency** across charts (see Gotchas) is unresolved.

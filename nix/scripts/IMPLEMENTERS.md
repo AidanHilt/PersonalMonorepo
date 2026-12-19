@@ -150,13 +150,16 @@ both colliding paths.
   assertion fails the check. Tests are opt-in and never mocked: a harness
   exercises the real assembled code. The current harnesses
   (`scripts/agent/agent-plan-classify/test.sh`,
-  `scripts/agent/agent-plan-create/test.sh` and
-  `scripts/agent/agent-slot-cleanup/test.sh`) build temporary fixture
-  trees with `mktemp -d`, and none of them calls Nix, Git, `agent-validate`,
-  or a project formatter/linter: the classify harness only calls the
-  classification/emission functions, while the plan-create and
+  `scripts/agent/agent-plan-create/test.sh`,
+  `scripts/agent/agent-slot-cleanup/test.sh` and
+  `scripts/app-creator/app-creator-add-postgres-config/test.sh`) build
+  temporary fixture trees with `mktemp -d`, and none of them calls Nix, Git,
+  `agent-validate`, or a project formatter/linter: the classify harness only
+  calls the classification/emission functions, the plan-create and
   slot-cleanup harnesses run the built script against a fixture agents dir
-  and a fixture plan dir. Nothing a harness does touches live state: the
+  and a fixture plan dir, and the app-creator harness runs the built script
+  against a fixture values file below a throwaway
+  `PERSONAL_MONOREPO_LOCATION`. Nothing a harness does touches live state: the
   agents dir is redirected with `PI_CODING_AGENT_DIR` and the plan dir with
   the `AGENT_PLAN_DIR` override both scripts honor, so the LIVE
   `/tmp/pi-agent-plans` (0600, owned by whoever dispatched) is never read,
