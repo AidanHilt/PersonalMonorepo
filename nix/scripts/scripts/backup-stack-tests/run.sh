@@ -76,8 +76,8 @@ args_example "$(basename "$0") tier3 --destructive --outage-seconds 60"
 args_example "$(basename "$0") all --longhorn-only --ephemeral-recurring-job"
 args_positional "TIER" TIER "tier0 | tier1 | tier2 | tier3 | all" required
 args_value "-n" "--namespace" NAMESPACE "NAMESPACE" "Namespace for this script's own test fixtures (default: backup-test)"
-args_value "" "--job-group" JOB_GROUP "GROUP" "Longhorn recurring-job group the scratch PVC's Longhorn volume is labelled with. The rclone-bridge chart provisions 'standard' (daily, 14 kept) and 'frequent' (4-hourly, 7 kept); a PVC in a group with no enabled RecurringJob is never backed up, so with no chart-provisioned job for the group tier1 fails, unless --ephemeral-recurring-job is given, which applies a minutes-cadence fixture job for the group instead (default: standard)"
-args_flag "" "--ephemeral-recurring-job" EPHEMERAL_JOB "Let tier1 apply its own short-lived backup RecurringJob when no chart-provisioned one groups --job-group, so the scratch-PVC backup waits a few minutes instead of a cron interval; cleanup deletes it again"
+args_value "" "--job-group" JOB_GROUP "GROUP" "Longhorn recurring-job group the scratch PVC's Longhorn volume is labelled with. The rclone-bridge chart provisions 'standard' (daily, 14 kept) and 'frequent' (4-hourly, 7 kept); a PVC in a group with no enabled RecurringJob is never backed up, so with no chart-provisioned job for the group the recurring-job gate fails, unless --ephemeral-recurring-job is given, which applies a minutes-cadence fixture job for the group instead (default: standard)"
+args_flag "" "--ephemeral-recurring-job" EPHEMERAL_JOB "Let the recurring-job gate apply its own short-lived backup RecurringJob when no chart-provisioned one groups --job-group, so a drill's first backup waits a few minutes instead of a cron interval; cleanup deletes it again"
 args_value "" "--ephemeral-job-cron" EPHEMERAL_JOB_CRON "CRON" "Cron schedule of the --ephemeral-recurring-job fixture job (default: */5 * * * *)"
 args_value "" "--longhorn-ns" LONGHORN_NS "NAMESPACE" "Namespace holding Longhorn's CRs (default: longhorn-system)"
 args_value "" "--timeout-multiplier" TIMEOUT_MULTIPLIER "N" "Multiply every built-in wait. Raise it when the Longhorn RecurringJob's cron interval is long or the restore-scanner's 5-minute tick needs more room (default: 1)"
@@ -934,13 +934,15 @@ ephemeral_recurring_job_enabled() {
   [[ "$name" == "$EPHEMERAL_JOB_NAME" ]]
 }
 
-# ensure_recurring_job_for_group - tier1's Longhorn gate. An enabled backup job
+# ensure_recurring_job_for_group - the Longhorn gate. An enabled backup job
 # already grouping $JOB_GROUP (normally a chart-provisioned one) is asserted and
 # nothing is created, which stays the consume-only behaviour. With
 # --ephemeral-recurring-job a missing job is not a failure: this script applies
 # its own minutes-cadence fixture instead, so the scratch PVC's first backup is
 # cron-bound for minutes rather than for the chart's daily or 4-hourly interval.
 # Cleanup deletes that fixture again; without the flag the failure is unchanged.
+# tier1 runs the gate before its backup drill, and a standalone --longhorn-only
+# tier2 or tier3 run runs it itself, because neither goes through tier1.
 ensure_recurring_job_for_group() {
   if recurring_job_for_group >/dev/null 2>&1; then
     return 0
@@ -1580,13 +1582,27 @@ tier2() {
   step "restore-scanner Function is Ready in ${MIURA_NS} with its ServiceAccount and state ConfigMap" \
     assert_restore_scanner
 
+  # Standalone: a --longhorn-only tier2 run never went through tier1's gate, and
+  # the auto-restore and opt-out drills both need a completed backup, so the gate
+  # runs here. A failed gate skips exactly those two instead of burning
+  # SCANNER_WAIT and BACKUP_WAIT on waits that cannot succeed. The no-backup drill
+  # is independent of the gate by construction - its fixture volume is
+  # deliberately never backed up - so it runs either way.
+  if longhorn_only; then
+    if step "Longhorn has an enabled RecurringJob for backup group '${JOB_GROUP}'" ensure_recurring_job_for_group; then
+      tier2_pvc_auto_restore
+      tier2_opt_out_skip
+    else
+      check_skip "PVC auto-restore drill (it depends on the Longhorn gate above: no enabled RecurringJob groups '${JOB_GROUP}', so no backup can start)"
+      check_skip "opt-out skip drill (it depends on the Longhorn gate above: no enabled RecurringJob groups '${JOB_GROUP}', so no backup can start)"
+    fi
+    tier2_no_history_skip
+    return 0
+  fi
+
   tier2_pvc_auto_restore
   tier2_opt_out_skip
   tier2_no_history_skip
-
-  if longhorn_only; then
-    return 0
-  fi
 
   tier2_cnpg_recovery
   if [[ "$DESTRUCTIVE" == true ]]; then

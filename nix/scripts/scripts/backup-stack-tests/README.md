@@ -27,11 +27,11 @@ never deploys, repairs, or reconfigures them:
   `task: backup` job exists for `--job-group`, labels the Longhorn volume of a
   scratch PVC with `recurring-job-group.longhorn.io/<group>: enabled` and waits
   for the backup that label triggers. `--ephemeral-recurring-job` is the one
-  opt-in
-  exception: when no chart-provisioned job groups `--job-group`, tier1 applies
-  its own minutes-cadence `RecurringJob` (`backup-stack-tests-ephemeral`,
-  deliberately not named like a chart job) so the backup happens within
-  minutes instead of within a cron interval, and cleanup deletes it again.
+  opt-in exception: when no chart-provisioned job groups `--job-group`, the
+  recurring-job gate applies its own minutes-cadence `RecurringJob`
+  (`backup-stack-tests-ephemeral`, deliberately not named like a chart job) so
+  the backup happens within minutes instead of within a cron interval, and
+  cleanup deletes it again.
   Without the flag the missing job is a FAIL, exactly as before. The fixture
   carries `spec.name` equal to its `metadata.name`, because Longhorn 1.8's
   datastore validation rejects a `RecurringJob` without it (`invalid job Name
@@ -95,7 +95,7 @@ labelled `backup.aidanhilt.com/auto-restore: "false"`.
 | --- | --- |
 | `tier0` | Pipeline plumbing: the four Vault-synced Secrets exist with the keys their consumers read (`rclone.conf` plus both plane auth-key CSV lists; `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` or `ACCESS_KEY_ID`/`ACCESS_SECRET_KEY`, plus `AWS_ENDPOINTS`); both plane Services have ready endpoints; the `restore-scanner` Function is `Ready` with its ServiceAccount and state ConfigMap; and each consumer's own SigV4 pair does a PUT/GET/HEAD/DELETE against the plane its `AWS_ENDPOINTS` names. A final cross-plane read (write through the data plane, read through the backup plane) shows the object reached the Drive remote instead of a pod's local VFS cache - a WARN rather than a FAIL, because the upload happens after rclone acknowledges the write. |
 | `tier1` | Per-consumer happy paths: an enabled Longhorn `RecurringJob` in the `--job-group` group (the chart ships `standard` and `frequent`) backs up a scratch PVC (Longhorn-backed, asserted) whose volume tier1 labels into that group after writing byte-identical marker data; the SeaweedFS filer's `/buckets/gdrive` mount answers a live probe from its own sidecar and the data plane round-trips an object; a CNPG on-demand `Backup` reaches `completed` after a marker row is inserted into the primary. |
-| `tier2` | Restore drills: delete the scratch PVC, wait for `restore-scanner` to archive its volume, re-create it, and verify that the re-created Longhorn Volume CR (`pvc-<claim uid>`) carries a restore reference in `spec.fromBackup`, then that the restored data is byte-identical; a PVC labelled `backup.aidanhilt.com/auto-restore=false` and a PVC whose previous volume has no completed backup are both left untouched across two scanner ticks, which for them means their volume's `spec.fromBackup` stays empty; a scratch CNPG cluster bootstraps from the backup store (`bootstrap.recovery`) and comes `Ready` containing this run's marker row; with `--destructive`, the filer's metadata PVC is deleted and rebuilt (`remote.meta.sync`) until an object that lives only in Drive is readable through the filer again. |
+| `tier2` | Restore drills: delete the scratch PVC, wait for `restore-scanner` to archive its volume, re-create it, and verify that the re-created Longhorn Volume CR (`pvc-<claim uid>`) carries a restore reference in `spec.fromBackup`, then that the restored data is byte-identical; a PVC labelled `backup.aidanhilt.com/auto-restore=false` and a PVC whose previous volume has no completed backup are both left untouched across two scanner ticks, which for them means their volume's `spec.fromBackup` stays empty; a scratch CNPG cluster bootstraps from the backup store (`bootstrap.recovery`) and comes `Ready` containing this run's marker row; with `--destructive`, the filer's metadata PVC is deleted and rebuilt (`remote.meta.sync`) until an object that lives only in Drive is readable through the filer again. A `--longhorn-only` run applies the recurring-job gate first: a failed gate skips the two drills that need a completed backup and still runs the no-backup one. |
 | `tier3` | Failure drills, all requiring `--destructive`: the backup-plane pod is deleted while a Longhorn backup is in flight and the backup still completes; a data-plane pod is deleted mid-write and a retrying canary still writes every object; the data plane is scaled to zero for `--outage-seconds`, clients fail, and they recover once it returns; and a cross-replica read-your-write loop reports the staleness it observes against the data plane's 1m `dir-cache-time` as a WARN, never a FAIL. |
 
 `all` runs tier0 through tier2 (plus tier3 when `--destructive` is given)
@@ -111,7 +111,10 @@ tiers can be exercised while CNPG or SeaweedFS is broken. What it keeps:
   backup-plane Service, Longhorn's own credentials, the `restore-scanner`, and
   the backup-plane PUT/GET/HEAD/DELETE round trip with Longhorn's SigV4 pair;
 - tier1's recurring-job gate and scratch-PVC backup drill;
-- all three tier2 PVC drills (auto-restore, opt-out skip, no-backup skip);
+- tier2's recurring-job gate, then its three PVC drills (auto-restore,
+  opt-out skip, no-backup skip) - a standalone run never went through tier1, so
+  a failed gate skips the two drills that need a completed backup and still runs
+  the no-backup one, whose fixture volume is deliberately never backed up;
 - with `--destructive`, tier3's backup-plane interruption drill alone.
 
 Everything that belongs to the other two consumers is left out of the run
@@ -132,7 +135,8 @@ Tier3 still requires `--destructive` in this mode, and it is the only drill the
 mode runs. Its backup-plane interruption drill needs a job that groups
 `--job-group`, so a standalone `tier3 --longhorn-only` run applies the same gate
 tier1 does (with `--ephemeral-recurring-job` covering a cluster that has no
-chart-provisioned job) instead of waiting for a backup nothing would start.
+chart-provisioned job) instead of waiting for a backup nothing would start;
+`tier2 --longhorn-only` applies it for the same reason.
 That drill kills a pod on the backup plane, which is shared: CNPG's barman
 uploads go through it too, so the interruption can delay them even though this
 mode never looks at CNPG. It stays behind `--destructive` for that reason, and
@@ -174,10 +178,11 @@ are dominated by cron rather than by the stack:
   four-hour cycle plus the upload, or run `standard` with a multiplier around
   the day.
 - **`--ephemeral-recurring-job` removes the cron-bound wait instead.** It
-  makes tier1 apply its own `RecurringJob` for `--job-group` when the chart
-  provisions none, scheduled every 5 minutes by default (`--ephemeral-job-cron`
-  overrides that), so the first backup of a fresh scratch volume comes within
-  minutes: `--timeout-multiplier 1` (the default) is enough. The fixture is
+  makes the recurring-job gate apply its own `RecurringJob` for `--job-group`
+  when the chart provisions none, scheduled every 5 minutes by default
+  (`--ephemeral-job-cron` overrides that), so the first backup of a fresh
+  scratch volume comes within minutes: `--timeout-multiplier 1` (the default) is
+  enough. The fixture is
   named `backup-stack-tests-ephemeral` so it can never be mistaken for a chart
   job, and cleanup deletes it again unless `--keep` is given. When the chart's
   job for the group *does* exist, tier1 keeps asserting that one and creates
@@ -198,7 +203,10 @@ run; that the scratch claim's Longhorn volume is labelled with the group -
 exactly once, after the marker is written - and that a rejected patch or a
 readback that does not show the label fails the drill instead of waiting for a
 backup; that a fixture pod left behind by an earlier run is never updated in
-place nor deleted; and that `--longhorn-only` reaches Longhorn's own checks
+place nor deleted; that a standalone `tier2 --longhorn-only` run applies the
+recurring-job gate before its backup-dependent drills, and, when the gate's own
+fixture apply is rejected, skips those two while the independent no-backup drill
+still runs; and that `--longhorn-only` reaches Longhorn's own checks
 while never contacting the CNPG or SeaweedFS namespaces, cleanup included,
 with `tier3` still refused without `--destructive`, and that a run without the
 flag still exercises every consumer.

@@ -17,7 +17,12 @@
 #   - a Longhorn volume label patch (and the readback that follows it), which
 #     is how the scratch claim is associated with a recurring-job group: Longhorn
 #     selects volumes, not claims, so a run that only labels the claim backs
-#     nothing up.
+#     nothing up;
+#   - the restore-scanner's state ConfigMap and Longhorn's backup history, which
+#     are what the restore drills wait on: every fixture claim is recorded and
+#     archived as its own volume, each backup read reports one completed backup
+#     more than the read before, and every volume carries a restore reference, so
+#     the drills resolve without real scanner ticks or cron waits.
 #
 # The selection scenarios then drive the same stub in both modes: a default run
 # exercises every consumer, and a --longhorn-only run has to reach Longhorn's
@@ -145,8 +150,32 @@ get)
     *) echo "{\"metadata\":{\"name\":\"${name}\"}}" ;;
     esac
     ;;
-  serviceaccount | configmap)
+  serviceaccount)
     echo '{"metadata":{}}'
+    ;;
+  configmap)
+    # The restore-scanner's state ConfigMap, whose keys are per claim. The script
+    # asks for the live (`pvc.<ns>_<claim>`) and archived (`deleted.<ns>_<claim>`)
+    # key of each of its own fixtures, so the stand-in derives them from the PVCs
+    # this run applied: every fixture reads back as the volume handle it reports,
+    # which is what makes the scanner's record and archive waits resolve without
+    # real scanner ticks.
+    data=""
+    seen=" "
+    while IFS= read -r line; do
+      case "$line" in
+      PersistentVolumeClaim/*) ;;
+      *) continue ;;
+      esac
+      entry="${line#PersistentVolumeClaim/}"
+      entry="${entry/\//_}"
+      case "$seen" in
+      *" $entry "*) continue ;;
+      esac
+      seen+="$entry "
+      data+="${data:+,}\"pvc.${entry}\":\"vol-1\",\"deleted.${entry}\":\"vol-1\""
+    done <"$STUB_OBJECTS"
+    printf '{"metadata":{},"data":{%s}}\n' "$data"
     ;;
   recurringjobs.longhorn.io)
     if [[ -n "$name" ]]; then
@@ -172,7 +201,12 @@ get)
         labels+="${labels:+,}\"${label_key}\":\"${label_value}\""
       done <"$STUB_LABELS"
     fi
-    printf '{"metadata":{"name":"%s","labels":{%s}}}\n' "$name" "$labels"
+    # spec.fromBackup is always set, i.e. the volume carries a restore reference.
+    # The two drills that have to see a claim left alone (opt-out, no-backup)
+    # return as soon as one shows up, and their quiet window is a real two-tick
+    # wait this harness cannot afford, so the reference is always present: those
+    # drills report their verdict immediately and a run finishes in seconds.
+    printf '{"metadata":{"name":"%s","labels":{%s}},"spec":{"fromBackup":"backup-1"}}\n' "$name" "$labels"
     ;;
   pv)
     case "$*" in
@@ -181,16 +215,20 @@ get)
     esac
     ;;
   backups.longhorn.io)
-    # The run records the completed-backup count before it writes its marker and
-    # then waits for one more: the first read sees an empty history, every later
-    # read one completed backup of vol-1.
+    # Every read reports one more completed backup of vol-1 than the read before,
+    # starting from none. The script records the count before it takes its own
+    # backup and then waits for one more, so each such wait resolves on the next
+    # read, while a fixture that must have no history at all (the no-backup
+    # drill) sees one as soon as anything has been counted.
     seen=$(($(cat "$STUB_STATE") + 1))
     printf '%s\n' "$seen" >"$STUB_STATE"
-    if [[ "$seen" -le 1 ]]; then
-      echo '{"items":[]}'
-    else
-      echo '{"items":[{"status":{"volumeName":"vol-1","state":"Completed"}}]}'
-    fi
+    items=""
+    index=1
+    while [[ "$index" -lt "$seen" ]]; do
+      items+="${items:+,}{\"status\":{\"volumeName\":\"vol-1\",\"state\":\"Completed\"}}"
+      index=$((index + 1))
+    done
+    printf '{"items":[%s]}\n' "$items"
     ;;
   pods)
     case "$ns" in
@@ -626,6 +664,70 @@ scenario_longhorn_only_backup() {
     "longhorn-only backup: cleanup still removes this run's own fixture pods"
 }
 
+# A standalone --longhorn-only tier2 run never went through tier1, so it applies
+# the same recurring-job gate tier1 and tier3 do before its backup-dependent
+# drills: with --ephemeral-recurring-job the fixture job is created here, and the
+# auto-restore and opt-out drills then run instead of being skipped. The no-backup
+# drill does not depend on the gate and runs either way.
+scenario_longhorn_only_tier2_gate() {
+  stub_reset longhorn-only-tier2
+  local ns="backup-test-longhorn-only-tier2"
+
+  invoke tier2 --longhorn-only --namespace "$ns" --ephemeral-recurring-job || true
+
+  expect_in_output "PASS Longhorn has an enabled RecurringJob for backup group 'standard'" \
+    "longhorn-only tier2 gate: the gate passes on the fixture job"
+  reject_in_output "SKIP PVC auto-restore drill" \
+    "longhorn-only tier2 gate: a passing gate never skips the auto-restore drill"
+  reject_in_output "SKIP opt-out skip drill" \
+    "longhorn-only tier2 gate: a passing gate never skips the opt-out drill"
+  expect_in_output "PASS re-created PVC $ns/scratch-restore: the restore-scanner set spec.fromBackup on its Longhorn volume (pvc-<claim uid>)" \
+    "longhorn-only tier2 gate: the auto-restore drill runs to its verdict"
+  expect_in_output "watching $ns/scratch-optout for two scanner ticks" \
+    "longhorn-only tier2 gate: the opt-out drill runs"
+
+  local gate_line drill_line
+  gate_line="$(grep -n "applied RecurringJob longhorn-system backup-stack-tests-ephemeral " "$sc_log" | head -n 1 | cut -d: -f1 || true)"
+  drill_line="$(grep -n "applied PersistentVolumeClaim $ns scratch-restore " "$sc_log" | head -n 1 | cut -d: -f1 || true)"
+  if [[ -z "$gate_line" || -z "$drill_line" ]]; then
+    fail "longhorn-only tier2 gate: expected the fixture job apply and the drill's scratch PVC apply in the stub log (job line ${gate_line:-none}, drill line ${drill_line:-none})"
+    show "$sc_log"
+    return 0
+  fi
+  if [[ "$gate_line" -ge "$drill_line" ]]; then
+    fail "longhorn-only tier2 gate: the drill's scratch PVC was applied before the gate ran (job line ${gate_line}, drill line ${drill_line})"
+    show "$sc_log"
+  fi
+}
+
+# The other half of the prerequisite: an unavailable job. With
+# --ephemeral-recurring-job it is the gate's own apply that fails, and then the two
+# backup-dependent drills are skipped rather than waiting on a backup nothing will
+# start, while the independent no-backup drill still runs. No backup wait is
+# reached at all, so the run fails fast instead of burning BACKUP_WAIT.
+scenario_longhorn_only_tier2_gate_failure() {
+  stub_reset longhorn-only-tier2-failure
+  local ns="backup-test-longhorn-only-tier2-failure"
+  sc_reject_recurring_job=true
+
+  invoke tier2 --longhorn-only --namespace "$ns" --ephemeral-recurring-job || true
+
+  expect_in_output "FAIL Longhorn has an enabled RecurringJob for backup group 'standard'" \
+    "longhorn-only tier2 gate failure: the gate records the failure"
+  expect_in_output "SKIP PVC auto-restore drill" \
+    "longhorn-only tier2 gate failure: the backup-dependent auto-restore drill is skipped"
+  expect_in_output "SKIP opt-out skip drill" \
+    "longhorn-only tier2 gate failure: the backup-dependent opt-out drill is skipped"
+  reject_in_log "applied PersistentVolumeClaim $ns scratch-restore " \
+    "longhorn-only tier2 gate failure: the skipped auto-restore drill creates no fixture"
+  reject_in_log "applied PersistentVolumeClaim $ns scratch-optout " \
+    "longhorn-only tier2 gate failure: the skipped opt-out drill creates no fixture"
+  reject_in_output "waiting for a completed Longhorn backup" \
+    "longhorn-only tier2 gate failure: nothing waits on a backup that cannot start"
+  expect_in_log "applied PersistentVolumeClaim $ns scratch-nobackup " \
+    "longhorn-only tier2 gate failure: the independent no-backup drill still runs"
+}
+
 # tier3 is destructive by design, and longhorn-only does not relax that: it has
 # to be refused before a single API call, exactly as without the flag.
 scenario_longhorn_only_destructive_gate() {
@@ -651,6 +753,8 @@ scenario_stale_writer_pod
 scenario_default_selection
 scenario_longhorn_only_plumbing
 scenario_longhorn_only_backup
+scenario_longhorn_only_tier2_gate
+scenario_longhorn_only_tier2_gate_failure
 scenario_longhorn_only_destructive_gate
 
 if [[ "$failures" -ne 0 ]]; then
