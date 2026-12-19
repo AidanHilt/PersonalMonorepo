@@ -64,11 +64,8 @@ postgres:
   enabled: true
   dependentApps:
     postgres-cluster:
-      defaultValues: |
-        {{ $.Values.env }}:
-          enabled: true
-          backup:
-            enabled: true
+      configuration:
+        enabled: true
 miura:
   enabled: true
   destinationNamespace: miura

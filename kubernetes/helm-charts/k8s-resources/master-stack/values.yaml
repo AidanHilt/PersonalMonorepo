@@ -279,10 +279,12 @@ postgres:
     postgres-cluster:
       repo: https://github.com/AidanHilt/PersonalMonorepo
       gitPath: kubernetes/helm-charts/k8s-resources/postgres-config/
-      defaultValues: |
-        {{ $.Values.env }}:
-          enabled: true
       useDefaultGitRevision: true
+      # Mirrors the enabled status of every app above into this chart's per-app
+      # maps, so a role/database set always follows master-stack enablement.
+      # These inline `values` outrank the cluster's postgres-cluster.yaml value
+      # file, which carries only the `cluster` sizing/backup overrides.
+      followMasterConfig: true
 prowlarr:
   enabled: false
   gitPath: kubernetes/helm-charts/applications/prowlarr
