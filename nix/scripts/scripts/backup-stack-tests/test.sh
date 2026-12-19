@@ -1,0 +1,765 @@
+#!/bin/bash
+# Harness for backup-stack-tests, run as the flake check
+# "backup-stack-tests-test" (see mkTest in nix/scripts/flake.nix).
+#
+# It runs the REAL built script ($SCRIPT_PACKAGE/bin/backup-stack-tests), and
+# the only thing faked is the cluster: BACKUP_STACK_TESTS_KUBECTL points the
+# script at the kubectl stand-in assembled below, which logs every API call,
+# keeps every manifest it is applied, and models the API behaviours the script
+# has to survive:
+#
+#   - a RecurringJob the Longhorn 1.8 datastore rejects ("invalid job Name
+#     empty"), which must fail tier1's gate and skip the dependent scratch-PVC
+#     backup drill instead of waiting for a backup nothing will start;
+#   - a Pod applied onto an existing name, which the API rejects because a
+#     pod's env is immutable - so a fixture pod has to be named per run, or a
+#     leftover one from an earlier run fails the run instead of being reused;
+#   - a Longhorn volume label patch (and the readback that follows it), which
+#     is how the scratch claim is associated with a recurring-job group: Longhorn
+#     selects volumes, not claims, so a run that only labels the claim backs
+#     nothing up;
+#   - the restore-scanner's state ConfigMap and Longhorn's backup history, which
+#     are what the restore drills wait on: every fixture claim is recorded and
+#     archived as its own volume, each backup read reports one completed backup
+#     more than the read before, and every volume carries a restore reference, so
+#     the drills resolve without real scanner ticks or cron waits.
+#
+# The selection scenarios then drive the same stub in both modes: a default run
+# exercises every consumer, and a --longhorn-only run has to reach Longhorn's
+# own checks while never touching a CNPG or SeaweedFS namespace - no Secret, no
+# canary, no backup, no recovery cluster, no cleanup. Destructive gating is
+# checked through a --longhorn-only tier3 run without --destructive, which has
+# to be refused before any API call is made.
+#
+# Nothing here needs a cluster, network, Nix, Git, agent-validate, or a
+# project formatter or linter. Assertion helpers always return 0 and only
+# count failures, so one broken expectation cannot hide the rest under the
+# builder's errexit.
+
+failures=0
+
+if [[ -z "${SCRIPT_PACKAGE:-}" ]]; then
+  printf '%s\n' 'backup-stack-tests: SCRIPT_PACKAGE is empty; this harness needs the built script' >&2
+  exit 1
+fi
+
+SCRIPT="${SCRIPT_PACKAGE}/bin/backup-stack-tests"
+
+# The script colors its verdicts (PASS/FAIL/SKIP), so assertions against its
+# output compare the same text with the escape sequences stripped.
+ESC=$'\033'
+
+WORK="$(mktemp -d)"
+cleanup() { rm -rf "$WORK"; }
+trap cleanup EXIT
+
+STUB="$WORK/kubectl"
+
+# --- the kubectl stand-in --------------------------------------------------
+
+cat >"$STUB" <<'STUB_BODY'
+#!/bin/bash
+# A kubectl stand-in for the harness. STUB_LOG, STUB_OBJECTS, STUB_STATE,
+# STUB_COUNTER, STUB_APPLIES and STUB_LABELS are set by the harness;
+# STUB_REJECT_RECURRING_JOB decides whether a RecurringJob apply comes back
+# rejected, STUB_REJECT_LABEL whether a volume label patch is rejected, and
+# STUB_DROP_LABEL whether an accepted patch fails to show up in the readback.
+set -uo pipefail
+
+args=()
+for arg in "$@"; do
+  case "$arg" in
+  --request-timeout=*) ;;
+  *) args+=("$arg") ;;
+  esac
+done
+
+ns=""
+if [[ "${args[0]:-}" == "-n" ]]; then
+  ns="${args[1]:-}"
+  args=("${args[@]:2}")
+fi
+verb="${args[0]:-}"
+resource="${args[1]:-}"
+name="${args[2]:-}"
+case "$name" in
+-o | -l | --*) name="" ;;
+esac
+
+printf 'call ns=%s verb=%s resource=%s name=%s raw=%s\n' "$ns" "$verb" "$resource" "$name" "$*" >>"$STUB_LOG"
+
+case "$verb" in
+version)
+  echo "Client Version: v1.32.0"
+  ;;
+config)
+  echo "stub-context"
+  ;;
+apply)
+  count=$(($(cat "$STUB_COUNTER") + 1))
+  printf '%s\n' "$count" >"$STUB_COUNTER"
+  manifest="$STUB_APPLIES/$(printf '%03d' "$count").yaml"
+  cat >"$manifest"
+  kind="$(sed -n '/^kind: /{s/^kind: //;p;q}' "$manifest")"
+  objname="$(sed -n '/^  name: /{s/^  name: //;p;q}' "$manifest")"
+  objns="$(sed -n '/^  namespace: /{s/^  namespace: //;p;q}' "$manifest")"
+  printf 'applied %s %s %s %s\n' "$kind" "$objns" "$objname" "$manifest" >>"$STUB_LOG"
+  if [[ "$kind" == RecurringJob && "${STUB_REJECT_RECURRING_JOB:-false}" == true ]]; then
+    echo "Error from server (Invalid): error when creating \"STDIN\": RecurringJob.longhorn.io \"$objname\" is invalid: invalid job Name empty" >&2
+    exit 1
+  fi
+  if [[ "$kind" == Pod ]] && grep -qxF "Pod/$objns/$objname" "$STUB_OBJECTS"; then
+    echo "The Pod \"$objname\" is invalid: spec: Forbidden: pod updates may not change fields other than spec.containers[*].image, spec.initContainers[*].image, spec.activeDeadlineSeconds, spec.tolerations (only to or from empty) or ephemeralContainers[*].image: env" >&2
+    exit 1
+  fi
+  printf '%s\n' "$kind/$objns/$objname" >>"$STUB_OBJECTS"
+  ;;
+label)
+  # kubectl label <resource> <name> [--overwrite] key=value...
+  if [[ "${STUB_REJECT_LABEL:-false}" == true ]]; then
+    echo "Error from server (Forbidden): volumes.longhorn.io \"$name\" is forbidden: cannot patch resource" >&2
+    exit 1
+  fi
+  if [[ "${STUB_DROP_LABEL:-false}" == true ]]; then
+    # Accepted but never visible on a read back, i.e. the label did not stick.
+    exit 0
+  fi
+  for assignment in "${args[@]:3}"; do
+    case "$assignment" in
+    *=*) printf '%s\t%s\t%s\n' "$name" "${assignment%%=*}" "${assignment#*=}" >>"$STUB_LABELS" ;;
+    *) ;;
+    esac
+  done
+  ;;
+get)
+  case "$resource" in
+  namespace)
+    printf '%s\n' "${name:-$ns}"
+    ;;
+  secret)
+    # Every key any consumer's Secret is asserted to carry, in one object:
+    # assert_secret_keys only reads key presence, never a value.
+    echo '{"data":{"rclone.conf":"","authKeyDataPlane":"","authKeyBackupPlane":"","AWS_ACCESS_KEY_ID":"","AWS_SECRET_ACCESS_KEY":"","AWS_ENDPOINTS":"","ACCESS_KEY_ID":"","ACCESS_SECRET_KEY":""}}'
+    ;;
+  endpoints)
+    echo '{"subsets":[{"addresses":[{"ip":"10.43.0.10"}]}]}'
+    ;;
+  functions.miura.io)
+    case "$*" in
+    *jsonpath*) echo "True" ;;
+    *) echo "{\"metadata\":{\"name\":\"${name}\"}}" ;;
+    esac
+    ;;
+  serviceaccount)
+    echo '{"metadata":{}}'
+    ;;
+  configmap)
+    # The restore-scanner's state ConfigMap, whose keys are per claim. The script
+    # asks for the live (`pvc.<ns>_<claim>`) and archived (`deleted.<ns>_<claim>`)
+    # key of each of its own fixtures, so the stand-in derives them from the PVCs
+    # this run applied: every fixture reads back as the volume handle it reports,
+    # which is what makes the scanner's record and archive waits resolve without
+    # real scanner ticks.
+    data=""
+    seen=" "
+    while IFS= read -r line; do
+      case "$line" in
+      PersistentVolumeClaim/*) ;;
+      *) continue ;;
+      esac
+      entry="${line#PersistentVolumeClaim/}"
+      entry="${entry/\//_}"
+      case "$seen" in
+      *" $entry "*) continue ;;
+      esac
+      seen+="$entry "
+      data+="${data:+,}\"pvc.${entry}\":\"vol-1\",\"deleted.${entry}\":\"vol-1\""
+    done <"$STUB_OBJECTS"
+    printf '{"metadata":{},"data":{%s}}\n' "$data"
+    ;;
+  recurringjobs.longhorn.io)
+    if [[ -n "$name" ]]; then
+      printf '{"metadata":{"name":"%s"},"spec":{"enabled":true}}\n' "$name"
+    else
+      echo '{"items":[]}'
+    fi
+    ;;
+  pvc)
+    case "$*" in
+    # The volume CR of a claim is named after the CLAIM's uid, so the stand-in
+    # derives a distinct uid per claim: two fixtures must never share a volume.
+    *metadata.uid*) echo "uid-${name}" ;;
+    *volumeName*) echo "pvc-claim-uid" ;;
+    *) echo "Bound" ;;
+    esac
+    ;;
+  volumes.longhorn.io)
+    labels=""
+    if [[ -f "$STUB_LABELS" ]]; then
+      while IFS=$'\t' read -r labelled_volume label_key label_value; do
+        [[ "$labelled_volume" == "$name" ]] || continue
+        labels+="${labels:+,}\"${label_key}\":\"${label_value}\""
+      done <"$STUB_LABELS"
+    fi
+    # spec.fromBackup is always set, i.e. the volume carries a restore reference.
+    # The two drills that have to see a claim left alone (opt-out, no-backup)
+    # return as soon as one shows up, and their quiet window is a real two-tick
+    # wait this harness cannot afford, so the reference is always present: those
+    # drills report their verdict immediately and a run finishes in seconds.
+    printf '{"metadata":{"name":"%s","labels":{%s}},"spec":{"fromBackup":"backup-1"}}\n' "$name" "$labels"
+    ;;
+  pv)
+    case "$*" in
+    *volumeHandle*) echo "vol-1" ;;
+    *) echo "driver.longhorn.io" ;;
+    esac
+    ;;
+  backups.longhorn.io)
+    # Every read reports one more completed backup of vol-1 than the read before,
+    # starting from none. The script records the count before it takes its own
+    # backup and then waits for one more, so each such wait resolves on the next
+    # read, while a fixture that must have no history at all (the no-backup
+    # drill) sees one as soon as anything has been counted.
+    seen=$(($(cat "$STUB_STATE") + 1))
+    printf '%s\n' "$seen" >"$STUB_STATE"
+    items=""
+    index=1
+    while [[ "$index" -lt "$seen" ]]; do
+      items+="${items:+,}{\"status\":{\"volumeName\":\"vol-1\",\"state\":\"Completed\"}}"
+      index=$((index + 1))
+    done
+    printf '{"items":[%s]}\n' "$items"
+    ;;
+  pods)
+    case "$ns" in
+    seaweedfs) echo '{"items":[{"metadata":{"name":"seaweedfs-filer-0"}}]}' ;;
+    postgres)
+      echo '{"items":[{"metadata":{"name":"postgres-1","labels":{"cnpg.io/cluster":"postgres-cluster","cnpg.io/instanceRole":"primary"}}}]}'
+      ;;
+    *) echo '{"items":[]}' ;;
+    esac
+    ;;
+  pod)
+    echo "Succeeded"
+    ;;
+  cluster.postgresql.cnpg.io)
+    echo '{"spec":{"backup":{"barmanObjectStore":{"destinationPath":"s3://cnpg-backups/cluster"}}}}'
+    ;;
+  backup.postgresql.cnpg.io)
+    echo "completed"
+    ;;
+  esac
+  ;;
+logs)
+  printf 'BLOB-SHA256=deadbeef\nMARKER=backup-stack-tests stub marker\nWRITER-OK\nCANARY-OK\nPURGED\n'
+  ;;
+esac
+
+exit 0
+STUB_BODY
+chmod +x "$STUB"
+
+# --- assertion helpers -----------------------------------------------------
+
+fail() {
+  failures=$((failures + 1))
+  printf 'FAIL: %s\n' "$*" >&2
+}
+
+show() {
+  local line
+  printf '  --- %s ---\n' "${1##*/}" >&2
+  while IFS= read -r line; do
+    printf '  | %s\n' "$line" >&2
+  done <"$1"
+}
+
+expect_in_file() {
+  # expect_in_file FILE NEEDLE LABEL
+  if grep -qF -- "$2" "$1"; then
+    return 0
+  fi
+  fail "$3: expected '$2' in ${1##*/}"
+  show "$1"
+  return 0
+}
+
+reject_in_file() {
+  # reject_in_file FILE NEEDLE LABEL
+  if ! grep -qF -- "$2" "$1"; then
+    return 0
+  fi
+  fail "$3: did not expect '$2' in ${1##*/}"
+  show "$1"
+  return 0
+}
+
+expect_in_output() { expect_in_file "$sc_plain" "$1" "$2"; }
+reject_in_output() { reject_in_file "$sc_plain" "$1" "$2"; }
+expect_in_log() { expect_in_file "$sc_log" "$1" "$2"; }
+reject_in_log() { reject_in_file "$sc_log" "$1" "$2"; }
+
+expect_log_matches() {
+  # expect_log_matches ERE LABEL
+  if grep -qE -- "$1" "$sc_log"; then
+    return 0
+  fi
+  fail "$2: expected a call matching /$1/ in the stub log"
+  show "$sc_log"
+  return 0
+}
+
+applied_manifest() {
+  # applied_manifest KIND NAME: the manifest file the stub was last applied for
+  # that object, or nothing when the run never applied one.
+  local line
+  line="$(grep -F "applied $1 " "$sc_log" | grep -F " $2 " | tail -n 1 || true)"
+  printf '%s\n' "${line##* }"
+}
+
+run_id_of() {
+  # run_id_of FILE: the run id the script printed in its opening status line.
+  grep -m1 -oE 'run [0-9]{14}-[0-9]+' "$1" | cut -d' ' -f2 || true
+}
+
+# --- running the script against the stub -----------------------------------
+
+# stub_reset TAG: clean per-scenario stub state. The scenario's files are what
+# the assertion helpers above read.
+stub_reset() {
+  local tag="$1"
+  sc_log="$WORK/$tag.calls"
+  sc_out="$WORK/$tag.out"
+  sc_plain="$WORK/$tag.plain"
+  sc_objects="$WORK/$tag.objects"
+  sc_state="$WORK/$tag.state"
+  sc_counter="$WORK/$tag.counter"
+  sc_applies="$WORK/$tag.applies"
+  sc_labels="$WORK/$tag.labels"
+  sc_reject_recurring_job=false
+  sc_reject_label=false
+  sc_drop_label=false
+  : >"$sc_log"
+  : >"$sc_objects"
+  : >"$sc_state"
+  : >"$sc_plain"
+  : >"$sc_labels"
+  printf '0\n' >"$sc_counter"
+  mkdir -p "$sc_applies"
+}
+
+# invoke SCRIPT_ARGS...: run the script in this scenario, capturing its output
+# (raw in $sc_out, colors stripped in $sc_plain) and returning its exit status.
+invoke() {
+  local status=0
+  STUB_LOG="$sc_log" \
+    STUB_OBJECTS="$sc_objects" \
+    STUB_STATE="$sc_state" \
+    STUB_COUNTER="$sc_counter" \
+    STUB_APPLIES="$sc_applies" \
+    STUB_LABELS="$sc_labels" \
+    STUB_REJECT_RECURRING_JOB="$sc_reject_recurring_job" \
+    STUB_REJECT_LABEL="$sc_reject_label" \
+    STUB_DROP_LABEL="$sc_drop_label" \
+    BACKUP_STACK_TESTS_KUBECTL="$STUB" \
+    "$SCRIPT" "$@" >"$sc_out" 2>&1 || status=$?
+  sed -e "s/${ESC}\\[[0-9;]*m//g" "$sc_out" >"$sc_plain"
+  return "$status"
+}
+
+# --- scenarios -------------------------------------------------------------
+
+# A RecurringJob the script applies itself has to carry spec.name equal to its
+# metadata.name, and a job accepted by the API has to let the dependent
+# scratch-PVC backup drill run.
+scenario_manifest_names() {
+  stub_reset manifest-names
+  local ns="backup-test-manifest-names"
+
+  if ! invoke tier1 --namespace "$ns" --ephemeral-recurring-job; then
+    fail "manifest names: tier1 should pass when the stub accepts every apply"
+    show "$sc_plain"
+  fi
+
+  expect_in_output "PASS Longhorn has an enabled RecurringJob for backup group 'standard'" \
+    "manifest names: the Longhorn gate passes"
+  expect_in_output "PASS scratch PVC $ns/scratch is Longhorn-backed, filled with marker data and backed up" \
+    "manifest names: the dependent backup drill runs on a passing gate"
+
+  local manifest names
+  manifest="$(applied_manifest RecurringJob backup-stack-tests-ephemeral)"
+  if [[ -z "$manifest" ]]; then
+    fail "manifest names: the ephemeral RecurringJob was never applied"
+    return 0
+  fi
+  expect_in_file "$manifest" "  task: backup" "manifest names: the job is a backup job"
+  expect_in_file "$manifest" "    - \"standard\"" "manifest names: the job groups the scratch PVC's group"
+  # Both metadata.name and spec.name, with the same value: Longhorn 1.8's
+  # datastore validation rejects a job whose spec.name is empty or differs.
+  names="$(grep -c '^  name: backup-stack-tests-ephemeral$' "$manifest" || true)"
+  if [[ "${names:-0}" -ne 2 ]]; then
+    fail "manifest names: expected metadata.name and spec.name to both be backup-stack-tests-ephemeral, found ${names:-0} such line(s)"
+    show "$manifest"
+  fi
+}
+
+# Longhorn's RecurringJobs select volumes by label, so the scratch claim's group
+# association has to land on the claim's own Longhorn Volume CR - the claim's
+# label is not what selects a volume. Exactly one volume may be labelled: the run
+# labels the volume of the recurring scratch PVC it created and nothing else, and
+# it does so after the marker data is written, so the backup it triggers covers
+# that data. The harness drives tier1 only (tier2's plain no-backup drill waits on
+# a real restore-scanner), so the "no association for a plain volume" side is
+# covered by scope rather than by a run: only the recurring scratch path labels,
+# the volume name is derived from the claim's own uid, and the single-call
+# assertion below fails any implementation that labels more than that one volume.
+scenario_volume_label_association() {
+  stub_reset volume-label
+  local ns="backup-test-volume-label"
+
+  if ! invoke tier1 --namespace "$ns" --ephemeral-recurring-job; then
+    fail "volume label: tier1 should pass when the stub accepts the label patch"
+    show "$sc_plain"
+  fi
+
+  expect_in_log "verb=label resource=volumes.longhorn.io name=pvc-uid-scratch " \
+    "volume label: the scratch claim's Longhorn volume is labelled"
+  expect_in_log "recurring-job-group.longhorn.io/standard=enabled" \
+    "volume label: the patch names the selected recurring-job group"
+
+  local labels
+  labels="$(grep -c '^call .*verb=label ' "$sc_log" || true)"
+  if [[ "${labels:-0}" -ne 1 ]]; then
+    fail "volume label: expected exactly one label patch (the run's own recurring scratch volume), got ${labels:-0}"
+    show "$sc_log"
+  fi
+
+  local marker_line label_line
+  marker_line="$({
+    grep -n "applied Pod $ns " "$sc_log" | grep -F -- "-writer-scratch " | head -n 1 | cut -d: -f1
+  } || true)"
+  label_line="$(grep -n -F "verb=label resource=volumes.longhorn.io " "$sc_log" | head -n 1 | cut -d: -f1 || true)"
+  if [[ -z "$marker_line" || -z "$label_line" ]]; then
+    fail "volume label: expected a marker-writing pod and a label patch in the stub log (marker line ${marker_line:-none}, label line ${label_line:-none})"
+    show "$sc_log"
+    return 0
+  fi
+  if [[ "$marker_line" -ge "$label_line" ]]; then
+    fail "volume label: the volume was labelled before the marker was written (marker line ${marker_line}, label line ${label_line})"
+    show "$sc_log"
+  fi
+}
+
+# A rejected apply is a failure of the Longhorn gate alone: the dependent
+# backup drill is skipped instead of waiting for a backup nothing will start,
+# and the consumer checks that do not depend on Longhorn still run.
+scenario_rejected_job() {
+  stub_reset rejected-job
+  local ns="backup-test-rejected-job"
+  sc_reject_recurring_job=true
+
+  if invoke tier1 --namespace "$ns" --ephemeral-recurring-job; then
+    fail "rejected job: the run recorded a failure, so it must not exit 0"
+  fi
+
+  expect_in_output "invalid job Name empty" \
+    "rejected job: the API's own rejection reason reaches the operator"
+  expect_in_output "[ERROR] the API server rejected the ephemeral RecurringJob longhorn-system/backup-stack-tests-ephemeral" \
+    "rejected job: the apply failure is reported explicitly"
+  expect_in_output "FAIL Longhorn has an enabled RecurringJob for backup group 'standard'" \
+    "rejected job: the gate records the failure"
+  expect_in_output "SKIP scratch PVC $ns/scratch backup drill" \
+    "rejected job: the dependent backup drill is skipped rather than waited on"
+
+  reject_in_log "applied PersistentVolumeClaim $ns scratch" \
+    "rejected job: the dependent scratch PVC is never created"
+
+  expect_in_output "PASS SeaweedFS filer has its Drive remote mounted at /buckets/gdrive" \
+    "rejected job: the SeaweedFS filer check still runs"
+  expect_in_output "PASS SeaweedFS data plane accepts a write and reads it back" \
+    "rejected job: the SeaweedFS data-plane check still runs"
+  expect_in_output "PASS CNPG cluster postgres/postgres-cluster has a barman object store and a completed on-demand Backup" \
+    "rejected job: the CNPG check still runs"
+}
+
+# A fixture pod a previous run left behind must neither be re-applied (the API
+# would reject the immutable env update) nor deleted: the run names its own pod
+# per run and cleanup stays scoped to this run's label.
+scenario_stale_writer_pod() {
+  stub_reset stale-writer
+  local ns="backup-test-stale-writer"
+  # The fixed name the script used before fixture names carried the run id.
+  printf 'Pod/%s/backup-stack-tests-writer-scratch\n' "$ns" >"$sc_objects"
+
+  if ! invoke tier1 --namespace "$ns" --ephemeral-recurring-job; then
+    fail "stale writer: the leftover fixture pod must not fail the run"
+    show "$sc_plain"
+  fi
+
+  local run_id
+  run_id="$(run_id_of "$sc_plain")"
+  if [[ -z "$run_id" ]]; then
+    fail "stale writer: could not read the run id from the script's own status line"
+    show "$sc_plain"
+    return 0
+  fi
+
+  expect_in_log "applied Pod $ns backup-stack-tests-$run_id-writer-scratch" \
+    "stale writer: the fixture pod is named per run"
+  reject_in_log "applied Pod $ns backup-stack-tests-writer-scratch " \
+    "stale writer: the leftover name is never re-applied"
+  reject_in_log "verb=delete resource=pod name=backup-stack-tests-writer-scratch" \
+    "stale writer: the leftover pod is never deleted"
+  expect_log_matches "verb=delete resource=pods .*backup-stack-tests/run-id=${run_id}" \
+    "stale writer: cleanup deletes fixtures by this run's own label"
+}
+
+# A label patch the API rejects has to fail the scratch-PVC drill on the spot:
+# nothing would ever back that volume up, so burning BACKUP_WAIT would report a
+# timeout instead of the real cause.
+scenario_label_patch_rejected() {
+  stub_reset label-rejected
+  local ns="backup-test-label-rejected"
+  sc_reject_label=true
+
+  if invoke tier1 --namespace "$ns" --ephemeral-recurring-job; then
+    fail "label patch rejected: the run recorded a failure, so it must not exit 0"
+  fi
+
+  expect_in_output "[ERROR] the API server rejected labelling Longhorn volume longhorn-system/pvc-uid-scratch with recurring-job-group.longhorn.io/standard=enabled" \
+    "label patch rejected: the rejection names the volume and the label"
+  expect_in_output "FAIL scratch PVC $ns/scratch is Longhorn-backed, filled with marker data and backed up" \
+    "label patch rejected: the scratch-PVC drill records the failure"
+  reject_in_output "waiting for a completed Longhorn backup" \
+    "label patch rejected: the run fails instead of waiting for a backup nothing would start"
+}
+
+# An accepted patch the readback does not show is just as useless: the group
+# association has to be verified, not assumed.
+scenario_label_readback_missing() {
+  stub_reset label-readback
+  local ns="backup-test-label-readback"
+  sc_drop_label=true
+
+  if invoke tier1 --namespace "$ns" --ephemeral-recurring-job; then
+    fail "label readback: the run recorded a failure, so it must not exit 0"
+  fi
+
+  expect_in_output "[ERROR] Longhorn volume longhorn-system/pvc-uid-scratch reads back recurring-job-group.longhorn.io/standard='' instead of 'enabled'" \
+    "label readback: a label that did not stick is reported as such"
+  expect_in_output "FAIL scratch PVC $ns/scratch is Longhorn-backed, filled with marker data and backed up" \
+    "label readback: the scratch-PVC drill records the failure"
+  reject_in_output "waiting for a completed Longhorn backup" \
+    "label readback: the run fails instead of waiting for a backup nothing would start"
+}
+
+# Without --longhorn-only every consumer is still exercised, which is the
+# behaviour the flag has to leave untouched: CNPG's and SeaweedFS' Secrets, their
+# canaries, the data plane's Service and the cross-plane check all still run, and
+# cleanup still reaches every consumer's namespace.
+scenario_default_selection() {
+  stub_reset default-selection
+  local ns="backup-test-default-selection"
+
+  if ! invoke tier0 --namespace "$ns"; then
+    fail "default selection: tier0 should pass when the stub answers every check"
+    show "$sc_plain"
+  fi
+
+  expect_in_output "PASS Secret postgres/postgres-backup-credentials carries the CNPG key pair and AWS_ENDPOINTS" \
+    "default selection: the CNPG Secret is asserted"
+  expect_in_output "PASS Secret seaweedfs/seaweedfs-remote-credentials carries the AWS key pair and AWS_ENDPOINTS" \
+    "default selection: the SeaweedFS Secret is asserted"
+  expect_in_output "PASS Service backup/rclone-bridge-data exists with ready endpoints" \
+    "default selection: the data plane's Service is asserted"
+  expect_in_output "PASS backup plane accepts the CNPG SigV4 pair" \
+    "default selection: the CNPG canary runs"
+  expect_in_output "PASS data plane accepts the SeaweedFS SigV4 pair" \
+    "default selection: the SeaweedFS canary runs"
+  expect_in_output "PASS an object written through the data plane is readable through the backup plane" \
+    "default selection: the cross-plane check runs"
+  expect_in_log "ns=postgres " "default selection: the CNPG namespace is used"
+  expect_in_log "ns=seaweedfs " "default selection: the SeaweedFS namespace is used"
+}
+
+# --longhorn-only narrows tier0 to the Longhorn consumer: the bridge Secret and
+# backup-plane Service it reaches through, Longhorn's own credentials, the
+# restore-scanner, and the backup-plane round trip. Neither other consumer's
+# Secret, canary or namespace may be touched, not even by cleanup.
+scenario_longhorn_only_plumbing() {
+  stub_reset longhorn-only-plumbing
+  local ns="backup-test-longhorn-only"
+
+  if ! invoke tier0 --longhorn-only --namespace "$ns"; then
+    fail "longhorn-only plumbing: tier0 should pass when the stub answers every Longhorn check"
+    show "$sc_plain"
+  fi
+
+  expect_in_output "longhorn-only mode: CNPG and SeaweedFS resources are never read, created or cleaned up" \
+    "longhorn-only plumbing: the run announces its scope"
+  expect_in_output "PASS Secret backup/rclone-bridge-config carries rclone.conf and both plane auth key lists" \
+    "longhorn-only plumbing: the bridge Secret is still asserted"
+  expect_in_output "PASS Secret longhorn-system/longhorn-backup-credentials carries the AWS key pair and AWS_ENDPOINTS" \
+    "longhorn-only plumbing: Longhorn's own Secret is asserted"
+  expect_in_output "PASS Service backup/rclone-bridge-backup exists with ready endpoints" \
+    "longhorn-only plumbing: the backup-plane Service is still asserted"
+  expect_in_output "PASS restore-scanner Function is Ready in miura" \
+    "longhorn-only plumbing: the restore-scanner is still asserted"
+  expect_in_output "PASS backup plane accepts the Longhorn SigV4 pair" \
+    "longhorn-only plumbing: the Longhorn round trip still runs"
+
+  reject_in_output "postgres-backup-credentials" \
+    "longhorn-only plumbing: the CNPG Secret is never read"
+  reject_in_output "seaweedfs-remote-credentials" \
+    "longhorn-only plumbing: the SeaweedFS Secret is never read"
+  reject_in_output "rclone-bridge-data" \
+    "longhorn-only plumbing: the data plane's Service is never read"
+  reject_in_output "CNPG SigV4 pair" \
+    "longhorn-only plumbing: the CNPG canary never runs"
+  reject_in_output "SeaweedFS SigV4 pair" \
+    "longhorn-only plumbing: the SeaweedFS canary never runs"
+  reject_in_output "cross-plane" \
+    "longhorn-only plumbing: the cross-plane check never runs"
+
+  reject_in_log "ns=postgres " "longhorn-only plumbing: nothing touches the postgres namespace"
+  reject_in_log "ns=seaweedfs " "longhorn-only plumbing: nothing touches the seaweedfs namespace"
+  expect_in_log "verb=delete resource=namespace" \
+    "longhorn-only plumbing: cleanup still removes this run's own fixture namespace"
+}
+
+# The same narrowing in tier1: the Longhorn gate and scratch-PVC backup drill run
+# and the SeaweedFS and CNPG checks do not, so a broken CNPG leaves Longhorn
+# coverage intact. Cleanup has to stay inside this run's own Longhorn fixtures:
+# no CNPG backup, recovery cluster or foreign canary is touched.
+scenario_longhorn_only_backup() {
+  stub_reset longhorn-only-backup
+  local ns="backup-test-longhorn-only-backup"
+
+  if ! invoke tier1 --longhorn-only --namespace "$ns" --ephemeral-recurring-job; then
+    fail "longhorn-only backup: tier1 should pass when the stub answers every Longhorn check"
+    show "$sc_plain"
+  fi
+
+  expect_in_output "PASS Longhorn has an enabled RecurringJob for backup group 'standard'" \
+    "longhorn-only backup: the Longhorn gate runs"
+  expect_in_output "PASS scratch PVC $ns/scratch is Longhorn-backed, filled with marker data and backed up" \
+    "longhorn-only backup: the scratch-PVC backup drill runs"
+
+  reject_in_output "SeaweedFS filer has its Drive remote mounted" \
+    "longhorn-only backup: the filer mount check never runs"
+  reject_in_output "SeaweedFS data plane accepts a write" \
+    "longhorn-only backup: the data-plane round trip never runs"
+  reject_in_output "CNPG cluster postgres/postgres-cluster" \
+    "longhorn-only backup: the CNPG backup never runs"
+
+  reject_in_log "ns=postgres " "longhorn-only backup: nothing touches the postgres namespace"
+  reject_in_log "ns=seaweedfs " "longhorn-only backup: nothing touches the seaweedfs namespace"
+  reject_in_log "resource=backup.postgresql.cnpg.io" \
+    "longhorn-only backup: no CNPG Backup is created or deleted"
+  reject_in_log "resource=cluster.postgresql.cnpg.io" \
+    "longhorn-only backup: no CNPG recovery cluster is created or deleted"
+  expect_in_log "verb=delete resource=namespace" \
+    "longhorn-only backup: cleanup still removes this run's own fixture namespace"
+  expect_log_matches "verb=delete resource=pods .*backup-stack-tests/run-id=" \
+    "longhorn-only backup: cleanup still removes this run's own fixture pods"
+}
+
+# A standalone --longhorn-only tier2 run never went through tier1, so it applies
+# the same recurring-job gate tier1 and tier3 do before its backup-dependent
+# drills: with --ephemeral-recurring-job the fixture job is created here, and the
+# auto-restore and opt-out drills then run instead of being skipped. The no-backup
+# drill does not depend on the gate and runs either way.
+scenario_longhorn_only_tier2_gate() {
+  stub_reset longhorn-only-tier2
+  local ns="backup-test-longhorn-only-tier2"
+
+  invoke tier2 --longhorn-only --namespace "$ns" --ephemeral-recurring-job || true
+
+  expect_in_output "PASS Longhorn has an enabled RecurringJob for backup group 'standard'" \
+    "longhorn-only tier2 gate: the gate passes on the fixture job"
+  reject_in_output "SKIP PVC auto-restore drill" \
+    "longhorn-only tier2 gate: a passing gate never skips the auto-restore drill"
+  reject_in_output "SKIP opt-out skip drill" \
+    "longhorn-only tier2 gate: a passing gate never skips the opt-out drill"
+  expect_in_output "PASS re-created PVC $ns/scratch-restore: the restore-scanner set spec.fromBackup on its Longhorn volume (pvc-<claim uid>)" \
+    "longhorn-only tier2 gate: the auto-restore drill runs to its verdict"
+  expect_in_output "watching $ns/scratch-optout for two scanner ticks" \
+    "longhorn-only tier2 gate: the opt-out drill runs"
+
+  local gate_line drill_line
+  gate_line="$(grep -n "applied RecurringJob longhorn-system backup-stack-tests-ephemeral " "$sc_log" | head -n 1 | cut -d: -f1 || true)"
+  drill_line="$(grep -n "applied PersistentVolumeClaim $ns scratch-restore " "$sc_log" | head -n 1 | cut -d: -f1 || true)"
+  if [[ -z "$gate_line" || -z "$drill_line" ]]; then
+    fail "longhorn-only tier2 gate: expected the fixture job apply and the drill's scratch PVC apply in the stub log (job line ${gate_line:-none}, drill line ${drill_line:-none})"
+    show "$sc_log"
+    return 0
+  fi
+  if [[ "$gate_line" -ge "$drill_line" ]]; then
+    fail "longhorn-only tier2 gate: the drill's scratch PVC was applied before the gate ran (job line ${gate_line}, drill line ${drill_line})"
+    show "$sc_log"
+  fi
+}
+
+# The other half of the prerequisite: an unavailable job. With
+# --ephemeral-recurring-job it is the gate's own apply that fails, and then the two
+# backup-dependent drills are skipped rather than waiting on a backup nothing will
+# start, while the independent no-backup drill still runs. No backup wait is
+# reached at all, so the run fails fast instead of burning BACKUP_WAIT.
+scenario_longhorn_only_tier2_gate_failure() {
+  stub_reset longhorn-only-tier2-failure
+  local ns="backup-test-longhorn-only-tier2-failure"
+  sc_reject_recurring_job=true
+
+  invoke tier2 --longhorn-only --namespace "$ns" --ephemeral-recurring-job || true
+
+  expect_in_output "FAIL Longhorn has an enabled RecurringJob for backup group 'standard'" \
+    "longhorn-only tier2 gate failure: the gate records the failure"
+  expect_in_output "SKIP PVC auto-restore drill" \
+    "longhorn-only tier2 gate failure: the backup-dependent auto-restore drill is skipped"
+  expect_in_output "SKIP opt-out skip drill" \
+    "longhorn-only tier2 gate failure: the backup-dependent opt-out drill is skipped"
+  reject_in_log "applied PersistentVolumeClaim $ns scratch-restore " \
+    "longhorn-only tier2 gate failure: the skipped auto-restore drill creates no fixture"
+  reject_in_log "applied PersistentVolumeClaim $ns scratch-optout " \
+    "longhorn-only tier2 gate failure: the skipped opt-out drill creates no fixture"
+  reject_in_output "waiting for a completed Longhorn backup" \
+    "longhorn-only tier2 gate failure: nothing waits on a backup that cannot start"
+  expect_in_log "applied PersistentVolumeClaim $ns scratch-nobackup " \
+    "longhorn-only tier2 gate failure: the independent no-backup drill still runs"
+}
+
+# tier3 is destructive by design, and longhorn-only does not relax that: it has
+# to be refused before a single API call, exactly as without the flag.
+scenario_longhorn_only_destructive_gate() {
+  stub_reset longhorn-only-destructive
+  local ns="backup-test-longhorn-only-destructive"
+
+  if invoke tier3 --longhorn-only --namespace "$ns"; then
+    fail "longhorn-only destructive gate: tier3 must not run without --destructive"
+  fi
+
+  expect_in_output "tier3 deletes live bridge pods and scales the data plane to zero, so it needs --destructive" \
+    "longhorn-only destructive gate: the refusal names the reason"
+  reject_in_log "call " \
+    "longhorn-only destructive gate: no API call is made before the refusal"
+}
+
+scenario_manifest_names
+scenario_volume_label_association
+scenario_rejected_job
+scenario_label_patch_rejected
+scenario_label_readback_missing
+scenario_stale_writer_pod
+scenario_default_selection
+scenario_longhorn_only_plumbing
+scenario_longhorn_only_backup
+scenario_longhorn_only_tier2_gate
+scenario_longhorn_only_tier2_gate_failure
+scenario_longhorn_only_destructive_gate
+
+if [[ "$failures" -ne 0 ]]; then
+  printf '%s assertion(s) failed\n' "$failures" >&2
+  exit 1
+fi
+
+printf 'backup-stack-tests: all assertions passed\n'

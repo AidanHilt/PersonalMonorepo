@@ -33,6 +33,7 @@ reset_state() {
   NIX_FILES=()
   LUA_FILES=()
   TF_DIRS=()
+  HCL_FILES=()
   DOCKERFILES=()
   AFFECTED_FLAKE_DIRS=()
   FLAKE_CHECK_DIRS=()
@@ -40,6 +41,8 @@ reset_state() {
   # this reset as the array's only appearance.
   #shellcheck disable=SC2034
   UNKNOWN_PATHS=()
+  #shellcheck disable=SC2034
+  DOCS_FILES=()
   NIX_SYSTEM=""
 }
 
@@ -265,6 +268,11 @@ mkfile "$PLAIN/tool.nix"
 mkfile "$PLAIN/lua/config.lua"
 mkfile "$FLAKED/home/lua/flake-owned.lua"
 
+# Terragrunt HCL, both outside and inside a flake root. The repository's real
+# *.hcl files are all terragrunt configs, so the fixture mirrors that layout.
+mkfile "$PLAIN/terragrunt/qa-cluster/vault/terragrunt.hcl"
+mkfile "$FLAKED/home/hcl/flake-owned.hcl"
+
 # Filenames with a space and with a newline.
 mkfile "$PLAIN/spaces/with space.yaml"
 mkfile "$PLAIN/spaces/$NEWLINE_YAML_NAME"
@@ -275,6 +283,12 @@ mkfile "$FLAKED/script.sh"
 mkfile "$FLAKED/README.md"
 mkfile "$FLAKED/nested/flake.nix"
 mkfile "$FLAKED/nested/notes.md"
+
+# Documentation, and a file type that only looks like one (.txt): Markdown is
+# recognized as check-free docs, everything else stays unknown.
+mkfile "$PLAIN/docs/README.md"
+mkfile "$PLAIN/docs/notes.markdown"
+mkfile "$PLAIN/docs/README.txt"
 
 # --- scenarios ------------------------------------------------------------
 
@@ -341,8 +355,11 @@ scenario_array_safety() {
   assert_contains YAML_FILES "$spaces/$NEWLINE_YAML_NAME" "spaces: a filename with a newline survives NUL-safe traversal"
 }
 
-# A docs-only change still registers its enclosing flake and is reported as
-# unknown, but emits no legacy checks.
+# A docs-only change still registers its enclosing flake and emits no legacy
+# checks -- and, because Markdown is recognized as check-free documentation, it
+# is recorded as docs rather than reported as an unrecognized file type (that
+# report is what produced the "No checks generated for: README.md" warning on
+# every plan allocation touching a README).
 scenario_file_docs_flake_ownership() {
   reset_state
 
@@ -350,7 +367,8 @@ scenario_file_docs_flake_ownership() {
   classify_paths "$ROOT" "$doc"
 
   assert_contains AFFECTED_FLAKE_DIRS "$FLAKED" "docs: a changed README still makes its flake affected"
-  assert_contains UNKNOWN_PATHS "$doc" "docs: an unrecognized file is reported as unknown"
+  assert_contains DOCS_FILES "$doc" "docs: a Markdown file is classified as check-free documentation"
+  assert_not_contains UNKNOWN_PATHS "$doc" "docs: a Markdown file must not be reported as unknown"
 
   if ! any_checks_emitted; then
     fail "docs: a flake-owned docs-only change must still count as checkable"
@@ -361,6 +379,36 @@ scenario_file_docs_flake_ownership() {
   if [[ -n "$lint" ]]; then
     fail "docs: a flake-owned docs-only change must emit no legacy LINT, got: $lint"
   fi
+}
+
+# Docs classification: both Markdown extensions are docs, a non-Markdown file
+# that merely looks like documentation stays unknown, and docs paths ask for no
+# tools and emit no checks.
+scenario_docs_classification() {
+  reset_state
+
+  local docs="$PLAIN/docs"
+  classify_paths "$ROOT" "$docs/README.md" "$docs/notes.markdown" "$docs/README.txt"
+
+  assert_contains DOCS_FILES "$docs/README.md" "docs: *.md is documentation"
+  assert_contains DOCS_FILES "$docs/notes.markdown" "docs: *.markdown is documentation"
+  assert_not_contains UNKNOWN_PATHS "$docs/README.md" "docs: *.md is not an unknown path"
+  assert_not_contains UNKNOWN_PATHS "$docs/notes.markdown" "docs: *.markdown is not an unknown path"
+  assert_count DOCS_FILES 2 "docs: only the two Markdown fixtures are documentation"
+  assert_contains UNKNOWN_PATHS "$docs/README.txt" "docs: README.txt is still an unrecognized file type"
+  assert_not_contains DOCS_FILES "$docs/README.txt" "docs: an unrecognized file type is not documentation"
+
+  local lint build tool_list
+  lint="$(emit_lint_phase)"
+  build="$(emit_build_test_phase)"
+  if [[ -n "$lint" || -n "$build" ]]; then
+    fail "docs: docs paths must emit no LINT/BUILD_TEST checks, got: $lint$build"
+  fi
+
+  tool_list="$(required_tools_for_profiles)"
+  assert_tool_not_required "$tool_list" nix "docs: no affected flake, so no nix"
+  assert_tool_not_required "$tool_list" shfmt "docs: docs paths need no formatter"
+  assert_tool_not_required "$tool_list" shellcheck "docs: docs paths need no legacy linter"
 }
 
 # An explicit directory override discovers every nested flake root, including
@@ -457,6 +505,61 @@ scenario_lua_tools() {
   assert_tool_required "$tool_list" stylua "lua-tools: stylua still runs for a flake-owned lua file"
   assert_tool_required "$tool_list" nix "lua-tools: an affected flake requires nix"
   assert_tool_not_required "$tool_list" luacheck "lua-tools: flake-owned lua files never require legacy luacheck"
+}
+
+# Terragrunt HCL: *.hcl is its own profile, gated per file. Each changed
+# config gets exactly one read-only `terragrunt hcl fmt --file <path> --check`
+# LINT check. Deliberately neither `terragrunt hcl validate` (an
+# evaluation-time check: get_env, run_cmd, `generate` nix builds) nor a
+# whole-tree `hcl fmt --check` (terragrunt reports every heredoc file as
+# unformatted whatever its layout -- terragrunt/root.hcl is the case here -- so
+# a whole-tree run could never be green).
+scenario_hcl_per_file_lint() {
+  reset_state
+
+  local module="$PLAIN/terragrunt/qa-cluster/vault/terragrunt.hcl"
+  classify_paths "$ROOT" "$module" "$PLAIN/script.sh"
+
+  assert_contains HCL_FILES "$module" "hcl: a terragrunt config is classified"
+  assert_empty UNKNOWN_PATHS "hcl: a recognized .hcl file must not be reported as unknown"
+  assert_not_contains BASH_FILES "$module" "hcl: a .hcl file is not classified as bash"
+  assert_empty GO_MODULE_DIRS "hcl: a .hcl file is not classified as a Go package"
+  assert_contains BASH_FILES "$PLAIN/script.sh" "hcl: a shell file still classifies as bash"
+
+  local lint
+  lint="$(emit_lint_phase)"
+  assert_output_contains "$lint" "terragrunt hcl fmt($module)" \
+    "hcl: the LINT label names the file it covers"
+  assert_output_contains "$lint" "terragrunt hcl fmt --file $module --check" \
+    "hcl: the check is read-only and per file"
+  assert_output_not_contains "$lint" "hcl validate" "hcl: hcl validate is deliberately not a gate"
+  assert_output_contains "$lint" 'run_check LINT "shellcheck"' "hcl: a shell file keeps its legacy shellcheck"
+}
+
+# The HCL profile's one tool is terragrunt, required only when a non-flake
+# `.hcl` file will actually reach the check.
+scenario_hcl_tools() {
+  reset_state
+
+  classify_paths "$ROOT" "$PLAIN/terragrunt/qa-cluster/vault/terragrunt.hcl"
+
+  local tool_list
+  tool_list="$(required_tools_for_profiles)"
+  assert_tool_required "$tool_list" terragrunt "hcl-tools: terragrunt for a non-flake .hcl file"
+  assert_tool_not_required "$tool_list" nix "hcl-tools: no affected flake, so no nix"
+  assert_tool_not_required "$tool_list" shellcheck "hcl-tools: a .hcl file needs no shellcheck"
+
+  reset_state
+  classify_paths "$ROOT" "$FLAKED/home/hcl"
+
+  tool_list="$(required_tools_for_profiles)"
+  assert_tool_required "$tool_list" nix "hcl-tools: an affected flake requires nix"
+  assert_tool_not_required "$tool_list" terragrunt "hcl-tools: flake-owned .hcl files never require terragrunt"
+
+  local lint
+  lint="$(emit_lint_phase)"
+  assert_output_not_contains "$lint" "terragrunt hcl fmt(" \
+    "hcl-tools: a flake-owned .hcl file must not reach the legacy LINT check"
 }
 
 # Terraform directories: terraform-or-OpenTofu. tf_binary picks whichever
@@ -640,11 +743,14 @@ scenario_helm_no_dependency_build() {
 scenario_chart_profiles
 scenario_array_safety
 scenario_file_docs_flake_ownership
+scenario_docs_classification
 scenario_directory_override_flakes
 scenario_format_and_legacy_split
 scenario_tf_or_tofu
 scenario_lua_profiles
 scenario_lua_tools
+scenario_hcl_per_file_lint
+scenario_hcl_tools
 scenario_tools_non_flake
 scenario_tools_flake_owned
 scenario_tools_mixed

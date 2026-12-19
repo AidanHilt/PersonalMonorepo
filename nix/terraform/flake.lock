@@ -55,16 +55,16 @@
     "personalMonorepo": {
       "flake": false,
       "locked": {
-        "lastModified": 1797086886,
-        "narHash": "sha256-b9bmp7sftChpySj4Ws5WUGGlAJvkKbspQypQWnEhr1I=",
+        "lastModified": 1797178223,
+        "narHash": "sha256-A2/+mHkyzb+xoSBMnEJbJD7tUBJL5Xcjhafc2Qb/mW8=",
         "owner": "aidanhilt",
         "repo": "PersonalMonorepo",
-        "rev": "e6a5dc8c5eab2ae7f91007934ff18b07377bdc85",
+        "rev": "3f0e1a62c40ec15f18f6e9f2f3d5a28ba707ad66",
         "type": "github"
       },
       "original": {
         "owner": "aidanhilt",
-        "ref": "project-lockstep/operator-release-test-18",
+        "ref": "project-rockhard/backup",
         "repo": "PersonalMonorepo",
         "type": "github"
       }

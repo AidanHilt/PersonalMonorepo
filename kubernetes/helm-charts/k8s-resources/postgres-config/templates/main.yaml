@@ -1,56 +1,149 @@
-{{- range $clusterName, $cluster := .Values }}
-{{- if $cluster.enabled | default false }}
+{{- $effective := include "postgres-config.effectiveCluster" . | fromYaml }}
+{{- $render := true }}
+{{- if hasKey $effective "enabled" }}
+  {{- $render = $effective.enabled | default false }}
+{{- end }}
+{{/*
+  Collect the roles and Database CRs of the enabled catalog entries before rendering
+  anything: the Cluster has to carry every role, and a duplicate Database CR name is
+  only ever a mistake. An entry is a catalog entry when it declares `role`, which keeps
+  the top-level keys master-stack mirrors in (every enabled app, one `enabled: true`) out
+  of the catalog.
+*/}}
+{{- $roles := list }}
+{{- $databases := list }}
+{{- $seenDatabases := dict }}
+{{- range $appName, $app := .Values }}
+  {{- if ne $appName "cluster" }}
+    {{- if kindIs "map" $app }}
+      {{- if hasKey $app "role" }}
+        {{- if include "common.isItemEnabled" (dict "item" $app "Values" $.Values) }}
+          {{- if $app.role }}
+            {{- $roles = append $roles $app.role }}
+          {{- end }}
+          {{- range $dbCrName, $db := ($app.databases | default (dict)) }}
+            {{- if hasKey $seenDatabases $dbCrName }}
+              {{- fail (printf "postgres-config: Database %q is declared by both %q and %q; Database CR names are cluster-wide" $dbCrName (get $seenDatabases $dbCrName) $appName) }}
+            {{- end }}
+            {{- $_ := set $seenDatabases $dbCrName $appName }}
+            {{- $dbSpec := dict }}
+            {{- if kindIs "map" $db }}
+              {{- $dbSpec = $db }}
+            {{- end }}
+            {{- $databases = append $databases (dict "name" $dbCrName "dbName" ($dbSpec.dbName | default $dbCrName) "owner" ($dbSpec.owner | default $dbCrName) "extensions" (get $dbSpec "extensions")) }}
+          {{- end }}
+        {{- end }}
+      {{- end }}
+    {{- end }}
+  {{- end }}
+{{- end }}
+{{- $roles = $roles | uniq }}
+{{- if $render }}
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
 metadata:
   name: postgres-cluster
   namespace: postgres
 spec:
-  {{- with $cluster.image }}
-  imageName: {{ . }}
-  {{- end }}
   description: "The primary postgres cluster for this kubernetes cluster"
-  instances: {{ $cluster.replicas | default 1 }}
+  instances: {{ $effective.replicas | default 1 }}
   startDelay: 300
   stopDelay: 300
   primaryUpdateStrategy: unsupervised
-
-{{- with $cluster.postgresql }}
+  # A Database CR that goes away (an application being disabled prunes it) keeps its
+  # database and contents on the cluster: nothing is dropped until that is done
+  # deliberately.
+  databaseReclaimPolicy: retain
+  {{- with $effective.image }}
+  imageName: {{ . }}
+  {{- end }}
+  {{- with $effective.postgresql }}
   postgresql:
     {{- . | toYaml | nindent 4 }}
-{{- end }}
-
-{{- if $cluster.roles }}
+  {{- end }}
+  {{- if $roles }}
   managed:
     roles:
-{{- range $cluster.roles }}
+    {{- range $roles }}
       - name: {{ . }}
         login: true
+        # Synced out of Vault by the vault-config chart, in namespace postgres.
         passwordSecret:
           name: {{ . }}-postgres-user
-{{- end }}
-{{- end }}
-
+    {{- end }}
+  {{- end }}
   storage:
-    size: {{ $cluster.storage | default "10Gi" }}
-{{- if $cluster.databases }}
-{{- range $dbName, $db := $cluster.databases }}
+    size: {{ $effective.storage | default "10Gi" }}
+  {{- if $effective.backup }}
+    {{- if $effective.backup.enabled }}
+
+  # CNPG owns this cluster's backups: the base backups and the continuous WAL archive
+  # both go to the rclone BACKUP-PLANE bridge's S3 bucket, so Postgres backup data never
+  # lives on Longhorn. Off by default in values.yaml -- every environment that wants it
+  # opts in from its configuration-data file.
+  #
+  # The bridge endpoint, destination and credentials Secret are hardcoded here rather
+  # than exposed as values: they are a fixed contract with that bridge, not a
+  # per-environment knob.
+  backup:
+    retentionPolicy: {{ $effective.backup.retention | default "14d" }}
+    barmanObjectStore:
+      destinationPath: s3://cnpg-backups/
+      endpointURL: http://rclone-bridge-backup.backup.svc.cluster.local:8080
+      # Created outside this chart (the rclone bridge dispatch owns it); both keys are
+      # ordinary S3 access key pairs.
+      s3Credentials:
+        accessKeyId:
+          name: postgres-backup-credentials
+          key: ACCESS_KEY_ID
+        secretAccessKey:
+          name: postgres-backup-credentials
+          key: ACCESS_SECRET_KEY
+      wal:
+        # WAL encryption is off, expressed by OMITTING this key: this CNPG version's
+        # Cluster validation only accepts AES256, aws:kms, or no value at all, and
+        # rejects the empty string (its docs describe "" as "use the bucket policy",
+        # but the CRD says otherwise, so the Cluster was simply invalid). Nothing is
+        # lost: the bridge speaks plain HTTP to a local bucket with no bucket-side
+        # encryption to opt into.
+        retention: {{ $effective.backup.retention | default "14d" }}
+    {{- end }}
+  {{- end }}
+{{- end }}
+{{- if $render }}
+  {{- if $effective.backup }}
+    {{- if $effective.backup.enabled }}
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: postgres-cluster-backup
+  namespace: postgres
+spec:
+  # Never take a base backup just because ArgoCD (re)created this object: the first
+  # backup lands on the next cron tick, so a sync cannot fire an extra one.
+  immediate: false
+  # Six-field cron (seconds first), so "0 30 2 * * *" is 02:30 every day.
+  schedule: "{{ $effective.backup.schedule | default "0 30 2 * * *" }}"
+  method: barmanObjectStore
+  cluster:
+    name: postgres-cluster
+    {{- end }}
+  {{- end }}
+  {{- range $databases }}
 ---
 apiVersion: postgresql.cnpg.io/v1
 kind: Database
 metadata:
-  name: {{ $dbName }}
+  name: {{ .name }}
 spec:
-  name: {{ $db.dbName | default $dbName }}
-  owner: {{ $db.owner | default $dbName }}
+  name: {{ .dbName }}
+  owner: {{ .owner }}
   cluster:
     name: postgres-cluster
-  {{- with $db.extensions }}
+    {{- with .extensions }}
   extensions:
     {{- . | toYaml | nindent 4 }}
+    {{- end }}
   {{- end }}
-{{- end }}
-{{- end }}
-
-{{- end }}
 {{- end }}

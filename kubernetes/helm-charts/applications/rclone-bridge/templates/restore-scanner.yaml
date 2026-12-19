@@ -1,0 +1,75 @@
+{{- if .Values.restoreScanner.enabled }}
+  {{- $namespace := .Values.restoreScanner.namespace }}
+  {{- $serviceAccountName := .Values.restoreScanner.serviceAccountName }}
+  {{- $clusterRoleName := printf "%s-restore-scanner" .Release.Name }}
+#--------------------------------------------------------------------------------------------------------------------------------------------
+# The identity the restore path runs as (`restoreScanner.namespace`, NOT `backup`): it reads PVCs/PVs and Longhorn
+# backups to work out which backup a volume's data should come from, then patches that Longhorn Volume's
+# `spec.fromBackup` (and the target PVC) to hand the volume to a restore pod.
+#--------------------------------------------------------------------------------------------------------------------------------------------
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $serviceAccountName }}
+  namespace: {{ $namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $clusterRoleName }}
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - persistentvolumeclaims
+      - persistentvolumes
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - ""
+    resources:
+      - persistentvolumeclaims
+    verbs:
+      - patch
+  - apiGroups:
+      - longhorn.io
+    resources:
+      - backups
+    verbs:
+      - get
+      - list
+  # The scanner works out what to restore from the Longhorn Volume CR (and records its decision by
+  # patching `spec.fromBackup`); the PVC patch above remains for the PVC-side plumbing.
+  - apiGroups:
+      - longhorn.io
+    resources:
+      - volumes
+    verbs:
+      - get
+      - list
+      - watch
+      - patch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $clusterRoleName }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $clusterRoleName }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $serviceAccountName }}
+    namespace: {{ $namespace }}
+---
+# Deliberately empty at first: the restore path fills it with the volume -> Longhorn backup mapping it should restore.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Values.restoreScanner.mappingsConfigMap }}
+  namespace: {{ $namespace }}
+data: {}
+{{- end }}

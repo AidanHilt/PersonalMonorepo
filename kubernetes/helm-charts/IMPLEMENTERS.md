@@ -16,11 +16,17 @@ Two kinds of chart live here:
   support multiple apps, or use the configuration from an app.
 
 This directory generally does not document individual charts — see each
-chart's own `Chart.yaml`/`values.yaml` for that. One chart carries an
-`IMPLEMENTERS.md` because its behaviour is not obvious from those files:
+chart's own `Chart.yaml`/`values.yaml` for that. Three charts carry an
+`IMPLEMENTERS.md` because their behaviour is not obvious from those files:
 [`k8s-resources/istio-ingress-config/IMPLEMENTERS.md`](k8s-resources/istio-ingress-config/IMPLEMENTERS.md),
 which covers the shared `internal-gateway` that `multiHost` ingresses bind and
-the two gateway-rendering templates. What follows are the conventions shared
+the two gateway-rendering templates, and
+[`k8s-resources/vault-config/IMPLEMENTERS.md`](k8s-resources/vault-config/IMPLEMENTERS.md),
+which covers the entry contract that chart shares with the Terraform Vault
+generator (including the CNPG role-password `Secret` naming), and
+[`k8s-resources/postgres-config/IMPLEMENTERS.md`](k8s-resources/postgres-config/IMPLEMENTERS.md),
+which covers the environment-independent cluster block, the application catalog
+and the requirement-merge rules. What follows are the conventions shared
 across charts.
 
 The Knative control plane is **not** a chart here. The retired
@@ -32,7 +38,7 @@ single writer of Knative configuration.
 
 ## Directory layout
 
-- `applications/` — per-application charts (22 currently, e.g.
+- `applications/` — per-application charts (23 currently, e.g.
   `audiobookshelf`, `jellyfin`, `sonarr`), generally based on the bjw-s
   `common` library chart (see "Application chart convention" below).
 - `k8s-resources/` — cluster-resource charts, including `master-stack`
@@ -49,10 +55,31 @@ single writer of Knative configuration.
 ### Application chart convention
 
 Every `applications/` chart depends on the [bjw-s `common` library
-chart](https://bjw-s-labs.github.io/helm-charts/) (version `1.5.1` in the
-current scaffold; see "Gotchas" for `Chart.lock`). The expected pattern,
-seen consistently across charts (`applications/jellyfin/templates/common.yaml`
-is a good reference; `sonarr`, `radarr`, etc. follow the same shape):
+chart](https://bjw-s-labs.github.io/helm-charts/), but there are two tracks,
+because the library's values API changed shape in `2.0.0`:
+
+- Charts authored on the **v1 single-controller API** (top-level `image`,
+  `service`, `persistence`) pin `common` **`1.5.1`** — `tandoor`,
+  `jellyfin`, `romm`, `sonarr`/`radarr`/`lidarr`/`prowlarr`, and the
+  scaffold in `templates/application/` are still on this track.
+- Charts authored on the **multi-controller API** (`controllers:` with named
+  controllers, each with its own containers/ports) pin `common`
+  **`4.5.0`** — `immich` and `rclone-bridge`. `applications/immich` is the
+  reference chart for this track.
+
+The rule that matters: **the API shape of a chart's `values.yaml` and
+`templates/` MUST match the `common` major it pins.** A multi-controller
+`values.yaml` against a `1.5.1` pin is not an error the library reports —
+`1.5.1` has no `controllers:` key, so it silently ignores the block and
+renders one default controller with an empty image, port `0` and duplicate
+ports. Chart values are not portable between the two tracks without a
+values rewrite: notably `persistence.<name>.type` is `pvc` in v1 and
+`persistentVolumeClaim` in v4 (`secret`, `configMap`, `hostPath` and
+`emptyDir` are unchanged).
+
+The expected pattern, seen consistently across charts
+(`applications/jellyfin/templates/common.yaml` is a good reference;
+`sonarr`, `radarr`, etc. follow the same shape):
 
 - `templates/common.yaml` calls `bjw-s.common.loader.init`, defines a
   `<app>.hardcodedValues` block of values — env vars, secrets, etc. —
@@ -83,8 +110,8 @@ across `k8s-resources` charts and provides two template functions
   over the item, falling back to `.Values.<groupName>.default` if no
   item-specific override exists.
 
-Only `master-stack` and `istio-ingress-config` currently declare
-`k8s-resources-common` as a dependency — the rest predate it. New
+Only `master-stack`, `istio-ingress-config` and `postgres-config` currently
+declare `k8s-resources-common` as a dependency — the rest predate it. New
 `k8s-resources` charts should adopt it rather than reimplementing the
 enablement/override pattern locally.
 
@@ -253,6 +280,6 @@ slated for deletion.
   [kubernetes/README.md](../README.md#secrets) for why it uses AVP instead
   of VSO.
 - **Most `k8s-resources` charts don't use `k8s-resources-common` yet** —
-  only `master-stack` and `istio-ingress-config` have adopted it so far
-  (see "k8s-resources-common" above).
+  only `master-stack`, `istio-ingress-config` and `postgres-config` have
+  adopted it so far (see "k8s-resources-common" above).
 - **`Chart.lock` inconsistency** across charts (see Gotchas) is unresolved.

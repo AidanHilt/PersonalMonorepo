@@ -111,6 +111,12 @@ let
           {
             inherit standalone;
             appendSuffix = false;
+            # The `seaweedfs` mount is owned by the vault module -- the mirrored
+            # `seaweedfs` entry in vault-config (`mkVaultSecrets` creates its mount,
+            # policy and auth role). Stacks write their per-stack credentials into
+            # that mount instead of each creating it, which would collide on the
+            # same Vault path.
+            existingMount = true;
           };
 
       static = {

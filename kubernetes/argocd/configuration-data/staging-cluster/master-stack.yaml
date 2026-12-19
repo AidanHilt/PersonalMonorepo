@@ -2,7 +2,7 @@ env: staging-cluster
 hostnames:
   - staging-cluster-lb.lan
   - 192.168.86.201
-gitRevision: project-lockstep/operator-release-test-18
+gitRevision: project-rockhard/backup
 knative:
   enabled: true
 authentik:
@@ -18,7 +18,11 @@ prowlarr:
 cert-manager:
   enabled: true
 seaweedfs:
-  enabled: false
+  enabled: true
+  configuration:
+    enabled: true
+tandoor:
+  enabled: true
   configuration:
     enabled: true
 homepage:
@@ -44,35 +48,28 @@ istio:
   dependentApps:
     kiali:
       enabled: false
-    # The dedicated gateway miura's function hosts are served through (it is
-    # `enabled: false` in the master-stack defaults: only an environment running
-    # miura Functions needs it). Its own LB Service therefore needs its own DNS:
-    # point the function hosts at this gateway's IP, not at the shared edge's.
     miura-gateway:
       enabled: true
-      # Attach this cluster's per-env values file,
-      # configuration-data/staging-cluster/miura-gateway.yaml, which pins the
-      # gateway's LoadBalancer address. master-stack only emits `valueFiles` for
-      # a dependentApp under `configuration.enabled` (see
-      # kubernetes/helm-charts/k8s-resources/master-stack/templates/main.yaml).
       configuration:
         enabled: true
 kyverno:
   enabled: true
   configuration:
     enabled: true
+longhorn:
+  enabled: true
+  configuration:
+    enabled: true
 postgres:
   enabled: true
-# The miura operator and, through `groupName: miura` on its master-stack entry,
-# the miura-funcrepo FunctionRepository that scans this repo's functions/ tree.
+  dependentApps:
+    postgres-cluster:
+      configuration:
+        enabled: true
 miura:
   enabled: true
   destinationNamespace: miura
-  # Attach this cluster's per-env values file, configuration-data/staging-cluster/
-  # miura.yaml. It carries the FULL manager.args list (ArgoCD merges value files
-  # but REPLACES lists, so a partial list would drop the generic flags), the two
-  # staging-only args — --default-domain and the Authentik JWT issuer/JWKS pair —
-  # and image.repository, which master-stack sets in the app's defaultValues and
-  # main.yaml skips once configuration.enabled is true.
   configuration:
     enabled: true
+rclone-bridge:
+  enabled: true

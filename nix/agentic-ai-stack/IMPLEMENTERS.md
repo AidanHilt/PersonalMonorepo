@@ -304,6 +304,9 @@ leftover; nothing depends on it any more.)
 `allow_vars` only filters what is INHERITED; the `nix` sandbox's `HOME`
 is overwritten afterwards by `set_vars` (see "Nix daemon access" above),
 which is why `HOME` still appears in that block's own `allow_vars`.
+`set_vars` is also how the payload gets the `HELM_*` config/cache
+locations, which is why those appear in no `allow_vars` list at all — see
+"Helm config/cache and chart repositories" below.
 
 `dm.base.json`'s top-level list is the same minus the work-only entries:
 no `GOCACHE`/`GOPATH` (that persona has no Go toolchain) and no
@@ -685,6 +688,75 @@ a shell attached to one) skips them entirely, since that profile has no
 mediated `nix` command to give a `HOME` to — see "Profiles: work and DM"
 above.
 
+## Helm config/cache and chart repositories (`HELM_*`)
+
+The plan/dispatch/validate workflow runs `helm dependency build` before
+`helm lint` for every chart that declares dependencies and has a
+`Chart.lock` (see `nix/scripts`' `agent-plan-classify`). Inside the sandbox
+that failed for most of this repository's application charts, for two
+independent reasons — both environment state, neither of them about the
+chart:
+
+1. **helm derives its config/cache locations from `$HOME`**
+   (`$HOME/Library/Preferences/helm`, `$HOME/Library/Caches/helm`,
+   `$HOME/Library/helm` on macOS; `$HOME/.config/helm` and friends on
+   Linux). Every sandboxed process's `HOME` is the pi user's own
+   `$PI_USER_HOME` (see above), and helm insists on being able to write
+   `repositories.yaml`/`repositories.lock` and its chart index cache.
+2. **A fresh session has no `repositories.yaml` at all**, so helm has no
+   definition for the `http(s)://` repository a chart's `Chart.lock`
+   names, and fails with `Error: no repository definition for
+   https://bjw-s-labs.github.io/helm-charts/`. `helm repo add` (remembered
+   manual state, per session) was the only remedy.
+
+Both are fixed flake-side, on every launch, without touching the host:
+
+- **`environment.set_vars` in both base profiles** pins
+  `HELM_CONFIG_HOME` (`/tmp/pi-helm/config`), `HELM_CACHE_HOME`
+  (`/tmp/pi-helm/cache`), `HELM_DATA_HOME` (`/tmp/pi-helm/data`) and
+  `HELM_REPOSITORY_CONFIG` (`/tmp/pi-helm/config/repositories.yaml`).
+  These are static values injected into the payload *after* nono's
+  `allow_vars` filtering, which is why no `HELM_*` entry appears in
+  `environment.allow_vars` and why nothing here is exported or
+  `--preserve-env`'d by the launcher (the opposite of `GOCACHE`/`GOPATH`,
+  which are inherited vars and therefore need both). The root is a fixed,
+  pi-owned scratch path under `/tmp` (already granted read-write by both
+  profiles), shared across sessions on purpose so the chart index cache is
+  reused. It is deliberately persona-INDEPENDENT: what it fixes is a
+  property of the sandbox's `HOME`, not of a persona's tooling, so
+  `dm.base.json` carries the same block (`dm-profile` pins that it does).
+- **`scripts/lib-common.sh`'s `helm_seed_repositories`** creates those
+  pi-owned directories and, only if `$HELM_REPOSITORY_CONFIG` does not
+  exist yet, writes it from `helm_repositories_yaml`'s scan of
+  `$HELM_CHARTS_DIR` (`kubernetes/helm-charts`): one entry per distinct
+  `http(s)://` repository URL named by any `Chart.lock` under it
+  (`bjw-s-labs.github.io/helm-charts/` and `valkey.io/valkey-helm/`
+  today), with the repo NAME derived from the URL — helm resolves a
+  dependency by URL, not by name, so the name is only a stable label.
+  `file://` dependencies (this repository's own `lib/` charts) and
+  `oci://` ones (`oci://registry-1.docker.io/cloudpirates`) are skipped
+  deliberately: helm resolves both directly and neither has anything to
+  look up in `repositories.yaml`. Idempotent and non-destructive: an
+  existing file — including one an agent extended with `helm repo add` — is
+  never rewritten, so a relaunch or `--resume` can't clobber it. Called by
+  `start-agent.sh` (next to its other `sudo -u pi` seeding) and again by
+  `shell.sh`, so a `/tmp` sweep between launch and shell can't leave helm
+  without its config either — and with no DM skip, unlike
+  `NIX_COMMAND_HOME`.
+- **Egress**: the chart-repository hosts those dependencies live on
+  (`bjw-s-labs.github.io`, `valkey.io`, `registry-1.docker.io`) are on both
+  profiles' static `network.allow_domain`, so a dependency build needs no
+  approval prompt. They are the only hosts in that list that exist for
+  tooling rather than for a persona's own work.
+
+A newly committed chart with an `http(s)://` dependency therefore needs no
+profile edit: the next launch's scan covers it. Three checks pin the
+mechanism — `work-profile` asserts the four `HELM_*` set_vars equal
+`lib-common.sh`'s constants (so the seeding location and the profile's own
+environment can never drift apart), `dm-profile` asserts the DM profile
+carries them too, and the `helm-repositories` fixture pins the derivation
+itself against a fixture chart tree.
+
 ## Single nono state dir
 
 Every session this stack starts (every `start-agent.sh` run, and every
@@ -967,6 +1039,22 @@ environment interpolation rather than a value. It is seeded by the same
 recursive copy as every other file in this tree, and Pi re-reads it when
 `/model` is opened.
 
+A dispatch that needs a different model from its template gets it written
+into its own agent file, never passed at dispatch time: `IMPLEMENT` and
+its per-dispatch copies carry `locked: true`, and Pi ignores a
+dispatch-time model override for a locked agent, so `subagent`'s own
+`model` parameter changes nothing there. `agent-plan-create --model <id>`
+is the supported route. It validates `<id>` against its allow-list
+(`ollama-cloud/deepseek-v4.1-flash`, `bbd-local/qwen3.5-35b-a3b`) before
+allocating a slot, then rewrites only `.model` in
+`${agents_dir}/IMPLEMENT-<n>.md`, keeping the lock and the permission
+rules, and leaves the base `IMPLEMENT.md` alone. `bbd-local` is
+deliberately outside `enabledModels` (it is not part of `/model`
+cycling), so pinning a dispatch to `bbd-local/qwen3.5-35b-a3b` is how that
+model gets used at all. The script's list is the source of truth for what
+is pinnable; see nix/scripts IMPLEMENTERS.md's "Agent dispatch scripts"
+section for the validation and cleanup rules.
+
 `config/agent/extensions/codex-failover-router/index.ts` is a LOCAL Pi
 extension (auto-discovered at `extensions/<name>/index.ts`, so no
 settings entry is involved) that registers exactly one VIRTUAL model,
@@ -1009,13 +1097,33 @@ resolves `$LLAMA_API_KEY` from the sandbox environment at request time
 tree's own copy under `config/agent-dm/`) provides
 pattern-based allow/ask/deny rules for `edit`/`write`/`read`/`bash`. This
 is a guardrail on top of the real boundary described above, not a
-substitute for it — see "Threat model" above. The DM copy starts from the
-work copy and differs only where the persona does: its Nix-tooling bash
-allows (`statix`, `nixfmt`) and the `nixos-managing` skill allow are
-pruned, and its `path_write` agent-dir entries point at
-`/var/lib/pi/.pi/agent-dm/...` so a DM session can never be granted
-writes into the work persona's agent tree. Keep any other rule change in
-sync between the two unless the difference is itself persona-specific.
+substitute for it — see "Threat model" above.
+
+Rules are last-match-wins within a surface (see the extension's own
+`docs/configuration.md`), which is why every exception in the `bash`
+block sits AFTER the broad rule it overrides — e.g. the exact
+`"git status": "allow"` on the work/planning persona follows the
+`"git *": "deny"` catch-all. That one grant exists because the planning
+(and dispatching) session must check whether the tree is clean before
+calling `agent-stage`, which refuses a dirty tree with a generic error;
+`git` is otherwise denied outright there, so the check was
+unreachable-by-design until a failed stage reported it. It is
+DELIBERATELY the exact string `git status` and nothing more: no flags, no
+subcommand variants, so `git status --short` still falls through to the
+`git *` deny. Like everything under `config/`, it reaches the sandbox
+only through the launcher's per-launch seeding, i.e. the change takes
+effect at the NEXT session launch — a running session keeps the config it
+was started with.
+
+The DM copy starts from the work copy and differs only where the persona
+does: its Nix-tooling bash allows (`statix`, `nixfmt`), the `nixos-managing`
+skill allow and the planning persona's `git status` exception are pruned
+(that persona neither evaluates Nix/Helm charts nor dispatches plan
+implementations, so it has no tree to preflight), and its `path_write`
+agent-dir entries point at `/var/lib/pi/.pi/agent-dm/...` so a DM session
+can never be granted writes into the work persona's agent tree. Keep any
+other rule change in sync between the two unless the difference is itself
+persona-specific.
 
 ## Extensions build (`extra-extensions.nix`)
 
@@ -1063,13 +1171,25 @@ committing, so it has no branch at all).
   DM skips. The `dm-profile` check pins the reductions that must survive
   (no socket, no mediated `nix`, six deny-only commands, PF2 egress, no
   `open_port`, no `GO*` env) — extend it, don't relax it, if a real
-  requirement changes.
+  requirement changes. Note what is deliberately NOT a DM/work
+  difference: the `HELM_*` `set_vars` block (see "Helm config/cache and
+  chart repositories" above), because it fixes a property of the sandbox's
+  `HOME` rather than anything persona-specific.
 - **Adding a permanent egress domain**: add it to `work.base.json`'s
   `network.allow_domain` (and to `dm.base.json`'s if the DM persona needs
-  it too — the two lists are independent on purpose). For a one-off
-  exception, let the approval
+  it too — the two lists are independent on purpose; the chart-repository
+  hosts are the one set both share for tooling, not persona, reasons). For
+  a one-off exception, let the approval
   helper prompt instead (see README.md's "Approvals" section) — grants
   from a prompt are session-scoped only.
+- **Adding a helm chart repository**: nothing to wire up in this stack.
+  Commit the `Chart.lock` that references it and the next launch seeds its
+  `repositories.yaml` entry (see "Helm config/cache and chart
+  repositories" above) — but DO add its host(s) to both profiles'
+  `network.allow_domain`, or every dependency build prompts for approval
+  and fails closed when nobody answers. `oci://` and `file://`
+  dependencies need no `repositories.yaml` entry at all; an `oci://`
+  registry still needs its host allow-listed.
 - **Changing agent config**: edit the source under `config/agent/` (or
   `config/agent-dm/` for the DM persona) (see
   [config/agent/README.md](config/agent/README.md)) — never a deployed
@@ -1096,9 +1216,90 @@ committing, so it has no branch at all).
   its per-dispatch `IMPLEMENT-1`..`IMPLEMENT-10` slot copies into isolated
   git worktrees via `@gotgenes/pi-subagents-worktrees`; this slot count
   must stay in sync with `MAX_SLOTS` in
-  `nix/scripts/scripts/agent/agent-plan-create/run.sh`. See
-  `config/agent/AGENTS.md`'s "Worktrees" section for how dispatch/
-  validate/stage fits together.
+  `nix/scripts/scripts/agent/agent-plan-create/run.sh`. Per-dispatch model
+  selection is `agent-plan-create --model <id>`, which pins `.model` in the
+  copy and leaves the template's model and lock alone (see "Model
+  configuration" above). See `config/agent/AGENTS.md`'s "Worktrees"
+  section for how dispatch/validate/stage fits together.
+
+## Composing long tool arguments (`agent-plan-create` and
+`agent-command-suggest`)
+
+`agent-plan-create` takes long, multi-paragraph prose (`--context`,
+`--steps`, `--out-of-scope`, and optionally `--research`, `--notes`,
+`--style-guide`). Passing that inline is where dispatch most often
+breaks: a single unguarded `(`/`)` or apostrophe inside plan prose ends
+the shell word early and bash fails with `unexpected EOF while looking
+for matching ...` before the script runs at all, and embedded newlines
+are fragile even when the quoting survives. Quoting the whole value as
+one inline `"..."` argument works only if nothing inside it needs
+escaping.
+
+The same failure class hits every long single-argument tool call the
+agent makes, not just plan dispatch. The second named case is
+`agent-command-suggest --body`, whose value is a whole script and
+routinely contains quotes, backslashes and backticks: a body carrying an
+embedded quote died at bash parse time, before anything ran. Compose all
+such arguments the same way, and read this section before the first one
+rather than after it breaks.
+
+The pattern that works — proven across several full multi-paragraph
+dispatches in this repo — is heredoc-to-variable, one heredoc block per
+argument, then each variable double-quoted at use:
+
+```bash
+read -r -d '' CTX <<'EOF'
+Document a discovered shell-ergonomics pattern for dispatch workflows.
+When agents invoke agent-plan-create with long --context/--steps prose,
+inline quoting breaks easily; newlines are fragile too.
+EOF
+
+read -r -d '' STEPS <<'EOF'
+1. Read nix/agentic-ai-stack/IMPLEMENTERS.md to find the section(s)
+   covering the planning/dispatch workflow.
+2. Add a documented pattern entry there (behaviour notes included).
+3. Keep the addition prose-style and structure consistent.
+EOF
+
+read -r -d '' OUT <<'EOF'
+No changes to config/agent/AGENTS.md, no script changes, no new docs
+files, no code changes of any kind.
+EOF
+
+agent-plan-create \
+  --paths nix/agentic-ai-stack/IMPLEMENTERS.md \
+  --context "$CTX" \
+  --steps "$STEPS" \
+  --out-of-scope "$OUT"
+```
+
+What each piece is doing, and why it matters:
+
+- **`<<'EOF'` (quoted delimiter)** makes the heredoc body fully literal:
+  no `$VAR` expansion, no command substitution, no backslash processing.
+  Plan prose routinely contains `$`, backticks and `$(...)`; an unquoted
+  `<<EOF` would try to expand those before `read` ever sees them.
+- **`read -r -d '' VAR`** slurps the ENTIRE heredoc into the variable:
+  `-d ''` sets the delimiter to the empty string, i.e. read to EOF, so
+  newlines are kept verbatim instead of stopping at the first line. `-r`
+  stops `read` interpreting backslashes, so a literal `\` or `\n` in
+  plan prose survives exactly as typed.
+- **`"$VAR"` at use** is what keeps the embedded newlines as ONE
+  argument. An unquoted `$VAR` would word-split on the newlines and glob
+  the result — the plan file would arrive truncated or mangled.
+- **`read -r -d '' VAR` exits 1 by design** once it hits EOF (it reports
+  the missing delimiter rather than a clean success), so this idiom is
+  incompatible with `set -e` at the top of a dispatch script unless the
+  call is guarded: `read -r -d '' CTX <<'EOF' || true`.
+
+Per-argument heredoc blocks (rather than one giant block split apart)
+keep each plan section readable and independently copy-pasteable, which
+is what makes revising one section of a plan cheap. Short, single-
+paragraph values (`--out-of-scope 'No code changes.'`) are fine inline;
+the heredoc discipline is for the multi-paragraph ones.
+
+The script itself is unchanged by all of this — this is purely how to
+invoke it from bash without the shell eating the plan.
 
 ## Checks (`checks.<system>.agent-validate`)
 
@@ -1171,10 +1372,22 @@ Fixtures:
   `proxy.golang.org`, `nix-community.cachix.org`; `network.open_port`
   does not include 6443; `environment.allow_vars` carries no `GO*` entry;
   and the `__APPROVAL_WEBHOOK_URL__` placeholder is fully substituted
-  (the dialog URL equals the URL the check passed in). It can NOT assert
+  (the dialog URL equals the URL the check passed in), and the
+  persona-independent `HELM_*` `set_vars` block is present (asserted only
+  to be under `/tmp` — `work-profile` owns the exact-value comparison
+  against `lib-common.sh`). It can NOT assert
   anything about `config/agent-dm/`, which the launcher (not
   `gen-profile.sh`) lays down. Like `work-profile`, it never invokes
   `nono`, `sudo`, `agent-validate`, or any host launcher.
+- `helm-repositories` — `scripts/lib-common.sh`'s
+  `helm_repositories_yaml`, run hermetically against a fixture chart tree
+  built inside the check, with the derived `repositories.yaml` pinned
+  byte-for-byte by `diff`: first-seen ordering over a path-sorted
+  `Chart.lock` scan, dedupe of a same-URL trailing-slash variant,
+  `oci://`/`file://` dependencies skipped, URL-derived repo names, and an
+  empty document for a tree with no `Chart.lock`. `helm_seed_repositories`
+  (the half that writes, as `pi`) is deliberately NOT exercised — nothing
+  here touches `sudo`, a network, host state, or the helm binary.
 
 Keep new fixtures in `fixtureChecks`, not in `packages`/`apps`: packages
 and apps must stay lazy and must never depend on `checks`, while

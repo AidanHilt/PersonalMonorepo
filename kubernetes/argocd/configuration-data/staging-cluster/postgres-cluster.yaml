@@ -1,0 +1,10 @@
+# Per-environment values for the `postgres-cluster` dependentApp, attached by
+# master-stack because configuration-data/staging-cluster/master-stack.yaml sets
+# `configuration.enabled` on that entry. Only `cluster` belongs here:
+# master-stack generates the per-app maps inline and ArgoCD applies that inline
+# `values` block after this file, so enablement stays authoritative upstream
+# while sizing and backup are environment-scoped.
+cluster:
+  storage: 5Gi
+  backup:
+    enabled: true
