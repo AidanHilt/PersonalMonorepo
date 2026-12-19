@@ -170,20 +170,28 @@ both colliding paths.
   tests have to be a `test.sh` harness too.
 - **Check dependency graph**: `leaves.<name>` never references a test;
   `checks.<name>-test` may reference `leaves.<name>`; and
-  `checks.<system>.agent-validate` references all of them. Tests are never
+  `checks.<system>.agent-validate` references all of them except the
+  harnesses in `aggregateExcludedChecks`. Tests are never
   packages, so `packages.all`/`default`, group bundles, `devShells`, and
   `overlays.default` never include them, and the graph stays acyclic.
 - **`checks.<system>.agent-validate` aggregate**: the flake exposes
   exactly one aggregate check — a `runCommand` marker with
-  `buildInputs = <every check above>` — so
+  `buildInputs = <every check above except aggregateExcludedChecks>` — so
   `nix build .#checks.<system>.agent-validate` builds every leaf package,
   every `lib.sh`/`source.sh` shellcheck, and every optional `test.sh`
-  harness. It shadows the leaf `agent-validate` *package* in `checks`
-  only: that package still lives in `baseChecks` and is built as a
-  dependency of the aggregate, so there is no self-reference. This is the
-  contract `agent-validate` preflights with `nix eval` and then builds
-  with `nix build ./<flake>#checks.<system>.agent-validate` for any change
+  harness except the excluded ones. It shadows the leaf `agent-validate`
+  *package* in `checks` only: that package still lives in `baseChecks` and
+  is built as a dependency of the aggregate, so there is no
+  self-reference. This is the contract `agent-validate` preflights with
+  `nix eval` and then builds with
+  `nix build ./<flake>#checks.<system>.agent-validate` for any change
   inside `nix/scripts/`; see "Agent dispatch scripts" below.
+- **`aggregateExcludedChecks`**: the list in `flake.nix` of check names the
+  aggregate skips, for harnesses too slow or too operational to gate a
+  change. `backup-stack-tests-test` is the only entry today, because it
+  waits on backup-stack timeouts. Excluding a harness changes only the
+  aggregate's inputs: the harness stays a `checks.<system>.<name>` output
+  and builds only when a user or another agent asks for it by name.
 - `x86_64-darwin` is excluded from `eachSystem`; scripts are expected to
   work on both Linux and macOS (the other darwin/linux systems).
 - **Runtime dependencies** (`${PKG_<name>}` / `${EXE_<name>}`): a `run.sh`
@@ -344,7 +352,8 @@ than committed fixtures, no calls to Nix, Git, `agent-validate`, or any
 project formatter/linter, and a non-zero exit on failure (the check only
 `touch`es its `$out` after a successful run). The check is named
 `<leaf-name>-test` and runs as part of
-`nix build .#checks.<system>.agent-validate`. See
+`nix build .#checks.<system>.agent-validate` unless its name is listed in
+`aggregateExcludedChecks` (see the aggregate bullet above). See
 [`scripts/agent/agent-plan-classify/test.sh`](scripts/agent/agent-plan-classify/test.sh)
 and
 [`scripts/agent/agent-plan-create/test.sh`](scripts/agent/agent-plan-create/test.sh)
