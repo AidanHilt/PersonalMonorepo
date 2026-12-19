@@ -78,6 +78,11 @@ restoreScanner:
   namespace: miura
   serviceAccountName: restore-scanner
   mappingsConfigMap: restore-mappings
+  # Where Longhorn's own CRs live. A hard contract with the scanner's own
+  # `scanner.Config.LonghornNamespace` (functions/restore-scanner/internal/scanner/scanner.go) and with
+  # `longhornRecurringJobs.namespace` below: the two namespaced permissions this chart grants the scanner are scoped to
+  # it, so a cluster that moved Longhorn would have to set all three.
+  longhornNamespace: longhorn-system
 #--------------------------------------------------------------------------------------------------------------------------------------------
 # Longhorn recurring BACKUP jobs: what actually schedules the backups the restore path above restores from. Also
 # cluster-scoped to `longhorn-system`, not this chart's `backup` namespace.

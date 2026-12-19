@@ -23,6 +23,11 @@
 #     archived as its own volume, each backup read reports one completed backup
 #     more than the read before, and every volume carries a restore reference, so
 #     the drills resolve without real scanner ticks or cron waits.
+#   - a tick the scanner never received, which is what an un-injected caller the
+#     mesh's allow-list does not admit looks like from the outside: the Function
+#     is Ready and the state ConfigMap stays the empty map the chart renders.
+#     The scanner waits have to report the delivery path and the scanner's own log
+#     then, not just a ConfigMap that never changed.
 #
 # The selection scenarios then drive the same stub in both modes: a default run
 # exercises every consumer, and a --longhorn-only run has to reach Longhorn's
@@ -159,23 +164,32 @@ get)
     # key of each of its own fixtures, so the stand-in derives them from the PVCs
     # this run applied: every fixture reads back as the volume handle it reports,
     # which is what makes the scanner's record and archive waits resolve without
-    # real scanner ticks.
-    data=""
-    seen=" "
-    while IFS= read -r line; do
-      case "$line" in
-      PersistentVolumeClaim/*) ;;
-      *) continue ;;
-      esac
-      entry="${line#PersistentVolumeClaim/}"
-      entry="${entry/\//_}"
-      case "$seen" in
-      *" $entry "*) continue ;;
-      esac
-      seen+="$entry "
-      data+="${data:+,}\"pvc.${entry}\":\"vol-1\",\"deleted.${entry}\":\"vol-1\""
-    done <"$STUB_OBJECTS"
-    printf '{"metadata":{},"data":{%s}}\n' "$data"
+    # real scanner ticks. STUB_EMPTY_CONFIGMAP keeps the chart's own empty map,
+    # i.e. a tick that never arrived.
+    if [[ "${STUB_EMPTY_CONFIGMAP:-false}" == true ]]; then
+      echo '{"metadata":{},"data":{}}'
+    else
+      data=""
+      seen=" "
+      while IFS= read -r line; do
+        case "$line" in
+        PersistentVolumeClaim/*) ;;
+        *) continue ;;
+        esac
+        entry="${line#PersistentVolumeClaim/}"
+        entry="${entry/\//_}"
+        case "$seen" in
+        *" $entry "*) continue ;;
+        esac
+        seen+="$entry "
+        data+="${data:+,}\"pvc.${entry}\":\"vol-1\",\"deleted.${entry}\":\"vol-1\""
+      done <"$STUB_OBJECTS"
+      printf '{"metadata":{},"data":{%s}}\n' "$data"
+    fi
+    ;;
+  pingsources.sources.knative.dev)
+    # The child miura generates for the restore-scanner's schedule trigger.
+    printf '{"items":[{"metadata":{"name":"restore-scanner-pingsource-abc12345"},"spec":{"schedule":"*/1 * * * *"},"status":{"sinkUri":"http://restore-scanner.miura.svc.cluster.local","conditions":[{"type":"Ready","status":"True","reason":"SinkProvided"}]}}]}\n'
     ;;
   recurringjobs.longhorn.io)
     if [[ -n "$name" ]]; then
@@ -251,7 +265,33 @@ get)
   esac
   ;;
 logs)
-  printf 'BLOB-SHA256=deadbeef\nMARKER=backup-stack-tests stub marker\nWRITER-OK\nCANARY-OK\nPURGED\n'
+  case "$resource" in
+  deploy/pingsource-mt-adapter)
+    # The adapter that POSTs each tick: a rejected delivery only ever shows up
+    # here, and the status code it names is the sink's answer.
+    printf '%s\n' \
+      '{"level":"info","logger":"pingsource-mt-adapter","msg":"received request for restore-scanner-pingsource-abc12345"}' \
+      '{"level":"error","logger":"pingsource-mt-adapter","msg":"failed to send cloudevent","error":"sink answered status code 403"}'
+    ;;
+  -l)
+    # A revision pod log read by selector. STUB_NOISY_SCANNER_LOG emits more lines
+    # than a diagnostic is allowed to print.
+    if [[ "${STUB_NOISY_SCANNER_LOG:-false}" == true ]]; then
+      index=1
+      while [[ "$index" -le 80 ]]; do
+        printf 'noise line %02d\n' "$index"
+        index=$((index + 1))
+      done
+    else
+      printf '%s\n' \
+        'restore-scanner listening on :8080' \
+        'restore-scanner: scan failed after pvc=4 appeared=1 vanished=0 restored=0 pending=1 skipped=0 failed=1: reading configmap miura/restore-mappings: forbidden'
+    fi
+    ;;
+  *)
+    printf 'BLOB-SHA256=deadbeef\nMARKER=backup-stack-tests stub marker\nWRITER-OK\nCANARY-OK\nPURGED\n'
+    ;;
+  esac
   ;;
 esac
 
@@ -339,6 +379,9 @@ stub_reset() {
   sc_reject_recurring_job=false
   sc_reject_label=false
   sc_drop_label=false
+  sc_empty_configmap=false
+  sc_noisy_scanner_log=false
+  sc_scanner_wait=""
   : >"$sc_log"
   : >"$sc_objects"
   : >"$sc_state"
@@ -361,6 +404,9 @@ invoke() {
     STUB_REJECT_RECURRING_JOB="$sc_reject_recurring_job" \
     STUB_REJECT_LABEL="$sc_reject_label" \
     STUB_DROP_LABEL="$sc_drop_label" \
+    STUB_EMPTY_CONFIGMAP="$sc_empty_configmap" \
+    STUB_NOISY_SCANNER_LOG="$sc_noisy_scanner_log" \
+    BACKUP_STACK_TESTS_SCANNER_WAIT="$sc_scanner_wait" \
     BACKUP_STACK_TESTS_KUBECTL="$STUB" \
     "$SCRIPT" "$@" >"$sc_out" 2>&1 || status=$?
   sed -e "s/${ESC}\\[[0-9;]*m//g" "$sc_out" >"$sc_plain"
@@ -685,6 +731,8 @@ scenario_longhorn_only_tier2_gate() {
     "longhorn-only tier2 gate: the auto-restore drill runs to its verdict"
   expect_in_output "watching $ns/scratch-optout for two scanner ticks" \
     "longhorn-only tier2 gate: the opt-out drill runs"
+  reject_in_output "restore-scanner diagnostics" \
+    "longhorn-only tier2 gate: a passing scanner wait dumps no diagnostics"
 
   local gate_line drill_line
   gate_line="$(grep -n "applied RecurringJob longhorn-system backup-stack-tests-ephemeral " "$sc_log" | head -n 1 | cut -d: -f1 || true)"
@@ -728,6 +776,68 @@ scenario_longhorn_only_tier2_gate_failure() {
     "longhorn-only tier2 gate failure: the independent no-backup drill still runs"
 }
 
+# A scanner wait that times out is usually a delivery problem, not a scanner
+# problem: the PingSource adapter's POST is answered `403` by the revision's
+# sidecar when the mesh's allow-list does not admit the adapter's source IP, and
+# that appears nowhere in the ConfigMap the wait reads. The timeout therefore has
+# to report the delivery path and the scanner's own log, keep its own original
+# error, and still record the drill's failure. A zero BACKUP_STACK_TESTS_SCANNER_WAIT
+# is what expires the scanner wait immediately; every other wait resolves on its
+# first predicate, so the run reaches the scanner wait directly rather than
+# sleeping through the real quarter-hour.
+scenario_scanner_timeout_diagnostics() {
+  stub_reset scanner-timeout
+  local ns="backup-test-scanner-timeout"
+  sc_empty_configmap=true
+  sc_scanner_wait=0
+
+  if invoke tier2 --longhorn-only --namespace "$ns" --ephemeral-recurring-job; then
+    fail "scanner timeout: no recorded claim means no tick arrived, so the run must not exit 0"
+  fi
+
+  expect_in_output "timed out after 0s waiting for: the restore-scanner to record ${ns}/scratch-restore" \
+    "scanner timeout: the wait's own error is still reported"
+  expect_in_output "FAIL PVC auto-restore: the scanner never recorded volume vol-1 for ${ns}/scratch-restore" \
+    "scanner timeout: the drill still records its own failure"
+
+  expect_in_output "restore-scanner diagnostics for miura/restore-mappings" \
+    "scanner timeout: the diagnostics header is printed"
+  expect_in_output "PingSources generated for restore-scanner" \
+    "scanner timeout: the generated PingSource is dumped"
+  expect_in_output "restore-scanner-pingsource-abc12345 ready=True:SinkProvided" \
+    "scanner timeout: the PingSource's own Ready state is shown"
+  expect_in_output "PingSource adapter delivery errors (knative-eventing/deploy/pingsource-mt-adapter)" \
+    "scanner timeout: the adapter's log is dumped"
+  expect_in_output "sink answered status code 403" \
+    "scanner timeout: the rejected delivery and its status code are shown"
+  expect_in_output "restore-scanner log (last 40 lines)" \
+    "scanner timeout: the scanner's own log is dumped"
+  expect_in_output "restore-scanner: scan failed" \
+    "scanner timeout: the scanner's own error is shown"
+  expect_in_log "ns=knative-eventing verb=logs resource=deploy/pingsource-mt-adapter" \
+    "scanner timeout: the adapter log is read from knative-eventing"
+}
+
+# Neither dump is allowed to flood the run it is diagnosing: a log longer than
+# the diagnostic's own bound is trimmed to its newest lines instead of pasted
+# whole.
+scenario_scanner_timeout_bounded_logs() {
+  stub_reset scanner-timeout-bounded
+  local ns="backup-test-scanner-timeout-bounded"
+  sc_empty_configmap=true
+  sc_noisy_scanner_log=true
+  sc_scanner_wait=0
+
+  invoke tier2 --longhorn-only --namespace "$ns" --ephemeral-recurring-job || true
+
+  expect_in_output "80 lines, showing the last 60" \
+    "scanner timeout bounded: an oversized log is trimmed and says so"
+  expect_in_output "noise line 80" \
+    "scanner timeout bounded: the newest lines are kept"
+  reject_in_output "noise line 01" \
+    "scanner timeout bounded: the oldest lines are dropped"
+}
+
 # tier3 is destructive by design, and longhorn-only does not relax that: it has
 # to be refused before a single API call, exactly as without the flag.
 scenario_longhorn_only_destructive_gate() {
@@ -755,6 +865,8 @@ scenario_longhorn_only_plumbing
 scenario_longhorn_only_backup
 scenario_longhorn_only_tier2_gate
 scenario_longhorn_only_tier2_gate_failure
+scenario_scanner_timeout_diagnostics
+scenario_scanner_timeout_bounded_logs
 scenario_longhorn_only_destructive_gate
 
 if [[ "$failures" -ne 0 ]]; then

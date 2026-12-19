@@ -208,6 +208,45 @@ slated for deletion.
   directly; there is no shared application-chart template beyond the
   `common.yaml` pattern above.
 
+### `ignoreDifferences`: shared ownership of one field
+
+A handful of objects in `master-stack`'s charts are half-owned: the chart owns
+the object and its metadata, and something else writes one field of it. The
+restore scanner is the worked example — the rclone-bridge chart renders the
+`miura/restore-mappings` ConfigMap with `data: {}`, and
+`functions/restore-scanner` fills that map in as its own state.
+
+Left alone, ArgoCD diffs those keys against the empty map forever and
+`syncPolicy.automated.selfHeal` reverts every write. So `main.yaml` passes a
+per-app `ignoreDifferences` list (ArgoCD's own Application field, verbatim)
+straight into `spec.ignoreDifferences`, and — when it is set — adds
+`RespectIgnoreDifferences=true` to that Application's `syncOptions`. The second
+half is not optional: ignore-differences shapes the *diff*, and only the sync
+option makes a real sync leave the ignored field alone instead of applying the
+rendered value over it.
+
+```yaml
+rclone-bridge:
+  ignoreDifferences:
+    - group: ""
+      kind: ConfigMap
+      name: restore-mappings
+      namespace: miura
+      jsonPointers:
+        - /data
+```
+
+`multihost.yaml` does not carry the key (it renders the per-hostname `homepage`
+releases, which have no such field). `helm lint` cannot cover this branch — no
+default value sets `ignoreDifferences` — so verify a change by rendering it:
+
+```sh
+helm dependency build kubernetes/helm-charts/k8s-resources/master-stack
+helm template master-stack kubernetes/helm-charts/k8s-resources/master-stack \
+  --set rclone-bridge.enabled=true |
+  grep -A 12 'name: rclone-bridge$'
+```
+
 ## Gotchas
 
 - **Istio sidecar injection is default-on for every namespace.** The

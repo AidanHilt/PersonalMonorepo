@@ -52,6 +52,9 @@ istio:
       enabled: true
       configuration:
         enabled: true
+    ingress-config:
+      configuration:
+        enabled: true
 kyverno:
   enabled: true
   configuration:

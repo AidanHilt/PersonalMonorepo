@@ -192,11 +192,40 @@ are dominated by cron rather than by the stack:
   the re-created one). A full tier2 therefore takes tens of minutes by
   design; the multiplier is the knob.
 
+## When a scanner wait times out
+
+The scanner's tick is a CloudEvent from the `<function>-pingsource-<hash8>`
+PingSource miura generates for its `triggers.schedules` entry, POSTed by Knative
+Eventing's `pingsource-mt-adapter`. That adapter is not an injected workload, so
+it has no mesh identity, and an ingress allow-list that does not admit its
+source IP answers the POST `403 RBAC: access denied` - the Function stays
+`Ready`, the scanner never runs, and the `restore-mappings` ConfigMap keeps the
+empty map the chart rendered. Nothing about that is visible in the ConfigMap a
+scanner wait reads.
+
+So a scanner wait dumps three more things when it times out, each best effort
+and bounded (the newest `40` log lines per source, at most `60` lines printed
+per dump), after its own error rather than instead of it:
+
+- the PingSources miura generated for the scanner, with their `Ready` state and
+  sink;
+- the PingSource adapter's log, filtered to this function and to failures, which
+  is the only place the status code a sink answered is recorded;
+- the revision pods' own log, selected by their Knative Service label.
+
+That distinction is worth knowing before debugging the scanner itself: a state
+ConfigMap that never changes is a delivery symptom, and the adapter's `403` in
+the dump names the CIDR tier in `istio-ingress-config`
+(`internalPodCIDRs`) that a cluster has to set for its own pod network - see
+that chart's `IMPLEMENTERS.md`, "The pod CIDR is per cluster".
+
 ## Tests
 
 The script has a `test.sh` harness (`nix build .#checks.<system>.backup-stack-tests-test`
 from `nix/scripts`). It runs the built script against a stub `kubectl`, handed
-over through `BACKUP_STACK_TESTS_KUBECTL`, so it needs no cluster. It asserts
+over through `BACKUP_STACK_TESTS_KUBECTL`, so it needs no cluster, and it
+shortens the scanner wait through `BACKUP_STACK_TESTS_SCANNER_WAIT` so a scanner
+timeout is exercised in seconds rather than in its real quarter-hour. It asserts
 that a `RecurringJob` the API rejects fails the Longhorn gate and skips the
 dependent backup drill while the independent SeaweedFS and CNPG checks still
 run; that the scratch claim's Longhorn volume is labelled with the group -
@@ -206,7 +235,11 @@ backup; that a fixture pod left behind by an earlier run is never updated in
 place nor deleted; that a standalone `tier2 --longhorn-only` run applies the
 recurring-job gate before its backup-dependent drills, and, when the gate's own
 fixture apply is rejected, skips those two while the independent no-backup drill
-still runs; and that `--longhorn-only` reaches Longhorn's own checks
+still runs; that a scanner wait that never sees its ConfigMap state reports the
+PingSource, the adapter's rejected delivery and the scanner's own log (each
+bounded to the newest lines) on top of its own timeout error, while a passing
+scanner wait dumps none of that; and that `--longhorn-only` reaches Longhorn's
+own checks
 while never contacting the CNPG or SeaweedFS namespaces, cleanup included,
 with `tier3` still refused without `--destructive`, and that a run without the
 flag still exercises every consumer.

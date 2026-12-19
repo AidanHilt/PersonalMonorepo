@@ -313,6 +313,18 @@ rclone-bridge:
   gitPath: kubernetes/helm-charts/applications/rclone-bridge
   destinationNamespace: backup
   syncWave: "9"
+  # The restore-scanner (functions/restore-scanner) keeps its whole state in this ConfigMap's `data`, while the chart
+  # renders that data empty. ArgoCD therefore owns the object and its metadata but not that field: without the ignore,
+  # the extra keys are a permanent diff, and with selfHeal on, every scanner tick is reverted. Declaring
+  # ignoreDifferences also adds RespectIgnoreDifferences=true to this Application's syncOptions (main.yaml), which is
+  # what keeps a real sync from applying the empty map over the live state.
+  ignoreDifferences:
+    - group: ""
+      kind: ConfigMap
+      name: restore-mappings
+      namespace: miura
+      jsonPointers:
+        - /data
 rmfakecloud:
   enabled: false
   gitPath: kubernetes/helm-charts/applications/rmfakecloud

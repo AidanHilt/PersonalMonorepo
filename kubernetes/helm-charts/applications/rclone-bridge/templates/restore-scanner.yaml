@@ -65,6 +65,75 @@ subjects:
     name: {{ $serviceAccountName }}
     namespace: {{ $namespace }}
 ---
+#--------------------------------------------------------------------------------------------------------------------------------------------
+# The two namespaced objects the scanner touches, which the ClusterRole above cannot express: the ConfigMap whose
+# *data* is the scanner's state, and the Longhorn Setting it reads when a Backup CR carries no status.url yet. Both are
+# per-namespace and named, so each is a Role restricted with `resourceNames` rather than another ClusterRole rule.
+#--------------------------------------------------------------------------------------------------------------------------------------------
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $clusterRoleName }}-state
+  namespace: {{ $namespace }}
+rules:
+  # `create` is deliberately absent: the ConfigMap is this chart's object, and a missing one is a wiring error the
+  # scanner reports rather than something it provisions.
+  - apiGroups:
+      - ""
+    resources:
+      - configmaps
+    resourceNames:
+      - {{ .Values.restoreScanner.mappingsConfigMap }}
+    verbs:
+      - get
+      - update
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $clusterRoleName }}-state
+  namespace: {{ $namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $clusterRoleName }}-state
+subjects:
+  - kind: ServiceAccount
+    name: {{ $serviceAccountName }}
+    namespace: {{ $namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $clusterRoleName }}-backup-target
+  namespace: {{ .Values.restoreScanner.longhornNamespace }}
+rules:
+  # Read-only, and only the `backup-target` Setting: the scanner composes a backup's URL from it when Longhorn has not
+  # recorded status.url on the Backup CR yet. `settings.longhorn.io` is namespaced, so this cannot live in the
+  # ClusterRole above.
+  - apiGroups:
+      - longhorn.io
+    resources:
+      - settings
+    resourceNames:
+      - backup-target
+    verbs:
+      - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $clusterRoleName }}-backup-target
+  namespace: {{ .Values.restoreScanner.longhornNamespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $clusterRoleName }}-backup-target
+subjects:
+  - kind: ServiceAccount
+    name: {{ $serviceAccountName }}
+    namespace: {{ $namespace }}
+---
 # Deliberately empty at first: the restore path fills it with the volume -> Longhorn backup mapping it should restore.
 apiVersion: v1
 kind: ConfigMap

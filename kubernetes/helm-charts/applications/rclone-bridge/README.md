@@ -202,6 +202,40 @@ namespace `miura`, a ClusterRole/ClusterRoleBinding granting `get`/`list`/`watch
 decision by patching the Volume CR's `spec.fromBackup`), `patch` on PVCs, and an initially empty `restore-mappings`
 ConfigMap. The restore implementation itself is not part of this chart.
 
+The two things the scanner touches that a ClusterRole cannot scope are granted as separate, named `Role`s instead:
+
+| Role | Namespace | Grants |
+| --- | --- | --- |
+| `<release>-restore-scanner-state` | `restoreScanner.namespace` (`miura`) | `get`, `update` on the `restoreScanner.mappingsConfigMap` ConfigMap only |
+| `<release>-restore-scanner-backup-target` | `restoreScanner.longhornNamespace` (`longhorn-system`) | `get` on the `backup-target` `settings.longhorn.io` object only |
+
+- The state `Role` carries no `create` on purpose: the ConfigMap is this chart's object, and the scanner treats a missing
+  one as a wiring error rather than provisioning it.
+- The `backup-target` `Setting` is read-only and only used as a fallback, when a completed `Backup` CR has no
+  `status.url` yet and the restore URL has to be composed from the configured backupstore.
+- `restoreScanner.longhornNamespace` is a hard contract with the scanner's own `LonghornNamespace` and with
+  `longhornRecurringJobs.namespace`; all three name where Longhorn's CRs live.
+
+`helm lint` only renders the chart's own `values.yaml`, so the rendered RBAC is worth one look after a change here:
+
+```sh
+chart=kubernetes/helm-charts/applications/rclone-bridge
+helm dependency build "$chart"
+helm template rclone-bridge "$chart" | grep -B 1 -A 14 'restore-scanner-state$'
+helm template rclone-bridge "$chart" | grep -B 1 -A 12 'restore-scanner-backup-target$'
+```
+
+### Argo CD owns the ConfigMap, the scanner owns its `data`
+
+`restore-mappings` is rendered by this chart with `data: {}`, and the scanner fills that map in as it scans. Left alone,
+Argo CD sees the scanner's keys as an out-of-sync diff and, with `syncPolicy.automated.selfHeal` on, reverts them on the
+next reconcile - the state never survives a sync.
+
+So the Argo CD side of this lives in the app's `master-stack` entry, not in the chart: `ignoreDifferences` on that
+ConfigMap's `/data`, plus the `RespectIgnoreDifferences=true` sync option `master-stack` adds to an Application that
+declares one. Metadata and existence stay Argo CD's; only the `data` field belongs to the scanner. A cluster that renders
+this chart some other way has to reproduce both halves, or the scanner's state is wiped on every sync.
+
 ## Longhorn backup coverage (recurring jobs)
 
 A Longhorn backup target is only an endpoint. **Nothing is backed up until a `RecurringJob` applies to the volume**, and

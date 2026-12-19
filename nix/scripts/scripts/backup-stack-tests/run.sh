@@ -39,6 +39,12 @@
 #
 # Full disaster recovery (an empty cluster rebuilt from Drive) is deliberately NOT
 # implemented here: it is a documented runbook, not a script.
+#
+# A scanner wait that times out dumps the tick's delivery path (the PingSource
+# miura generated, the PingSource adapter's rejected deliveries) and the
+# scanner's own log alongside its own error: a `restore-mappings` ConfigMap that
+# never changes is a delivery symptom, not a scanner one. See this script's
+# README.md, "When a scanner wait times out".
 
 #include printing-and-output
 #include args-and-help
@@ -137,18 +143,35 @@ readonly EPHEMERAL_JOB_NAME="backup-stack-tests-ephemeral"
 
 readonly RUN_ID_LABEL="backup-stack-tests/run-id"
 
+# The restore-scanner's delivery path, read only by the diagnostics a scanner
+# timeout dumps: the tick is a CloudEvent from the `<function>-pingsource-<hash8>`
+# PingSource miura generates for a `triggers.schedules` entry (see
+# kubernetes/operators/operators/miura docs/function.md), delivered by Knative
+# Eventing's PingSource adapter. The Serving label is how a Function's revision
+# pods are selected without deriving the revision's own name.
+readonly EVENTING_NS="knative-eventing"
+readonly PINGSOURCE_ADAPTER="pingsource-mt-adapter"
+readonly KNATIVE_SERVICE_LABEL="serving.knative.dev/service"
+
 #--- Tunables ---------------------------------------------------------------
 readonly CANARY_IMAGE="${BACKUP_STACK_TESTS_CANARY_IMAGE:-rclone/rclone:1.75.1}"
 readonly FIXTURE_IMAGE="${BACKUP_STACK_TESTS_FIXTURE_IMAGE:-busybox:1.36}"
 readonly OBJECT_PREFIX="backup-stack-tests"
 readonly POLL_INTERVAL=5
+# How much of a diagnostic source a failed wait shows: one log tail per source,
+# and a cap on how many lines of any single collected result are printed.
+readonly DIAG_TAIL_LINES=40
+readonly DIAG_MAX_LINES=60
 
 # Base waits in seconds; every one is multiplied by --timeout-multiplier.
 readonly BASE_WAIT=180
 readonly PVC_BIND_WAIT=300
 readonly POD_WAIT=300
 readonly BACKUP_WAIT=900
-readonly SCANNER_WAIT=900
+# The one wait the sibling test.sh harness has to be able to expire: a scanner
+# timeout is a diagnostic path of its own, and the harness cannot spend the real
+# quarter-hour on it. Everything else only scales with --timeout-multiplier.
+readonly SCANNER_WAIT="${BACKUP_STACK_TESTS_SCANNER_WAIT:-900}"
 readonly SCANNER_QUIET_WAIT=780
 readonly CNPG_BACKUP_WAIT=1200
 readonly CNPG_RECOVERY_WAIT=1500
@@ -514,6 +537,42 @@ dump_diagnostics() {
     kc -n "$ns" describe "$resource" || true
   fi
   kc -n "$ns" get events --sort-by=.lastTimestamp 2>/dev/null | tail -n 20 || true
+}
+
+# diag_bounded LABEL COMMAND... - run one diagnostic source and print at most
+# DIAG_MAX_LINES lines of its combined output under LABEL.
+#
+# Best effort by construction: this only ever runs because a wait already failed
+# and reported itself, so a source that errors or floods must not turn the real
+# failure into a different one. It therefore never fails the caller.
+diag_bounded() {
+  local label="$1"
+  shift
+  local out
+  out="$("$@" 2>&1 || true)" || true
+  if [[ -z "$out" ]]; then
+    print_debug "${label}: no output"
+    return 0
+  fi
+
+  local -a lines=()
+  local line
+  while IFS= read -r line; do
+    lines+=("$line")
+  done <<<"$out"
+
+  local start=0
+  if [[ "${#lines[@]}" -gt "$DIAG_MAX_LINES" ]]; then
+    start=$((${#lines[@]} - DIAG_MAX_LINES))
+    print_warning "${label}: ${#lines[@]} lines, showing the last ${DIAG_MAX_LINES}"
+  else
+    print_warning "${label}"
+  fi
+  local index
+  for ((index = start; index < ${#lines[@]}; index++)); do
+    printf '  | %s\n' "${lines[index]}"
+  done
+  return 0
 }
 
 # wait_for DESCRIPTION TIMEOUT DIAG_NAMESPACE DIAG_RESOURCE PREDICATE [ARGS...]
@@ -1188,7 +1247,7 @@ EOF
     "$POSTGRES_NS" "backup.postgresql.cnpg.io/${CNPG_BACKUP_NAME}" cnpg_backup_completed "$CNPG_BACKUP_NAME"
 }
 
-#--- Restore-scanner state --------------------------------------------------
+#--- Restore-scanner state and diagnostics ----------------------------------
 #
 # The scanner's contract with this script has two halves: the ConfigMap it keeps
 # (pvc.<ns>_<claim> for a live claim, deleted.<ns>_<claim> for the volume a vanished
@@ -1196,6 +1255,70 @@ EOF
 # spec.fromBackup on the Longhorn Volume CR named `pvc-<claim uid>` while that
 # volume is still pre-attach. There is no PVC annotation or PV annotation
 # involved, so the drills assert the Volume CR's own field.
+#
+# A scanner wait that times out is usually not the scanner's own code, so a
+# timeout also dumps how the tick is delivered:
+
+# scanner_pingsources - one line per PingSource miura generated for the scanner:
+# its name, Ready status and the sink it delivers to.
+scanner_pingsources() {
+  # shellcheck disable=SC2016 # single-quoted on purpose: this is jq syntax, not shell
+  local query='
+      [ .items[]
+        | { name: .metadata.name,
+            ready: ([.status.conditions[]? | select(.type == "Ready") | (.status + ":" + (.reason // "no-reason"))] | first // "no Ready condition"),
+            sink: (.status.sinkUri // "-") } ]
+      | if length == 0 then "no PingSource in " + $ns + " is labelled miura.io/function=" + $function
+        else .[] | .name + " ready=" + .ready + " sink=" + .sink
+        end'
+  kc -n "$MIURA_NS" get pingsources.sources.knative.dev \
+    -l "miura.io/function=${RESTORE_SCANNER}" -o json 2>/dev/null |
+    "$JQ" -r --arg ns "$MIURA_NS" --arg function "$RESTORE_SCANNER" "$query"
+}
+
+# pingsource_adapter_errors - the adapter's own record of delivery, narrowed to
+# this function's sources and to failures. The status code a sink answered is
+# only ever logged here.
+pingsource_adapter_errors() {
+  kc -n "$EVENTING_NS" logs "deploy/${PINGSOURCE_ADAPTER}" --tail="$DIAG_TAIL_LINES" 2>/dev/null |
+    grep -E "${RESTORE_SCANNER}|[Ff]ail|status code|denied" || true
+}
+
+# scanner_logs - the revision pods' own log, selected by their Knative Service
+# label. --all-containers is required: a revision pod carries the queue-proxy
+# next to the user container.
+scanner_logs() {
+  kc -n "$MIURA_NS" logs -l "${KNATIVE_SERVICE_LABEL}=${RESTORE_SCANNER}" \
+    --all-containers --tail="$DIAG_TAIL_LINES" 2>/dev/null || true
+}
+
+# dump_scanner_diagnostics - the half of a scanner timeout that the ConfigMap
+# wait cannot see: whether a tick was delivered at all, and what the scanner did
+# with it.
+dump_scanner_diagnostics() {
+  print_warning "restore-scanner diagnostics for ${MIURA_NS}/${SCANNER_CONFIGMAP}"
+  diag_bounded "PingSources generated for ${RESTORE_SCANNER}" scanner_pingsources
+  diag_bounded "PingSource adapter delivery errors (${EVENTING_NS}/deploy/${PINGSOURCE_ADAPTER})" \
+    pingsource_adapter_errors
+  diag_bounded "restore-scanner log (last ${DIAG_TAIL_LINES} lines)" scanner_logs
+}
+
+# wait_for_scanner TIMEOUT DESCRIPTION DIAG_NAMESPACE DIAG_RESOURCE PREDICATE
+# [ARGS...] - wait_for with the scanner diagnostics attached to a timeout. The
+# wait's own error and describe/events dump are unchanged; this only adds what
+# the wait cannot look at.
+wait_for_scanner() {
+  local timeout="$1"
+  local description="$2"
+  local diag_ns="$3"
+  local diag_resource="$4"
+  shift 4
+  if wait_for "$description" "$timeout" "$diag_ns" "$diag_resource" "$@"; then
+    return 0
+  fi
+  dump_scanner_diagnostics
+  return 1
+}
 
 scanner_state() {
   # shellcheck disable=SC2016 # single-quoted on purpose: this is jq syntax, not shell
@@ -1563,8 +1686,9 @@ delete_pvc() {
 # restore-scanner to record THIS volume under the `deleted.` key. Without that
 # record the scanner has nothing to restore from, so it gates every drill.
 wait_for_archived_mapping() {
-  wait_for "the restore-scanner to archive volume $2 for ${NAMESPACE}/$1" \
-    "$(scaled "$SCANNER_WAIT")" "$MIURA_NS" "configmap/${SCANNER_CONFIGMAP}" \
+  wait_for_scanner "$(scaled "$SCANNER_WAIT")" \
+    "the restore-scanner to archive volume $2 for ${NAMESPACE}/$1" \
+    "$MIURA_NS" "configmap/${SCANNER_CONFIGMAP}" \
     scanner_deleted_is "$NAMESPACE" "$1" "$2"
 }
 
@@ -1625,7 +1749,8 @@ tier2_pvc_auto_restore() {
     check_fail "PVC auto-restore: ${NAMESPACE}/${name} has no volume handle"
     return 1
   fi
-  if ! wait_for "the restore-scanner to record ${NAMESPACE}/${name}" "$(scaled "$SCANNER_WAIT")" \
+  if ! wait_for_scanner "$(scaled "$SCANNER_WAIT")" \
+    "the restore-scanner to record ${NAMESPACE}/${name}" \
     "$MIURA_NS" "configmap/${SCANNER_CONFIGMAP}" scanner_current_is "$NAMESPACE" "$name" "$handle"; then
     check_fail "PVC auto-restore: the scanner never recorded volume ${handle} for ${NAMESPACE}/${name}"
     return 1
@@ -1642,7 +1767,8 @@ tier2_pvc_auto_restore() {
   create_scratch_pvc "$name" recurring >/dev/null
 
   step "re-created PVC ${NAMESPACE}/${name}: the restore-scanner set spec.fromBackup on its Longhorn volume (${VOLUME_NAME_PREFIX}<claim uid>)" \
-    wait_for "the restore-scanner to set spec.fromBackup on the re-created volume of ${NAMESPACE}/${name}" "$(scaled "$RESTORE_WAIT")" \
+    wait_for_scanner "$(scaled "$RESTORE_WAIT")" \
+    "the restore-scanner to set spec.fromBackup on the re-created volume of ${NAMESPACE}/${name}" \
     "$LONGHORN_NS" "volumes.longhorn.io" volume_of_pvc_has_from_backup "$NAMESPACE" "$name"
   step "re-created PVC ${NAMESPACE}/${name} is bound and byte-identical to the pre-delete data" \
     verify_restored_pvc "$name"
@@ -1668,7 +1794,8 @@ tier2_opt_out_skip() {
     check_fail "opt-out drill: ${NAMESPACE}/${name} has no volume handle"
     return 1
   fi
-  if ! wait_for "the restore-scanner to record ${NAMESPACE}/${name}" "$(scaled "$SCANNER_WAIT")" \
+  if ! wait_for_scanner "$(scaled "$SCANNER_WAIT")" \
+    "the restore-scanner to record ${NAMESPACE}/${name}" \
     "$MIURA_NS" "configmap/${SCANNER_CONFIGMAP}" scanner_current_is "$NAMESPACE" "$name" "$handle"; then
     check_fail "opt-out drill: the scanner never recorded volume ${handle} for ${NAMESPACE}/${name}"
     return 1
@@ -1715,7 +1842,8 @@ tier2_no_history_skip() {
     return 1
   fi
 
-  if ! wait_for "the restore-scanner to record ${NAMESPACE}/${name}" "$(scaled "$SCANNER_WAIT")" \
+  if ! wait_for_scanner "$(scaled "$SCANNER_WAIT")" \
+    "the restore-scanner to record ${NAMESPACE}/${name}" \
     "$MIURA_NS" "configmap/${SCANNER_CONFIGMAP}" scanner_current_is "$NAMESPACE" "$name" "$handle"; then
     check_fail "no-backup drill: the scanner never recorded volume ${handle} for ${NAMESPACE}/${name}"
     return 1

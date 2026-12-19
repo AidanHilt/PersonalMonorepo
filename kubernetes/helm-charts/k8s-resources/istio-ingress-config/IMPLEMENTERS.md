@@ -93,9 +93,10 @@ OR in-cluster CIDR** — in a single `rules` entry, so the two are OR'd:
    mesh workload.
 2. `from[1].source.ipBlocks` — the cluster's pod CIDRs, from
    `.Values.internalPodCIDRs` (default `10.244.0.0/16`, the kind/kubeadm pod
-   CIDR; a cluster whose pod network differs overrides it, which today means
-   enabling `configuration` on `master-stack`'s `ingress-config` dependentApp and
-   adding a `configuration-data/<cluster>/ingress-config.yaml`).
+   CIDR; a cluster whose pod network differs overrides it through
+   `configuration.enabled: true` on `master-stack`'s `ingress-config`
+   dependentApp plus a `configuration-data/<cluster>/ingress-config.yaml` —
+   `staging-cluster` is the worked example, see "The pod CIDR is per cluster").
 
 Tier 2 exists because tier 1 alone silently drops every caller with no sidecar,
 and therefore no SPIFFE identity. That assumption broke when the Knative control
@@ -121,6 +122,54 @@ narrowing lives) and remains deny-by-default. Two consequences worth knowing:
   rendering `source: {}`, which Istio reads as *match every source* — i.e. it
   would allow the whole cluster through every sidecar. The `with` guard in the
   template is what prevents that.
+
+### The pod CIDR is per cluster, and staging overrides it
+
+The chart default (`10.244.0.0/16`) is the kind/kubeadm pod network. Staging runs
+Calico with an explicitly configured `default-ipv4-ippool` of `10.42.0.0/16`, so
+`.Values.internalPodCIDRs` is `10.42.0.0/16` there — set in
+`kubernetes/argocd/configuration-data/staging-cluster/ingress-config.yaml`, wired
+in by `configuration.enabled: true` on that cluster's `ingress-config`
+dependentApp. A node's own `spec.podCIDR` (`10.42.0.0/24`) is a slice of that
+pool, so it is not a usable stand-in: a pod outside the node's slice is still
+in-cluster and still needs admitting.
+
+The live caller this tier exists for is the same class as the Knative control
+plane above, not an external client: the PingSource adapter that delivers the
+`restore-scanner` function's tick is un-injected, so its POST to the revision's
+sidecar is source-IP-matched and nothing else. With the chart default it is
+`403 RBAC: access denied`, and the only symptom is a `restore-mappings`
+ConfigMap that never changes.
+
+### Verifying the rendered policies
+
+`helm lint` covers only the chart's own `values.yaml`, so a per-cluster override
+has to be checked by rendering it. From the repository root (the dependency on
+`lib/k8s-resources-common` has to be resolved first):
+
+```sh
+chart=kubernetes/helm-charts/k8s-resources/istio-ingress-config
+helm dependency build "$chart"
+
+# The two source-scoped policies, with staging's override applied.
+helm template ingress-config "$chart" --set authentik.enabled=true \
+  -f kubernetes/argocd/configuration-data/staging-cluster/ingress-config.yaml |
+  grep -A 14 -E 'name: (allow-intra-cluster|allow-cluster-local)$'
+
+# The same chart defaults, for contrast (10.244.0.0/16).
+helm template ingress-config "$chart" --set authentik.enabled=true |
+  grep -A 14 'name: allow-intra-cluster$'
+
+# An empty list must drop the tier, never render `source: {}`.
+helm template ingress-config "$chart" --set authentik.enabled=true \
+  --set-json 'internalPodCIDRs=[]' |
+  grep -A 8 'name: allow-intra-cluster$'
+```
+
+The last one is the load-bearing check: `source: {}` is Istio's *match every
+source*, so a rendered `- source:` with nothing under it is a chart-wide
+allow-all rather than an empty tier. `auth-static.yaml`'s three `with` guards
+are what keep that from being reachable.
 
 ### `allow-cluster-local`: the ClusterLocal admit path
 
@@ -159,7 +208,8 @@ The node-IP tier is the one that actually fires for the documented consumer,
 TCP connection envoy terminates there comes from the kubelet, not a client —
 the gateway pods are not sidecar-managed, so there is no SPIFFE identity to
 match — and its source address is the node's (`172.20.0.2` on staging), outside
-the pod CIDR. Live evidence, staging 2026-12-08: the `0.0.0.0_8081` listener's
+the pod CIDR (`10.42.0.0/16` on staging; see "The pod CIDR is per cluster"
+above). Live evidence, staging 2026-12-08: the `0.0.0.0_8081` listener's
 envoy reported `rbac.denied: 3`, exactly the three ClusterLocal fixtures
 (`schedule`, `events`, `events-and-schedule`).
 
