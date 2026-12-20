@@ -283,8 +283,13 @@ helm template master-stack kubernetes/helm-charts/k8s-resources/master-stack \
   pod templates that policy's own `matchConstraints` never lists.
   `block-nvidia-direct-access-pods` in
   [`k8s-resources/kyverno-policies`](k8s-resources/kyverno-policies/templates/nvidia-request.yaml)
-  sets `spec.autogen.podControllers.enabled: false` for that reason, and keeps
-  the separate workload policy for the controllers the legacy policy named.
+  renders `spec.autogen.podControllers.controllers: []` for that reason, and
+  keeps the separate workload policy for the controllers the legacy policy
+  named. The switch has to be that empty list rather than a boolean: the
+  `policies.kyverno.io/v1` schema declares no `enabled` key there, so one is
+  pruned on the way into the cluster, and a `ServerSideDiff=true` app then
+  diffs a field that can never exist. Probed on staging 2026-12-20; see the
+  chart's README, "GPU access contract".
 
 - **`randAlphaNum` defaults re-render under ArgoCD.** Several charts
   (`jellyfin`, `jellyseerr`, `lidarr`, `prowlarr`, `radarr`, `sonarr`,

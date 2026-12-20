@@ -19,11 +19,13 @@ spec:
       enabled: true
     background:
       enabled: true
-  # Kyverno otherwise derives a pod-controller variant of this policy, which
-  # denies resources this chart does not match. See this chart's README.md.
+  # Kyverno derives a pod-controller variant of this policy unless
+  # spec.autogen.podControllers names the controllers to generate for; that
+  # derived variant denies resources this chart does not match. See this
+  # chart's README.md.
   autogen:
     podControllers:
-      enabled: false
+      controllers: []
   matchConstraints:
     resourceRules:
       - apiGroups: [""]

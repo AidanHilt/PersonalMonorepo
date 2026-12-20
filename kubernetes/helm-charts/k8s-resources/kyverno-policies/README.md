@@ -66,10 +66,24 @@ it, but neither of its object paths resolved below
 the equivalent `Pod` was denied, so that shape never had an effect. One probe of
 one shape does not establish that no CronJob was ever denied; this chart
 removes the question instead, by leaving `cronjobs` out of `matchConstraints`
-and setting `spec.autogen.podControllers.enabled: false` on the pods policy.
-Without that switch Kyverno derives pod-controller rules from the `pods` match,
-which denied the tested CronJob under the 1.20 CLI although the workload policy
-skips it. Init containers are likewise ignored, as before.
+and rendering `spec.autogen.podControllers.controllers: []` on the pods policy.
+Without that empty list Kyverno derives pod-controller rules from the `pods`
+match, which denied the tested CronJob under the 1.20 CLI although the workload
+policy skips it. Init containers are likewise ignored, as before.
+
+The autogeneration switch is an **empty controller list**, not a boolean. The
+`policies.kyverno.io/v1` `ValidatingPolicy` schema declares only
+`spec.autogen.podControllers.controllers`, a list of controller kinds, so an
+`enabled: false` key there is not in the schema and the API server prunes it as
+soon as the object is stored. The chart rendered exactly that key at first, and
+the live pods policy stored `spec.autogen.podControllers` as an empty mapping:
+the pruned key was gone and no controller list replaced it. Under
+`ServerSideDiff=true` ArgoCD then diffed, on every refresh, the field the
+cluster would never keep. Probed on staging 2026-12-20 against Kyverno 1.20.0
+(`policies.kyverno.io/v1`): a server dry run and the stored object both keep
+`podControllers: {controllers: []}`, and a ready, deliberately never-matching
+policy carrying that list reports `status.autogen` with no configs. On this API
+version an empty list therefore means "autogenerate for no controller kind".
 
 ## Migration / recreate note
 
@@ -131,20 +145,31 @@ a value that is not a string in `notMatched`, `contains`, `notContains` or
 | `deployment-runtimeclass-allowed.yaml` | `block-nvidia-direct-access-workloads` | allowed |
 | `cronjob-pod-template-unmatched.yaml` | `block-nvidia-direct-access-workloads` | allowed (neither policy matches it) |
 
-Offline runs use `kyverno 1.20.0` (nixpkgs `07b383c`). The suite stands
-**unverified**: its last run — over the revision that fixed the rendered-field
-assertion (a `yq` blank line) and the pod-controller rules the autogeneration
-switch disables — failed eight checks, all of them in the four `unchanged`
-namespace fixtures. Their `notContains` items were written
-`- istio-injection: enabled` unquoted, YAML parses that as a mapping, `jq`
-then printed a multi-line object, and the runner matched `{` and `}` as
-forbidden substrings. Those items are quoted, and a non-string in any of the
-four lists is now a hard error. No run has followed.
+Offline runs use `kyverno 1.20.0` (nixpkgs `07b383c`). The suite's last full
+run passed all 15 cases (host command 004, candidate
+`aebeed7cb0624606c6fa72b386b46582beeb5920`), over the revision that fixed the
+rendered-field assertion (a `yq` blank line, and every `yq` result now drops
+blank lines) and the quoted `notContains` items — unquoted
+`- istio-injection: enabled` parses as a YAML mapping, `jq` then prints a
+multi-line object, and the runner matches `{` and `}` as forbidden substrings.
+A non-string in `notMatched`, `contains`, `notContains` or `mutated` is a hard
+error, so that class of mistake cannot come back as a passing run. The run
+above is this revision, which changes one rendered field — `controllers: []`
+in place of the `enabled: false` switch — and leaves the fixtures and their
+expectations alone.
 
-Unverified whichever run comes next:
+An offline pass is not a statement about the live cluster. `kyverno apply`
+reasons over the rendered manifests; the API server decides what is admitted and
+stored. The `enabled: false` switch passed the whole suite and was still wrong
+in exactly that gap, which is what produced the pruned-key diff described under
+"GPU access contract". The staging probes behind the empty-list form are the
+only live evidence recorded here; re-running this suite against the pinned CLI,
+and the remaining live checks, are separate steps.
+
+Not established by the offline suite:
 
 - that the cluster's Kyverno serves `policies.kyverno.io/v1` (fall back to the
-  beta API group if it does not),
+  beta API group if it does not); staging is the one cluster probed,
 - the verdict `kyverno apply --explain` reports for an applied `MutatingPolicy`;
   the mutation cases accept `PASS` or `SKIP` and decide on the mutated labels,
 - the `string(...)` comparison of a `resource.Quantity` limit used to detect
@@ -154,3 +179,7 @@ Unverified whichever run comes next:
   those cases assert the policy's `--explain` scope for the fixture and that
   the output never carries `istio-injection: enabled` — not the labels of a
   rendered resource.
+- that the stored pods policy autogenerates no controller rules. The staging
+  probe above used a copy of the policy pinned to match nothing; the chart's own
+  policy is a different object, and what it generates live is checked against
+  the cluster, not here.

@@ -147,11 +147,14 @@ elif [[ ${evaluation} != $'true,true\ntrue,true' ]]; then
 fi
 
 # Kyverno derives pod-controller rules from a policy matching pods unless
-# spec.autogen.podControllers disables them; the derived rules deny resources
-# matchConstraints does not list.
-pods_autogen=$(yq -N 'select(.kind == "ValidatingPolicy" and .metadata.name == "block-nvidia-direct-access-pods") | .spec.autogen.podControllers.enabled' "${policies}" | awk 'NF')
-if [[ ${pods_autogen} != false ]]; then
-  fail "expected block-nvidia-direct-access-pods to set spec.autogen.podControllers.enabled: false, found: '${pods_autogen}'"
+# spec.autogen.podControllers names the controllers to generate for; the derived
+# rules deny resources matchConstraints does not list. The v1 schema declares
+# only `controllers`, and Kubernetes prunes any other key from the stored
+# policy, which leaves ArgoCD's server-side diff permanently failing.
+pods_autogen=$(yq -N -o=json 'select(.kind == "ValidatingPolicy" and .metadata.name == "block-nvidia-direct-access-pods") | .spec.autogen.podControllers' "${policies}" |
+  jq -c -s 'map(select(type == "object")) | .[0] // {}')
+if [[ ${pods_autogen} != '{"controllers":[]}' ]]; then
+  fail "expected block-nvidia-direct-access-pods to render spec.autogen.podControllers as exactly {\"controllers\":[]}, found: '${pods_autogen}'"
 fi
 
 # --- per-fixture expectations ----------------------------------------------
