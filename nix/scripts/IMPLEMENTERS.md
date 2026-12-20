@@ -148,28 +148,50 @@ both colliding paths.
 
   `touch $out` happens only after the harness exits 0, so a failing
   assertion fails the check. Tests are opt-in and never mocked: a harness
-  exercises the real assembled code. The one harness so far
-  (`scripts/agent/agent-plan-classify/test.sh`) builds temporary fixture
-  trees with `mktemp -d` and only calls the classification/emission
-  functions — no Nix, Git, `agent-validate`, or project formatter/linter.
+  exercises the real assembled code. The current harnesses
+  (`scripts/agent/agent-plan-classify/test.sh`,
+  `scripts/agent/agent-plan-create/test.sh`,
+  `scripts/agent/agent-slot-cleanup/test.sh` and
+  `scripts/app-creator/app-creator-add-postgres-config/test.sh`) build
+  temporary fixture trees with `mktemp -d`, and none of them calls Nix, Git,
+  `agent-validate`, or a project formatter/linter: the classify harness only
+  calls the classification/emission functions, the plan-create and
+  slot-cleanup harnesses run the built script against a fixture agents dir
+  and a fixture plan dir, and the app-creator harness runs the built script
+  against a fixture values file below a throwaway
+  `PERSONAL_MONOREPO_LOCATION`. Nothing a harness does touches live state: the
+  agents dir is redirected with `PI_CODING_AGENT_DIR` and the plan dir with
+  the `AGENT_PLAN_DIR` override both scripts honor, so the LIVE
+  `/tmp/pi-agent-plans` (0600, owned by whoever dispatched) is never read,
+  written, displaced or removed by a build. Every harness therefore stays
+  runnable by a build user in a sandbox that has no access to another user's
+  files.
   Native Go `_test.go` discovery is **not** implemented: a Go leaf's
   tests have to be a `test.sh` harness too.
 - **Check dependency graph**: `leaves.<name>` never references a test;
   `checks.<name>-test` may reference `leaves.<name>`; and
-  `checks.<system>.agent-validate` references all of them. Tests are never
+  `checks.<system>.agent-validate` references all of them except the
+  harnesses in `aggregateExcludedChecks`. Tests are never
   packages, so `packages.all`/`default`, group bundles, `devShells`, and
   `overlays.default` never include them, and the graph stays acyclic.
 - **`checks.<system>.agent-validate` aggregate**: the flake exposes
   exactly one aggregate check — a `runCommand` marker with
-  `buildInputs = <every check above>` — so
+  `buildInputs = <every check above except aggregateExcludedChecks>` — so
   `nix build .#checks.<system>.agent-validate` builds every leaf package,
   every `lib.sh`/`source.sh` shellcheck, and every optional `test.sh`
-  harness. It shadows the leaf `agent-validate` *package* in `checks`
-  only: that package still lives in `baseChecks` and is built as a
-  dependency of the aggregate, so there is no self-reference. This is the
-  contract `agent-validate` preflights with `nix eval` and then builds
-  with `nix build ./<flake>#checks.<system>.agent-validate` for any change
+  harness except the excluded ones. It shadows the leaf `agent-validate`
+  *package* in `checks` only: that package still lives in `baseChecks` and
+  is built as a dependency of the aggregate, so there is no
+  self-reference. This is the contract `agent-validate` preflights with
+  `nix eval` and then builds with
+  `nix build ./<flake>#checks.<system>.agent-validate` for any change
   inside `nix/scripts/`; see "Agent dispatch scripts" below.
+- **`aggregateExcludedChecks`**: the list in `flake.nix` of check names the
+  aggregate skips, for harnesses too slow or too operational to gate a
+  change. `backup-stack-tests-test` is the only entry today, because it
+  waits on backup-stack timeouts. Excluding a harness changes only the
+  aggregate's inputs: the harness stays a `checks.<system>.<name>` output
+  and builds only when a user or another agent asks for it by name.
 - `x86_64-darwin` is excluded from `eachSystem`; scripts are expected to
   work on both Linux and macOS (the other darwin/linux systems).
 - **Runtime dependencies** (`${PKG_<name>}` / `${EXE_<name>}`): a `run.sh`
@@ -330,9 +352,14 @@ than committed fixtures, no calls to Nix, Git, `agent-validate`, or any
 project formatter/linter, and a non-zero exit on failure (the check only
 `touch`es its `$out` after a successful run). The check is named
 `<leaf-name>-test` and runs as part of
-`nix build .#checks.<system>.agent-validate`. See
+`nix build .#checks.<system>.agent-validate` unless its name is listed in
+`aggregateExcludedChecks` (see the aggregate bullet above). See
 [`scripts/agent/agent-plan-classify/test.sh`](scripts/agent/agent-plan-classify/test.sh)
-for the only example so far.
+and
+[`scripts/agent/agent-plan-create/test.sh`](scripts/agent/agent-plan-create/test.sh)
+and
+[`scripts/agent/agent-slot-cleanup/test.sh`](scripts/agent/agent-slot-cleanup/test.sh)
+for the examples so far.
 
 ### Naming conventions
 
@@ -406,8 +433,10 @@ is needed. When deps change, update the hash with `nix-update
 
 The `scripts/agent/` group implements the dispatch workflow that plans a
 change (`agent-plan-create`), implements it in an isolated worktree
-(`IMPLEMENT-<n>`), validates it (`agent-validate`), and stages the result
-(`agent-stage`). Only the pieces that matter when changing these scripts:
+(`IMPLEMENT-<n>`), validates it (`agent-validate`), stages the result
+(`agent-stage`), and can free a leaked dispatch slot by hand
+(`agent-slot-cleanup`). Only the pieces that matter when changing these
+scripts:
 
 - **`agent-validate` selection.** With no arguments it discovers the files
   to validate itself, through `agent-git-discovery`: tracked changes against
@@ -427,7 +456,7 @@ change (`agent-plan-create`), implements it in an isolated worktree
   directory overrides). Any path at or below one of those roots is
   "flake-owned": its legacy `LINT`/`BUILD_TEST` checks (shellcheck,
   `bash -n`, go vet/build/test, yamllint, statix, luacheck,
-  `terraform validate`, hadolint, helm lint) are suppressed, because the
+  `terraform validate`, hadolint, helm lint, `terragrunt hcl fmt`) are suppressed, because the
   flake's own `checks.<system>.agent-validate` aggregate covers them. `FORMAT`
   checks are never suppressed. `required_tools_for_profiles` mirrors that
   split: formatters are required for flake-owned files too,
@@ -437,6 +466,21 @@ change (`agent-plan-create`), implements it in an isolated worktree
   (one invocation per file, labelled with the file it covers). This repo's
   only Lua file is flake-owned, so its `luacheck` coverage comes from the
   mono-flake's `lua-config` check instead — see that flake's IMPLEMENTERS.md.
+- **Markdown is recognized as check-free documentation.** `*.md` and
+  `*.markdown` classify into `DOCS_FILES` instead of `UNKNOWN_PATHS`, and
+  `agent-plan-create` reports them as `docs paths (no checks apply): <list>`
+  rather than warning `No checks generated for: ...`. Docs get no checks by
+  design — the per-script `README.md` convention documented in this file makes
+  documentation a normal part of a change, so treating it as an unrecognized
+  file type made every docs-touching plan allocation noisy. Nothing else about
+  the docs profile is special: `record_flake_ownership` runs for every file
+  before the extension `case`, so a changed `README.md` still makes its flake
+  affected and its aggregate still covers it. Truly unrecognized files (e.g.
+  `README.txt`) still land in `UNKNOWN_PATHS` and keep the warning, and the
+  "no recognized file types" warning for a `--paths` list that emits no checks
+  is unchanged. Directory overrides are unaffected: `classify_dir`'s `find`
+  visits only the check-bearing extensions, so Markdown below a directory is
+  neither classified as docs nor reported as unknown.
 - **Terraform-or-OpenTofu.** `.tf` directories are formatted and validated
   by whichever of `terraform` or OpenTofu's `tofu` is on `PATH`:
   `tf_binary` prefers `terraform` and falls back to `tofu` (printing
@@ -444,6 +488,31 @@ change (`agent-plan-create`), implements it in an isolated worktree
   binary). `required_tools_for_profiles` requires the resolved binary, and
   the `terraform fmt`/`terraform validate` checks invoke it -- the check
   labels keep naming terraform because they name the check, not the binary.
+- **Terragrunt HCL.** `*.hcl` is its own profile (`HCL_FILES`), gated by one
+  read-only `terragrunt hcl fmt --file <path> --check` `LINT` check per file
+  (label `terragrunt hcl fmt(<path>)`), with `terragrunt` in
+  `required_tools_for_profiles` whenever a non-flake `.hcl` file will actually
+  reach it. Every `.hcl` file in this repo is a terragrunt config
+  (`terragrunt/root.hcl`, `<cluster>/env.hcl`,
+  `<cluster>/<module>/terragrunt.hcl`) and `terragrunt/` sits outside any
+  flake, so the check always runs for a terragrunt change. Two constraints
+  explain why the gate looks like this:
+  - **`hcl fmt --check` is scoped per file, never whole-tree.** Without
+    `--file` it walks the whole tree, and terragrunt reports *every* file
+    containing a heredoc as unformatted regardless of layout — verified on
+    `terragrunt/root.hcl` with five different layouts (`<<-EOF` with the body
+    at 4, 2 and 0 columns, plain `<<EOF` at 0, and the heredoc moved into
+    `locals`), while the same file without the heredoc passes. A whole-tree
+    run can therefore never be green, and it would mask real drift in the one
+    file a change actually touched.
+  - **`terragrunt hcl validate` is deliberately not a gate.** It is an
+    evaluation-time check, not a parse check: it runs `get_env`, `run_cmd`
+    (keepass) and each `generate` block, i.e. real `nix build`s. Running it
+    over `terragrunt/` reports no HCL parse errors at all — only
+    environmental failures (missing `EMAIL_ADDR`/`VPN_AUTH`/`VAULT_ADDR`/
+    `VAULT_TOKEN`, no keepass environment, one `nix/terraform` module
+    evaluation failure) — so it cannot pass in a sandbox or CI. A parse error
+    still surfaces: `hcl fmt` has to parse the file before it can format it.
 - **Preflight, exit 24, and `--warn-missing-flake-checks`.** Before any
   formatting, `agent-validate` resolves the current system with
   `nix eval --raw --impure --expr builtins.currentSystem` and checks each
@@ -472,19 +541,145 @@ change (`agent-plan-create`), implements it in an isolated worktree
 - **Permissions are per-dispatch and exact-match.** `agent-plan-create`
   grants a dispatch exactly plain `agent-validate` (no arguments) through an
   exact-match `permission.bash` allow rule on its own copy of
-  `IMPLEMENT-<n>.md`; discovery of the changed files happens inside
-  agent-validate at run time. `--paths`/`--new-paths` remain required/
+  `IMPLEMENT-<n>.md`, plus one such rule per `--allow-bash <cmd>` flag
+  occurrence, merged after the validate rule in the order the flags were
+  given (rules are last-match-wins, so a specific allow lands after the
+  template's broader denies). Every rule is written as a single-line
+  double-quoted mapping key, because mikefarah/yq would otherwise emit YAML's
+  explicit-key form for a key longer than 128 chars, which the permission
+  system cannot parse — it falls through to deny. There is deliberately no
+  secondary mode or any other after-the-fact amendment path into the agents
+  dir: grants are planning metadata, declared on the same invocation that
+  writes the plan, and `run_frontmatter` is an internal helper of the primary
+  flow whose target is always the definition that run allocated. Discovery of
+  the changed files happens inside agent-validate at run time.
+  `--paths`/`--new-paths` remain required/
   optional planning metadata: they are resolved relative to the caller's cwd
   (a missing `--paths` entry is a hard error), drive the required-tool
   preflight and the tool classification, and are recorded in the generated
   plan as repo-relative lists. They are never turned into `agent-validate`
-  arguments and no longer appear in the allow rule, so the plan file's
+  arguments and never appear in the allow rules, so the plan file's
   `## Planning paths` section is descriptive, not executable.
+- **The dispatch model is chosen on the same call.** `IMPLEMENT.md` carries
+  `locked: true`, and pi ignores a dispatch-time model override for a locked
+  agent, so `subagent`'s own `model` parameter cannot change what an
+  `IMPLEMENT-<n>` dispatch runs on. `agent-plan-create --model <id>` is the
+  supported way to pick one: it validates `<id>` against an explicit
+  allow-list (`ollama-cloud/deepseek-v4.1-flash`, `bbd-local/qwen3.5-35b-a3b`)
+  before any slot is allocated, then rewrites only `.model` in the per-dispatch
+  definition via `yq` (with the value passed through `strenv`, never into the
+  expression text), so `locked: true` and the template's permission rules are
+  kept and the base template itself is never touched. A rejected or missing
+  value exits non-zero with no definition and no plan file written; a failed
+  frontmatter rewrite releases the slot instead of leaking it. Omitting the
+  flag changes nothing, so the default dispatch keeps the template's model
+  exactly as before. A model added here must exist in the provider config
+  first -- an id the provider does not serve fails at dispatch, not at flag
+  validation.
+- **`agent-slot-cleanup`** frees one dispatch slot at the file level,
+  removing exactly the two files `agent-plan-create` allocates for it:
+  `${PI_CODING_AGENT_DIR:-/var/lib/pi/.pi/agent}/agents/IMPLEMENT-<n>.md` (the
+  per-dispatch definition carrying that dispatch's permission rules) and
+  `${AGENT_PLAN_DIR:-/tmp/pi-agent-plans}/IMPLEMENT-<n>.md` (the dispatch's
+  plan file; the default is the live shared path, and the `AGENT_PLAN_DIR`
+  override exists only so a test harness can point both this script and
+  `agent-plan-create` at a throwaway directory). The agents-dir default is
+  the deployment's persistent tree (`FIXED_AGENT_DIR` in
+  `nix/agentic-ai-stack`'s `scripts/lib-common.sh`), not `$HOME/.pi/agent`:
+  it lives under the pi sandbox user's home and is where the live dispatch
+  definitions actually are, so a `$HOME`-based fallback aimed the cleanup at
+  a tree nobody used. `agent-plan-create` and `agent-stage` resolve the same
+  default, so plan-create, stage and cleanup always operate on one tree;
+  `PI_CODING_AGENT_DIR` still overrides it in all three (the harnesses rely
+  on exactly that). It is the same pair `agent-stage --slot <n>` removes as a
+  side effect of a successful stage, exposed on its own for the cases where
+  that side effect never ran: an interrupted pre-dispatch (slot allocated,
+  dispatch never started), or a stage step that errored before its cleanup,
+  leaving a definition and plan file behind for work that already finished.
+  `--slot <n>` is required and must be an integer in `1..10`, the `MAX_SLOTS` slot
+  pool `agent-plan-create` allocates from (each script declares its own copy
+  of that literal; keep them, and
+  `nix/agentic-ai-stack/config/agent/subagents-worktrees.json`'s
+  `worktreeAgents` list, in sync). Each of the two paths is reported as
+  `removed:` or `absent:`, and both being absent is a successful no-op (`slot
+  N already free`, exit 0) with `rm -f` semantics throughout, so purging an
+  already-clean or half-clean slot never errors. It is purely file hygiene:
+  no git (no branches, worktrees, index or working tree changes) and no
+  worktree-extension state -- a leftover `pi-agent-*` branch belongs to
+  `agent-clean-branches` -- and `IMPLEMENT.md` plus every other slot's files
+  are never touched. Safe only when no agent is actively working in that
+  slot: while one is, its worktree and branch are still live and `agent-stage
+  --slot <n>` owns the cleanup, so let it finish instead of destroying the
+  running dispatch's permission rules and plan underneath it.
+- **`agent-slot-cleanup` escalates through sudo, once, per file.** The live
+  agents tree is owned by the pi sandbox user, while the sanctioned runners
+  (`agent-command-run`, the user's own shell) execute as the host user, so an
+  unprivileged `rm -f` of a live definition fails with `EACCES` -- that is
+  why freeing a leaked slot by hand used to need a manual `sudo rm`.
+  `remove_file_or_escalate` makes the script do it: it attempts the removal
+  unprivileged, and only if that fails does it name the path, its actual
+  owner and the fact that the tree belongs to the pi sandbox user, then
+  re-exec itself once via `sudo -- env PI_CODING_AGENT_DIR=...
+  AGENT_PLAN_DIR=... <script> --slot <n>` (both overrides always exported, so
+  the elevated run resolves the same two paths; `--slot` alone so it does a
+  clean fresh parse). Guards: exactly one escalation attempt, never a retry
+  loop -- the root-run branch of the function reports and exits 1 instead of
+  re-execing, so sudo cannot be entered twice; `sudo` missing from `PATH`
+  prints the exact `sudo rm -f` command to run by hand and exits 1; a file
+  the first pass already removed simply reports as `absent:` in the elevated
+  run, so the re-exec is idempotent; and a caller that CAN remove the file
+  never involves sudo at all. Interactive sudo prompts are fine here because
+  the sanctioned runner has a tty. The harness exercises the no-sudo branch
+  only -- a non-writable fixture agents dir stands in for the ownership
+  boundary -- so a build sandbox never prompts or elevates.
 - **`agent-format`** owns the `FORMAT` phase (`agent_format_emit_phase`);
   `agent-plan-classify` owns classification, flake ownership, tool
   requirements, and the legacy `LINT`/`BUILD_TEST` emitters plus
   `emit_flake_build_phase`. Neither lib calls `exit`; the caller decides what
   a failure means.
+
+### Host command handoff (`agent-command-suggest` / `agent-command-run`)
+
+The other half of the agent group: a way for the sandboxed agent to get a
+command run OUTSIDE its sandbox (ssh to a homelab host, a host rebuild, a
+local git command it is denied) instead of printing it for the user to
+copy-paste, with the output left in a file the agent can read back.
+
+- **Trust model: the agent SUGGESTS, the human REVIEWS and EXECUTES.**
+  `agent-command-suggest --description <text> --body <text>` only writes a
+  command script -- it never runs what it is given. `agent-command-run <NNN>
+  [--yes]` is the human side: it prints the whole script under a REVIEW header
+  with its description, asks for confirmation (only an explicit `--yes` skips
+  the prompt, never the review), then runs it. Declining prints `declined;
+  nothing was run` and exits 0; with no interactive terminal the runner
+  refuses rather than assuming yes.
+- **Directory and modes.** Everything lives in `/tmp/pi-agent-commands`, which
+  is deliberately outside the repository: `/tmp` is the one place both the
+  sandboxed agent (uid pi) and the user can reach, the same reason
+  `/tmp/pi-agent-plans` holds dispatch plans. The directory is created on
+  demand by `agent-command-suggest` with mode `1777` (sticky and
+  world-writable, like `/tmp` itself) because the user's runner has to create
+  the result file inside it; an existing directory with a different mode is
+  corrected with a warning, never silently used.
+- **Files.** `agent-command-suggest` takes the lowest free number `001`..`999`
+  and writes `<NNN>-<slug>.sh` (slug derived from the description: lowercased,
+  non-alphanumerics collapsed to `-`, at most 40 chars) with mode `0755`, a
+  generated header (a single `# DESCRIPTION: <text>` line, the suggestion
+  date, and the fact the pi-sandbox agent suggested it), `set -euo pipefail`,
+  and the `--body` text verbatim. It prints the path, then the description,
+  then the `agent-command-run <NNN>` instruction. The runner also accepts no
+  argument at all: it then picks the highest-numbered script in the directory
+  and names it in a status line before the review banner, which is the common
+  case when only one suggestion is outstanding.
+- **Results.** `agent-command-run` tees `bash -x <file>` (stdout and stderr,
+  with the trace) into `<NNN>-<slug>.out` under `umask 022`, so the result is
+  mode `0644` and readable by the agent, and appends a final
+  `EXIT STATUS: <code> (wall time: <n>s)` line. It never edits the command
+  script, always runs it with `bash`, and exits with the command's own status.
+- Both are dependency-light leaf scripts in the `agent` group (bash +
+  coreutils only, no `${PKG_...}`/`${EXE_...}` placeholders), and neither needs
+  mono-flake wiring: `modules/roles/universal/personal-development.nix`
+  already installs `inputs.scripts.packages.all` on both personal machines.
 
 ## Gotchas
 

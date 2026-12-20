@@ -1,0 +1,13 @@
+# The staging pod network is Calico's ipv4 pool, not the chart's kind/kubeadm
+# default (10.244.0.0/16): the pool's workload CIDR is 10.42.0.0/16, and a node's
+# own spec.podCIDR (10.42.0.0/24) is a slice of it, not the whole thing.
+#
+# istio-ingress-config's allow-intra-cluster and allow-cluster-local match an
+# in-cluster caller with no mesh identity by source IP, so this is the tier that
+# admits one. The Knative PingSource adapter delivering the restore-scanner's
+# tick is such a caller: its pod runs outside the mesh (observed on staging at
+# 10.42.141.211), and the chart default cannot admit it - an address in the
+# 10.42.x.x range is outside 10.244.0.0/16, so the adapter's POST is answered
+# `403 RBAC: access denied` by the revision's sidecar and the scanner never runs.
+internalPodCIDRs:
+  - 10.42.0.0/16

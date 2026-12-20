@@ -95,12 +95,43 @@ mechanics and gotchas.
   This merge is opt-in per module — a module that doesn't do it ignores
   its cluster's `env.hcl` entirely and must set those inputs itself (see
   [IMPROVEMENTS.md](IMPROVEMENTS.md)).
+- **SeaweedFS S3 auto port-forward (hooks)**: `seaweedfs/terragrunt.hcl` in
+  both `staging-cluster` and `qa-cluster` declares a `before_hook` /
+  `after_hook` pair (both scoped to `commands = ["apply", "plan"]`) that
+  manages the `kubectl port-forward svc/seaweedfs-s3 -n seaweedfs
+  8333:8333` the SeaweedFS provider needs, because the S3 API is
+  ClusterIP-only (the istio gateway only routes the web UI) — see the
+  `seaweedfs` bullet in
+  [nix/terraform/IMPLEMENTERS.md](../nix/terraform/IMPLEMENTERS.md). The
+  scripts are inline `sh` in the hook `execute` arrays (no `nix/scripts`
+  helper) and take the `kubeconfig_context` from the `env.hcl` merge:
+  - the pid of a forward *these hooks started* is recorded in an absolute
+    file keyed by context,
+    `/tmp/terragrunt-seaweedfs-forward-<kubeconfig_context>.pid`, so it is
+    unambiguous regardless of the `.terragrunt-cache` working directory the
+    hooks run in (the hook `cwd` is the terragrunt working dir, not the
+    module directory).
+  - the `before_hook` first sweeps a stale pid file (recorded process no
+    longer alive via `kill -0`), then checks port 8333 with
+    `nc -z localhost 8333`. If the port already answers it **reuses that
+    forward and never touches it** — a forward the user started by hand is
+    left running after the run. Otherwise it starts the forward in the
+    background, records the pid, and polls the port for up to ~15s, failing
+    the hook (and therefore the terragrunt command) if the port never starts
+    accepting connections.
+  - the `after_hook` kills the recorded pid and removes the pid file **only
+    if the pid file exists**, so it only ever tears down a forward it
+    started itself; it exits 0 unconditionally so teardown trouble can
+    never fail an otherwise-successful apply.
+  - known, accepted trade-off: an interrupted run (`Ctrl-C`) leaves the
+    hook-started forward alive; it is reaped by the stale-pid sweep (if the
+    process already died) or by the next `plan`/`apply`'s teardown.
 - **`kubeconfig_context`**: the kubectl context every module's provider uses.
   It is the bare cluster name (`qa-cluster`, `staging-cluster`,
   `prod-cluster`), never kind's own `kind-<name>` form: `cluster-setup`
   renames kind's `kind-<name>` kubeconfig entries to `<name>` right after
   creating the dev cluster (see
-  [nix/mono-flake/README.md](../nix/mono-flake/README.md#local-and-remote-kind-dev-clusters)).
+  [nix/mono-flake/README.md](../nix/mono-flake/README.md#local-kind-dev-cluster-qa-cluster)).
 - **Legacy / non-generated modules**: a few directories skip `root.hcl`
   entirely and use a plain `terraform { source = "<path>" }` block instead
   of `include "root"`, pointing at a plain Terraform module (by relative
@@ -113,6 +144,28 @@ mechanics and gotchas.
   (`.terraform/`, `terraform.tfstate*`, all gitignored) — it lives only on
   the machine/checkout that ran `apply`, and isn't shared across machines
   or checkouts.
+
+## Validation and formatting
+
+- **Formatting is enforced per file, by `agent-validate`.** A changed
+  `*.hcl` file gets one read-only check,
+  `terragrunt hcl fmt --file <path> --check` (see
+  [nix/scripts/IMPLEMENTERS.md](../nix/scripts/IMPLEMENTERS.md)'s "Terragrunt
+  HCL" bullet). To fix drift by hand, run `terragrunt hcl fmt --file <path>`
+  from the repo root and review the diff.
+- **`terragrunt hcl fmt --check` cannot be run whole-tree.** Without `--file`
+  it reports *every* file containing a heredoc as needing formatting, whatever
+  its layout — that is why `root.hcl` (whose `generate` block holds a
+  `<<-EOF` script) is permanently flagged and why the gate is per file. It is
+  a terragrunt formatting limitation, not repo debt: do not "fix" `root.hcl`
+  by re-indenting the heredoc, and do not switch the gate to a whole-tree
+  invocation.
+- **`terragrunt hcl validate` is not a parse check.** It evaluates configs —
+  `get_env(...)`, `run_cmd(...)` (keepass secrets) and the `generate` block's
+  `nix build` all execute — so it only passes in a fully configured
+  environment (context active, secrets reachable, `aarch64-linux` builder
+  available). Run it manually when you want an end-to-end config check; in a
+  sandbox expect environmental errors only, no HCL syntax errors.
 
 ## Making changes
 
@@ -177,6 +230,14 @@ mechanics and gotchas.
 - **`get_env(...)` values must already be set in the shell `terragrunt`
   runs in**, or config parsing fails outright (no default is passed). The
   context-activation workflow (README.md) is what normally supplies these.
+- **The SeaweedFS port-forward hooks shell out to `nc` and `kubectl`.** The
+  port check is `nc -z`, so `nc` must be on the `PATH` of the shell
+  `terragrunt` runs in (macOS/BSD `nc -z` and any modern Linux `nc` both
+  support it). `kubectl` must be able to reach the cluster named by the
+  cluster's `kubeconfig_context`. If you start your own
+  `kubectl port-forward ... 8333:8333` first, the hooks detect the open
+  port and reuse your forward without touching it — so remember to stop it
+  yourself.
 - **Legacy directories bypass all of the above.** Directories using a
   plain `terraform { source = ... }` block instead of `include "root"`
   don't go through `root.hcl` at all — no nix build, no environment flag,

@@ -1,77 +1,119 @@
-apiVersion: kyverno.io/v1
-kind: ClusterPolicy
+# Direct GPU access is only permitted together with an explicit
+# nvidia.com/gpu: 1 resource limit. See this chart's README.md for the matched
+# paths, the preserved legacy semantics and the CronJob caveat.
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
 metadata:
-  name: block-nvidia-direct-access
+  name: block-nvidia-direct-access-pods
   annotations:
-    policies.kyverno.io/title: Block Direct NVIDIA GPU Access
-    policies.kyverno.io/description: >
-      Blocks pods and pod-creating resources from directly requesting GPU access
-      via NVIDIA_VISIBLE_DEVICES env vars or the nvidia RuntimeClass, unless the
-      pod has a resource limit of 1 for nvidia.com/gpu.
+    policies.kyverno.io/title: Block Direct NVIDIA GPU Access (pods)
+    policies.kyverno.io/description: >-
+      Blocks pods from directly requesting GPU access via NVIDIA_VISIBLE_DEVICES
+      env vars or the nvidia RuntimeClass, unless the pod has a resource limit of
+      1 for nvidia.com/gpu.
 spec:
-  validationFailureAction: Enforce
-  background: true
-  rules:
-    - name: block-nvidia-runtimeclass
-      match:
-        any:
-          - resources:
-              kinds:
-                - Pod
-                - Deployment
-                - StatefulSet
-                - DaemonSet
-                - Job
-                - CronJob
-                - ReplicaSet
-      exclude:
-        any:
-          - resources:
-              namespaces:
-                - nvidia
-      validate:
-        message: "Using the 'nvidia' RuntimeClass directly is not permitted unless nvidia.com/gpu: 1 is set in resource limits."
-        deny:
-          conditions:
-            all:
-              - key: "{{ `{{ request.object.spec.runtimeClassName || request.object.spec.template.spec.runtimeClassName || '' }}` }}"
-                operator: Equals
-                value: nvidia
-              - key: '{{ `{{ request.object.spec.containers[].resources.limits."nvidia.com/gpu" | to_array(@) | [?@ == ''1''] | length(@) }}` }}'
-                operator: Equals
-                value: "0"
-              - key: '{{ `{{ request.object.spec.template.spec.containers[].resources.limits."nvidia.com/gpu" | to_array(@) | [?@ == ''1''] | length(@) }}` }}'
-                operator: Equals
-                value: "0"
-
-    - name: block-nvidia-visible-devices-env
-      match:
-        any:
-          - resources:
-              kinds:
-                - Pod
-                - Deployment
-                - StatefulSet
-                - DaemonSet
-                - Job
-                - CronJob
-                - ReplicaSet
-      exclude:
-        any:
-          - resources:
-              namespaces:
-                - nvidia
-      validate:
-        message: "Setting NVIDIA_VISIBLE_DEVICES is not permitted unless nvidia.com/gpu: 1 is set in resource limits."
-        deny:
-          conditions:
-            all:
-              - key: "{{ `{{ request.object.spec.containers[].env[].name || request.object.spec.template.spec.containers[].env[].name || '' }}` }}"
-                operator: AnyIn
-                value: ["NVIDIA_VISIBLE_DEVICES"]
-              - key: '{{ `{{ request.object.spec.containers[].resources.limits."nvidia.com/gpu" | to_array(@) | [?@ == ''1''] | length(@) }}` }}'
-                operator: Equals
-                value: "0"
-              - key: '{{ `{{ request.object.spec.template.spec.containers[].resources.limits."nvidia.com/gpu" | to_array(@) | [?@ == ''1''] | length(@) }}` }}'
-                operator: Equals
-                value: "0"
+  validationActions:
+    - Deny
+  evaluation:
+    admission:
+      enabled: true
+    background:
+      enabled: true
+  # Kyverno derives a pod-controller variant of this policy unless
+  # spec.autogen.podControllers names the controllers to generate for; that
+  # derived variant denies resources this chart does not match. See this
+  # chart's README.md.
+  autogen:
+    podControllers:
+      controllers: []
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  variables:
+    - name: nvidiaNamespace
+      expression: >-
+        object.metadata.namespace == 'nvidia'
+    - name: runtimeClassName
+      expression: >-
+        has(object.spec.runtimeClassName) ? object.spec.runtimeClassName : ''
+    - name: gpuLimitIsOne
+      expression: >-
+        object.spec.containers.exists(c,
+        has(c.resources) && has(c.resources.limits) &&
+        'nvidia.com/gpu' in c.resources.limits &&
+        string(c.resources.limits['nvidia.com/gpu']) == '1')
+    - name: visibleDevicesEnv
+      expression: >-
+        object.spec.containers.exists(c,
+        has(c.env) && c.env.exists(e, e.name == 'NVIDIA_VISIBLE_DEVICES'))
+  validations:
+    - expression: >-
+        variables.nvidiaNamespace ||
+        variables.runtimeClassName != 'nvidia' ||
+        variables.gpuLimitIsOne
+      message: "Using the 'nvidia' RuntimeClass directly is not permitted unless nvidia.com/gpu: 1 is set in resource limits."
+    - expression: >-
+        variables.nvidiaNamespace ||
+        !variables.visibleDevicesEnv ||
+        variables.gpuLimitIsOne
+      message: "Setting NVIDIA_VISIBLE_DEVICES is not permitted unless nvidia.com/gpu: 1 is set in resource limits."
+---
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: block-nvidia-direct-access-workloads
+  annotations:
+    policies.kyverno.io/title: Block Direct NVIDIA GPU Access (workloads)
+    policies.kyverno.io/description: >-
+      Blocks pod-creating workloads from directly requesting GPU access via
+      NVIDIA_VISIBLE_DEVICES env vars or the nvidia RuntimeClass in their pod
+      template, unless a container has a resource limit of 1 for nvidia.com/gpu.
+spec:
+  validationActions:
+    - Deny
+  evaluation:
+    admission:
+      enabled: true
+    background:
+      enabled: true
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["deployments", "statefulsets", "daemonsets", "replicasets"]
+      - apiGroups: ["batch"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["jobs"]
+  variables:
+    - name: nvidiaNamespace
+      expression: >-
+        object.metadata.namespace == 'nvidia'
+    - name: runtimeClassName
+      expression: >-
+        has(object.spec.template.spec.runtimeClassName) ? object.spec.template.spec.runtimeClassName : ''
+    - name: gpuLimitIsOne
+      expression: >-
+        object.spec.template.spec.containers.exists(c,
+        has(c.resources) && has(c.resources.limits) &&
+        'nvidia.com/gpu' in c.resources.limits &&
+        string(c.resources.limits['nvidia.com/gpu']) == '1')
+    - name: visibleDevicesEnv
+      expression: >-
+        object.spec.template.spec.containers.exists(c,
+        has(c.env) && c.env.exists(e, e.name == 'NVIDIA_VISIBLE_DEVICES'))
+  validations:
+    - expression: >-
+        variables.nvidiaNamespace ||
+        variables.runtimeClassName != 'nvidia' ||
+        variables.gpuLimitIsOne
+      message: "Using the 'nvidia' RuntimeClass directly is not permitted unless nvidia.com/gpu: 1 is set in resource limits."
+    - expression: >-
+        variables.nvidiaNamespace ||
+        !variables.visibleDevicesEnv ||
+        variables.gpuLimitIsOne
+      message: "Setting NVIDIA_VISIBLE_DEVICES is not permitted unless nvidia.com/gpu: 1 is set in resource limits."

@@ -1,0 +1,64 @@
+{{- include "bjw-s.common.loader.init" . }}
+
+{{/*
+  The per-plane rclone argument list. `serve s3 <remote>:` and the port are fixed (the Service names/ports are part of the
+  backup stack's contract); everything after that comes from the plane's values block.
+*/}}
+{{- define "rclone-bridge.args" -}}
+  {{- $remote := .root.Values.rcloneBridge.remote }}
+  {{- $plane := .plane }}
+  {{- $cacheMode := toString $plane.vfsCacheMode -}}
+- serve
+- s3
+- {{ printf "%s:" $remote | quote }}
+- --addr=:8080
+- {{ printf "--vfs-cache-mode=%s" $cacheMode | quote }}
+  {{- if ne $cacheMode "off" }}
+- {{ printf "--vfs-cache-max-size=%s" (toString $plane.vfsCacheMaxSize) | quote }}
+- {{ printf "--vfs-cache-max-age=%s" (toString $plane.vfsCacheMaxAge) | quote }}
+  {{- end }}
+- {{ printf "--dir-cache-time=%s" (toString $plane.dirCacheTime) | quote }}
+{{- end -}}
+
+{{/* Append the hardcoded settings */}}
+{{- define "rclone-bridge.hardcodedValues" -}}
+controllers:
+  data:
+    containers:
+      main:
+        args:
+          {{- include "rclone-bridge.args" (dict "root" . "plane" .Values.rcloneBridge.data) | nindent 10 }}
+        env:
+          - name: RCLONE_CONFIG
+            value: /config/rclone.conf
+          - name: POD_NAME
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.name
+          - name: RCLONE_CACHE_DIR
+            value: /cache/$(POD_NAME)
+          - name: RCLONE_AUTH_KEY
+            valueFrom:
+              secretKeyRef:
+                name: {{ .Values.rcloneBridge.configSecret }}
+                key: authKeyDataPlane
+  backup:
+    containers:
+      main:
+        args:
+          {{- include "rclone-bridge.args" (dict "root" . "plane" .Values.rcloneBridge.backup) | nindent 10 }}
+        env:
+          - name: RCLONE_CONFIG
+            value: /config/rclone.conf
+          - name: RCLONE_AUTH_KEY
+            valueFrom:
+              secretKeyRef:
+                name: {{ .Values.rcloneBridge.configSecret }}
+                key: authKeyBackupPlane
+persistence:
+  config:
+    name: {{ .Values.rcloneBridge.configSecret }}
+{{- end -}}
+
+{{- $_ := mergeOverwrite .Values (include "rclone-bridge.hardcodedValues" . | fromYaml) -}}
+{{ include "bjw-s.common.loader.generate" . }}

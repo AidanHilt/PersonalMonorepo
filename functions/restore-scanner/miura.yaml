@@ -1,0 +1,48 @@
+# restore-scanner — automatic PVC repopulation, dogfooding miura.
+#
+# A schedule-triggered, cluster-local function: no http trigger, because the
+# only caller is its own PingSource child. Every tick it:
+#
+#   1. refreshes the last-known map of PVC (namespace/name) to Longhorn
+#      volumeHandle in the `restore-mappings` ConfigMap in namespace `miura`,
+#      and
+#   2. for a PVC whose name a deleted PVC used to hold, sets
+#      `spec.fromBackup` on the new Longhorn Volume CR to the newest completed
+#      backup URL of that old volume, so Longhorn repopulates the data when the
+#      volume attaches.
+#
+# Why the Volume CR and not the PVC: Longhorn 1.8 has no PVC-annotation restore
+# mechanism. The volume controller initiates a restore from the Volume CR's
+# `spec.fromBackup` at attach time (see `csi/util.go` and
+# `controller/volume_controller.go` in longhorn-manager), so that field is the
+# supported declarative entry point.
+#
+# Which Volume CR: Kubernetes' CSI external-provisioner names a dynamically
+# provisioned volume `pvc-<claim uid>` and passes that name to the driver as the
+# CSI volume name; Longhorn names the Volume CR after the CSI volume name. That
+# naming is a CSI-wide convention, not a Longhorn-specific one. The scanner
+# therefore expects the CR named `pvc-<claim uid>` and, if it is not there yet,
+# keeps the mapping and retries next tick.
+#
+# Race window: the patch only takes effect before the volume attaches. A
+# one-minute schedule keeps that window small, but a volume that is already
+# attaching/attached with an empty `spec.fromBackup` cannot be restored
+# automatically — that case is logged as a WARNING naming the PVC and volume,
+# and the mapping is kept so a later delete/recreate cycle still gets restored.
+#
+# A PVC labelled `backup.aidanhilt.com/auto-restore: "false"` is never restored,
+# and a mapped volume with no completed backup is skipped — in both cases there
+# is nothing to do. Every tick is idempotent, and a failure only logs and leaves
+# the work for the next one.
+#
+# Runtime: the `restore-scanner` ServiceAccount in this namespace (see
+# runtime.serviceAccountName below). The ConfigMap and the ServiceAccount's RBAC
+# are provisioned outside this function; this function only consumes them.
+#
+# Schedule: every minute. The interval is a race-window knob (see above), not a
+# cost knob: a tick is a handful of list/get calls plus one ConfigMap write.
+triggers:
+  schedules:
+    - cron: "*/1 * * * *"
+runtime:
+  serviceAccountName: restore-scanner

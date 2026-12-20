@@ -52,8 +52,9 @@ persistent agent dir under `/var/lib/pi/.pi/`.
 | workdir | your cwd (a repo checkout) | a campaign folder |
 | Nix daemon / mediated `nix` | yes | **no** |
 | Go toolchain env (`GOCACHE`/`GOPATH`) | yes | **no** |
+| helm config/cache (`HELM_*`) | `/tmp/pi-helm`, seeded from this repo's `Chart.lock` files | same — see "Helm in the sandbox" (persona-independent) |
 | Kubernetes API `open_port` | 6443 | **none** |
-| allow-listed egress | Ollama Cloud, GitHub, Go proxy, exa.ai, Nix caches, LAN | Ollama Cloud, exa.ai, `auth.openai.com`, `aonprd.com`, `2e.aonprd.com`, `paizo.com`, LAN (`big-boi-desktop.lan`) |
+| allow-listed egress | Ollama Cloud, GitHub, Go proxy, exa.ai, Nix caches, LAN, helm chart repos | Ollama Cloud, exa.ai, `auth.openai.com`, `aonprd.com`, `2e.aonprd.com`, `paizo.com`, helm chart repos, LAN (`big-boi-desktop.lan`) |
 
 The work persona is unchanged: coding sessions in the monorepo, with the Nix
 daemon, the mediated `nix` command, GitHub/Go egress and the plan/dispatch/
@@ -62,7 +63,11 @@ workdir is a **campaign folder** (markdown notes, encounters, stat blocks)
 where it may create and organize files, its rules answers come from its own
 PF2 knowledge refreshed against the Archives of Nethys (`aonprd.com`,
 `2e.aonprd.com`) or Paizo (`paizo.com`), and it has no build tooling at all
-— no daemon socket, no mediated `nix`, no Go env, no cluster access.
+— no daemon socket, no mediated `nix`, no Go env, no cluster access. (The
+`HELM_*` env row above is not build tooling for that persona: it fixes
+helm's config location in the sandbox, and both profiles carry it because
+the sandbox `HOME` it derives from is the same for both — see "Helm in the
+sandbox" below.)
 
 ```sh
 start-dm-agent                         # campaign folder: ~/Documents/Campaigns
@@ -126,9 +131,10 @@ the final redirect URL or authorization code back at the prompt.
 provider, `bbd-local`, pointing at the `llama-server` router on
 `http://big-boi-desktop.lan:8010/v1` with the single model alias
 `qwen3.5-35b-a3b`. It sits deliberately outside `enabledModels` — it is
-not part of model cycling, it is chosen per dispatch, e.g. the
-`subagent` tool's own `model` parameter set to
-`bbd-local/qwen3.5-35b-a3b`.
+not part of model cycling, it is chosen per dispatch, with
+`agent-plan-create --model bbd-local/qwen3.5-35b-a3b` (the dispatch's
+agent definition is `locked: true`, so the `subagent` tool's own `model`
+parameter cannot override it).
 
 Its `apiKey` is `$LLAMA_API_KEY`, environment interpolation, never a
 value in this repo: the host decrypts the `llama-server-key` agenix
@@ -431,6 +437,36 @@ supports `--server`/`--tls-server-name` (see
 generated kubeconfig's cluster address/SAN, but `cluster-setup` does not
 use them. `--yes` skips the interactive dev/staging confirmation prompt.
 
+## Kubernetes access against the RKE2 `staging-cluster`
+
+`staging-cluster-setup` (`nix/scripts`) runs the same app for the RKE2
+staging cluster after the node reports `Ready`, with two differences that
+both come from where that cluster's credentials live:
+
+```sh
+nix run "$PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#gen-kubeconfig" -- \
+  --yes \
+  --kubeconfig-file <admin kubeconfig fetched from the host> \
+  --server https://big-boi-desktop.lan:6443 \
+  staging-cluster
+```
+
+The cluster's admin kubeconfig is root-only on the host and names
+`127.0.0.1:6443` as its API server. `--kubeconfig-file` makes kubectl read
+that file -- its own current-context (`default`, for RKE2), its CA and its
+client credentials -- instead of the ambient kubeconfig, while `--server`
+replaces the address a sandbox cannot reach with the LAN one. Both names on
+that address are SANs the staging-rke2 module always adds (`tlsSan`, and the
+host's own address), so no `--tls-server-name` is needed. Nothing outside
+`$PI_SANDBOX__KUBECONFIG_DIR` is written: the fetched admin kubeconfig is a
+temporary file `staging-cluster-setup` deletes again, and the sandbox file
+itself only ever carries the scoped ServiceAccount token.
+
+Inside the sandbox, `kubectl --context pi-sandbox-agent@staging-cluster ...`
+then works with no further setup: `profiles/work.base.json` already
+allow-lists `big-boi-desktop.lan` and `192.168.86.40`, and its
+`network.open_port: [6443]` covers the API server port.
+
 ### Sandbox kubeconfig layout (multi-cluster)
 
 The sandbox holds one kubeconfig **file per cluster** plus a merged view,
@@ -481,6 +517,39 @@ default at the RBAC layer is the real backstop — the permission-
 extension `deny` rules on `kubectl apply`/`delete`/`exec`
 (`config/agent/extensions/pi-permission-system/config.json`) are defense
 in depth on top of this, not a substitute for it.
+
+## Helm in the sandbox (`HELM_*`)
+
+helm matters inside a session because the validate workflow runs
+`helm dependency build` before `helm lint` for every chart that declares
+dependencies. Both profiles therefore hand helm a writable config/cache
+location and a seeded chart-repository list, so this works in a fresh
+sandbox with nothing to remember from a previous session:
+
+- `HELM_CONFIG_HOME`, `HELM_CACHE_HOME`, `HELM_DATA_HOME` and
+  `HELM_REPOSITORY_CONFIG` are pinned to `/tmp/pi-helm/...` by each base
+  profile's `environment.set_vars`. helm otherwise derives them from
+  `$HOME` — inside the sandbox that is the `pi` user's own home, and helm
+  insists on writing both its config (`repositories.yaml`,
+  `repositories.lock`) and its chart index cache.
+- At launch, `helm_seed_repositories` (`scripts/lib-common.sh`) writes
+  `/tmp/pi-helm/config/repositories.yaml` from this repository's own
+  `Chart.lock` files — one entry per distinct `http(s)://` chart repo
+  (`https://bjw-s-labs.github.io/helm-charts/` and
+  `https://valkey.io/valkey-helm/` today), with each repo NAME derived
+  from its URL. It only writes the file when it does not exist yet, so
+  anything you or `pi` added with `helm repo add` survives across
+  launches; delete that file (or the whole `/tmp/pi-helm`) to have it
+  re-derived on the next launch. `file://` (this repo's own `lib/` charts)
+  and `oci://` dependencies need no entry and get none.
+- The chart-repository hosts those dependencies live on
+  (`bjw-s-labs.github.io`, `valkey.io`, plus `registry-1.docker.io` for the
+  `oci://` charts) are on both profiles' static allow-list, so a
+  dependency build never triggers an approval prompt.
+
+Nothing here needs to be done by hand: it exists so that
+`helm dependency build kubernetes/helm-charts/applications/<chart>` — and
+anything `agent-validate` runs — just works inside the sandbox.
 
 ## Agent skills (build-time, pinned)
 

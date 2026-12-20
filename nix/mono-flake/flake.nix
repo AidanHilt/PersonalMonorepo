@@ -16,12 +16,12 @@
     nur.url = "github:nix-community/nur";
 
     personalMonorepo = {
-      url = "github:aidanhilt/PersonalMonorepo/project-lockstep/operator-release-test-18";
+      url = "github:aidanhilt/PersonalMonorepo/project-rockhard/backup";
       flake = false;
     };
 
     scripts = {
-      url = "github:aidanhilt/PersonalMonorepo/project-lockstep/operator-release-test-18?dir=nix/scripts";
+      url = "github:aidanhilt/PersonalMonorepo/project-rockhard/backup?dir=nix/scripts";
     };
 
     comin = {
@@ -86,7 +86,7 @@
 
       globals = {
         nixConfig = inputs.personalMonorepo + "/nix";
-        personalMonorepoBranch = "project-lockstep/operator-release-test-18";
+        personalMonorepoBranch = "project-rockhard/backup";
         personalMonorepoURL = "https://github.com/AidanHilt/PersonalMonorepo";
       };
 

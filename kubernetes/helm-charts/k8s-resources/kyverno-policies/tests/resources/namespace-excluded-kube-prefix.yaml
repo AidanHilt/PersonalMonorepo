@@ -1,0 +1,5 @@
+# Expectation: not mutated -- the 'kube-' name prefix is excluded.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kube-demo

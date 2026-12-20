@@ -33,16 +33,16 @@ if [ -z "$PVC_NAME" ]; then
   exit 1
 fi
 
-print_status "Checking if PVC ''$PVC_NAME exists in namespace ''$NAMESPACE"
+print_status "Checking if PVC $PVC_NAME exists in namespace $NAMESPACE"
 
-if ! kubectl get pvc "''$PVC_NAME" -n "''$NAMESPACE" &>/dev/null; then
-  print_error "PVC ''$PVC_NAME not found in namespace ''$NAMESPACE"
+if ! kubectl get pvc "$PVC_NAME" -n "$NAMESPACE" &>/dev/null; then
+  print_error "PVC $PVC_NAME not found in namespace $NAMESPACE"
   exit 1
 fi
 
-print_status "Searching for pods mounting PVC ''$PVC_NAME"
+print_status "Searching for pods mounting PVC $PVC_NAME"
 
-PODS_WITH_PVC=$(kubectl get pods -n "''$NAMESPACE" -o json | jq -r --arg pvc "''$PVC_NAME" '
+PODS_WITH_PVC=$(kubectl get pods -n "$NAMESPACE" -o json | jq -r --arg pvc "$PVC_NAME" '
   .items[] |
   select(.spec.volumes[]?.persistentVolumeClaim.claimName == $pvc) |
   .metadata.name
@@ -54,22 +54,22 @@ if [ -n "$PODS_WITH_PVC" ]; then
 
   EPHEMERAL_CONTAINER_NAME="pvc-manager-$(date +%s)"
 
-  VOLUME_NAME=$(kubectl get pod "''$POD_NAME" -n "''$NAMESPACE" -o json | jq -r --arg pvc "''$PVC_NAME" '
+  VOLUME_NAME=$(kubectl get pod "$POD_NAME" -n "$NAMESPACE" -o json | jq -r --arg pvc "$PVC_NAME" '
     .spec.volumes[] |
     select(.persistentVolumeClaim.claimName == $pvc) |
     .name
   ' | head -n 1)
 
-  kubectl patch pod "''$POD_NAME" -n "''$NAMESPACE" --subresource=ephemeralcontainers --type=strategic -p "{
+  kubectl patch pod "$POD_NAME" -n "$NAMESPACE" --subresource=ephemeralcontainers --type=strategic -p "{
     \"spec\": {
       \"ephemeralContainers\": [{
-        \"name\": \"''$EPHEMERAL_CONTAINER_NAME\",
+        \"name\": \"$EPHEMERAL_CONTAINER_NAME\",
         \"image\": \"busybox\",
         \"command\": [\"sleep\", \"infinity\"],
         \"stdin\": true,
         \"tty\": true,
         \"volumeMounts\": [{
-          \"name\": \"''$VOLUME_NAME\",
+          \"name\": \"$VOLUME_NAME\",
           \"mountPath\": \"/pvc\"
         }]
       }]
@@ -79,13 +79,13 @@ if [ -n "$PODS_WITH_PVC" ]; then
   print_status "Waiting for ephemeral container to be ready"
   sleep 2
 
-  kubectl exec -n "''$NAMESPACE" -it "''$POD_NAME" -c "''$EPHEMERAL_CONTAINER_NAME" -- sh
+  kubectl exec -n "$NAMESPACE" -it "$POD_NAME" -c "$EPHEMERAL_CONTAINER_NAME" -- sh
 else
   print_status "No pods found mounting PVC, creating debug pod"
 
   DEBUG_POD_NAME="debug-pvc-${PVC_NAME}-${RANDOM}"
 
-  kubectl run "''$DEBUG_POD_NAME" -n "''$NAMESPACE" \
+  kubectl run "$DEBUG_POD_NAME" -n "$NAMESPACE" \
     --image=busybox \
     --restart=Never \
     --overrides="{
@@ -102,7 +102,7 @@ else
         \"volumes\": [{
           \"name\": \"pvc\",
           \"persistentVolumeClaim\": {
-            \"claimName\": \"''$PVC_NAME\"
+            \"claimName\": \"$PVC_NAME\"
           }
         }]
       }
@@ -110,11 +110,11 @@ else
     --command -- sleep 3600
 
   print_status "Waiting for debug pod to be ready"
-  kubectl wait --for=condition=ready pod/"''$DEBUG_POD_NAME" -n "''$NAMESPACE" --timeout=60s
+  kubectl wait --for=condition=ready pod/"$DEBUG_POD_NAME" -n "$NAMESPACE" --timeout=60s
 
   print_status "Execing into debug pod"
-  kubectl exec -n "''$NAMESPACE" -it "''$DEBUG_POD_NAME" -- sh
+  kubectl exec -n "$NAMESPACE" -it "$DEBUG_POD_NAME" -- sh
 
   print_status "Cleaning up debug pod"
-  kubectl delete pod "''$DEBUG_POD_NAME" -n "''$NAMESPACE"
+  kubectl delete pod "$DEBUG_POD_NAME" -n "$NAMESPACE"
 fi

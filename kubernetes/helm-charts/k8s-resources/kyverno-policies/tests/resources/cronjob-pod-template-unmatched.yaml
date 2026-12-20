@@ -1,0 +1,22 @@
+# Expectation: allowed -- CronJob pod templates are not matched: no policy
+# lists cronjobs, and block-nvidia-direct-access-pods disables pod-controller
+# autogen. The replaced ClusterPolicy listed CronJob, but none of its object
+# paths resolved below spec.jobTemplate.spec.template, so it denied none.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: gpu-direct
+  namespace: demo
+spec:
+  schedule: "0 3 * * *"
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          runtimeClassName: nvidia
+          containers:
+            - name: app
+              image: busybox:1.36
+              env:
+                - name: NVIDIA_VISIBLE_DEVICES
+                  value: all

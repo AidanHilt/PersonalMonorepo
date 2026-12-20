@@ -1,0 +1,2681 @@
+#!/bin/bash
+# backup-stack-tests - end-to-end verification of the Google Drive backup stack.
+#
+# The stack under test is the rclone-bridge chart (two `rclone serve s3` planes in
+# front of one Google Drive remote), Longhorn's backup target, CNPG's
+# barmanObjectStore and SeaweedFS' remote filer mount, plus the miura
+# restore-scanner function that repopulates re-created PVCs.
+#
+# This script is CONSUME-ONLY with respect to the stack and to miura: it asserts
+# that secrets, Services, CRs and the restore-scanner Function exist and are
+# healthy, and it never deploys or repairs any of them. The only objects it
+# creates are its own test fixtures - a test namespace holding scratch PVCs and
+# marker data, short-lived canary pods next to the Secret each one mounts, and
+# (only with --ephemeral-recurring-job) a short-lived RecurringJob standing in for
+# a group no chart-provisioned job covers - and it removes them again unless
+# --keep is given. The one stack-owned field it sets is the recurring-job group
+# label on the Longhorn volume of its own scratch claim, which is what makes a
+# backup of that claim happen at all (see label_recurring_job_group_on_volume).
+#
+# Tiers (see this script's own README.md for the checklist):
+#   tier0  pipeline plumbing: Vault-synced Secrets, both bridge Services, the
+#          restore-scanner Function, and S3 PUT/GET/HEAD/DELETE canaries against
+#          each plane with each consumer's own SigV4 pair.
+#   tier1  per-consumer backup happy paths: a Longhorn scratch-PVC backup through
+#          the recurring-job group label on its volume, an on-demand CNPG Backup,
+#          and the SeaweedFS filer's remote mount plus a data-plane write/read.
+#   tier2  restore drills: PVC delete/re-create auto-restore, opt-out label skip,
+#          no-backup-history skip, a CNPG scratch cluster bootstrapped from the
+#          backup store, and (with --destructive) a filer metadata rebuild.
+#   tier3  failure drills (requires --destructive): backup-plane pod killed mid
+#          backup, data-plane pod killed mid write, data plane scaled to zero and
+#          resumed, and a cross-replica read-your-write staleness measurement.
+#
+# --longhorn-only narrows every tier to the Longhorn consumer: the bridge backup
+# plane, Longhorn's own credentials, backup and PVC restore drills, and (with
+# --destructive) the backup-plane interruption drill. CNPG and SeaweedFS are then
+# never read, created or cleaned up, which is what lets the Longhorn tiers run
+# while either of them is broken.
+#
+# Full disaster recovery (an empty cluster rebuilt from Drive) is deliberately NOT
+# implemented here: it is a documented runbook, not a script.
+#
+# A scanner wait that times out dumps the tick's delivery path (the PingSource
+# miura generated, the PingSource adapter's rejected deliveries) and the
+# scanner's own log alongside its own error: a `restore-mappings` ConfigMap that
+# never changes is a delivery symptom, not a scanner one. See this script's
+# README.md, "When a scanner wait times out".
+
+#include printing-and-output
+#include args-and-help
+
+set -euo pipefail
+
+# kubectl and jq are flake runtime-dependency placeholders (see
+# nix/scripts/IMPLEMENTERS.md's "Runtime dependencies"): the declarations below
+# keep SC2154 quiet and are rewritten at build time.
+: "${EXE_kubectl:=}" # runtime-dependency placeholder, substituted at build time
+: "${EXE_jq:=}"      # runtime-dependency placeholder, substituted at build time
+# BACKUP_STACK_TESTS_KUBECTL redirects every API call at a stub, which is how the
+# sibling test.sh harness drives the tiers without a cluster.
+readonly KUBECTL="${BACKUP_STACK_TESTS_KUBECTL:-${EXE_kubectl}}"
+readonly JQ="${EXE_jq}"
+
+#--- Options ----------------------------------------------------------------
+NAMESPACE="backup-test"
+TIER=""
+KEEP=false
+DESTRUCTIVE=false
+LONGHORN_ONLY=false
+JOB_GROUP="standard"
+EPHEMERAL_JOB=false
+EPHEMERAL_JOB_CRON="*/5 * * * *"
+LONGHORN_NS="longhorn-system"
+TIMEOUT_MULTIPLIER="1"
+OUTAGE_SECONDS="30"
+FILER_METADATA_PVC=""
+
+args_description "Verify the Google Drive backup stack (rclone-bridge planes, Longhorn, CNPG, SeaweedFS, restore-scanner) end to end, tier by tier. Consume-only: it asserts the stack's resources, never deploys them."
+args_example "$(basename "$0") tier0"
+args_example "$(basename "$0") all --timeout-multiplier 3"
+args_example "$(basename "$0") tier3 --destructive --outage-seconds 60"
+args_example "$(basename "$0") all --longhorn-only --ephemeral-recurring-job"
+args_positional "TIER" TIER "tier0 | tier1 | tier2 | tier3 | all" required
+args_value "-n" "--namespace" NAMESPACE "NAMESPACE" "Namespace for this script's own test fixtures (default: backup-test). A second, concurrent run needs its own: a namespace that already holds another run's fixture claims is refused rather than adopted"
+args_value "" "--job-group" JOB_GROUP "GROUP" "Longhorn recurring-job group the scratch PVC's Longhorn volume is labelled with. The rclone-bridge chart provisions 'standard' (daily, 14 kept) and 'frequent' (4-hourly, 7 kept); a PVC in a group with no enabled RecurringJob is never backed up, so with no chart-provisioned job for the group the recurring-job gate fails, unless --ephemeral-recurring-job is given, which applies a minutes-cadence fixture job for the group instead (default: standard)"
+args_flag "" "--ephemeral-recurring-job" EPHEMERAL_JOB "Let the recurring-job gate apply its own short-lived backup RecurringJob when no chart-provisioned one groups --job-group, so a drill's first backup waits a few minutes instead of a cron interval; cleanup deletes it again"
+args_value "" "--ephemeral-job-cron" EPHEMERAL_JOB_CRON "CRON" "Cron schedule of the --ephemeral-recurring-job fixture job (default: */5 * * * *)"
+args_value "" "--longhorn-ns" LONGHORN_NS "NAMESPACE" "Namespace holding Longhorn's CRs (default: longhorn-system)"
+args_value "" "--timeout-multiplier" TIMEOUT_MULTIPLIER "N" "Multiply every built-in wait. Raise it when the Longhorn RecurringJob's cron interval is long or the restore-scanner's 5-minute tick needs more room (default: 1)"
+args_value "" "--outage-seconds" OUTAGE_SECONDS "N" "How long tier3 keeps the data plane scaled to zero (default: 30)"
+args_value "" "--filer-metadata-pvc" FILER_METADATA_PVC "NAME" "PVC the tier2 filer-metadata drill deletes; discovered from the filer pod's own volumes when unset"
+args_flag "" "--longhorn-only" LONGHORN_ONLY "Limit the run to the Longhorn consumer: the bridge backup plane, Longhorn's credentials, backup and PVC restore drills, and (with --destructive) the backup-plane interruption drill, which kills a pod on the plane CNPG's barman uploads also go through. CNPG and SeaweedFS resources are never read, created or cleaned up, so Longhorn can be exercised while either of them is broken"
+args_flag "-k" "--keep" KEEP "Leave every test fixture and object behind for inspection instead of cleaning up. One-shot fixture pods are still deleted as their logs are captured: a pod that still references a claim keeps kubernetes.io/pvc-protection from letting that claim be deleted or re-created"
+args_flag "-d" "--destructive" DESTRUCTIVE "Allow the drills that delete or scale live stack pods and volumes (required for tier3, and for tier2's filer-metadata drill)"
+
+args_parse "$@" || {
+  rc=$?
+  exit "$(args_rc "$rc")"
+}
+
+#--- Fixed names of the stack under test ------------------------------------
+# These are a hard contract with the rclone-bridge chart, its terraform/Vault
+# wiring and the miura funcrepo; the script asserts them, never changes them.
+readonly BRIDGE_NS="backup"
+readonly POSTGRES_NS="postgres"
+readonly SEAWEEDFS_NS="seaweedfs"
+readonly MIURA_NS="miura"
+
+readonly SECRET_BRIDGE="rclone-bridge-config"
+readonly SECRET_LONGHORN="longhorn-backup-credentials"
+readonly SECRET_CNPG="postgres-backup-credentials"
+readonly SECRET_SEAWEEDFS="seaweedfs-remote-credentials"
+
+readonly SERVICE_DATA="rclone-bridge-data"
+readonly SERVICE_BACKUP="rclone-bridge-backup"
+readonly ENDPOINT_DATA="http://${SERVICE_DATA}.${BRIDGE_NS}.svc.cluster.local:8080"
+readonly ENDPOINT_BACKUP="http://${SERVICE_BACKUP}.${BRIDGE_NS}.svc.cluster.local:8080"
+
+readonly BUCKET_LONGHORN="longhorn-backups"
+readonly BUCKET_CNPG="cnpg-backups"
+readonly BUCKET_SEAWEEDFS="seaweedfs-data"
+
+readonly FILER_SERVICE="seaweedfs-filer-client.${SEAWEEDFS_NS}:8888"
+readonly FILER_MOUNT_DIR="/buckets/gdrive"
+
+readonly RESTORE_SCANNER="restore-scanner"
+readonly RESTORE_SCANNER_SA="restore-scanner"
+readonly SCANNER_CONFIGMAP="restore-mappings"
+readonly AUTO_RESTORE_LABEL="backup.aidanhilt.com/auto-restore"
+readonly JOB_GROUP_LABEL_PREFIX="recurring-job-group.longhorn.io"
+# How the restore is actually initiated (see functions/restore-scanner): Longhorn
+# 1.8 has no PVC-annotation restore mechanism, so the scanner sets spec.fromBackup
+# on the Longhorn Volume CR named `pvc-<claim uid>` (CSI's external-provisioner
+# naming) before that volume attaches. Nothing below looks at PVC annotations.
+readonly VOLUME_NAME_PREFIX="pvc-"
+
+readonly CNPG_CLUSTER="postgres-cluster"
+readonly CNPG_RECOVERY_CLUSTER="backup-stack-tests-recover"
+# The --ephemeral-recurring-job fixture. Deliberately NOT the chart's
+# `longhorn-backup-<group>` shape, so it can never be mistaken for (or deleted
+# as) a chart-provisioned job.
+readonly EPHEMERAL_JOB_NAME="backup-stack-tests-ephemeral"
+
+readonly RUN_ID_LABEL="backup-stack-tests/run-id"
+
+# The restore-scanner's delivery path, read only by the diagnostics a scanner
+# timeout dumps: the tick is a CloudEvent from the `<function>-pingsource-<hash8>`
+# PingSource miura generates for a `triggers.schedules` entry (see
+# kubernetes/operators/operators/miura docs/function.md), delivered by Knative
+# Eventing's PingSource adapter. The Serving label is how a Function's revision
+# pods are selected without deriving the revision's own name.
+readonly EVENTING_NS="knative-eventing"
+readonly PINGSOURCE_ADAPTER="pingsource-mt-adapter"
+readonly KNATIVE_SERVICE_LABEL="serving.knative.dev/service"
+
+#--- Tunables ---------------------------------------------------------------
+readonly CANARY_IMAGE="${BACKUP_STACK_TESTS_CANARY_IMAGE:-rclone/rclone:1.75.1}"
+readonly FIXTURE_IMAGE="${BACKUP_STACK_TESTS_FIXTURE_IMAGE:-busybox:1.36}"
+readonly OBJECT_PREFIX="backup-stack-tests"
+readonly POLL_INTERVAL=5
+# How much of a diagnostic source a failed wait shows: one log tail per source,
+# and a cap on how many lines of any single collected result are printed.
+readonly DIAG_TAIL_LINES=40
+readonly DIAG_MAX_LINES=60
+
+# Base waits in seconds; every one is multiplied by --timeout-multiplier.
+readonly BASE_WAIT=180
+readonly PVC_BIND_WAIT=300
+readonly POD_WAIT=300
+# The one claim-deletion wait the sibling test.sh harness has to be able to
+# expire, for the same reason as SCANNER_WAIT: a deletion held open by
+# kubernetes.io/pvc-protection is a diagnostic path of its own.
+readonly PVC_DELETE_WAIT="${BACKUP_STACK_TESTS_PVC_DELETE_WAIT:-300}"
+readonly BACKUP_WAIT=900
+# The one wait the sibling test.sh harness has to be able to expire: a scanner
+# timeout is a diagnostic path of its own, and the harness cannot spend the real
+# quarter-hour on it. Everything else only scales with --timeout-multiplier.
+readonly SCANNER_WAIT="${BACKUP_STACK_TESTS_SCANNER_WAIT:-900}"
+readonly SCANNER_QUIET_WAIT=780
+readonly CNPG_BACKUP_WAIT=1200
+readonly CNPG_RECOVERY_WAIT=1500
+readonly RESTORE_WAIT=900
+readonly CROSS_PLANE_VISIBILITY_SECONDS=120
+readonly DIR_CACHE_BOUND=60
+
+# The run id is embedded in every object name and label this script creates, so
+# cleanup can find exactly its own fixtures.
+RUN_ID="$(date +%Y%m%d%H%M%S)-${RANDOM}"
+readonly RUN_ID
+# The recorded marker digests are the only state this script keeps on disk;
+# TMPDIR keeps the test harness's copies out of a shared /tmp.
+readonly MARKER_DIR="${TMPDIR:-/tmp}"
+
+PASSED=()
+FAILED=()
+WARNED=()
+SKIPPED=()
+
+# Shared between tiers of one invocation.
+CNPG_BACKUP_NAME=""
+PVC_POD_LOGS=""
+
+#--- Embedded canary script -------------------------------------------------
+# Runs inside an rclone image next to the Secret it mounts. Credentials only ever
+# arrive as environment variables from secretKeyRef; nothing is written to disk
+# except the test object itself.
+CANARY_SCRIPT=$(
+  cat <<'CANARY'
+set -eu
+
+: "${MODE:?}" "${BUCKET:?}" "${KEY:?}" "${PAYLOAD:?}"
+: "${AWS_ACCESS_KEY_ID:?missing access key id}"
+: "${AWS_SECRET_ACCESS_KEY:?missing secret access key}"
+: "${AWS_ENDPOINTS:?missing AWS_ENDPOINTS}"
+: "${VISIBILITY_SECONDS:=90}" "${STRESS_COUNT:=20}" "${STRESS_ATTEMPTS:=5}"
+: "${EXPECTED_ENDPOINT:=}"
+
+if [ -n "$EXPECTED_ENDPOINT" ] && [ "$AWS_ENDPOINTS" != "$EXPECTED_ENDPOINT" ]; then
+  echo "ENDPOINT-MISMATCH expected=$EXPECTED_ENDPOINT actual=$AWS_ENDPOINTS"
+  exit 1
+fi
+
+export RCLONE_CONFIG_BRIDGE_TYPE=s3
+export RCLONE_CONFIG_BRIDGE_PROVIDER=Other
+export RCLONE_CONFIG_BRIDGE_ENDPOINT="$AWS_ENDPOINTS"
+export RCLONE_CONFIG_BRIDGE_ACCESS_KEY_ID="$AWS_ACCESS_KEY_ID"
+export RCLONE_CONFIG_BRIDGE_SECRET_ACCESS_KEY="$AWS_SECRET_ACCESS_KEY"
+export RCLONE_CONFIG_BRIDGE_FORCE_PATH_STYLE=true
+export RCLONE_CONFIG_BRIDGE_NO_CHECK_BUCKET=true
+
+TARGET="bridge:${BUCKET}/${KEY}"
+PAYLOAD_FILE=/tmp/backup-stack-tests-payload
+
+say() { echo "$*"; }
+now() { date +%s; }
+
+# Size field of an `rclone lsjson --stat` document. rclone prints it as
+# `"Size": <n>`, with a space after the colon, and reports an object that does
+# not exist as an empty inode/directory entry with `"Size": -1` (rc 0) rather
+# than failing, so both checks below key off this number, never the exit code.
+stat_size() {
+  printf '%s' "$1" | grep -oE '"Size": *-?[0-9]+' | grep -oE '[-0-9]+'
+}
+
+write_payload() {
+  printf '%s\n' "$PAYLOAD" > "$PAYLOAD_FILE"
+}
+
+put_object() {
+  write_payload
+  rclone copyto --retries 3 "$PAYLOAD_FILE" "$TARGET"
+}
+
+has_payload() {
+  got="$(rclone cat --retries 2 "$TARGET" 2>/dev/null || true)"
+  [ "$got" = "$PAYLOAD" ]
+}
+
+wait_visible() {
+  started="$(now)"
+  while :; do
+    if has_payload; then
+      say "VISIBLE after $(($(now) - started))s"
+      return 0
+    fi
+    if [ "$(($(now) - started))" -ge "$VISIBILITY_SECONDS" ]; then
+      say "NEVER-VISIBLE after $(($(now) - started))s"
+      return 1
+    fi
+    sleep 3
+  done
+}
+
+wait_gone() {
+  started="$(now)"
+  while :; do
+    metadata="$(rclone lsjson --stat "$TARGET" 2>/dev/null || true)"
+    size="$(stat_size "$metadata" || true)"
+    if [ -z "$size" ] || [ "$size" = "-1" ]; then
+      say "GONE after $(($(now) - started))s"
+      return 0
+    fi
+    if [ "$(($(now) - started))" -ge "$VISIBILITY_SECONDS" ]; then
+      say "STILL-PRESENT after $(($(now) - started))s"
+      return 1
+    fi
+    sleep 3
+  done
+}
+
+stress_write() {
+  index=1
+  while [ "$index" -le "$STRESS_COUNT" ]; do
+    key="${KEY}/obj-${index}"
+    attempt=1
+    written=false
+    while [ "$attempt" -le "$STRESS_ATTEMPTS" ]; do
+      if rclone copyto --retries 1 "$PAYLOAD_FILE" "bridge:${BUCKET}/${key}"; then
+        written=true
+        break
+      fi
+      say "retry ${attempt} for ${key}"
+      attempt=$((attempt + 1))
+      sleep 3
+    done
+    if [ "$written" != true ]; then
+      say "WRITE-FAILED ${key}"
+      exit 1
+    fi
+    say "WROTE ${key}"
+    index=$((index + 1))
+    sleep 1
+  done
+}
+
+stale_measure() {
+  worst=0
+  index=1
+  while [ "$index" -le "$STRESS_COUNT" ]; do
+    key="${KEY}/rw-${index}"
+    target="bridge:${BUCKET}/${key}"
+    expected="${PAYLOAD} ${index}"
+    printf '%s\n' "$expected" > "$PAYLOAD_FILE"
+    rclone copyto --retries 3 "$PAYLOAD_FILE" "$target"
+    started="$(now)"
+    elapsed=0
+    while :; do
+      got="$(rclone cat --retries 1 "$target" 2>/dev/null || true)"
+      elapsed="$(($(now) - started))"
+      [ "$got" = "$expected" ] && break
+      if [ "$elapsed" -ge "$VISIBILITY_SECONDS" ]; then
+        break
+      fi
+      sleep 1
+    done
+    if [ "$elapsed" -gt "$worst" ]; then
+      worst="$elapsed"
+    fi
+    say "iteration ${index}: read-your-write after ${elapsed}s"
+    index=$((index + 1))
+  done
+  say "STALEST=${worst}"
+}
+
+write_payload
+say "MODE=${MODE} ENDPOINT=${AWS_ENDPOINTS} BUCKET=${BUCKET} KEY=${KEY}"
+
+case "$MODE" in
+cycle)
+  say "STEP put"
+  put_object
+  say "STEP get"
+  wait_visible || exit 1
+  say "STEP head"
+  metadata="$(rclone lsjson --stat "$TARGET")"
+  expected_size="$(wc -c < "$PAYLOAD_FILE" | tr -d ' ')"
+  actual_size="$(stat_size "$metadata" || true)"
+  if [ "$actual_size" != "$expected_size" ]; then
+    say "HEAD-SIZE-MISMATCH expected=${expected_size} actual=${actual_size:-none}"
+    exit 1
+  fi
+  say "STEP delete"
+  rclone deletefile --retries 3 "$TARGET"
+  wait_gone || exit 1
+  ;;
+put)
+  say "STEP put"
+  put_object
+  ;;
+get)
+  say "STEP get"
+  wait_visible || exit 1
+  ;;
+delete)
+  say "STEP delete"
+  rclone deletefile --retries 3 "$TARGET" || true
+  wait_gone || exit 1
+  ;;
+purge)
+  # Best-effort teardown of everything this run wrote under one prefix.
+  # `rclone lsf` on an already-missing directory also returns rc 0 through the
+  # bridge, with empty output (the same VFS dir-stat fallback behind the
+  # `"Size": -1` quirk noted in stat_size), so the exit code says nothing about
+  # what is left: only non-empty output proves the purge was incomplete.
+  rclone purge "bridge:${BUCKET}/${KEY}" >/dev/null 2>&1 || true
+  if [ -n "$(rclone lsf "bridge:${BUCKET}/${KEY}" 2>/dev/null)" ]; then
+    say "PURGE-INCOMPLETE"
+    exit 1
+  fi
+  say "PURGED"
+  ;;
+expect-failure)
+  if put_object >/dev/null 2>&1; then
+    say "UNEXPECTED-SUCCESS"
+    exit 1
+  fi
+  say "FAILED-AS-EXPECTED"
+  ;;
+stress)
+  stress_write
+  ;;
+stale)
+  stale_measure
+  ;;
+*)
+  say "UNKNOWN-MODE ${MODE}"
+  exit 1
+  ;;
+esac
+
+say "CANARY-OK"
+CANARY
+)
+readonly CANARY_SCRIPT
+
+WRITER_SCRIPT=$(
+  cat <<'WRITER'
+set -eu
+: "${MARKER:?}"
+printf '%s\n' "$MARKER" > /data/marker.txt
+dd if=/dev/urandom of=/data/blob.bin bs=1024 count=64 2>/dev/null
+printf 'BLOB-SHA256=%s\n' "$(sha256sum /data/blob.bin | cut -d' ' -f1)"
+printf 'MARKER=%s\n' "$(cat /data/marker.txt)"
+echo WRITER-OK
+WRITER
+)
+readonly WRITER_SCRIPT
+
+READER_SCRIPT=$(
+  cat <<'READER'
+set -eu
+: "${MARKER:?}"
+if [ ! -f /data/marker.txt ]; then
+  echo NO-MARKER
+  exit 1
+fi
+printf 'BLOB-SHA256=%s\n' "$(sha256sum /data/blob.bin | cut -d' ' -f1)"
+printf 'MARKER=%s\n' "$(cat /data/marker.txt)"
+[ "$(cat /data/marker.txt)" = "$MARKER" ] || {
+  echo MARKER-MISMATCH
+  exit 1
+}
+echo READER-OK
+READER
+)
+readonly READER_SCRIPT
+
+#--- Output helpers ---------------------------------------------------------
+
+# The color constants come from printing-and-output as literal `\033[..m` text,
+# so they reach a terminal through %b rather than %s: %s would print the escape
+# text itself, and the harness that strips color from this script's verdicts
+# expects the escape character.
+section() {
+  printf '\n%b== %s ==%b\n' "$BLUE" "$1" "$NC"
+}
+
+check_pass() {
+  printf '%bPASS%b %s\n' "$GREEN" "$NC" "$1"
+  PASSED+=("$1")
+}
+
+check_fail() {
+  printf '%bFAIL%b %s\n' "$RED" "$NC" "$1"
+  FAILED+=("$1")
+}
+
+check_warn() {
+  printf '%bWARN%b %s\n' "$YELLOW" "$NC" "$1"
+  WARNED+=("$1")
+}
+
+check_skip() {
+  printf '%bSKIP%b %s\n' "$YELLOW" "$NC" "$1"
+  SKIPPED+=("$1")
+}
+
+# step DESCRIPTION COMMAND... - one PASS/FAIL line per check.
+step() {
+  local description="$1"
+  shift
+  if "$@"; then
+    check_pass "$description"
+    return 0
+  fi
+  check_fail "$description"
+  return 1
+}
+
+summary() {
+  local entry
+  print_status "summary: ${#PASSED[@]} passed, ${#WARNED[@]} warned, ${#SKIPPED[@]} skipped, ${#FAILED[@]} failed"
+  for entry in "${FAILED[@]}"; do
+    print_error "  FAILED: $entry"
+  done
+  for entry in "${WARNED[@]}"; do
+    print_warning "  WARNED: $entry"
+  done
+  for entry in "${SKIPPED[@]}"; do
+    print_warning "  SKIPPED: $entry"
+  done
+  if [[ "${#FAILED[@]}" -gt 0 ]]; then
+    return 1
+  fi
+  return 0
+}
+
+#--- Consumer selection -----------------------------------------------------
+
+# longhorn_only - true when --longhorn-only narrowed this run to the Longhorn
+# consumer. Every CNPG- and SeaweedFS-touching step, fixture and cleanup target
+# is skipped, so neither consumer's Secret, canaries, backups, recovery cluster
+# or pods are read, created or removed by such a run.
+longhorn_only() {
+  [[ "$LONGHORN_ONLY" == true ]]
+}
+
+#--- kubectl plumbing -------------------------------------------------------
+
+# kc - kubectl with a request timeout, so no single API call can hang a whole
+# tier on a wedged apiserver.
+kc() {
+  "$KUBECTL" --request-timeout=60s "$@"
+}
+
+# yaml_str VALUE - render VALUE as a JSON (hence YAML) string literal, which is
+# how embedded shell scripts and payloads reach a manifest without quoting games.
+yaml_str() {
+  printf '%s' "$1" | "$JQ" -Rs .
+}
+
+scaled() {
+  printf '%s' "$(($1 * TIMEOUT_MULTIPLIER))"
+}
+
+dump_diagnostics() {
+  local ns="$1"
+  local resource="${2:--}"
+  print_warning "diagnostics for ${ns}/${resource}"
+  if [[ "$resource" != "-" ]]; then
+    kc -n "$ns" describe "$resource" || true
+  fi
+  kc -n "$ns" get events --sort-by=.lastTimestamp 2>/dev/null | tail -n 20 || true
+}
+
+# diag_bounded LABEL COMMAND... - run one diagnostic source and print at most
+# DIAG_MAX_LINES lines of its combined output under LABEL.
+#
+# Best effort by construction: this only ever runs because a wait already failed
+# and reported itself, so a source that errors or floods must not turn the real
+# failure into a different one. It therefore never fails the caller.
+diag_bounded() {
+  local label="$1"
+  shift
+  local out
+  out="$("$@" 2>&1 || true)" || true
+  if [[ -z "$out" ]]; then
+    print_debug "${label}: no output"
+    return 0
+  fi
+
+  local -a lines=()
+  local line
+  while IFS= read -r line; do
+    lines+=("$line")
+  done <<<"$out"
+
+  local start=0
+  if [[ "${#lines[@]}" -gt "$DIAG_MAX_LINES" ]]; then
+    start=$((${#lines[@]} - DIAG_MAX_LINES))
+    print_warning "${label}: ${#lines[@]} lines, showing the last ${DIAG_MAX_LINES}"
+  else
+    print_warning "${label}"
+  fi
+  local index
+  for ((index = start; index < ${#lines[@]}; index++)); do
+    printf '  | %s\n' "${lines[index]}"
+  done
+  return 0
+}
+
+# wait_for DESCRIPTION TIMEOUT DIAG_NAMESPACE DIAG_RESOURCE PREDICATE [ARGS...]
+# Polls PREDICATE until it succeeds or TIMEOUT seconds elapse; on timeout it
+# prints a diagnostic dump (kubectl describe plus recent events) and fails.
+wait_for() {
+  local description="$1"
+  local timeout="$2"
+  local diag_ns="$3"
+  local diag_resource="$4"
+  shift 4
+
+  local deadline=$((SECONDS + timeout))
+  while :; do
+    if "$@"; then
+      return 0
+    fi
+    if [[ "$SECONDS" -ge "$deadline" ]]; then
+      print_error "timed out after ${timeout}s waiting for: ${description}"
+      if [[ "$diag_ns" != "-" ]]; then
+        dump_diagnostics "$diag_ns" "$diag_resource"
+      fi
+      return 1
+    fi
+    sleep "$POLL_INTERVAL"
+  done
+}
+
+# wait_pod_terminal NAMESPACE POD TIMEOUT DESCRIPTION - waits for a one-shot pod
+# to reach a terminal phase, failing fast on Failed instead of burning the whole
+# timeout.
+wait_pod_terminal() {
+  local ns="$1"
+  local pod="$2"
+  local timeout="$3"
+  local description="$4"
+  local deadline=$((SECONDS + timeout))
+  local phase
+
+  while :; do
+    phase="$(kc -n "$ns" get pod "$pod" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+    case "$phase" in
+    Succeeded) return 0 ;;
+    Failed)
+      print_error "pod ${ns}/${pod} failed while ${description}"
+      return 1
+      ;;
+    esac
+    if [[ "$SECONDS" -ge "$deadline" ]]; then
+      print_error "timed out after ${timeout}s waiting for pod ${ns}/${pod} (${description}); phase is '${phase:-unknown}'"
+      dump_diagnostics "$ns" "$pod"
+      return 1
+    fi
+    sleep "$POLL_INTERVAL"
+  done
+}
+
+#--- Secrets, Services, miura ----------------------------------------------
+
+assert_secret_keys() {
+  local ns="$1"
+  local name="$2"
+  shift 2
+
+  local keys
+  if ! kc -n "$ns" get secret "$name" >/dev/null 2>&1; then
+    print_error "Secret ${ns}/${name} does not exist (VaultStaticSecret not synced, or the rclone-bridge group is not enabled for this cluster)"
+    return 1
+  fi
+  if ! keys="$(kc -n "$ns" get secret "$name" -o json 2>/dev/null | "$JQ" -r '.data // {} | keys[]')"; then
+    print_error "Secret ${ns}/${name} is not readable"
+    return 1
+  fi
+  if [[ -z "$keys" ]]; then
+    print_error "Secret ${ns}/${name} has no data (VaultStaticSecret not synced?)"
+    return 1
+  fi
+
+  local -a missing=()
+  local key
+  for key in "$@"; do
+    if ! grep -qxF -e "$key" <<<"$keys"; then
+      missing+=("$key")
+    fi
+  done
+  if [[ "${#missing[@]}" -gt 0 ]]; then
+    print_error "Secret ${ns}/${name} is missing key(s): ${missing[*]} (present: $(tr '\n' ' ' <<<"$keys"))"
+    return 1
+  fi
+  return 0
+}
+
+assert_service() {
+  local ns="$1"
+  local name="$2"
+  if ! kc -n "$ns" get service "$name" >/dev/null 2>&1; then
+    print_error "Service ${ns}/${name} not found (is the rclone-bridge chart synced?)"
+    return 1
+  fi
+  local endpoints
+  endpoints="$(kc -n "$ns" get endpoints "$name" -o json 2>/dev/null |
+    "$JQ" -r '[.subsets[]?.addresses[]?.ip] | length')" || return 1
+  if [[ "${endpoints:-0}" -eq 0 ]]; then
+    print_error "Service ${ns}/${name} has no ready endpoints"
+    return 1
+  fi
+  return 0
+}
+
+function_ready() {
+  local status
+  status="$(kc -n "$MIURA_NS" get functions.miura.io "$1" \
+    -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)"
+  [[ "$status" == "True" ]]
+}
+
+assert_restore_scanner() {
+  if ! kc -n "$MIURA_NS" get functions.miura.io "$RESTORE_SCANNER" >/dev/null 2>&1; then
+    print_error "Function ${MIURA_NS}/${RESTORE_SCANNER} does not exist. It is owned by the miura-funcrepo (functions/restore-scanner/miura.yaml); this script never deploys it - check the FunctionRepository's Synced condition."
+    return 1
+  fi
+  if ! wait_for "Function ${MIURA_NS}/${RESTORE_SCANNER} Ready" "$(scaled "$BASE_WAIT")" \
+    "$MIURA_NS" "function.miura.io/${RESTORE_SCANNER}" function_ready "$RESTORE_SCANNER"; then
+    return 1
+  fi
+  if ! kc -n "$MIURA_NS" get serviceaccount "$RESTORE_SCANNER_SA" >/dev/null 2>&1; then
+    print_error "ServiceAccount ${MIURA_NS}/${RESTORE_SCANNER_SA} is missing: the rclone-bridge chart provisions it (restoreScanner.enabled), and the scanner patches PVCs and Longhorn volumes with it."
+    return 1
+  fi
+  if ! kc -n "$MIURA_NS" get configmap "$SCANNER_CONFIGMAP" >/dev/null 2>&1; then
+    print_error "ConfigMap ${MIURA_NS}/${SCANNER_CONFIGMAP} is missing: the restore-scanner consumes it as its state, and the rclone-bridge chart provisions it."
+    return 1
+  fi
+  return 0
+}
+
+#--- Canary pods ------------------------------------------------------------
+# Every S3 canary mounts ONE consumer Secret, in that consumer's own namespace
+# (a Secret cannot be mounted across namespaces), and never writes the
+# credentials anywhere: they reach the pod only as env from secretKeyRef.
+#
+# canary_start NAMESPACE SECRET ACCESS_KEY_ID_KEY SECRET_ACCESS_KEY_KEY BUCKET \
+#              KEY PAYLOAD MODE EXPECTED_ENDPOINT [NAME=VALUE...]
+# Prints the created pod's name on stdout.
+canary_start() {
+  local ns="$1"
+  local secret="$2"
+  local access_key_id_key="$3"
+  local secret_access_key_key="$4"
+  local bucket="$5"
+  local key="$6"
+  local payload="$7"
+  local mode="$8"
+  local expected_endpoint="$9"
+  shift 9
+
+  local pod
+  pod="backup-stack-tests-canary-$(tr '[:upper:]' '[:lower:]' <<<"$mode")-${RANDOM}"
+
+  local extra_env=""
+  local entry name value
+  for entry in "$@"; do
+    name="${entry%%=*}"
+    value="${entry#*=}"
+    extra_env="${extra_env}        - name: ${name}
+          value: $(yaml_str "$value")
+"
+  done
+
+  kc apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ${pod}
+  namespace: ${ns}
+  labels:
+    app.kubernetes.io/managed-by: backup-stack-tests
+    ${RUN_ID_LABEL}: ${RUN_ID}
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65534
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: canary
+      image: ${CANARY_IMAGE}
+      command:
+        - /bin/sh
+        - -c
+        - $(yaml_str "$CANARY_SCRIPT")
+      env:
+        - name: MODE
+          value: $(yaml_str "$mode")
+        - name: BUCKET
+          value: $(yaml_str "$bucket")
+        - name: KEY
+          value: $(yaml_str "$key")
+        - name: PAYLOAD
+          value: $(yaml_str "$payload")
+        - name: EXPECTED_ENDPOINT
+          value: $(yaml_str "$expected_endpoint")
+        - name: TMPDIR
+          value: /tmp
+        - name: HOME
+          value: /tmp
+        - name: AWS_ACCESS_KEY_ID
+          valueFrom:
+            secretKeyRef:
+              name: ${secret}
+              key: ${access_key_id_key}
+        - name: AWS_SECRET_ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: ${secret}
+              key: ${secret_access_key_key}
+        - name: AWS_ENDPOINTS
+          valueFrom:
+            secretKeyRef:
+              name: ${secret}
+              key: AWS_ENDPOINTS
+${extra_env}      resources:
+        requests:
+          cpu: 10m
+          memory: 32Mi
+        limits:
+          memory: 192Mi
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+      volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+  volumes:
+    - name: tmp
+      emptyDir: {}
+EOF
+
+  if ! kc -n "$ns" get pod "$pod" >/dev/null 2>&1; then
+    print_error "could not create the ${mode} canary pod in ${ns}"
+    return 1
+  fi
+  printf '%s' "$pod"
+}
+
+# canary_wait NAMESPACE POD DESCRIPTION [TIMEOUT] - 0 only if the pod succeeded.
+# Leaves the pod's log in PVC_POD_LOGS.
+canary_wait() {
+  local ns="$1"
+  local pod="$2"
+  local description="$3"
+  local timeout="${4:-$(scaled "$POD_WAIT")}"
+
+  if ! wait_pod_terminal "$ns" "$pod" "$timeout" "running the ${description}"; then
+    PVC_POD_LOGS="$(kc -n "$ns" logs "$pod" 2>&1 || true)"
+    print_error "canary pod ${ns}/${pod} did not succeed; its log follows"
+    printf '%s\n' "$PVC_POD_LOGS"
+    return 1
+  fi
+  PVC_POD_LOGS="$(kc -n "$ns" logs "$pod" 2>&1 || true)"
+  print_debug "canary ${ns}/${pod} log: $(tr '\n' ' ' <<<"$PVC_POD_LOGS")"
+  return 0
+}
+
+# canary_run - start plus wait, for the common fire-and-check case.
+canary_run() {
+  local ns="$1"
+  local mode="$8"
+  local bucket="$5"
+  local pod
+  if ! pod="$(canary_start "$@")"; then
+    print_error "could not create the ${mode} canary pod in ${ns}"
+    return 1
+  fi
+  canary_wait "$ns" "$pod" "${mode} canary on ${bucket} (${pod})"
+}
+
+#--- Fixture pods (scratch PVC writers/readers) -----------------------------
+
+# run_pvc_pod NAMESPACE PVC NAME_SUFFIX SCRIPT [MARKER] - runs a one-shot pod
+# mounting the PVC, leaving its log in PVC_POD_LOGS. Returns 0 only if it
+# succeeded.
+run_pvc_pod() {
+  local ns="$1"
+  local pvc="$2"
+  local suffix="$3"
+  local script="$4"
+  local marker="${5:--}"
+
+  # The run id in the name is what keeps a leftover fixture from an earlier run
+  # (--keep, or an interrupted one) harmless: it can never share a name with
+  # this run's pod, and a Pod's env is immutable, so an apply onto an existing
+  # pod is rejected rather than turned into an update.
+  local pod="backup-stack-tests-${RUN_ID}-${suffix}"
+  PVC_POD_LOGS=""
+
+  if ! kc apply -f - >/dev/null <<EOF; then
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ${pod}
+  namespace: ${ns}
+  labels:
+    app.kubernetes.io/managed-by: backup-stack-tests
+    ${RUN_ID_LABEL}: ${RUN_ID}
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: fixture
+      image: ${FIXTURE_IMAGE}
+      command:
+        - /bin/sh
+        - -ec
+        - $(yaml_str "$script")
+      env:
+        - name: MARKER
+          value: $(yaml_str "$marker")
+      resources:
+        requests:
+          cpu: 10m
+          memory: 16Mi
+        limits:
+          memory: 128Mi
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop:
+            - ALL
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: ${pvc}
+EOF
+    print_error "could not apply the fixture pod ${ns}/${pod} for PVC ${pvc}"
+    return 1
+  fi
+  local status=0
+  if ! wait_pod_terminal "$ns" "$pod" "$(scaled "$POD_WAIT")" "using PVC ${pvc}"; then
+    # Read before the pod goes away: its log only exists while it does.
+    PVC_POD_LOGS="$(kc -n "$ns" logs "$pod" 2>&1 || true)"
+    print_error "fixture pod ${ns}/${pod} failed; its log follows"
+    printf '%s\n' "$PVC_POD_LOGS"
+    status=1
+  else
+    PVC_POD_LOGS="$(kc -n "$ns" logs "$pod" 2>&1 || true)"
+  fi
+
+  # A finished pod still references its claim, and kubernetes.io/pvc-protection
+  # holds a claim in Terminating for as long as it does -- so a restore drill that
+  # deletes and re-creates the claim would wait forever on a leftover writer pod.
+  # This pod's name carries this run id, so it is this run's own fixture, and it is
+  # removed here rather than left to cleanup. --keep does not keep it for the same
+  # reason: a kept pod would block every later claim deletion in the namespace.
+  if ! delete_fixture_pod "$ns" "$pod" "the fixture pod for PVC ${pvc}"; then
+    print_error "PVC ${pvc} stays in use while ${ns}/${pod} exists, so no drill can delete or re-create it"
+    return 1
+  fi
+  return "$status"
+}
+
+# pod_absent NAMESPACE POD - true once a pod is gone from the API.
+pod_absent() {
+  ! kc -n "$1" get pod "$2" >/dev/null 2>&1
+}
+
+# pvc_absent NAMESPACE PVC - true once a claim is gone from the API.
+pvc_absent() {
+  ! kc -n "$1" get pvc "$2" >/dev/null 2>&1
+}
+
+# delete_fixture_pod NAMESPACE POD DESCRIPTION - remove one of this run's own
+# one-shot fixture pods and wait, bounded, until it is gone. Never given another
+# run's pod: every fixture pod name carries this run id.
+delete_fixture_pod() {
+  local ns="$1"
+  local pod="$2"
+  local description="$3"
+  if ! kc -n "$ns" delete pod "$pod" --ignore-not-found --wait=false >/dev/null; then
+    print_error "could not request deletion of ${description} ${ns}/${pod}"
+    return 1
+  fi
+  wait_for "${description} ${ns}/${pod} to be gone" "$(scaled "$POD_WAIT")" \
+    "$ns" "pod/${pod}" pod_absent "$ns" "$pod"
+}
+
+#--- Longhorn ---------------------------------------------------------------
+
+pvc_bound() {
+  [[ "$(kc -n "$1" get pvc "$2" -o jsonpath='{.status.phase}' 2>/dev/null || true)" == "Bound" ]]
+}
+
+pvc_volume_handle() {
+  local pv
+  pv="$(kc -n "$1" get pvc "$2" -o jsonpath='{.spec.volumeName}' 2>/dev/null || true)"
+  if [[ -z "$pv" ]]; then
+    return 1
+  fi
+  kc get pv "$pv" -o jsonpath='{.spec.csi.volumeHandle}' 2>/dev/null
+}
+
+pvc_is_longhorn_backed() {
+  local pv
+  pv="$(kc -n "$1" get pvc "$2" -o jsonpath='{.spec.volumeName}' 2>/dev/null || true)"
+  if [[ -z "$pv" ]]; then
+    print_error "PVC ${1}/${2} is not bound, so its storage driver cannot be checked"
+    return 1
+  fi
+  local driver
+  driver="$(kc get pv "$pv" -o jsonpath='{.spec.csi.driver}' 2>/dev/null || true)"
+  if [[ "$driver" != "driver.longhorn.io" ]]; then
+    print_error "PVC ${1}/${2} is backed by '${driver:-no CSI driver}', not driver.longhorn.io - the restore drills only mean something on Longhorn"
+    return 1
+  fi
+  return 0
+}
+
+recurring_job_for_group() {
+  local matches
+  # shellcheck disable=SC2016 # single-quoted on purpose: this is jq syntax, not shell
+  local query='
+      [ .items[]
+        | select(.spec.task == "backup")
+        | select((.spec.enabled // true) != false)
+        | select(((.spec.groups // []) | index($group)) != null)
+        | .metadata.name ] | length'
+  matches="$(kc -n "$LONGHORN_NS" get recurringjobs.longhorn.io -o json 2>/dev/null |
+    "$JQ" -r --arg group "$JOB_GROUP" "$query")" || return 1
+  if [[ "${matches:-0}" -lt 1 ]]; then
+    print_error "no enabled RecurringJob with task=backup lists '${JOB_GROUP}' in spec.groups, so labelling a PVC with ${JOB_GROUP_LABEL_PREFIX}/${JOB_GROUP} triggers nothing. The rclone-bridge chart provisions these (longhornRecurringJobs: groups standard and frequent); this script never creates them."
+    return 1
+  fi
+  return 0
+}
+
+# ephemeral_recurring_job_enabled - read the --ephemeral-recurring-job fixture
+# back: it must exist and carry an enabled spec. A job longhorn-manager has
+# picked up but not yet reported on still counts (enabled defaults to true), the
+# same reading a chart-provisioned job gets in recurring_job_for_group.
+ephemeral_recurring_job_enabled() {
+  local name
+  # shellcheck disable=SC2016 # single-quoted on purpose: this is jq syntax, not shell
+  local query='select((.spec.enabled // true) != false) | .metadata.name'
+  name="$(kc -n "$LONGHORN_NS" get recurringjobs.longhorn.io "$EPHEMERAL_JOB_NAME" -o json 2>/dev/null |
+    "$JQ" -r "$query")" || return 1
+  [[ "$name" == "$EPHEMERAL_JOB_NAME" ]]
+}
+
+# ensure_recurring_job_for_group - the Longhorn gate. An enabled backup job
+# already grouping $JOB_GROUP (normally a chart-provisioned one) is asserted and
+# nothing is created, which stays the consume-only behaviour. With
+# --ephemeral-recurring-job a missing job is not a failure: this script applies
+# its own minutes-cadence fixture instead, so the scratch PVC's first backup is
+# cron-bound for minutes rather than for the chart's daily or 4-hourly interval.
+# Cleanup deletes that fixture again; without the flag the failure is unchanged.
+# tier1 runs the gate before its backup drill, and a standalone --longhorn-only
+# tier2 or tier3 run runs it itself, because neither goes through tier1.
+ensure_recurring_job_for_group() {
+  if recurring_job_for_group >/dev/null 2>&1; then
+    return 0
+  fi
+  if [[ "$EPHEMERAL_JOB" != true ]]; then
+    # Re-run unsilenced, so the message is the one a consume-only run has always
+    # printed.
+    recurring_job_for_group
+    return 1
+  fi
+
+  print_warning "no enabled RecurringJob groups '${JOB_GROUP}'; --ephemeral-recurring-job: applying the fixture job ${LONGHORN_NS}/${EPHEMERAL_JOB_NAME} on cron '${EPHEMERAL_JOB_CRON}' instead"
+  if ! kc apply -f - >/dev/null <<EOF; then
+apiVersion: longhorn.io/v1beta2
+kind: RecurringJob
+metadata:
+  name: ${EPHEMERAL_JOB_NAME}
+  namespace: ${LONGHORN_NS}
+  labels:
+    app.kubernetes.io/managed-by: backup-stack-tests
+    ${RUN_ID_LABEL}: ${RUN_ID}
+spec:
+  # A RecurringJob is namespaced, but Longhorn only ever reads them from its own
+  # namespace, exactly like the chart's own longhornRecurringJobs.
+  # Longhorn 1.8's datastore validation rejects a job whose spec.name is empty or
+  # differs from metadata.name ("invalid job Name empty"), so both carry it.
+  name: ${EPHEMERAL_JOB_NAME}
+  cron: $(yaml_str "$EPHEMERAL_JOB_CRON")
+  task: backup
+  # The label side of the contract: the scratch PVC carries
+  # ${JOB_GROUP_LABEL_PREFIX}/${JOB_GROUP}: enabled, so this job's group picks it up.
+  groups:
+    - $(yaml_str "$JOB_GROUP")
+  retain: 2
+  concurrency: 1
+  parameters: {}
+EOF
+    print_error "the API server rejected the ephemeral RecurringJob ${LONGHORN_NS}/${EPHEMERAL_JOB_NAME} (its error is above), and nothing else groups '${JOB_GROUP}', so no backup can start"
+    return 1
+  fi
+
+  if ! ephemeral_recurring_job_enabled; then
+    print_error "the ephemeral RecurringJob ${LONGHORN_NS}/${EPHEMERAL_JOB_NAME} is unreadable or came back disabled"
+    return 1
+  fi
+  return 0
+}
+
+# longhorn_backup_count VOLUME STATE - how many Backup CRs of VOLUME are in STATE
+# ("any" counts every state).
+longhorn_backup_count() {
+  local volume="$1"
+  local state="$2"
+  # shellcheck disable=SC2016 # single-quoted on purpose: this is jq syntax, not shell
+  local query='
+      [ .items[]
+        | select(.status.volumeName == $volume)
+        | select($state == "any" or .status.state == $state) ] | length'
+  kc -n "$LONGHORN_NS" get backups.longhorn.io -o json 2>/dev/null |
+    "$JQ" -r --arg volume "$volume" --arg state "$state" "$query"
+}
+
+backup_count_at_least() {
+  local count
+  count="$(longhorn_backup_count "$1" "$3")" || return 1
+  [[ "${count:-0}" -ge "$2" ]]
+}
+
+completed_backups_at_least() {
+  local count
+  count="$(longhorn_backup_count "$1" "Completed")" || return 1
+  [[ "${count:-0}" -ge "$2" ]]
+}
+
+# volume_cr_name_for_pvc NAMESPACE PVC - the name of the Longhorn Volume CR a
+# claim's volume is created under: `pvc-<claim uid>`. That is CSI's
+# external-provisioner naming (the CLAIM's uid, not the volume handle this script
+# otherwise tracks), it is what functions/restore-scanner derives when deciding
+# where to patch spec.fromBackup, and unlike a handle it is known before the
+# volume exists or the claim binds.
+volume_cr_name_for_pvc() {
+  local uid
+  uid="$(kc -n "$1" get pvc "$2" -o jsonpath='{.metadata.uid}' 2>/dev/null)" || return 1
+  if [[ -z "$uid" ]]; then
+    return 1
+  fi
+  printf '%s%s' "$VOLUME_NAME_PREFIX" "$uid"
+}
+
+# volume_from_backup VOLUME - spec.fromBackup of one Longhorn Volume CR, or ""
+# when the volume does not exist (yet) or carries no restore reference.
+volume_from_backup() {
+  kc -n "$LONGHORN_NS" get volumes.longhorn.io "$1" -o json 2>/dev/null |
+    "$JQ" -r '.spec.fromBackup // ""'
+}
+
+# recurring_job_group_label_value VOLUME - the value of the --job-group label on
+# one Longhorn Volume CR, or "" when the volume carries none.
+recurring_job_group_label_value() {
+  local key="${JOB_GROUP_LABEL_PREFIX}/${JOB_GROUP}"
+  # shellcheck disable=SC2016 # single-quoted on purpose: this is jq syntax, not shell
+  local query='.metadata.labels[$key] // ""'
+  kc -n "$LONGHORN_NS" get volumes.longhorn.io "$1" -o json 2>/dev/null |
+    "$JQ" -r --arg key "$key" "$query"
+}
+
+# label_recurring_job_group_on_volume NAMESPACE PVC - attach --job-group to the
+# claim's Longhorn Volume CR, then read it back. Longhorn's RecurringJobs select
+# volumes, not claims: the group has to be on the volume, and a claim labelled
+# on its own leaves its volume ungrouped, so no backup ever starts. Both the
+# patch and the readback failing are reported here and now, before anything
+# waits on a backup that would never come.
+label_recurring_job_group_on_volume() {
+  local ns="$1"
+  local name="$2"
+  local key="${JOB_GROUP_LABEL_PREFIX}/${JOB_GROUP}"
+  local volume value
+
+  # The CR is named after the claim's own uid (CSI's external-provisioner
+  # naming, see volume_cr_name_for_pvc), so this can only ever address the
+  # volume of the claim it was given - never a plain or unrelated one.
+  if ! volume="$(volume_cr_name_for_pvc "$ns" "$name")" || [[ -z "$volume" ]]; then
+    print_error "could not resolve the Longhorn volume of ${ns}/${name} (${VOLUME_NAME_PREFIX}<claim uid>), so ${key}=enabled cannot be attached and no RecurringJob in group '${JOB_GROUP}' will back the claim up"
+    return 1
+  fi
+  if ! kc -n "$LONGHORN_NS" label volumes.longhorn.io "$volume" --overwrite "${key}=enabled" >/dev/null; then
+    print_error "the API server rejected labelling Longhorn volume ${LONGHORN_NS}/${volume} with ${key}=enabled, so no RecurringJob in group '${JOB_GROUP}' will back it up"
+    return 1
+  fi
+  value="$(recurring_job_group_label_value "$volume" || true)"
+  if [[ "$value" != "enabled" ]]; then
+    print_error "Longhorn volume ${LONGHORN_NS}/${volume} reads back ${key}='${value}' instead of 'enabled' after being labelled, so no RecurringJob in group '${JOB_GROUP}' will back up its claim"
+    return 1
+  fi
+  return 0
+}
+
+# volume_of_pvc_has_from_backup NAMESPACE PVC - the assertion every restore drill
+# is built on: the volume a re-created claim will be bound to carries a non-empty
+# spec.fromBackup. It is resolved by the CSI name `pvc-<claim uid>` rather than
+# through the claim's current PV, because the scanner patches the volume while it
+# is still pre-attach - before any PV exists for the claim to point at.
+volume_of_pvc_has_from_backup() {
+  local name
+  name="$(volume_cr_name_for_pvc "$1" "$2")" || return 1
+  [[ -n "$(volume_from_backup "$name")" ]]
+}
+
+#--- CNPG -------------------------------------------------------------------
+
+cnpg_barman_destination() {
+  kc -n "$POSTGRES_NS" get cluster.postgresql.cnpg.io "$CNPG_CLUSTER" -o json 2>/dev/null |
+    "$JQ" -r '.spec.backup.barmanObjectStore.destinationPath // ""'
+}
+
+cnpg_primary_pod() {
+  local pod
+  # shellcheck disable=SC2016 # single-quoted on purpose: this is jq syntax, not shell
+  local primary_query='
+      [ .items[]
+        | select(.metadata.labels["cnpg.io/cluster"] == $cluster)
+        | select(.metadata.labels["cnpg.io/instanceRole"] == "primary")
+        | .metadata.name ] | first // ""'
+  # shellcheck disable=SC2016 # single-quoted on purpose: this is jq syntax, not shell
+  local any_query='
+        [ .items[]
+          | select(.metadata.labels["cnpg.io/cluster"] == $cluster)
+          | .metadata.name ] | first // ""'
+  pod="$(kc -n "$POSTGRES_NS" get pods -o json 2>/dev/null |
+    "$JQ" -r --arg cluster "$CNPG_CLUSTER" "$primary_query")" || return 1
+  if [[ -z "$pod" ]]; then
+    pod="$(kc -n "$POSTGRES_NS" get pods -o json 2>/dev/null |
+      "$JQ" -r --arg cluster "$CNPG_CLUSTER" "$any_query")" || return 1
+  fi
+  printf '%s' "$pod"
+}
+
+cnpg_marker_insert() {
+  local marker="$1"
+  local pod
+  if ! pod="$(cnpg_primary_pod)"; then
+    return 1
+  fi
+  if [[ -z "$pod" ]]; then
+    print_error "no pod found for CNPG cluster ${POSTGRES_NS}/${CNPG_CLUSTER}"
+    return 1
+  fi
+  kc -n "$POSTGRES_NS" exec "$pod" -c postgres -- \
+    psql -U postgres -d postgres -v ON_ERROR_STOP=1 \
+    -c "CREATE TABLE IF NOT EXISTS backup_stack_tests (marker text primary key, created_at timestamptz not null default now());" \
+    -c "INSERT INTO backup_stack_tests (marker) VALUES ('${marker}') ON CONFLICT DO NOTHING;" >/dev/null
+}
+
+cnpg_backup_completed() {
+  local phase
+  phase="$(kc -n "$POSTGRES_NS" get backup.postgresql.cnpg.io "$1" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+  [[ "$phase" == "completed" ]]
+}
+
+# ensure_cnpg_backup - guarantee a completed Backup CR containing this run's
+# marker row exists, creating one when tier1 has not already done so.
+ensure_cnpg_backup() {
+  if [[ -n "$CNPG_BACKUP_NAME" ]] && cnpg_backup_completed "$CNPG_BACKUP_NAME"; then
+    return 0
+  fi
+
+  local destination
+  if ! destination="$(cnpg_barman_destination)"; then
+    return 1
+  fi
+  if [[ -z "$destination" ]]; then
+    print_error "CNPG cluster ${POSTGRES_NS}/${CNPG_CLUSTER} has no spec.backup.barmanObjectStore.destinationPath: backups are not enabled for it, so there is nothing to restore from"
+    return 1
+  fi
+
+  if ! cnpg_marker_insert "backup-stack-tests-${RUN_ID}-marker"; then
+    print_error "could not write the marker row into ${POSTGRES_NS}/${CNPG_CLUSTER}"
+    return 1
+  fi
+
+  CNPG_BACKUP_NAME="backup-stack-tests-${RUN_ID}"
+  kc apply -f - >/dev/null <<EOF
+apiVersion: postgresql.cnpg.io/v1
+kind: Backup
+metadata:
+  name: ${CNPG_BACKUP_NAME}
+  namespace: ${POSTGRES_NS}
+  labels:
+    app.kubernetes.io/managed-by: backup-stack-tests
+    ${RUN_ID_LABEL}: ${RUN_ID}
+spec:
+  cluster:
+    name: ${CNPG_CLUSTER}
+  method: barmanObjectStore
+EOF
+
+  if ! kc -n "$POSTGRES_NS" get backup.postgresql.cnpg.io "$CNPG_BACKUP_NAME" >/dev/null 2>&1; then
+    print_error "could not create the CNPG Backup ${POSTGRES_NS}/${CNPG_BACKUP_NAME}"
+    return 1
+  fi
+
+  wait_for "CNPG Backup ${CNPG_BACKUP_NAME} to complete" "$(scaled "$CNPG_BACKUP_WAIT")" \
+    "$POSTGRES_NS" "backup.postgresql.cnpg.io/${CNPG_BACKUP_NAME}" cnpg_backup_completed "$CNPG_BACKUP_NAME"
+}
+
+#--- Restore-scanner state and diagnostics ----------------------------------
+#
+# The scanner's contract with this script has two halves: the ConfigMap it keeps
+# (pvc.<ns>_<claim> for a live claim, deleted.<ns>_<claim> for the volume a vanished
+# one was bound to) and the restore itself, which it performs by setting
+# spec.fromBackup on the Longhorn Volume CR named `pvc-<claim uid>` while that
+# volume is still pre-attach. There is no PVC annotation or PV annotation
+# involved, so the drills assert the Volume CR's own field.
+#
+# A scanner wait that times out is usually not the scanner's own code, so a
+# timeout also dumps how the tick is delivered:
+
+# scanner_pingsources - one line per PingSource miura generated for the scanner:
+# its name, Ready status and the sink it delivers to.
+scanner_pingsources() {
+  # shellcheck disable=SC2016 # single-quoted on purpose: this is jq syntax, not shell
+  local query='
+      [ .items[]
+        | { name: .metadata.name,
+            ready: ([.status.conditions[]? | select(.type == "Ready") | (.status + ":" + (.reason // "no-reason"))] | first // "no Ready condition"),
+            sink: (.status.sinkUri // "-") } ]
+      | if length == 0 then "no PingSource in " + $ns + " is labelled miura.io/function=" + $function
+        else .[] | .name + " ready=" + .ready + " sink=" + .sink
+        end'
+  kc -n "$MIURA_NS" get pingsources.sources.knative.dev \
+    -l "miura.io/function=${RESTORE_SCANNER}" -o json 2>/dev/null |
+    "$JQ" -r --arg ns "$MIURA_NS" --arg function "$RESTORE_SCANNER" "$query"
+}
+
+# pingsource_adapter_errors - the adapter's own record of delivery, narrowed to
+# this function's sources and to failures. The status code a sink answered is
+# only ever logged here.
+pingsource_adapter_errors() {
+  kc -n "$EVENTING_NS" logs "deploy/${PINGSOURCE_ADAPTER}" --tail="$DIAG_TAIL_LINES" 2>/dev/null |
+    grep -E "${RESTORE_SCANNER}|[Ff]ail|status code|denied" || true
+}
+
+# scanner_logs - the revision pods' own log, selected by their Knative Service
+# label. --all-containers is required: a revision pod carries the queue-proxy
+# next to the user container.
+scanner_logs() {
+  kc -n "$MIURA_NS" logs -l "${KNATIVE_SERVICE_LABEL}=${RESTORE_SCANNER}" \
+    --all-containers --tail="$DIAG_TAIL_LINES" 2>/dev/null || true
+}
+
+# dump_scanner_diagnostics - the half of a scanner timeout that the ConfigMap
+# wait cannot see: whether a tick was delivered at all, and what the scanner did
+# with it.
+dump_scanner_diagnostics() {
+  print_warning "restore-scanner diagnostics for ${MIURA_NS}/${SCANNER_CONFIGMAP}"
+  diag_bounded "PingSources generated for ${RESTORE_SCANNER}" scanner_pingsources
+  diag_bounded "PingSource adapter delivery errors (${EVENTING_NS}/deploy/${PINGSOURCE_ADAPTER})" \
+    pingsource_adapter_errors
+  diag_bounded "restore-scanner log (last ${DIAG_TAIL_LINES} lines)" scanner_logs
+}
+
+# wait_for_scanner TIMEOUT DESCRIPTION DIAG_NAMESPACE DIAG_RESOURCE PREDICATE
+# [ARGS...] - wait_for with the scanner diagnostics attached to a timeout. The
+# wait's own error and describe/events dump are unchanged; this only adds what
+# the wait cannot look at.
+wait_for_scanner() {
+  local timeout="$1"
+  local description="$2"
+  local diag_ns="$3"
+  local diag_resource="$4"
+  shift 4
+  if wait_for "$description" "$timeout" "$diag_ns" "$diag_resource" "$@"; then
+    return 0
+  fi
+  dump_scanner_diagnostics
+  return 1
+}
+
+scanner_state() {
+  # shellcheck disable=SC2016 # single-quoted on purpose: this is jq syntax, not shell
+  local query='.data // {} | .[$key] // ""'
+  kc -n "$MIURA_NS" get configmap "$SCANNER_CONFIGMAP" -o json 2>/dev/null |
+    "$JQ" -r --arg key "$1" "$query"
+}
+
+scanner_current_is() {
+  [[ "$(scanner_state "pvc.$1_$2")" == "$3" ]]
+}
+
+scanner_deleted_is() {
+  [[ "$(scanner_state "deleted.$1_$2")" == "$3" ]]
+}
+
+# observe_no_restore_reference NAMESPACE PVC TIMEOUT - fails the moment the
+# claim's Longhorn Volume CR carries a non-empty spec.fromBackup, and succeeds
+# once the whole window has passed without one. A volume that has not been created
+# yet counts as "no reference": Longhorn creates it with spec.fromBackup empty,
+# and the restore-scanner is the only writer that would ever set one.
+observe_no_restore_reference() {
+  local deadline=$((SECONDS + $3))
+  local name
+  while [[ "$SECONDS" -lt "$deadline" ]]; do
+    if name="$(volume_cr_name_for_pvc "$1" "$2")" &&
+      [[ -n "$(volume_from_backup "$name")" ]]; then
+      print_error "Longhorn volume ${name}, behind PVC ${1}/${2}, was given spec.fromBackup when the claim should have been skipped"
+      return 1
+    fi
+    sleep "$((POLL_INTERVAL * 6))"
+  done
+  return 0
+}
+
+#--- Fixture setup ----------------------------------------------------------
+
+create_namespace() {
+  if kc get namespace "$NAMESPACE" >/dev/null 2>&1; then
+    return 0
+  fi
+  kc create namespace "$NAMESPACE" >/dev/null
+}
+
+# foreign_fixture_claims NAMESPACE - the claim(s) in NAMESPACE that this run did
+# not create, as `"<name> (run <run id|unknown>)"`. The fixture claim names are
+# fixed, so a --keep or interrupted run leaves claims that a later run's
+# `kubectl apply` would otherwise adopt, relabel, and later delete as its own.
+foreign_fixture_claims() {
+  # shellcheck disable=SC2016 # single-quoted on purpose: this is jq syntax, not shell
+  local query='
+      [ .items[]
+        | select((.metadata.labels[$label] // "") != $run)
+        | .metadata.name + " (run " + (.metadata.labels[$label] // "unknown") + ")" ]
+      | join(", ")'
+  kc -n "$1" get pvc -o json 2>/dev/null |
+    "$JQ" -r --arg label "$RUN_ID_LABEL" --arg run "$RUN_ID" "$query"
+}
+
+# assert_no_foreign_fixtures NAMESPACE - refuse to run in a namespace that
+# already holds another run's claims. Nothing about them is modified: a
+# concurrent run gets its own --namespace instead, and a --keep or interrupted
+# run's fixtures are left for a human to remove.
+assert_no_foreign_fixtures() {
+  local ns="$1"
+  local foreign
+  if ! foreign="$(foreign_fixture_claims "$ns")"; then
+    print_error "could not list the PVCs of ${ns}, so another run's fixtures cannot be ruled out"
+    return 1
+  fi
+  if [[ -z "$foreign" ]]; then
+    return 0
+  fi
+  print_error "namespace ${ns} already holds fixture PVC(s) from another run: ${foreign}. A --keep run or an interrupted one leaves its claims behind, and this run will not adopt, relabel or delete them. Rerun with a different --namespace, or delete them yourself first: kubectl -n ${ns} delete pvc <name>"
+  return 1
+}
+
+# create_scratch_pvc NAME [recurring|plain] [auto-restore-value]
+# The group label here records intent on the claim and keeps a fixture
+# self-describing; it is not the association Longhorn acts on. The volume the
+# claim binds to is labelled separately, by
+# label_recurring_job_group_on_volume, once it exists.
+create_scratch_pvc() {
+  local name="$1"
+  local kind="${2:-recurring}"
+  local auto_restore="${3:-}"
+
+  local labels=""
+  if [[ "$kind" == "recurring" ]]; then
+    labels="    ${JOB_GROUP_LABEL_PREFIX}/${JOB_GROUP}: enabled
+"
+  fi
+  if [[ -n "$auto_restore" ]]; then
+    labels="${labels}    ${AUTO_RESTORE_LABEL}: $(yaml_str "$auto_restore")
+"
+  fi
+
+  kc apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ${name}
+  namespace: ${NAMESPACE}
+  labels:
+    app.kubernetes.io/managed-by: backup-stack-tests
+    ${RUN_ID_LABEL}: ${RUN_ID}
+${labels}spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+EOF
+}
+
+# write_marker NAME - fill the PVC with the marker file plus a random blob and
+# remember the blob's digest for the post-restore comparison.
+write_marker() {
+  local name="$1"
+  local marker="backup-stack-tests ${RUN_ID} ${name}"
+  if ! run_pvc_pod "$NAMESPACE" "$name" "writer-${name}" "$WRITER_SCRIPT" "$marker"; then
+    return 1
+  fi
+  local blob marker_line
+  blob="$(grep -o 'BLOB-SHA256=[0-9a-f]*' <<<"$PVC_POD_LOGS" | head -n 1)"
+  marker_line="$(grep -o '^MARKER=.*' <<<"$PVC_POD_LOGS" | head -n 1)"
+  if [[ -z "$blob" || -z "$marker_line" ]]; then
+    print_error "the writer pod for ${name} did not report the marker data"
+    return 1
+  fi
+  printf '%s\n%s\n' "$blob" "$marker_line" >"${MARKER_DIR}/${RUN_ID}-${name}.marker"
+  return 0
+}
+
+# verify_marker NAME - read the PVC back and compare the marker byte for byte.
+verify_marker() {
+  local name="$1"
+  local expect_blob expect_marker want_marker
+  if [[ ! -f "${MARKER_DIR}/${RUN_ID}-${name}.marker" ]]; then
+    print_error "no recorded marker for ${name}; it was never written in this run"
+    return 1
+  fi
+  expect_blob="$(grep -o '^BLOB-SHA256=[0-9a-f]*' "${MARKER_DIR}/${RUN_ID}-${name}.marker")"
+  expect_marker="$(grep -o '^MARKER=.*' "${MARKER_DIR}/${RUN_ID}-${name}.marker")"
+  want_marker="${expect_marker#MARKER=}"
+
+  if ! run_pvc_pod "$NAMESPACE" "$name" "reader-${name}" "$READER_SCRIPT" "$want_marker"; then
+    return 1
+  fi
+  local got_blob got_marker
+  got_blob="$(grep -o '^BLOB-SHA256=[0-9a-f]*' <<<"$PVC_POD_LOGS" | head -n 1)"
+  got_marker="$(grep -o '^MARKER=.*' <<<"$PVC_POD_LOGS" | head -n 1)"
+  if [[ "$got_blob" != "$expect_blob" ]]; then
+    print_error "restored data of ${name} is not byte-identical: expected ${expect_blob}, got ${got_blob:-nothing}"
+    return 1
+  fi
+  if [[ "$got_marker" != "$expect_marker" ]]; then
+    print_error "restored marker of ${name} differs: expected '${expect_marker}', got '${got_marker:-nothing}'"
+    return 1
+  fi
+  return 0
+}
+
+# ensure_scratch_pvc NAME [recurring|plain] - create the scratch PVC and wait
+# until it is bound, Longhorn-backed, and its handle is known. Echoes nothing;
+# the caller re-reads the handle.
+ensure_scratch_pvc() {
+  local name="$1"
+  local kind="${2:-recurring}"
+  if ! create_scratch_pvc "$name" "$kind"; then
+    print_error "could not apply the scratch PVC ${NAMESPACE}/${name}"
+    return 1
+  fi
+  if ! wait_for "PVC ${NAMESPACE}/${name} to bind" "$(scaled "$PVC_BIND_WAIT")" \
+    "$NAMESPACE" "pvc/${name}" pvc_bound "$NAMESPACE" "$name"; then
+    return 1
+  fi
+  pvc_is_longhorn_backed "$NAMESPACE" "$name"
+}
+
+# ensure_backed_up_pvc NAME - scratch PVC plus marker data plus one completed
+# Longhorn backup taken AFTER that marker was written, so a later restore has
+# known content to compare against.
+ensure_backed_up_pvc() {
+  local name="$1"
+  if ! ensure_scratch_pvc "$name" recurring; then
+    return 1
+  fi
+
+  local handle before
+  if ! handle="$(pvc_volume_handle "$NAMESPACE" "$name")"; then
+    return 1
+  fi
+  if [[ -z "$handle" ]]; then
+    print_error "PVC ${NAMESPACE}/${name} has no Longhorn volume handle"
+    return 1
+  fi
+  if ! before="$(longhorn_backup_count "$handle" "Completed")"; then
+    return 1
+  fi
+
+  if ! write_marker "$name"; then
+    return 1
+  fi
+  # Marker first, then the group label, then the wait: the backup the label
+  # triggers is therefore guaranteed to cover the marker the drills compare
+  # against, and a label that cannot be applied fails the drill immediately
+  # rather than after BACKUP_WAIT.
+  if ! label_recurring_job_group_on_volume "$NAMESPACE" "$name"; then
+    return 1
+  fi
+  print_status "waiting for a completed Longhorn backup of volume ${handle} (cron-driven: raise --timeout-multiplier when the RecurringJob's interval is longer than the wait)"
+  if ! wait_for "a new completed Longhorn backup of ${handle}" "$(scaled "$BACKUP_WAIT")" \
+    "$LONGHORN_NS" "backups.longhorn.io" completed_backups_at_least "$handle" "$((before + 1))"; then
+    return 1
+  fi
+  return 0
+}
+
+#--- Tiers ------------------------------------------------------------------
+
+tier0() {
+  section "Tier 0: pipeline plumbing"
+
+  step "Secret ${BRIDGE_NS}/${SECRET_BRIDGE} carries rclone.conf and both plane auth key lists" \
+    assert_secret_keys "$BRIDGE_NS" "$SECRET_BRIDGE" rclone.conf authKeyDataPlane authKeyBackupPlane
+  step "Secret ${LONGHORN_NS}/${SECRET_LONGHORN} carries the AWS key pair and AWS_ENDPOINTS" \
+    assert_secret_keys "$LONGHORN_NS" "$SECRET_LONGHORN" AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_ENDPOINTS
+  if ! longhorn_only; then
+    step "Secret ${POSTGRES_NS}/${SECRET_CNPG} carries the CNPG key pair and AWS_ENDPOINTS" \
+      assert_secret_keys "$POSTGRES_NS" "$SECRET_CNPG" ACCESS_KEY_ID ACCESS_SECRET_KEY AWS_ENDPOINTS
+    step "Secret ${SEAWEEDFS_NS}/${SECRET_SEAWEEDFS} carries the AWS key pair and AWS_ENDPOINTS" \
+      assert_secret_keys "$SEAWEEDFS_NS" "$SECRET_SEAWEEDFS" AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_ENDPOINTS
+  fi
+
+  # Longhorn reaches the stack through the backup plane alone, so a
+  # --longhorn-only run does not assert the data plane's Service either.
+  if longhorn_only; then
+    step "Service ${BRIDGE_NS}/${SERVICE_BACKUP} exists with ready endpoints" \
+      assert_service "$BRIDGE_NS" "$SERVICE_BACKUP"
+  else
+    step "Service ${BRIDGE_NS}/${SERVICE_DATA} exists with ready endpoints" \
+      assert_service "$BRIDGE_NS" "$SERVICE_DATA"
+    step "Service ${BRIDGE_NS}/${SERVICE_BACKUP} exists with ready endpoints" \
+      assert_service "$BRIDGE_NS" "$SERVICE_BACKUP"
+  fi
+
+  step "restore-scanner Function is Ready in ${MIURA_NS} with its ServiceAccount and state ConfigMap" \
+    assert_restore_scanner
+
+  step "backup plane accepts the Longhorn SigV4 pair (PUT/GET/HEAD/DELETE in ${BUCKET_LONGHORN})" \
+    canary_run "$LONGHORN_NS" "$SECRET_LONGHORN" AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY \
+    "$BUCKET_LONGHORN" "${OBJECT_PREFIX}/${RUN_ID}/longhorn-canary.txt" \
+    "backup-stack-tests ${RUN_ID} longhorn canary" cycle "$ENDPOINT_BACKUP"
+
+  if longhorn_only; then
+    return 0
+  fi
+
+  step "backup plane accepts the CNPG SigV4 pair (PUT/GET/HEAD/DELETE in ${BUCKET_CNPG})" \
+    canary_run "$POSTGRES_NS" "$SECRET_CNPG" ACCESS_KEY_ID ACCESS_SECRET_KEY \
+    "$BUCKET_CNPG" "${OBJECT_PREFIX}/${RUN_ID}/cnpg-canary.txt" \
+    "backup-stack-tests ${RUN_ID} cnpg canary" cycle "$ENDPOINT_BACKUP"
+  step "data plane accepts the SeaweedFS SigV4 pair (PUT/GET/HEAD/DELETE in ${BUCKET_SEAWEEDFS})" \
+    canary_run "$SEAWEEDFS_NS" "$SECRET_SEAWEEDFS" AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY \
+    "$BUCKET_SEAWEEDFS" "${OBJECT_PREFIX}/${RUN_ID}/seaweedfs-canary.txt" \
+    "backup-stack-tests ${RUN_ID} seaweedfs canary" cycle "$ENDPOINT_DATA"
+
+  tier0_cross_plane
+}
+
+# tier0_cross_plane - an object written through the data plane must become
+# readable through the other plane, which is the only way (given the data
+# plane's VFS cache) to see that it reached the Drive remote rather than a pod's
+# local cache directory. That is a WARN rather than a FAIL: rclone acknowledges
+# the write before uploading, and both planes serve listings from a per-process
+# dir cache, so the window is bounded but not zero.
+tier0_cross_plane() {
+  local key="${OBJECT_PREFIX}/${RUN_ID}/cross-plane.txt"
+  local payload="backup-stack-tests ${RUN_ID} cross-plane"
+  local pod
+
+  if ! pod="$(canary_start "$SEAWEEDFS_NS" "$SECRET_SEAWEEDFS" AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY \
+    "$BUCKET_SEAWEEDFS" "$key" "$payload" put "$ENDPOINT_DATA")"; then
+    check_fail "data-plane PUT for the cross-plane check"
+    return 1
+  fi
+  if ! canary_wait "$SEAWEEDFS_NS" "$pod" "data-plane PUT (${pod})"; then
+    check_fail "data-plane PUT for the cross-plane check"
+    return 1
+  fi
+  check_pass "data-plane PUT for the cross-plane check"
+
+  if pod="$(canary_start "$LONGHORN_NS" "$SECRET_LONGHORN" AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY \
+    "$BUCKET_SEAWEEDFS" "$key" "$payload" get "$ENDPOINT_BACKUP" \
+    "VISIBILITY_SECONDS=${CROSS_PLANE_VISIBILITY_SECONDS}")"; then
+    if canary_wait "$LONGHORN_NS" "$pod" "cross-plane GET (${pod})"; then
+      check_pass "an object written through the data plane is readable through the backup plane, so it landed in the Drive remote"
+    else
+      check_warn "an object written through the data plane was not readable through the backup plane within ${CROSS_PLANE_VISIBILITY_SECONDS}s (VFS write-back plus per-process dir caches)"
+    fi
+  else
+    check_warn "could not create the cross-plane GET canary pod"
+  fi
+
+  if pod="$(canary_start "$SEAWEEDFS_NS" "$SECRET_SEAWEEDFS" AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY \
+    "$BUCKET_SEAWEEDFS" "$key" "$payload" delete "$ENDPOINT_DATA")"; then
+    if ! canary_wait "$SEAWEEDFS_NS" "$pod" "cross-plane cleanup DELETE (${pod})"; then
+      check_warn "the cross-plane probe object could not be deleted again; the final cleanup retries"
+    fi
+  fi
+  return 0
+}
+
+tier1() {
+  if longhorn_only; then
+    section "Tier 1: Longhorn backup happy path"
+  else
+    section "Tier 1: per-consumer backup happy paths"
+  fi
+
+  if ! create_namespace; then
+    check_fail "could not create the test namespace ${NAMESPACE}"
+    return 1
+  fi
+  if ! step "fixture namespace ${NAMESPACE} holds no fixture PVC from another run" \
+    assert_no_foreign_fixtures "$NAMESPACE"; then
+    return 1
+  fi
+
+  # The scratch-PVC backup drill depends on a job that actually groups
+  # $JOB_GROUP: without one no backup ever starts, so a failed gate skips that
+  # drill instead of burning BACKUP_WAIT on a wait that cannot succeed. The
+  # consumer checks below are independent of Longhorn and always run.
+  if step "Longhorn has an enabled RecurringJob for backup group '${JOB_GROUP}'" ensure_recurring_job_for_group; then
+    step "scratch PVC ${NAMESPACE}/scratch is Longhorn-backed, filled with marker data and backed up" \
+      ensure_backed_up_pvc scratch
+  else
+    check_skip "scratch PVC ${NAMESPACE}/scratch backup drill (it depends on the Longhorn gate above: no enabled RecurringJob groups '${JOB_GROUP}', so no backup can start)"
+  fi
+
+  if longhorn_only; then
+    return 0
+  fi
+
+  step "SeaweedFS filer has its Drive remote mounted at ${FILER_MOUNT_DIR}" check_filer_mount
+  step "SeaweedFS data plane accepts a write and reads it back (bucket ${BUCKET_SEAWEEDFS})" \
+    canary_run "$SEAWEEDFS_NS" "$SECRET_SEAWEEDFS" AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY \
+    "$BUCKET_SEAWEEDFS" "${OBJECT_PREFIX}/${RUN_ID}/seaweedfs-rw.txt" \
+    "backup-stack-tests ${RUN_ID} seaweedfs round trip" cycle "$ENDPOINT_DATA"
+  step "CNPG cluster ${POSTGRES_NS}/${CNPG_CLUSTER} has a barman object store and a completed on-demand Backup" \
+    ensure_cnpg_backup
+  return 0
+}
+
+filer_pod() {
+  kc -n "$SEAWEEDFS_NS" get pods -o json 2>/dev/null |
+    "$JQ" -r '[ .items[]
+      | select(.metadata.name | test("filer"))
+      | select(.metadata.name | test("client") | not)
+      | .metadata.name ] | first // ""'
+}
+
+filer_mount_live() {
+  local pod
+  pod="$(filer_pod)" || return 1
+  if [[ -z "$pod" ]]; then
+    return 1
+  fi
+  kc -n "$SEAWEEDFS_NS" exec "$pod" -c remote-storage-config -- \
+    wget -q --spider "http://${FILER_SERVICE}${FILER_MOUNT_DIR}" >/dev/null 2>&1
+}
+
+check_filer_mount() {
+  local pod
+  if ! pod="$(filer_pod)"; then
+    return 1
+  fi
+  if [[ -z "$pod" ]]; then
+    print_error "no SeaweedFS filer pod found in namespace ${SEAWEEDFS_NS}"
+    return 1
+  fi
+  if ! wait_for "the filer's ${FILER_MOUNT_DIR} mount to answer a live probe" "$(scaled "$BASE_WAIT")" \
+    "$SEAWEEDFS_NS" "$pod" filer_mount_live; then
+    print_error "the filer's ${FILER_MOUNT_DIR} mount is not live; the remote-storage-config sidecar log follows"
+    kc -n "$SEAWEEDFS_NS" logs "$pod" -c remote-storage-config 2>&1 | tail -n 20 || true
+    return 1
+  fi
+  return 0
+}
+
+# pvc_pods_referencing NAMESPACE PVC - the pods still mounting the claim, which
+# is what kubernetes.io/pvc-protection holds a terminating claim open for.
+pvc_pods_referencing() {
+  # shellcheck disable=SC2016 # single-quoted on purpose: this is jq syntax, not shell
+  local query='
+      [ .items[]
+        | select([ (.spec.volumes // [])[]
+            | select(.persistentVolumeClaim.claimName == $claim) ] | length > 0)
+        | .metadata.name ] | join(", ")'
+  kc -n "$1" get pods -o json 2>/dev/null |
+    "$JQ" -r --arg claim "$2" "$query"
+}
+
+# delete_claim_bounded NAMESPACE PVC - delete a claim without an unbounded
+# kubectl wait: the request is asynchronous and the wait is bounded, and a wait
+# that expires reports what still holds the claim. No finalizer is removed and
+# nothing is force-deleted, so a claim the cluster refuses to drop stays for a
+# human.
+delete_claim_bounded() {
+  local ns="$1"
+  local name="$2"
+  if ! kc -n "$ns" delete pvc "$name" --ignore-not-found --wait=false >/dev/null; then
+    print_error "could not request deletion of PVC ${ns}/${name}"
+    return 1
+  fi
+  if wait_for "PVC ${ns}/${name} to be deleted" "$(scaled "$PVC_DELETE_WAIT")" \
+    "$ns" "pvc/${name}" pvc_absent "$ns" "$name"; then
+    return 0
+  fi
+
+  local referencing
+  referencing="$(pvc_pods_referencing "$ns" "$name" || true)"
+  if [[ -n "$referencing" ]]; then
+    print_error "PVC ${ns}/${name} is still present because pod(s) still reference it: ${referencing}. kubernetes.io/pvc-protection holds a claim until they are gone; nothing here removes a finalizer or force-deletes storage"
+  else
+    print_error "PVC ${ns}/${name} is still present with no pod referencing it, so a storage-side finalizer or the volume itself is holding it; nothing here removes a finalizer or force-deletes storage"
+  fi
+  return 1
+}
+
+# delete_pvc NAME - delete one of this run's fixture claims in the test namespace.
+delete_pvc() {
+  delete_claim_bounded "$NAMESPACE" "$1"
+}
+
+# wait_for_archived_mapping NAME HANDLE - after a PVC is deleted, wait for the
+# restore-scanner to record THIS volume under the `deleted.` key. Without that
+# record the scanner has nothing to restore from, so it gates every drill.
+wait_for_archived_mapping() {
+  wait_for_scanner "$(scaled "$SCANNER_WAIT")" \
+    "the restore-scanner to archive volume $2 for ${NAMESPACE}/$1" \
+    "$MIURA_NS" "configmap/${SCANNER_CONFIGMAP}" \
+    scanner_deleted_is "$NAMESPACE" "$1" "$2"
+}
+
+tier2() {
+  if longhorn_only; then
+    section "Tier 2: Longhorn PVC restore drills"
+  else
+    section "Tier 2: restore drills"
+  fi
+
+  if ! create_namespace; then
+    check_fail "could not create the test namespace ${NAMESPACE}"
+    return 1
+  fi
+  if ! step "fixture namespace ${NAMESPACE} holds no fixture PVC from another run" \
+    assert_no_foreign_fixtures "$NAMESPACE"; then
+    return 1
+  fi
+  step "restore-scanner Function is Ready in ${MIURA_NS} with its ServiceAccount and state ConfigMap" \
+    assert_restore_scanner
+
+  # Standalone: a --longhorn-only tier2 run never went through tier1's gate, and
+  # the auto-restore and opt-out drills both need a completed backup, so the gate
+  # runs here. A failed gate skips exactly those two instead of burning
+  # SCANNER_WAIT and BACKUP_WAIT on waits that cannot succeed. The no-backup drill
+  # is independent of the gate by construction - its fixture volume is
+  # deliberately never backed up - so it runs either way.
+  if longhorn_only; then
+    if step "Longhorn has an enabled RecurringJob for backup group '${JOB_GROUP}'" ensure_recurring_job_for_group; then
+      tier2_pvc_auto_restore
+      tier2_opt_out_skip
+    else
+      check_skip "PVC auto-restore drill (it depends on the Longhorn gate above: no enabled RecurringJob groups '${JOB_GROUP}', so no backup can start)"
+      check_skip "opt-out skip drill (it depends on the Longhorn gate above: no enabled RecurringJob groups '${JOB_GROUP}', so no backup can start)"
+    fi
+    tier2_no_history_skip
+    return 0
+  fi
+
+  tier2_pvc_auto_restore
+  tier2_opt_out_skip
+  tier2_no_history_skip
+
+  tier2_cnpg_recovery
+  if [[ "$DESTRUCTIVE" == true ]]; then
+    tier2_filer_metadata_recovery
+  else
+    check_skip "filer metadata recovery drill (it deletes the shared filer metadata PVC; rerun with --destructive)"
+  fi
+  return 0
+}
+
+tier2_pvc_auto_restore() {
+  local name="scratch-restore"
+  local handle
+
+  if ! ensure_backed_up_pvc "$name"; then
+    check_fail "PVC auto-restore: ${NAMESPACE}/${name} could not be prepared and backed up"
+    return 1
+  fi
+  if ! handle="$(pvc_volume_handle "$NAMESPACE" "$name")" || [[ -z "$handle" ]]; then
+    check_fail "PVC auto-restore: ${NAMESPACE}/${name} has no volume handle"
+    return 1
+  fi
+  if ! wait_for_scanner "$(scaled "$SCANNER_WAIT")" \
+    "the restore-scanner to record ${NAMESPACE}/${name}" \
+    "$MIURA_NS" "configmap/${SCANNER_CONFIGMAP}" scanner_current_is "$NAMESPACE" "$name" "$handle"; then
+    check_fail "PVC auto-restore: the scanner never recorded volume ${handle} for ${NAMESPACE}/${name}"
+    return 1
+  fi
+
+  if ! delete_pvc "$name"; then
+    check_fail "PVC auto-restore: could not delete ${NAMESPACE}/${name}"
+    return 1
+  fi
+  if ! wait_for_archived_mapping "$name" "$handle"; then
+    check_fail "PVC auto-restore: the scanner never archived the mapping of ${NAMESPACE}/${name}"
+    return 1
+  fi
+  create_scratch_pvc "$name" recurring >/dev/null
+
+  step "re-created PVC ${NAMESPACE}/${name}: the restore-scanner set spec.fromBackup on its Longhorn volume (${VOLUME_NAME_PREFIX}<claim uid>)" \
+    wait_for_scanner "$(scaled "$RESTORE_WAIT")" \
+    "the restore-scanner to set spec.fromBackup on the re-created volume of ${NAMESPACE}/${name}" \
+    "$LONGHORN_NS" "volumes.longhorn.io" volume_of_pvc_has_from_backup "$NAMESPACE" "$name"
+  step "re-created PVC ${NAMESPACE}/${name} is bound and byte-identical to the pre-delete data" \
+    verify_restored_pvc "$name"
+}
+
+verify_restored_pvc() {
+  if ! wait_for "restored PVC ${NAMESPACE}/$1 to bind" "$(scaled "$RESTORE_WAIT")" \
+    "$NAMESPACE" "pvc/$1" pvc_bound "$NAMESPACE" "$1"; then
+    return 1
+  fi
+  verify_marker "$1"
+}
+
+tier2_opt_out_skip() {
+  local name="scratch-optout"
+  local handle
+
+  if ! ensure_backed_up_pvc "$name"; then
+    check_fail "opt-out drill: ${NAMESPACE}/${name} could not be prepared and backed up"
+    return 1
+  fi
+  if ! handle="$(pvc_volume_handle "$NAMESPACE" "$name")" || [[ -z "$handle" ]]; then
+    check_fail "opt-out drill: ${NAMESPACE}/${name} has no volume handle"
+    return 1
+  fi
+  if ! wait_for_scanner "$(scaled "$SCANNER_WAIT")" \
+    "the restore-scanner to record ${NAMESPACE}/${name}" \
+    "$MIURA_NS" "configmap/${SCANNER_CONFIGMAP}" scanner_current_is "$NAMESPACE" "$name" "$handle"; then
+    check_fail "opt-out drill: the scanner never recorded volume ${handle} for ${NAMESPACE}/${name}"
+    return 1
+  fi
+
+  if ! delete_pvc "$name"; then
+    check_fail "opt-out drill: could not delete ${NAMESPACE}/${name}"
+    return 1
+  fi
+  if ! wait_for_archived_mapping "$name" "$handle"; then
+    check_fail "opt-out drill: the scanner never archived the mapping of ${NAMESPACE}/${name}"
+    return 1
+  fi
+  if ! create_scratch_pvc "$name" recurring "false" >/dev/null; then
+    check_fail "opt-out drill: could not re-create ${NAMESPACE}/${name} with ${AUTO_RESTORE_LABEL}=false"
+    return 1
+  fi
+
+  print_status "watching ${NAMESPACE}/${name} for two scanner ticks: ${AUTO_RESTORE_LABEL}=false must prevent any restore"
+  step "a PVC labelled ${AUTO_RESTORE_LABEL}=false never gets a restore reference (spec.fromBackup) on its Longhorn volume" \
+    observe_no_restore_reference "$NAMESPACE" "$name" "$(scaled "$SCANNER_QUIET_WAIT")"
+}
+
+tier2_no_history_skip() {
+  local name="scratch-nobackup"
+  local handle existing
+
+  # Deliberately not labelled with the recurring-job group, so its volume never
+  # gets a backup.
+  if ! ensure_scratch_pvc "$name" plain; then
+    check_fail "no-backup drill: PVC ${NAMESPACE}/${name} could not be prepared"
+    return 1
+  fi
+  if ! handle="$(pvc_volume_handle "$NAMESPACE" "$name")" || [[ -z "$handle" ]]; then
+    check_fail "no-backup drill: ${NAMESPACE}/${name} has no volume handle"
+    return 1
+  fi
+  if ! existing="$(longhorn_backup_count "$handle" "Completed")"; then
+    check_fail "no-backup drill: could not read the backup history of ${handle}"
+    return 1
+  fi
+  if [[ "${existing:-0}" -gt 0 ]]; then
+    check_fail "no-backup drill: volume ${handle} unexpectedly already has a completed backup"
+    return 1
+  fi
+
+  if ! wait_for_scanner "$(scaled "$SCANNER_WAIT")" \
+    "the restore-scanner to record ${NAMESPACE}/${name}" \
+    "$MIURA_NS" "configmap/${SCANNER_CONFIGMAP}" scanner_current_is "$NAMESPACE" "$name" "$handle"; then
+    check_fail "no-backup drill: the scanner never recorded volume ${handle} for ${NAMESPACE}/${name}"
+    return 1
+  fi
+
+  if ! delete_pvc "$name"; then
+    check_fail "no-backup drill: could not delete ${NAMESPACE}/${name}"
+    return 1
+  fi
+  if ! wait_for_archived_mapping "$name" "$handle"; then
+    check_fail "no-backup drill: the scanner never archived the mapping of ${NAMESPACE}/${name}"
+    return 1
+  fi
+  create_scratch_pvc "$name" plain >/dev/null
+
+  print_status "watching ${NAMESPACE}/${name} for two scanner ticks: a volume with no completed backup must be skipped"
+  step "a PVC whose previous volume has no completed backup is skipped instead of restored (spec.fromBackup stays empty)" \
+    observe_no_restore_reference "$NAMESPACE" "$name" "$(scaled "$SCANNER_QUIET_WAIT")"
+}
+
+cnpg_recovery_ready() {
+  local ready
+  ready="$(kc -n "$POSTGRES_NS" get cluster.postgresql.cnpg.io "$CNPG_RECOVERY_CLUSTER" \
+    -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)"
+  [[ "$ready" == "True" ]]
+}
+
+# remove_cnpg_recovery_cluster - drop the scratch recovery cluster AND the PVCs
+# CNPG leaves behind, so a re-run bootstraps from the backup store again instead
+# of finding stale instance data.
+remove_cnpg_recovery_cluster() {
+  kc -n "$POSTGRES_NS" delete cluster.postgresql.cnpg.io "$CNPG_RECOVERY_CLUSTER" \
+    --ignore-not-found --wait=true >/dev/null 2>&1 || true
+  kc -n "$POSTGRES_NS" delete pvc -l "cnpg.io/cluster=${CNPG_RECOVERY_CLUSTER}" \
+    --ignore-not-found --wait=false >/dev/null 2>&1 || true
+}
+
+tier2_cnpg_recovery() {
+  local destination endpoint image_name
+  if ! ensure_cnpg_backup; then
+    check_fail "CNPG recovery drill: no completed backup to recover from"
+    return 1
+  fi
+  if ! destination="$(cnpg_barman_destination)" || [[ -z "$destination" ]]; then
+    check_fail "CNPG recovery drill: could not read the barman object store of ${CNPG_CLUSTER}"
+    return 1
+  fi
+  endpoint="$(kc -n "$POSTGRES_NS" get cluster.postgresql.cnpg.io "$CNPG_CLUSTER" \
+    -o jsonpath='{.spec.backup.barmanObjectStore.endpointURL}' 2>/dev/null || true)"
+  image_name="$(kc -n "$POSTGRES_NS" get cluster.postgresql.cnpg.io "$CNPG_CLUSTER" \
+    -o jsonpath='{.spec.imageName}' 2>/dev/null || true)"
+
+  local image_line=""
+  if [[ -n "$image_name" ]]; then
+    image_line="  imageName: ${image_name}"
+  fi
+
+  # The external cluster entry is named after the ORIGIN cluster and lives in the
+  # origin's namespace on purpose: CNPG derives the object-store path from the
+  # destination path plus that name, so naming it identically is what makes this
+  # read exactly the origin's backups without this script re-deriving CNPG's
+  # path layout.
+  remove_cnpg_recovery_cluster
+  kc apply -f - >/dev/null <<EOF
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: ${CNPG_RECOVERY_CLUSTER}
+  namespace: ${POSTGRES_NS}
+  labels:
+    app.kubernetes.io/managed-by: backup-stack-tests
+    ${RUN_ID_LABEL}: ${RUN_ID}
+spec:
+  instances: 1
+${image_line}
+  storage:
+    size: 1Gi
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+  externalClusters:
+    - name: ${CNPG_CLUSTER}
+      barmanObjectStore:
+        destinationPath: $(yaml_str "$destination")
+        endpointURL: $(yaml_str "$endpoint")
+        s3Credentials:
+          accessKeyId:
+            name: ${SECRET_CNPG}
+            key: ACCESS_KEY_ID
+          secretAccessKey:
+            name: ${SECRET_CNPG}
+            key: ACCESS_SECRET_KEY
+        wal:
+          encryption: ""
+  bootstrap:
+    recovery:
+      source: ${CNPG_CLUSTER}
+      recoveryTarget:
+        targetImmediate: true
+EOF
+
+  if ! kc -n "$POSTGRES_NS" get cluster.postgresql.cnpg.io "$CNPG_RECOVERY_CLUSTER" >/dev/null 2>&1; then
+    check_fail "CNPG recovery drill: could not create the scratch cluster ${POSTGRES_NS}/${CNPG_RECOVERY_CLUSTER}"
+    return 1
+  fi
+
+  if ! step "CNPG scratch cluster ${POSTGRES_NS}/${CNPG_RECOVERY_CLUSTER} bootstraps from the backup store and becomes Ready" \
+    wait_for "CNPG recovery cluster ${CNPG_RECOVERY_CLUSTER} Ready" "$(scaled "$CNPG_RECOVERY_WAIT")" \
+    "$POSTGRES_NS" "cluster.postgresql.cnpg.io/${CNPG_RECOVERY_CLUSTER}" cnpg_recovery_ready; then
+    return 1
+  fi
+
+  step "the recovered CNPG cluster contains this run's marker row" \
+    cnpg_recovered_marker "backup-stack-tests-${RUN_ID}-marker"
+}
+
+cnpg_recovered_marker() {
+  local count
+  count="$(kc -n "$POSTGRES_NS" exec "${CNPG_RECOVERY_CLUSTER}-1" -c postgres -- \
+    psql -U postgres -d postgres -tAc \
+    "select count(*) from backup_stack_tests where marker = '$1';" 2>/dev/null | tr -d '[:space:]')" || return 1
+  if [[ "${count:-0}" -lt 1 ]]; then
+    print_error "the recovered cluster does not contain marker '$1' (row count: ${count:-unknown})"
+    return 1
+  fi
+  return 0
+}
+
+#--- Filer metadata recovery (destructive) ----------------------------------
+
+filer_workload() {
+  local kind target
+  for kind in statefulset deployment; do
+    target="$(kc -n "$SEAWEEDFS_NS" get "$kind" -o name 2>/dev/null |
+      grep -F "${kind}.apps/" | grep -F filer | head -n 1 || true)"
+    if [[ -n "$target" ]]; then
+      printf '%s' "$target"
+      return 0
+    fi
+  done
+  return 1
+}
+
+discover_filer_metadata_pvc() {
+  local pod
+  pod="$(filer_pod)" || return 1
+  if [[ -z "$pod" ]]; then
+    print_error "no filer pod in ${SEAWEEDFS_NS} to discover the metadata PVC from; pass --filer-metadata-pvc"
+    return 1
+  fi
+  # shellcheck disable=SC2016 # single-quoted on purpose: this is jq syntax, not shell
+  local mount_query='
+      . as $pod
+      | [ ($pod.spec.volumes // [])[]
+          | select(.persistentVolumeClaim != null)
+          | { volume: .name, claim: .persistentVolumeClaim.claimName } ] as $claims
+      | [ ($pod.spec.containers // [])[]
+          | (.volumeMounts // [])[]
+          | select((.mountPath | test("cache"; "i")) | not)
+          | .name ] as $mounted
+      | $claims[] | select(.volume as $v | $mounted | index($v)) | .claim'
+  kc -n "$SEAWEEDFS_NS" get pod "$pod" -o json 2>/dev/null |
+    "$JQ" -r "$mount_query"
+}
+
+workload_scaled_to() {
+  local got
+  got="$(kc -n "$SEAWEEDFS_NS" get "$1" -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true)"
+  [[ "${got:-0}" -eq "$2" ]]
+}
+
+filer_reads_object() {
+  local pod body
+  pod="$(filer_pod)" || return 1
+  if [[ -z "$pod" ]]; then
+    return 1
+  fi
+  body="$(kc -n "$SEAWEEDFS_NS" exec "$pod" -c remote-storage-config -- \
+    wget -q -O - "http://${FILER_SERVICE}${FILER_MOUNT_DIR}/$1" 2>/dev/null || true)"
+  # Deliberately quiet on mismatch: this runs inside wait_for, and the timeout
+  # path is what reports the failure.
+  print_debug "filer returned '${body}' for ${FILER_MOUNT_DIR}/$1"
+  [[ "$body" == "$2" ]]
+}
+
+tier2_filer_metadata_recovery() {
+  section "Tier 2 (destructive): SeaweedFS filer metadata recovery"
+
+  local workload pvc probe_key payload candidates candidate_count
+
+  if ! workload="$(filer_workload)"; then
+    check_fail "filer metadata drill: could not find the SeaweedFS filer workload in ${SEAWEEDFS_NS}"
+    return 1
+  fi
+  if [[ -n "$FILER_METADATA_PVC" ]]; then
+    pvc="$FILER_METADATA_PVC"
+  else
+    candidates="$(discover_filer_metadata_pvc || true)"
+    candidate_count="$(grep -c . <<<"$candidates" || true)"
+    if [[ "${candidate_count:-0}" -ne 1 ]]; then
+      print_error "filer metadata drill: could not identify exactly one filer metadata PVC (candidates: $(tr '\n' ' ' <<<"$candidates")); pass --filer-metadata-pvc"
+      check_fail "filer metadata drill: the metadata PVC is ambiguous"
+      return 1
+    fi
+    pvc="$candidates"
+  fi
+  print_warning "this drill deletes PVC ${SEAWEEDFS_NS}/${pvc} and rebuilds the filer's metadata from the Drive remote"
+
+  probe_key="${OBJECT_PREFIX}/${RUN_ID}/filer-drill.txt"
+  payload="backup-stack-tests ${RUN_ID} filer metadata drill"
+  if ! step "a Drive object is written through the data plane before the metadata is destroyed" \
+    canary_run "$SEAWEEDFS_NS" "$SECRET_SEAWEEDFS" AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY \
+    "$BUCKET_SEAWEEDFS" "$probe_key" "$payload" put "$ENDPOINT_DATA"; then
+    return 1
+  fi
+  # The rebuild is only meaningful if the object is already durably in the Drive
+  # remote, so prove it reads back through the *other* plane first.
+  if ! step "the probe object is already durably in the Drive remote (readable through the backup plane)" \
+    canary_run "$LONGHORN_NS" "$SECRET_LONGHORN" AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY \
+    "$BUCKET_SEAWEEDFS" "$probe_key" "$payload" get "$ENDPOINT_BACKUP" \
+    "VISIBILITY_SECONDS=${CROSS_PLANE_VISIBILITY_SECONDS}"; then
+    return 1
+  fi
+
+  kc -n "$SEAWEEDFS_NS" scale "$workload" --replicas=0 >/dev/null
+  if ! step "the filer workload ${workload} scaled to zero" \
+    wait_for "the filer workload to scale down" "$(scaled "$BASE_WAIT")" "$SEAWEEDFS_NS" "$workload" \
+    workload_scaled_to "$workload" 0; then
+    kc -n "$SEAWEEDFS_NS" scale "$workload" --replicas=1 >/dev/null || true
+    return 1
+  fi
+
+  if ! delete_claim_bounded "$SEAWEEDFS_NS" "$pvc"; then
+    check_fail "filer metadata PVC ${SEAWEEDFS_NS}/${pvc} could not be deleted"
+    kc -n "$SEAWEEDFS_NS" scale "$workload" --replicas=1 >/dev/null || true
+    return 1
+  fi
+  step "filer metadata PVC ${SEAWEEDFS_NS}/${pvc} deleted" pvc_absent "$SEAWEEDFS_NS" "$pvc"
+
+  kc -n "$SEAWEEDFS_NS" scale "$workload" --replicas=1 >/dev/null
+  if ! step "the filer came back up and its sidecars re-established the mount" \
+    wait_for "the filer to become ready again" "$(scaled "$CNPG_RECOVERY_WAIT")" "$SEAWEEDFS_NS" "$workload" \
+    workload_scaled_to "$workload" 1; then
+    return 1
+  fi
+  if ! step "the filer's ${FILER_MOUNT_DIR} mount is live again" check_filer_mount; then
+    return 1
+  fi
+  step "an object that only exists in the Drive remote is readable through the rebuilt filer" \
+    wait_for "the rebuilt filer to serve ${probe_key}" "$(scaled "$CNPG_RECOVERY_WAIT")" \
+    "$SEAWEEDFS_NS" - filer_reads_object "$probe_key" "$payload"
+}
+
+#--- Tier 3 (destructive failure drills) ------------------------------------
+
+data_plane_pod() {
+  local selector
+  selector="$(kc -n "$BRIDGE_NS" get deployment "$SERVICE_DATA" -o json 2>/dev/null |
+    "$JQ" -r '.spec.selector.matchLabels | to_entries | map("\(.key)=\(.value)") | join(",")')" || return 1
+  if [[ -z "$selector" ]]; then
+    return 1
+  fi
+  kc -n "$BRIDGE_NS" get pods -l "$selector" -o json 2>/dev/null |
+    "$JQ" -r '[ .items[] | select(.status.phase == "Running") | .metadata.name ] | first // ""'
+}
+
+backup_plane_pod() {
+  local selector
+  selector="$(kc -n "$BRIDGE_NS" get deployment "$SERVICE_BACKUP" -o json 2>/dev/null |
+    "$JQ" -r '.spec.selector.matchLabels | to_entries | map("\(.key)=\(.value)") | join(",")')" || return 1
+  if [[ -z "$selector" ]]; then
+    return 1
+  fi
+  kc -n "$BRIDGE_NS" get pods -l "$selector" -o json 2>/dev/null |
+    "$JQ" -r '[ .items[] | select(.status.phase == "Running") | .metadata.name ] | first // ""'
+}
+
+deployment_ready_replicas() {
+  local got
+  got="$(kc -n "$BRIDGE_NS" get deployment "$1" -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true)"
+  [[ "${got:-0}" -eq "$2" ]]
+}
+
+canary_logged() {
+  kc -n "$1" logs "$2" 2>/dev/null | grep -qF "$3"
+}
+
+tier3() {
+  if longhorn_only; then
+    section "Tier 3: Longhorn backup-plane interruption drill"
+  else
+    section "Tier 3: failure drills"
+  fi
+
+  if [[ "$DESTRUCTIVE" != true ]]; then
+    check_fail "tier3 needs --destructive: it deletes live bridge pods and scales the data plane to zero"
+    return 1
+  fi
+  if ! create_namespace; then
+    check_fail "could not create the test namespace ${NAMESPACE}"
+    return 1
+  fi
+  if ! step "fixture namespace ${NAMESPACE} holds no fixture PVC from another run" \
+    assert_no_foreign_fixtures "$NAMESPACE"; then
+    return 1
+  fi
+
+  # Standalone: a --longhorn-only tier3 run never went through tier1's gate, and
+  # the drill needs a job that groups the scratch volume or no backup would ever
+  # start, so the gate is its own setup here.
+  if longhorn_only; then
+    if step "Longhorn has an enabled RecurringJob for backup group '${JOB_GROUP}'" ensure_recurring_job_for_group; then
+      tier3_backup_plane_kill
+    else
+      check_skip "tier3 backup-plane interruption drill (it depends on the Longhorn gate above: no enabled RecurringJob groups '${JOB_GROUP}', so no backup can start)"
+    fi
+    return 0
+  fi
+
+  tier3_backup_plane_kill
+  tier3_data_plane_kill
+  tier3_data_plane_outage
+  tier3_read_your_write
+  return 0
+}
+
+tier3_backup_plane_kill() {
+  local name="scratch-tier3"
+  local handle before any_before pod
+
+  if ! ensure_backed_up_pvc "$name"; then
+    check_fail "tier3: ${NAMESPACE}/${name} could not be prepared and backed up"
+    return 1
+  fi
+  if ! handle="$(pvc_volume_handle "$NAMESPACE" "$name")" || [[ -z "$handle" ]]; then
+    check_fail "tier3: ${NAMESPACE}/${name} has no volume handle"
+    return 1
+  fi
+
+  # A larger blob gives the upload enough duration for killing the plane
+  # mid-backup to mean something; the marker files themselves are tiny.
+  if ! run_pvc_pod "$NAMESPACE" "$name" "bigwriter-${name}" \
+    "dd if=/dev/urandom of=/data/big.bin bs=1048576 count=16 2>/dev/null; echo BIG-WRITER-OK"; then
+    check_fail "tier3: could not write the large blob that makes the backup take a while"
+    return 1
+  fi
+
+  if ! before="$(longhorn_backup_count "$handle" "Completed")"; then
+    check_fail "tier3: could not read the backup history of ${handle}"
+    return 1
+  fi
+  if ! any_before="$(longhorn_backup_count "$handle" "any")"; then
+    check_fail "tier3: could not read the backup history of ${handle}"
+    return 1
+  fi
+
+  print_status "waiting for the RecurringJob to start backing up ${handle}, so the backup-plane pod can be killed mid-flight"
+  if ! wait_for "a new backup of ${handle} to start" "$(scaled "$BACKUP_WAIT")" \
+    "$LONGHORN_NS" "backups.longhorn.io" backup_count_at_least "$handle" "$((any_before + 1))" any; then
+    check_fail "tier3: no new backup of ${handle} started, so the mid-backup kill could not be exercised"
+    return 1
+  fi
+
+  pod="$(backup_plane_pod || true)"
+  if [[ -z "$pod" ]]; then
+    check_fail "tier3: could not find the backup-plane pod to kill"
+    return 1
+  fi
+  print_warning "deleting backup-plane pod ${BRIDGE_NS}/${pod} while a backup of ${handle} is in flight"
+  kc -n "$BRIDGE_NS" delete pod "$pod" --wait=false >/dev/null
+
+  step "the Longhorn backup still completes after the backup plane lost its pod mid-upload" \
+    wait_for "a new completed backup of ${handle}" "$(scaled "$BACKUP_WAIT")" \
+    "$LONGHORN_NS" "backups.longhorn.io" completed_backups_at_least "$handle" "$((before + 1))"
+  print_warning "an interrupted upload can leave a hidden .rclone_temp_* object in the bucket (see the rclone-bridge README's runbook notes)"
+}
+
+tier3_data_plane_kill() {
+  local key="${OBJECT_PREFIX}/${RUN_ID}/stress"
+  local payload="backup-stack-tests ${RUN_ID} stress"
+  local pod victim
+
+  if ! pod="$(canary_start "$SEAWEEDFS_NS" "$SECRET_SEAWEEDFS" AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY \
+    "$BUCKET_SEAWEEDFS" "$key" "$payload" stress "$ENDPOINT_DATA" "STRESS_COUNT=25")"; then
+    check_fail "tier3: could not start the stress canary"
+    return 1
+  fi
+
+  if ! wait_for "the stress canary to write its first object" "$(scaled "$BASE_WAIT")" \
+    "$SEAWEEDFS_NS" "$pod" canary_logged "$SEAWEEDFS_NS" "$pod" "WROTE"; then
+    check_fail "tier3: the stress canary never wrote an object"
+    kc -n "$SEAWEEDFS_NS" delete pod "$pod" --ignore-not-found --wait=false >/dev/null
+    return 1
+  fi
+
+  victim="$(data_plane_pod || true)"
+  if [[ -z "$victim" ]]; then
+    check_fail "tier3: could not find a data-plane pod to kill"
+    kc -n "$SEAWEEDFS_NS" delete pod "$pod" --ignore-not-found --wait=false >/dev/null
+    return 1
+  fi
+  print_warning "deleting data-plane pod ${BRIDGE_NS}/${victim} while the stress canary is mid-write"
+  kc -n "$BRIDGE_NS" delete pod "$victim" --wait=false >/dev/null
+
+  step "the stress canary retried through the data-plane pod loss and wrote every object" \
+    canary_wait "$SEAWEEDFS_NS" "$pod" "stress canary (${pod})" "$(scaled "$BACKUP_WAIT")"
+}
+
+tier3_data_plane_outage() {
+  local key="${OBJECT_PREFIX}/${RUN_ID}/outage.txt"
+  local payload="backup-stack-tests ${RUN_ID} outage"
+  local replicas pod
+
+  if ! replicas="$(kc -n "$BRIDGE_NS" get deployment "$SERVICE_DATA" -o jsonpath='{.spec.replicas}' 2>/dev/null)"; then
+    check_fail "tier3: could not read the data plane's replica count"
+    return 1
+  fi
+  if [[ -z "$replicas" ]]; then
+    check_fail "tier3: the data plane deployment has no replica count"
+    return 1
+  fi
+
+  print_warning "scaling the data plane to zero for up to ${OUTAGE_SECONDS}s"
+  kc -n "$BRIDGE_NS" scale deployment "$SERVICE_DATA" --replicas=0 >/dev/null
+  if ! step "the data plane scaled to zero" \
+    wait_for "the data plane to scale down" "$(scaled "$BASE_WAIT")" "$BRIDGE_NS" "deployment/${SERVICE_DATA}" \
+    deployment_ready_replicas "$SERVICE_DATA" 0; then
+    kc -n "$BRIDGE_NS" scale deployment "$SERVICE_DATA" --replicas="$replicas" >/dev/null || true
+    return 1
+  fi
+
+  if pod="$(canary_start "$SEAWEEDFS_NS" "$SECRET_SEAWEEDFS" AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY \
+    "$BUCKET_SEAWEEDFS" "$key" "$payload" expect-failure "$ENDPOINT_DATA")"; then
+    step "clients fail while the data plane is down" \
+      canary_wait "$SEAWEEDFS_NS" "$pod" "outage canary (${pod})"
+  else
+    check_fail "tier3: could not start the outage canary"
+  fi
+
+  sleep "$OUTAGE_SECONDS"
+  print_status "restoring the data plane to ${replicas} replica(s)"
+  kc -n "$BRIDGE_NS" scale deployment "$SERVICE_DATA" --replicas="$replicas" >/dev/null
+  if ! step "the data plane came back to ${replicas} ready replica(s)" \
+    wait_for "the data plane to scale back up" "$(scaled "$BACKUP_WAIT")" "$BRIDGE_NS" "deployment/${SERVICE_DATA}" \
+    deployment_ready_replicas "$SERVICE_DATA" "$replicas"; then
+    return 1
+  fi
+
+  step "clients recover once the data plane is back" \
+    canary_run "$SEAWEEDFS_NS" "$SECRET_SEAWEEDFS" AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY \
+    "$BUCKET_SEAWEEDFS" "${key}.recovered" "$payload" cycle "$ENDPOINT_DATA"
+}
+
+tier3_read_your_write() {
+  local key="${OBJECT_PREFIX}/${RUN_ID}/read-your-write"
+  local payload="backup-stack-tests ${RUN_ID} read your write"
+  local stalest pod
+
+  if ! pod="$(canary_start "$SEAWEEDFS_NS" "$SECRET_SEAWEEDFS" AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY \
+    "$BUCKET_SEAWEEDFS" "$key" "$payload" stale "$ENDPOINT_DATA" "STRESS_COUNT=15")"; then
+    check_fail "tier3: could not start the read-your-write canary"
+    return 1
+  fi
+  if ! step "the cross-replica read-your-write loop through the data-plane Service ran" \
+    canary_wait "$SEAWEEDFS_NS" "$pod" "read-your-write canary (${pod})" "$(scaled "$BACKUP_WAIT")"; then
+    return 1
+  fi
+
+  stalest="$(grep -o 'STALEST=[0-9]*' <<<"$PVC_POD_LOGS" | head -n 1)"
+  stalest="${stalest#STALEST=}"
+  if [[ -z "$stalest" ]]; then
+    check_warn "the read-your-write loop produced no staleness figure"
+    return 0
+  fi
+  if [[ "$stalest" -gt "$DIR_CACHE_BOUND" ]]; then
+    check_warn "read-your-write staleness reached ${stalest}s, beyond the data plane's ${DIR_CACHE_BOUND}s dir-cache bound (informational only: the Service round-robins across replicas, each with its own cache)"
+  else
+    check_pass "read-your-write staleness stayed within the ${DIR_CACHE_BOUND}s dir-cache bound (worst observed ${stalest}s)"
+  fi
+  return 0
+}
+
+#--- Cleanup ----------------------------------------------------------------
+
+# purge_canary_objects - best-effort removal of everything this run wrote into
+# the buckets it used, one prefix per bucket. Runs a canary per bucket because the
+# credentials are per-consumer. A --longhorn-only run only ever wrote into
+# Longhorn's bucket, so the CNPG and SeaweedFS buckets are then never touched.
+purge_canary_objects() {
+  local bucket secret ns access_key secret_key pod target
+  local -a targets=(
+    "${BUCKET_LONGHORN}:${SECRET_LONGHORN}:${LONGHORN_NS}:AWS_ACCESS_KEY_ID:AWS_SECRET_ACCESS_KEY"
+  )
+  if ! longhorn_only; then
+    targets+=(
+      "${BUCKET_CNPG}:${SECRET_CNPG}:${POSTGRES_NS}:ACCESS_KEY_ID:ACCESS_SECRET_KEY"
+      "${BUCKET_SEAWEEDFS}:${SECRET_SEAWEEDFS}:${SEAWEEDFS_NS}:AWS_ACCESS_KEY_ID:AWS_SECRET_ACCESS_KEY"
+    )
+  fi
+
+  for target in "${targets[@]}"; do
+    IFS=: read -r bucket secret ns access_key secret_key <<<"$target"
+    if [[ -z "$bucket" ]]; then
+      continue
+    fi
+    if ! kc -n "$ns" get secret "$secret" >/dev/null 2>&1; then
+      continue
+    fi
+    # A short, fixed timeout: cleanup must not hang on a plane that this run
+    # intentionally or accidentally left down. Anything still there is reported
+    # for a human to remove.
+    if pod="$(canary_start "$ns" "$secret" "$access_key" "$secret_key" \
+      "$bucket" "$RUN_ID" "cleanup" purge "" 2>/dev/null)" &&
+      canary_wait "$ns" "$pod" "purge canary (${pod})" "$(scaled 60)" >/dev/null 2>&1; then
+      print_debug "purged test objects under ${bucket}/${RUN_ID}"
+    else
+      print_warning "could not purge test objects under ${bucket}/${OBJECT_PREFIX}/${RUN_ID}; remove them by hand if the plane was down"
+    fi
+  done
+}
+
+cleanup() {
+  local rc=$?
+  local ns foreign
+  local -a pod_namespaces=("$LONGHORN_NS" "$NAMESPACE")
+  trap - EXIT
+  set +e
+
+  if [[ "$KEEP" == true ]]; then
+    print_warning "--keep: leaving test fixtures and objects in place"
+    print_warning "  namespace ${NAMESPACE}, run id ${RUN_ID}"
+    if ! longhorn_only; then
+      if [[ -n "$CNPG_BACKUP_NAME" ]]; then
+        print_warning "  CNPG Backup ${POSTGRES_NS}/${CNPG_BACKUP_NAME} (deleting it later also removes the backup from the object store)"
+        print_warning "  marker table backup_stack_tests in the ${CNPG_CLUSTER} 'postgres' database, plus its ${RUN_ID} row"
+      fi
+      print_warning "  CNPG recovery cluster ${POSTGRES_NS}/${CNPG_RECOVERY_CLUSTER} (if this run created it)"
+    fi
+    if [[ "$EPHEMERAL_JOB" == true ]]; then
+      print_warning "  Longhorn RecurringJob ${LONGHORN_NS}/${EPHEMERAL_JOB_NAME} (the --ephemeral-recurring-job fixture, if this run created it)"
+    fi
+    if longhorn_only; then
+      print_warning "  test objects under ${OBJECT_PREFIX}/${RUN_ID}/ in ${BUCKET_LONGHORN}"
+    else
+      print_warning "  test objects under ${OBJECT_PREFIX}/${RUN_ID}/ in ${BUCKET_LONGHORN}, ${BUCKET_CNPG} and ${BUCKET_SEAWEEDFS}"
+    fi
+    print_warning "  the one-shot fixture pods are not kept: each is deleted as soon as its log is captured, because a pod that still references a claim keeps kubernetes.io/pvc-protection from letting that claim go"
+    exit "$rc"
+  fi
+
+  print_status "cleaning up test fixtures"
+  purge_canary_objects
+
+  # A --longhorn-only run created none of the CNPG objects, so none of them is
+  # read or removed here either.
+  if ! longhorn_only; then
+    remove_cnpg_recovery_cluster
+  fi
+  # The --ephemeral-recurring-job fixture, if this run (or an earlier --keep one)
+  # created it. Its name is never the chart's `longhorn-backup-<group>` shape, so
+  # this can only ever delete this script's own job.
+  kc -n "$LONGHORN_NS" delete recurringjobs.longhorn.io "$EPHEMERAL_JOB_NAME" \
+    --ignore-not-found --wait=false >/dev/null 2>&1
+  if ! longhorn_only && [[ -n "$CNPG_BACKUP_NAME" ]]; then
+    print_warning "deleting CNPG Backup ${POSTGRES_NS}/${CNPG_BACKUP_NAME} also removes that backup from the object store"
+    print_warning "the marker table backup_stack_tests stays in the ${CNPG_CLUSTER} 'postgres' database (it holds the row the recovery drill verifies)"
+    kc -n "$POSTGRES_NS" delete backup.postgresql.cnpg.io "$CNPG_BACKUP_NAME" \
+      --ignore-not-found --wait=false >/dev/null 2>&1
+  fi
+  # Scoped by this run's own label, so a namespace that predates this run never
+  # loses a claim this run did not create (a concurrent or --keep run's fixture).
+  kc -n "$NAMESPACE" delete pvc -l "${RUN_ID_LABEL}=${RUN_ID}" \
+    --ignore-not-found --wait=false >/dev/null 2>&1
+  # The namespace goes only when nothing else lives in it. A claim another run
+  # left behind keeps it, because deleting the namespace would delete that
+  # fixture too - the one thing this script never does.
+  foreign="$(foreign_fixture_claims "$NAMESPACE" 2>/dev/null || true)"
+  if [[ -n "$foreign" ]]; then
+    print_warning "namespace ${NAMESPACE} still holds fixture PVC(s) from another run (${foreign}), so it is left in place; this run's own fixture claims were removed"
+  else
+    kc delete namespace "$NAMESPACE" --ignore-not-found --wait=false >/dev/null 2>&1
+  fi
+
+  if ! longhorn_only; then
+    pod_namespaces=("$BRIDGE_NS" "$LONGHORN_NS" "$POSTGRES_NS" "$SEAWEEDFS_NS" "$NAMESPACE")
+  fi
+  for ns in "${pod_namespaces[@]}"; do
+    kc -n "$ns" delete pods -l "${RUN_ID_LABEL}=${RUN_ID}" --ignore-not-found --wait=false >/dev/null 2>&1
+  done
+
+  print_status "cleanup requested (namespace and pod deletions finish asynchronously)"
+  exit "$rc"
+}
+
+#--- Entry point ------------------------------------------------------------
+
+require_tools() {
+  local -a missing=()
+  local tool context
+  for tool in "$KUBECTL" "$JQ"; do
+    if [[ ! -x "$tool" ]]; then
+      missing+=("$tool")
+    fi
+  done
+  if [[ "${#missing[@]}" -gt 0 ]]; then
+    print_error "missing required tool(s): ${missing[*]} (kubectl and jq are flake runtime dependencies; run this through nix)"
+    return 1
+  fi
+  if ! kc version --client >/dev/null 2>&1; then
+    print_error "kubectl is not runnable: ${KUBECTL}"
+    return 1
+  fi
+  if ! context="$(kc config current-context 2>/dev/null)"; then
+    print_error "no usable kubeconfig: this script runs from a workstation with an admin context pointing at the cluster under test"
+    return 1
+  fi
+  print_status "target cluster context: ${context}"
+  return 0
+}
+
+validate_options() {
+  if [[ ! "$TIMEOUT_MULTIPLIER" =~ ^[0-9]+$ ]] || [[ "$TIMEOUT_MULTIPLIER" -lt 1 ]]; then
+    print_error "--timeout-multiplier must be a positive integer, got '${TIMEOUT_MULTIPLIER}'"
+    return 1
+  fi
+  if [[ -z "$EPHEMERAL_JOB_CRON" ]]; then
+    print_error "--ephemeral-job-cron must not be empty: it is the schedule of the --ephemeral-recurring-job fixture"
+    return 1
+  fi
+  if [[ ! "$OUTAGE_SECONDS" =~ ^[0-9]+$ ]]; then
+    print_error "--outage-seconds must be a whole number of seconds, got '${OUTAGE_SECONDS}'"
+    return 1
+  fi
+  case "$TIER" in
+  tier0 | tier1 | tier2 | tier3 | all) ;;
+  *)
+    print_error "unknown tier '${TIER}': expected tier0, tier1, tier2, tier3 or all"
+    return 1
+    ;;
+  esac
+  if [[ "$TIER" == "tier3" && "$DESTRUCTIVE" != true ]]; then
+    print_error "tier3 deletes live bridge pods and scales the data plane to zero, so it needs --destructive"
+    return 1
+  fi
+  return 0
+}
+
+run_tier() {
+  local before="${#FAILED[@]}"
+  case "$1" in
+  tier0) tier0 ;;
+  tier1) tier1 ;;
+  tier2) tier2 ;;
+  tier3) tier3 ;;
+  esac
+  if [[ "${#FAILED[@]}" -gt "$before" ]]; then
+    print_warning "$1 recorded failures; the later tiers build on it, so the run stops here"
+    return 1
+  fi
+  return 0
+}
+
+main() {
+  local tier
+  local -a tiers=()
+
+  if ! validate_options; then
+    return 1
+  fi
+  if ! require_tools; then
+    return 1
+  fi
+
+  trap cleanup EXIT
+
+  print_status "backup stack tests: tier ${TIER}, run ${RUN_ID}, fixtures in ${NAMESPACE}"
+  if longhorn_only; then
+    print_status "longhorn-only mode: CNPG and SeaweedFS resources are never read, created or cleaned up"
+  fi
+  if [[ "$DESTRUCTIVE" != true ]]; then
+    print_status "non-destructive mode: no live stack object is deleted or scaled"
+  fi
+
+  case "$TIER" in
+  all)
+    tiers=(tier0 tier1 tier2)
+    if [[ "$DESTRUCTIVE" == true ]]; then
+      tiers+=(tier3)
+    else
+      check_skip "tier3 (needs --destructive)"
+    fi
+    ;;
+  *)
+    tiers=("$TIER")
+    ;;
+  esac
+
+  for tier in "${tiers[@]}"; do
+    if ! run_tier "$tier"; then
+      break
+    fi
+  done
+
+  if ! summary; then
+    return 1
+  fi
+  return 0
+}
+
+if ! main; then
+  exit 1
+fi

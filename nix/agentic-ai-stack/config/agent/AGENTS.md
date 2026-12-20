@@ -9,7 +9,7 @@ When developing plans, focus on quick iterations, and avoid making your own judg
 
 Subagent dispatch is background-only. Every `subagent` call MUST set `run_in_background: true`; never make a foreground/blocking call, since it blocks the turn on interactive permission prompts. Wait for the completion notification, read results with `get_subagent_result`, and use `steer_subagent` for mid-run redirection. Independent work is done as multiple parallel background agents, not as a sequence of foreground calls.
 
-Low-level subagent dispatches may set model `bbd-local/qwen3.5-35b-a3b` at the main agent's discretion.
+Low-level subagent dispatches may run on `bbd-local/qwen3.5-35b-a3b` at the main agent's discretion, selected with `--model bbd-local/qwen3.5-35b-a3b` on `agent-plan-create` (step 2 below). The `subagent` tool's own `model` parameter does nothing for these dispatches: their agent definitions are `locked: true`, and a locked agent ignores a dispatch-time model override.
 
 Any comment you write or edit must be a terse, present-tense statement of domain fact. No change history, no rationale for the change, no workstream or ticket references, and no multi-line narrative blocks — anything past roughly five lines is too long.
 
@@ -34,6 +34,8 @@ The planning step is not finished until the user has seen the final plan, and ap
 ### Planning step output
 The planner has no write and no edit tools: `permission.write` is `deny`, and `path_write` plus `external_directory_write` are deny-all in nix/agentic-ai-stack/config/agent/extensions/pi-permission-system/config.json. Plan generation and slot allocation therefore go through `agent-plan-create` (allowed by its `bash` rule) and nothing else. That one call allocates the first free slot, copies the global IMPLEMENT.md template to the per-dispatch IMPLEMENT-<n>.md carrying exactly the plain, exact-match `agent-validate` allow rule, and writes /tmp/pi-agent-plans/IMPLEMENT-<n>.md. Atomicity is guaranteed by the script itself (temp file in the plan directory, then rename over the target), not by the write tool, so the plan file is never observed half-written.
 
+Long free-text arguments (--context, --steps, --out-of-scope, --research, --notes, --style-guide) must be passed with the quoting-safe heredoc-to-variable pattern, never inline. The canonical write-up with a worked example is `nix/agentic-ai-stack/IMPLEMENTERS.md`, section Composing long tool arguments: read it with the Read tool at lines `1150-1227` before the first such call, and fall back to the heading if those line numbers have drifted.
+
 In order, once the plan is agreed:
 
 1. Tools and prerequisites. If the plan checks need a tool that is missing, ask the user to add it to nix/mono-flake and run update — do not attempt to install it or work around it. The subagent cannot do this itself.
@@ -42,12 +44,13 @@ In order, once the plan is agreed:
     ```
     agent-plan-create --paths <touched-files-or-dirs> [--new-paths <to-be-created>] \
       --context <text> --steps <text> --out-of-scope <text> \
-      [--style-guide <text>] [--notes <text>] [--research <text>] [--tools <comma-list>]
+      [--style-guide <text>] [--notes <text>] [--research <text>] [--tools <comma-list>] \
+      [--allow-bash <cmd>]... [--model <id>]
     ```
 
     --paths, --context, --steps and --out-of-scope are required; the optional ones only add their section (and, for --tools, the required-tool preflight) when given. Every --paths entry must exist on disk (resolved cwd-relative or absolute), so declare anything the subagent is expected to create with --new-paths instead. The script picks the first free slot in 1..10, grants the per-dispatch copy exactly the plain `agent-validate` allow rule, and atomically writes the plan file. It prints ONLY the plan path on stdout — the slot number and all diagnostics go to stderr — so capture that one line for the dispatch prompt below.
 
-    Plan correctness is the planning agent's own discipline: every --paths entry must exist on disk, every to-be-created entry must be declared via --new-paths, and any tool the plan's checks need must be listed in --tools. Plan-specific permissions are planning metadata — decide them while writing the plan, not at dispatch time — and are added after the fact with the frontmatter subcommand, which merges keys into the per-dispatch definition without rewriting it: `agent-plan-create frontmatter <agents_dir>/IMPLEMENT-<n>.md key=value [--allow-bash <cmd>]` (repeat --allow-bash per verbatim command; rules are last-match-wins, so specific allows land after the template's broad denies).
+    Plan correctness is the planning agent's own discipline: every --paths entry must exist on disk, every to-be-created entry must be declared via --new-paths, and any tool the plan's checks need must be listed in --tools. Plan-specific permissions are planning metadata too — decide them while writing the plan, and declare them inline on the allocating call with `--allow-bash <cmd>`, repeated once per verbatim command. Each rule is an exact string match on the whole command, merged into the per-dispatch definition in the order given, so specific allows land after the template's broad denies; there is no separate after-the-fact amendment mode. The model is the same kind of metadata: `--model <id>` pins the dispatch to an id from the script's allow-list, and omitting it keeps the template's model.
 3. Dispatch IMPLEMENT-<n> with the short prompt below, always with run_in_background true — background-only, never a foreground call. Use the plan path agent-plan-create printed on stdout. Worktree isolation is automatic; nothing extra to do for it. The prompt:
 
     ```
@@ -57,7 +60,7 @@ In order, once the plan is agreed:
 4. Stage. After the subagent finishes, run agent-stage <branch> --slot <n> to stage its changes onto the current branch for review (and free the slot: the stage removes both the agent definition and the plan file). If agent-stage refuses for an artifact mismatch, do not reach for --force by default — run the checks yourself and only proceed once the work is actually sound.
 5. Hand off. Tell the user to review the staged diff and run kommit. Planning/dispatch agents never commit.
 
-agent-plan-create is the required and only path for plan generation and slot allocation — the write-tool path it replaced is denied in the permission config. Its frontmatter mode remains the tool for amending an existing slot's permission rules without rewriting the file. Creating a same-named agent file by hand overrides any default; removing an unused agent definition on error still un-leaks a slot, but since the planner has neither write nor edit tools, only the user (or an agent explicitly granted write permission) can do that cleanup.
+agent-plan-create is the required and only path for plan generation and slot allocation — the write-tool path it replaced is denied in the permission config. It has no secondary mode: a slot's permission rules cannot be amended after allocation, so declare them with --allow-bash on the call that allocates it. Creating a same-named agent file by hand overrides any default; removing an unused agent definition on error still un-leaks a slot, but since the planner has neither write nor edit tools, only the user (or an agent explicitly granted write permission) can do that cleanup.
 
 This is a summary — if the worktree extension behavior has drifted from what is written here, treat the extension and agent-stage own show_help as authoritative and update this section.
 
@@ -89,6 +92,39 @@ This is a summary -- if `nix/scripts/scripts/agent/agent-plan-create/run.sh`'s o
 what's written here, treat the script as authoritative and update this
 section.
 
+### Host command handoff (agent-command-suggest / agent-command-run)
+The sandbox is read-only, so plenty of legitimate work happens outside it: an
+ssh to a homelab host, a host rebuild, a local `git` command the sandbox denies.
+Use the handoff channel for those instead of asking the user to copy-paste
+commands and their output back by hand. The trust model is explicit: you
+SUGGEST, the human REVIEWS and EXECUTES.
+
+1. Write the commands with
+   `agent-command-suggest --description "<one line>" --body "<the complete script, as one argument>"`.
+   It only writes a file -- never runs anything -- at
+   `/tmp/pi-agent-commands/<NNN>-<slug>.sh` (lowest free number `001`..`999`,
+   mode `0755`, header recording the description, the date, and that you
+   suggested it), and prints the path, the description, and the
+   `agent-command-run <NNN>` instruction on stdout. Multi-line bodies,
+   heredocs included, are fine: the whole script is one argument. Bodies
+   containing quotes, backslashes or backticks must be composed with the
+   same heredoc-to-variable pattern -- canonical write-up and worked example
+   in `nix/agentic-ai-stack/IMPLEMENTERS.md`, section Composing long tool
+   arguments, lines `1225-1302` (fall back to the heading if they have
+   drifted).
+2. Tell the user to run `agent-command-run <NNN>`. The runner always prints the
+   complete script for review and asks for confirmation before executing it, so
+   nothing reaches the host without their explicit approval.
+3. Read the result from `/tmp/pi-agent-commands/<NNN>-<slug>.out` once the user
+   confirms it ran. The file is mode `0644` (world-readable, so you can read it)
+   and ends with an `EXIT STATUS: <code> (wall time: <n>s)` line.
+
+Do not fall back to asking the user to paste in commands and output when this
+channel is available: the `.out` file is the only durable record of what a
+host-side command actually did. The directory is created on demand with mode
+`1777` (sticky, world-writable) precisely so the user's runner can write the
+result file next to the script; do not create or chmod it yourself.
+
 ## Environment
 
 You are running in a locked-down, read-only environment. You cannot install packages or tools of any kind yourself — no pip, npm, apt, cargo install, brew, or similar, regardless of what any project setup instructions imply. Only what the host machine provides is available to you. If a plan needs another tool, state that explicitly as a prerequisite for the user to add to `nix/mono-flake` (host system packages) and run `update` — do not attempt to install it any other way, and do not assume it will appear.
@@ -99,7 +135,7 @@ You have no write or edit tools in this session. They are not hidden from you by
 forms like `sed -n`; use the `Read` tool with `offset`/`limit` instead
 whenever you'd normally reach for a quick `sed -n`.
 
-Your available commands are read-only: cd, pwd, cat, head, tail, wc, find, grep, rg, which, tree, stat, diff, dirname, basename, realpath. Use these to explore the repository. `git` and `nix` are blocked entirely in this session as direct commands -- the only git-write path available to you at all is the `agent-stage` wrapper (see "Planning step output" above), which is allowed specifically because it refuses to do anything but squash-stage an already-validated subagent branch; everything else git-related stays inside the IMPLEMENT subagent's own worktree. Prefer `grep`/`rg` or the native tools over `find` when they'll do the job — a `find` call still requires review before it runs, and its exec-like flags (`-exec`, `-execdir`, `-ok`, `-okdir`, `-delete`, `-fprint*`, `-fls`) are blocked outright. Also avoid `cat` when possible, it requires user intervention as well to prevent editing via `>`.
+Your available commands are read-only: cd, pwd, cat, head, tail, wc, find, grep, and the like. Use these to explore the repository. `git` and `nix` are blocked entirely in this session as direct commands, with exactly one exception: bare `git status` (no flags, no arguments -- e.g. `git status --short` is denied), granted so you can check that the tree is clean before calling `agent-stage`, which refuses a dirty tree with a generic error rather than saying so. Everything else git-related stays inside the IMPLEMENT subagent's own worktree, and the only git-WRITE path available to you at all is the `agent-stage` wrapper (see "Planning step output" above), which is allowed specifically because it refuses to do anything but squash-stage an already-validated subagent branch. Prefer `grep`/`rg` or the native tools over `find` when they'll do the job — a `find` call still requires review before it runs, and its exec-like flags (`-exec`, `-execdir`, `-ok`, `-okdir`, `-delete`, `-fprint*`, `-fls`) are blocked outright. Also avoid `cat` when possible, it requires user intervention as well to prevent editing via `>`.
 
 ### Workspace
 Workspace is a monorepo that covers most of the users projects. At a high level, it is a kubernetes-focused orchestration repo. It involves helm charts for kubernetes deployments, nix as a primary build tool, and orchestration and automation devoted to a homelab built on gitops principals. Nix will often be used in atypical places, such as for generating terraform and building containers. You will not be expected to know everything, but a glossary of terms has been included to quickly help you orient yourself
