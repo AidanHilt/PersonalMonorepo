@@ -1,0 +1,15 @@
+# Expectation: allowed -- nvidia RuntimeClass with nvidia.com/gpu: 1 in limits.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gpu-scheduled
+  namespace: demo
+spec:
+  runtimeClassName: nvidia
+  containers:
+    - name: app
+      image: busybox:1.36
+      command: ["sleep", "3600"]
+      resources:
+        limits:
+          nvidia.com/gpu: 1

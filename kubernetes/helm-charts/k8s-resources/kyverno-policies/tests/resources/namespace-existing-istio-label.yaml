@@ -1,0 +1,7 @@
+# Expectation: not mutated -- an existing istio-injection value is kept as-is.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo-manual
+  labels:
+    istio-injection: disabled

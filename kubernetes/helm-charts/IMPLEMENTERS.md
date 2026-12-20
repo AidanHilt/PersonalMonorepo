@@ -250,14 +250,16 @@ helm template master-stack kubernetes/helm-charts/k8s-resources/master-stack \
 ## Gotchas
 
 - **Istio sidecar injection is default-on for every namespace.** The
-  `default-istio-injection` ClusterPolicy
+  `default-istio-injection` MutatingPolicy
   ([`k8s-resources/kyverno-policies`](k8s-resources/kyverno-policies/templates/istio-namespace-labeler.yaml))
   labels every new namespace `istio-injection: enabled`. A `Namespace` in a
   chart here that must *not* be injected has two designed opt-outs, and the
   convention is to use both: the namespace's name in that policy's exclude
   list, and the `istio.io/injection-policy: "disabled"` annotation on the
-  `Namespace` manifest. Do not use a hard `istio-injection: "disabled"`
-  label — the policy's `+(istio-injection): enabled` patch overwrites it.
+  `Namespace` manifest. A hard `istio-injection: "disabled"` label is
+  tolerated but is not one of the two designed opt-outs: the policy only adds
+  the label when the namespace does not already carry the key, so a hard label
+  happens to suppress it without being part of the contract.
   Namespaces created outside a chart here (e.g. operator/`destinationNamespace`
   namespaces created by ArgoCD's `CreateNamespace=true`, or miura's
   `miura-serving`/`miura-eventing`) can only rely on the exclude list. That
@@ -275,6 +277,14 @@ helm template master-stack kubernetes/helm-charts/k8s-resources/master-stack \
   pins injection for its own pods (`sidecar.istio.io/inject`). Everything
   excluded above is a control plane whose webhooks kube-apiserver dials; a
   gateway is data plane and wants the sidecar.
+
+- **A CEL `ValidatingPolicy` matching `pods` also decides pod controllers.**
+  Kyverno derives controller rules — `CronJob` included — from it, so it denies
+  pod templates that policy's own `matchConstraints` never lists.
+  `block-nvidia-direct-access-pods` in
+  [`k8s-resources/kyverno-policies`](k8s-resources/kyverno-policies/templates/nvidia-request.yaml)
+  sets `spec.autogen.podControllers.enabled: false` for that reason, and keeps
+  the separate workload policy for the controllers the legacy policy named.
 
 - **`randAlphaNum` defaults re-render under ArgoCD.** Several charts
   (`jellyfin`, `jellyseerr`, `lidarr`, `prowlarr`, `radarr`, `sonarr`,
