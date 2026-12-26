@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { CREATURE_TYPES, detectStatblock } from "../detect";
+import { CREATURE_TYPES, MAX_SOURCE_LENGTH, detectStatblock, isStatblockSource } from "../detect";
+import type { SourceFacts } from "../detect";
 
 const CREATURE = JSON.stringify({
   name: "Test Guard",
@@ -110,4 +111,52 @@ test("unrelated JSON objects are not statblocks", () => {
   for (const value of unrelated) {
     assert.equal(detectStatblock(JSON.stringify(value)), null, JSON.stringify(value));
   }
+});
+
+function sourceFacts(overrides: Partial<SourceFacts> = {}): SourceFacts {
+  return {
+    scheme: "file",
+    fsPath: "/work/bestiary/test-guard.json",
+    enabled: true,
+    trusted: true,
+    text: () => CREATURE,
+    ...overrides,
+  };
+}
+
+test("a recognized JSON tab is a statblock source", () => {
+  assert.equal(isStatblockSource(sourceFacts()), true);
+});
+
+test("a disabled extension or an untrusted workspace offers no statblock source", () => {
+  assert.equal(isStatblockSource(sourceFacts({ enabled: false })), false);
+  assert.equal(isStatblockSource(sourceFacts({ trusted: false })), false);
+});
+
+test("a JSON file that is not a statblock is no statblock source", () => {
+  assert.equal(isStatblockSource(sourceFacts({ text: () => HOMEBREW })), false);
+  assert.equal(isStatblockSource(sourceFacts({ text: () => "not json" })), false);
+  assert.equal(isStatblockSource(sourceFacts({ text: () => undefined })), false);
+});
+
+test("a tab that cannot hold a statblock is never read", () => {
+  let reads = 0;
+  const text = (): string => {
+    reads += 1;
+    return CREATURE;
+  };
+  assert.equal(isStatblockSource(sourceFacts({ scheme: "untitled", text })), false);
+  assert.equal(isStatblockSource(sourceFacts({ fsPath: "/work/bestiary/test-guard.md", text })), false);
+  assert.equal(reads, 0);
+});
+
+test("a JSON file beyond the size a statblock has is no statblock source", () => {
+  const padded = JSON.stringify({
+    name: "Test Guard",
+    level: 2,
+    type: "humanoid",
+    ac: { benchmark: "high", note: "", value: "" },
+    padding: "x".repeat(MAX_SOURCE_LENGTH),
+  });
+  assert.equal(isStatblockSource(sourceFacts({ text: () => padded })), false);
 });

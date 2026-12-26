@@ -5,6 +5,7 @@ import { test } from "node:test";
 import {
   PREVIEW_META_FILE,
   formatPreviewMeta,
+  isOwnedPreview,
   previewDirectoryName,
   previewFiles,
   readPreviewMeta,
@@ -47,4 +48,10 @@ test("a source record that is not one is read as absent", () => {
   assert.equal(readPreviewMeta('{"source": ""}'), null);
   assert.equal(readPreviewMeta("[1]"), null);
   assert.equal(readPreviewMeta("null"), null);
+});
+
+test("only the PDFs written under the previews root belong to a preview", () => {
+  assert.equal(isOwnedPreview(root, `${root}/0123456789abcdef-test-guard/test-guard.pdf`), true);
+  assert.equal(isOwnedPreview(root, "/work/bestiary/test-guard.pdf"), false);
+  assert.equal(isOwnedPreview(root, `${root}/0123456789abcdef-test-guard/test-guard.json`), false);
 });

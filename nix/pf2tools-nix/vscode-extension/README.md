@@ -52,17 +52,28 @@ channel; failures also raise a notification.
 
 ## The editor title submenu
 
-A `pf2monster` submenu appears in the editor title only while one of these
-previews is the active tab:
+A `pf2monster` submenu appears in the editor title while the active tab
+holds a statblock, in either form:
 
-- **Open JSON** opens the source in the preview's column and closes the
-  preview. The file stays in the text editor — automatic previewing is
-  suppressed for it until **Show statblock preview** (also in the editor
-  title, and in the command palette) is used.
-- **Edit in pf2monster** starts the packaged `pf2monster` with the source
-  path as its first argument.
-- **Re-render statblock preview** renders again without touching tabs, for a
-  homebrew file that has since been fixed.
+- **The JSON file** — opened directly, opened by **Open JSON**, or left open
+  because previewing it is suppressed — offers **Show statblock preview**,
+  **Edit in pf2monster** and **Re-render statblock preview**.
+- **The rendered PDF** the extension opened offers **Open JSON**, **Edit in
+  pf2monster** and **Re-render statblock preview**.
+
+The submenu follows the active tab and is re-checked after an edit, so a
+JSON file that stops being a statblock loses it; nothing appears while
+`pf2monsterPreview.enabled` is `false` or the workspace is untrusted. The
+commands stay in the command palette either way.
+
+**Show statblock preview** renders the file and replaces its tab with the
+PDF, which is also what opening a recognized JSON file does on its own.
+**Open JSON** opens the source in the preview's column and closes the
+preview; the file stays in the text editor, and automatic previewing is
+suppressed for it until **Show statblock preview** is used again. **Edit in
+pf2monster** starts the packaged `pf2monster` with the source path as its
+first argument. **Re-render statblock preview** renders again without
+touching tabs, for a homebrew file that has since been fixed.
 
 ## Settings
 
@@ -95,7 +106,8 @@ nix build .#pf2monster-vscode-preview -L   # compile, type-check, run the tests
 node --test out/test/*.test.js             # after `tsc -p tsconfig.json`
 ```
 
-The tests cover recognition (`src/test/detect.test.ts`), preview paths
-(`src/test/preview-paths.test.ts`) and the debounce/serialization/staleness
-state machine (`src/test/lifecycle.test.ts`); they need no editor and no
-display. The editor wiring itself is exercised by dogfooding only.
+The tests cover recognition and the statblock context the menus test
+(`src/test/detect.test.ts`), preview paths (`src/test/preview-paths.test.ts`),
+and the debounce/serialization/staleness state machine
+(`src/test/lifecycle.test.ts`); they need no editor and no display. The
+editor wiring itself is exercised by dogfooding only.

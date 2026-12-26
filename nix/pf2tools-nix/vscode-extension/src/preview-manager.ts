@@ -6,10 +6,16 @@ import * as path from "node:path";
 
 import * as vscode from "vscode";
 
-import { detectStatblock } from "./detect";
+import { MAX_SOURCE_LENGTH, detectStatblock, isStatblockSource } from "./detect";
 import { RenderScheduler } from "./lifecycle";
 import type { RenderJob, RenderOutcome } from "./lifecycle";
-import { PREVIEW_META_FILE, formatPreviewMeta, previewFiles, readPreviewMeta } from "./preview-paths";
+import {
+  PREVIEW_META_FILE,
+  formatPreviewMeta,
+  isOwnedPreview,
+  previewFiles,
+  readPreviewMeta,
+} from "./preview-paths";
 import type { PreviewFiles } from "./preview-paths";
 import { launchEditor, renderStatblock } from "./render";
 import { readPackagedPaths, resolveExecutable } from "./tools";
@@ -17,10 +23,7 @@ import type { PackagedPaths } from "./tools";
 
 const CONFIG_SECTION = "pf2monsterPreview";
 const OWNED_PREVIEW_KEY = "pf2monsterPreview.ownedPreview";
-const SUPPRESSED_SOURCE_KEY = "pf2monsterPreview.suppressedSource";
-
-// A statblock is a few kilobytes; anything this size is some other JSON.
-const MAX_SOURCE_LENGTH = 2 * 1024 * 1024;
+const STATBLOCK_SOURCE_KEY = "pf2monsterPreview.statblockSource";
 
 const VIEWER_MISSING =
   "Showing a statblock PDF needs the PDF Preview Next extension, whose editor id is pdf-preview-next.preview. Install it, or point pf2monsterPreview.pdfViewType at an installed PDF viewer.";
@@ -47,6 +50,7 @@ export class PreviewManager implements vscode.Disposable {
   private readonly sources = new Map<string, TrackedSource>();
   private readonly previewSources = new Map<string, string>();
   private readonly reported = new Set<string>();
+  private contextTimer: ReturnType<typeof setTimeout> | undefined;
   private disposed = false;
 
   constructor(context: vscode.ExtensionContext, output: vscode.OutputChannel) {
@@ -84,7 +88,7 @@ export class PreviewManager implements vscode.Disposable {
     if (uri.scheme !== "file" || !uri.path.toLowerCase().endsWith(".json")) {
       return;
     }
-    if (this.isPreviewPath(uri.fsPath)) {
+    if (isOwnedPreview(this.previewsRoot, uri.fsPath)) {
       return;
     }
     const tracked = this.sources.get(uri.fsPath);
@@ -99,6 +103,22 @@ export class PreviewManager implements vscode.Disposable {
     if (entry !== undefined) {
       await this.showPreview(entry, "open");
     }
+  }
+
+  // Editing the active statblock can end its recognition, and with it the
+  // editor-title menu, so that is re-checked once the edits settle.
+  considerEdit(document: vscode.TextDocument): void {
+    const active = vscode.window.activeTextEditor;
+    if (active === undefined || active.document.uri.toString() !== document.uri.toString()) {
+      return;
+    }
+    if (this.contextTimer !== undefined) {
+      clearTimeout(this.contextTimer);
+    }
+    this.contextTimer = setTimeout(() => {
+      this.contextTimer = undefined;
+      void this.refreshContextKeys();
+    }, this.configuration().get<number>("debounceMs", 250));
   }
 
   async considerSave(document: vscode.TextDocument): Promise<void> {
@@ -192,15 +212,20 @@ export class PreviewManager implements vscode.Disposable {
     }
     const tab = vscode.window.tabGroups.activeTabGroup.activeTab;
     const uri = tab === undefined ? undefined : tabUri(tab);
-    const owned = uri !== undefined && this.isPreviewPath(uri.fsPath);
-    let suppressed = false;
-    if (uri !== undefined) {
-      const sourcePath = owned ? await this.sourceForPreview(uri.fsPath) : uri.fsPath;
-      const entry = sourcePath === undefined ? undefined : this.sources.get(sourcePath);
-      suppressed = entry !== undefined && entry.suppressed;
-    }
+    const owned = uri !== undefined && isOwnedPreview(this.previewsRoot, uri.fsPath);
+    const statblock = uri !== undefined && this.isStatblockTab(uri);
     await vscode.commands.executeCommand("setContext", OWNED_PREVIEW_KEY, owned);
-    await vscode.commands.executeCommand("setContext", SUPPRESSED_SOURCE_KEY, suppressed);
+    await vscode.commands.executeCommand("setContext", STATBLOCK_SOURCE_KEY, statblock);
+  }
+
+  private isStatblockTab(uri: vscode.Uri): boolean {
+    return isStatblockSource({
+      scheme: uri.scheme,
+      fsPath: uri.fsPath,
+      enabled: this.configuration().get<boolean>("enabled", true),
+      trusted: vscode.workspace.isTrusted,
+      text: () => documentText(uri),
+    });
   }
 
   dispose(): void {
@@ -210,6 +235,10 @@ export class PreviewManager implements vscode.Disposable {
     this.disposed = true;
     this.scheduler.dispose();
     this.status.dispose();
+    if (this.contextTimer !== undefined) {
+      clearTimeout(this.contextTimer);
+      this.contextTimer = undefined;
+    }
     for (const entry of this.sources.values()) {
       entry.watcher?.dispose();
     }
@@ -435,7 +464,7 @@ export class PreviewManager implements vscode.Disposable {
     if (known !== undefined) {
       return known;
     }
-    if (!this.isPreviewPath(pdfPath)) {
+    if (!isOwnedPreview(this.previewsRoot, pdfPath)) {
       return undefined;
     }
     try {
@@ -451,10 +480,14 @@ export class PreviewManager implements vscode.Disposable {
       return undefined;
     }
   }
+}
 
-  private isPreviewPath(fsPath: string): boolean {
-    return fsPath.startsWith(this.previewsRoot + path.sep) && fsPath.toLowerCase().endsWith(".pdf");
-  }
+// The text of a tab's file, when the editor holds it as a document.
+function documentText(uri: vscode.Uri): string | undefined {
+  const document = vscode.workspace.textDocuments.find(
+    (candidate) => candidate.uri.toString() === uri.toString(),
+  );
+  return document?.getText();
 }
 
 function tabUri(tab: vscode.Tab): vscode.Uri | undefined {

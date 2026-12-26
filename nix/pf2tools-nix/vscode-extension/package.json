@@ -59,19 +59,20 @@
       "editor/title": [
         {
           "submenu": "pf2monsterPreview.actions",
-          "when": "pf2monsterPreview.ownedPreview",
-          "group": "navigation@9"
-        },
-        {
-          "command": "pf2monsterPreview.showPreview",
-          "when": "pf2monsterPreview.suppressedSource",
+          "when": "pf2monsterPreview.ownedPreview || pf2monsterPreview.statblockSource",
           "group": "navigation@9"
         }
       ],
       "pf2monsterPreview.actions": [
         {
+          "command": "pf2monsterPreview.showPreview",
+          "when": "pf2monsterPreview.statblockSource",
+          "group": "1_preview@1"
+        },
+        {
           "command": "pf2monsterPreview.openJson",
-          "group": "1_open@1"
+          "when": "pf2monsterPreview.ownedPreview",
+          "group": "1_preview@2"
         },
         {
           "command": "pf2monsterPreview.editInPf2monster",
@@ -89,7 +90,7 @@
         },
         {
           "command": "pf2monsterPreview.editInPf2monster",
-          "when": "pf2monsterPreview.ownedPreview"
+          "when": "pf2monsterPreview.ownedPreview || pf2monsterPreview.statblockSource"
         }
       ]
     },

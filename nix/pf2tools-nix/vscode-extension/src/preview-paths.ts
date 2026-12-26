@@ -3,7 +3,7 @@
 // across sessions, tab restores and extension updates.
 
 import { createHash } from "node:crypto";
-import { basename, join } from "node:path";
+import { basename, join, sep } from "node:path";
 
 const READABLE_LIMIT = 40;
 
@@ -33,6 +33,11 @@ export function previewFiles(previewsRoot: string, sourcePath: string): PreviewF
     pdf: join(directory, `${readableName(sourcePath)}.pdf`),
     meta: join(directory, PREVIEW_META_FILE),
   };
+}
+
+// A preview PDF this extension wrote, as opposed to any other PDF.
+export function isOwnedPreview(previewsRoot: string, fsPath: string): boolean {
+  return fsPath.startsWith(previewsRoot + sep) && fsPath.toLowerCase().endsWith(".pdf");
 }
 
 export function formatPreviewMeta(sourcePath: string): string {

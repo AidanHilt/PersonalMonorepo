@@ -55,6 +55,9 @@ const STAT_KEYS: readonly string[] = [
 // The app's own data, and the key homebrew files carry instead of statistics.
 const OWN_KEY = "pf2monster";
 
+// A statblock is a few kilobytes; anything this size is some other JSON.
+export const MAX_SOURCE_LENGTH = 2 * 1024 * 1024;
+
 export function detectStatblockJson(value: unknown): Statblock | null {
   if (!isRecord(value)) {
     return null;
@@ -101,6 +104,32 @@ export function detectStatblock(text: string): Statblock | null {
     return null;
   }
   return detectStatblockJson(parsed);
+}
+
+// What a tab holds, as far as the editor-title menus need to know.
+export interface SourceFacts {
+  readonly scheme: string;
+  readonly fsPath: string;
+  readonly enabled: boolean;
+  readonly trusted: boolean;
+  // The tab's text, asked for only once the tab itself can hold a statblock.
+  readonly text: () => string | undefined;
+}
+
+// A recognized file-backed statblock in a trusted workspace with the
+// extension enabled: the only tab whose menus act on a JSON file.
+export function isStatblockSource(facts: SourceFacts): boolean {
+  if (!facts.enabled || !facts.trusted) {
+    return false;
+  }
+  if (facts.scheme !== "file" || !facts.fsPath.toLowerCase().endsWith(".json")) {
+    return false;
+  }
+  const text = facts.text();
+  if (text === undefined || text.length > MAX_SOURCE_LENGTH) {
+    return false;
+  }
+  return detectStatblock(text) !== null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

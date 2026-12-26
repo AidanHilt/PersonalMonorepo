@@ -1,5 +1,5 @@
-// Wires the statblock preview into the editor: an activated JSON file, a
-// save, an on-disk change, and the commands the menus contribute.
+// Wires the statblock preview into the editor: an activated JSON file, an
+// edit, a save, an on-disk change, and the commands the menus contribute.
 
 import * as vscode from "vscode";
 
@@ -29,6 +29,10 @@ export function activate(context: vscode.ExtensionContext): void {
       if (editor !== undefined) {
         void previews.considerDocument(editor.document);
       }
+      void previews.refreshContextKeys();
+    }),
+    vscode.workspace.onDidChangeTextDocument((event) => {
+      previews.considerEdit(event.document);
     }),
     vscode.workspace.onDidSaveTextDocument((document) => {
       void previews.considerSave(document);
