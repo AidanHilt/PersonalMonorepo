@@ -77,10 +77,63 @@ Linux tests are opt-in with:
 
 or use pkgs.pf2monster.override { enableTests = true; }. Darwin flake checks only build the applications.
 
+`nix flake check` also runs this flake's own lint (`statix` over the flake's Nix sources) and its `agent-validate` aggregate, which builds both packages without the opt-in test phase; that aggregate is what the agent tooling builds when it validates a change below this directory.
+
 If either source hash disagrees, check the commit before accepting Nix's reported actual hash. Verify using:
 
     nix store prefetch-file --unpack https://github.com/Vorthas/pf2scribe/archive/b298c31129a9140f90ecce049cb6d401aa88f331.tar.gz
     nix store prefetch-file --unpack https://github.com/Vorthas/pf2monster/archive/090a50555f5c269f922b102077d9cafbbc8ae277.tar.gz
+
+## Noninteractive statblock PDF
+
+pf2monster also installs `pf2monster-render`, added by a source patch
+(`patches/pf2monster-render.patch`: `tools/pf2monster-render.cpp` plus one
+target in the upstream CMakeLists.txt):
+
+    pf2monster-render <creature or hazard.json> <output.pdf>
+
+It writes one creature or hazard's statblock to a PDF page of the
+statblock's own size, without a window: what File -> Export PDF
+(Statblock Size) writes. Every input is the app's own:
+
+- the catalogue from `monster::loadCatalogue()`, so homebrew adjustments,
+  templates, road maps, domains and traits from the switched-on homebrew
+  folders take part;
+- `monster::syncGeneratedSpecials()`, the abilities an adjustment adds and
+  where they go, which opening a file in the app fills in. It changes the
+  in-memory copy only: the input file is read, never rewritten;
+- the application identity (`pf2monster`/`pf2monster`), so the settings read
+  are the app's own: `view/compactSpacing` and
+  `view/proficiencyWithoutLevel`: View -> Compact Line Spacing and
+  Creature or Hazard -> Proficiency without Level as last set in the GUI,
+  with the app's default (off) when never set;
+- the embedded fonts, and `monster::StatblockExport::writePdf()` with
+  `PdfPage::Statblock` on the calling thread, as the app exports it. The
+  PDF's creator field is the app's display name.
+
+Exit status and streams: `0` the PDF was written; `1` the file couldn't be
+read or the PDF written (message on stderr, nothing else written); `2` wrong
+arguments. Homebrew files that failed to load are listed on stderr, one line
+each starting `homebrew: ` with the file, line and message, and do not fail
+the run: the statblock is written without the entries they would have added.
+
+Limitations:
+
+- One creature or hazard per run. No batch mode over a collection folder,
+  and no PNG, Scribe markdown, Obsidian markdown or A4-page output.
+- The two options come from the saved settings only; there are no per-run
+  flags, so changing them means changing them in the app first.
+- It is a Qt GUI application without a window, so the platform plugin still
+  has to start: on a headless Linux host run it with
+  `QT_QPA_PLATFORM=offscreen` (as the package's test phase does), and on
+  macOS the Cocoa plugin needs a logged-in desktop session, not an ssh
+  login.
+- Rendering parity is the same Qt, fonts and rules data the GUI uses, not a
+  pixel-identity guarantee across hosts; treat macOS/Linux output and font
+  availability the way the GUI's exports are treated.
+- No automated test is added: the upstream suites drive the widgets and
+  several PDF tests shell out to Poppler, and any Nix-time check would run
+  where no display or GUI session exists. The native checks below cover it.
 
 ## Acceptance checks before claiming support
 
@@ -91,6 +144,7 @@ If either source hash disagrees, check the commit before accepting Nix's reporte
 5. Render a PDF in both tools and PNG plus Scribe markdown in Monster; check glyphs, typography, image import, whitespace, bookmark outlines, and Ghostscript shrink in Scribe. Cross-platform output need not be pixel-identical.
 6. Install any legally acquired missing fonts through Font Book and verify that their families and action glyphs are actually selected. Never redistribute personal/commercial fonts.
 7. For Darwin test execution: use per-test disposable user settings and data roots (explicitly set QSettings format/location and QStandardPaths test mode or test-specific injection), then confirm neither the real user's Preferences nor Application Support gets modified before enabling CTest in the package.
+8. For pf2monster-render, on each native host: render a sample creature and a sample hazard and compare against the GUI's File -> Export PDF (Statblock Size) (page size, glyphs, images and spacing should match; PDF metadata may differ); flip View -> Compact Line Spacing and Creature or Hazard -> Proficiency without Level in the GUI and confirm the next run follows; render a file with an applied homebrew adjustment; confirm the input file is byte-identical afterwards; confirm a missing or invalid file exits 1 with a message and leaves no PDF; and on a headless Linux host confirm it works under `QT_QPA_PLATFORM=offscreen`.
 
 ## References
 
