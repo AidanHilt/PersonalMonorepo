@@ -28,6 +28,11 @@ PICROPHONE_SOCKET_DIR="/tmp/picrophone"
 PROFILE_FLAG="work"
 AUDIT_FLAG=0
 DETACHED_FLAG=0
+# nono's --allow-launch-services opt-in: macOS only, and DEFAULT OFF. The base
+# profiles' `allow_launch_services: true` is only the gate a run must also
+# carry this flag to pass -- the flag is what actually hands opens to
+# LaunchServices (see print_help's security note).
+LAUNCH_SERVICES_FLAG=0
 NAME_FLAG=""
 RESUME_FLAG=0
 DRY_RUN=0
@@ -69,6 +74,32 @@ Flags:
                              session at a campaign folder while nix itself
                              still runs from the stack flake.
   --audit                    Pass `--audit-integrity` to `nono run`.
+  --allow-launch-services    Pass nono's `--allow-launch-services` to this
+                             session's `nono run` (macOS only, and refused
+                             outright on any other OS). DEFAULT OFF, and it is
+                             a deliberate trial opt-in rather than a normal
+                             mode. Both base profiles already set
+                             `allow_launch_services: true`, but under nono
+                             0.82.0 that setting is only the GATE: a session
+                             additionally needs this flag before a sandboxed
+                             process may hand an app launch, file open or URL
+                             open to macOS LaunchServices.
+                             SECURITY IMPACT: with the flag on, anything
+                             running in this session can ask LaunchServices to
+                             open arbitrary apps, files and URLs directly.
+                             That bypasses `open_urls` brokering, which is
+                             what otherwise keeps an open to an
+                             allow-listed origin going through the host
+                             browser, and it hands the launched app the
+                             invoking user's GUI session rather than the
+                             sandbox's restricted one. Treat it as an opt-in
+                             voice/LaunchServices trial for the single session
+                             that needs it, never as a default: leave it off
+                             for ordinary coding sessions, and expect it to
+                             be revisited once the trial reports back. The
+                             choice is recorded per run ($SESSIONS_ROOT/
+                             <name>/launch-services), so `nix run .#shell --
+                             <name>` opens a shell with the same shape.
   --detached                 Pass `--detached` to `nono run`: the session
                              (and its approval helper) outlive this
                              launcher process -- see "Detached sessions"
@@ -296,6 +327,10 @@ while [ $# -gt 0 ]; do
     AUDIT_FLAG=1
     shift
     ;;
+  --allow-launch-services)
+    LAUNCH_SERVICES_FLAG=1
+    shift
+    ;;
   --detached)
     DETACHED_FLAG=1
     shift
@@ -384,6 +419,15 @@ dm)
   ;;
 esac
 AGENT_DIR="$(agent_dir_for "$PROFILE_FLAG")"
+
+# LaunchServices is a macOS mechanism; nono's flag is macOS-only too. Refuse
+# the combination on any other host rather than passing a flag whose effect
+# there is an open question -- a Linux launch must never inherit this
+# widening silently (see print_help's --allow-launch-services note).
+if [ "$LAUNCH_SERVICES_FLAG" = "1" ] && [ "$(uname -s)" != "Darwin" ]; then
+  echo "error: --allow-launch-services is macOS-only ($(uname -s) is not Darwin) -- nono's direct-LaunchServices opt-in has no equivalent here, so this launcher refuses it rather than launching a session with an unclear grant. Drop the flag for this run." >&2
+  exit 1
+fi
 if [ "$RESUME_FLAG" = "1" ] && [ -n "$NAME_FLAG" ]; then
   echo "error: --resume and --name are mutually exclusive." >&2
   exit 1
@@ -520,6 +564,14 @@ if [ "$PROFILE_FLAG" != "dm" ]; then
   PRESERVE_LIST="$PRESERVE_LIST,GOCACHE,GOPATH"
 fi
 
+# The one place --allow-launch-services becomes a nono argument: the foreground
+# NONO_ARGS array, the generated --detached supervisor and the --dry-run line
+# all take it from here, so no path can acquire it without the other two.
+NONO_LAUNCH_SERVICES_ARGS=()
+if [ "$LAUNCH_SERVICES_FLAG" = "1" ]; then
+  NONO_LAUNCH_SERVICES_ARGS=(--allow-launch-services)
+fi
+
 if [ "$DRY_RUN" = "1" ]; then
   echo "==> --dry-run: no directories created, no helper started, no sudo/nono/setfacl/chmod commands run." >&2
   echo "Resolved (illustrative -- the real webhook URL/profile path are only known once this actually runs):" >&2
@@ -542,6 +594,11 @@ if [ "$DRY_RUN" = "1" ]; then
   echo "  --add (live-shared): ${ADD_PATHS[*]:-<none>}" >&2
   echo "  --clone (live-shared, as --add): ${CLONE_PATHS[*]:-<none>}" >&2
   echo "  secrets (names only, values redacted): ${SECRET_NAMES[*]:-<none>}" >&2
+  LAUNCH_SERVICES_NOTE="off (default)"
+  if [ "$LAUNCH_SERVICES_FLAG" = "1" ]; then
+    LAUNCH_SERVICES_NOTE="ON (macOS LaunchServices opens are handed to the sandbox -- this bypasses open_urls brokering; trial only)"
+  fi
+  echo "  --allow-launch-services: $LAUNCH_SERVICES_NOTE" >&2
   echo "  allow-listed into profile.json environment.allow_vars (names only): ${ALLOW_VAR_NAMES[*]:-<none>}" >&2
   GIT_IDENTITY_NOTE=""
   [ "$PROFILE_FLAG" = "dm" ] && GIT_IDENTITY_NOTE=" (best-effort under --profile dm: a missing identity only warns)"
@@ -562,6 +619,7 @@ if [ "$DRY_RUN" = "1" ]; then
   echo "Resolved command (would run as the 'pi' user):" >&2
   nono_run_line="  $NONO_BIN run --profile $SESSIONS_ROOT/$SESSION_NAME/profile.json --allow-cwd"
   [ "$AUDIT_FLAG" = "1" ] && nono_run_line="$nono_run_line --audit-integrity"
+  [ "$LAUNCH_SERVICES_FLAG" = "1" ] && nono_run_line="$nono_run_line --allow-launch-services"
   [ "$DETACHED_FLAG" = "1" ] && nono_run_line="$nono_run_line --detached"
   nono_run_line="$nono_run_line --name $SESSION_NAME --"
   payload_line="sh -c \"export HOME=\\\"$PI_USER_HOME\\\"; exec \\\"\$@\\\"\" sh $PI_BIN"
@@ -699,6 +757,10 @@ share_write_workdir_path "$RUN_DIR" "$WORKDIR"
 # and make the same profile-specific decisions instead of assuming work
 # (lib-common.sh's profile_flag_read falls back to "work" when absent).
 profile_flag_write "$RUN_DIR" "$PROFILE_FLAG"
+# Same idea for the LaunchServices opt-in: shell.sh opens its own nono
+# session for this run, and it has to match the run's own sandbox rather
+# than quietly falling back to the (narrower) default.
+launch_services_flag_write "$RUN_DIR" "$LAUNCH_SERVICES_FLAG"
 
 echo "    building pi-extra-extensions/pi-extra-skills..." >&2
 EXTRA_EXT_PATH="$(nix build "$STACK_DIR#pi-extra-extensions" --no-link --print-out-paths)"
@@ -806,6 +868,9 @@ if [ "$DETACHED_FLAG" != "1" ]; then
 
   NONO_ARGS=(run --profile "$RUN_DIR/profile.json" --allow-cwd)
   [ "$AUDIT_FLAG" = "1" ] && NONO_ARGS+=(--audit-integrity)
+  if [ "${#NONO_LAUNCH_SERVICES_ARGS[@]}" -gt 0 ]; then
+    NONO_ARGS+=("${NONO_LAUNCH_SERVICES_ARGS[@]}")
+  fi
   NONO_ARGS+=(--name "$SESSION_NAME" --)
   PAYLOAD_ARGS=(sh -c "export HOME=\"$PI_USER_HOME\"; exec \"\$@\"" sh "$PI_BIN")
   [ "$RESUME_FLAG" = "1" ] && PAYLOAD_ARGS+=(--resume)
@@ -834,6 +899,13 @@ GEN_ARGS_QUOTED="$(printf '%q ' "${EXTRA_GEN_ARGS[@]}" "${READ_ROOT_ARGS[@]}" "$
 # backslash escaping inside an already-escaped heredoc.
 NONO_RUN_EXTRA_FLAGS=""
 [ "$AUDIT_FLAG" = "1" ] && NONO_RUN_EXTRA_FLAGS=" --audit-integrity"
+# The detached supervisor builds its own nono command line, so it has to
+# carry the same --allow-launch-services opt-in this launch resolved above
+# (an opt-in that only reached the foreground path would make --detached
+# sessions silently narrower).
+if [ "$LAUNCH_SERVICES_FLAG" = "1" ]; then
+  NONO_RUN_EXTRA_FLAGS="$NONO_RUN_EXTRA_FLAGS --allow-launch-services"
+fi
 PI_RESUME_SUFFIX=""
 [ "$RESUME_FLAG" = "1" ] && PI_RESUME_SUFFIX=" --resume"
 # GO_ENV_EXPORTS: the Go toolchain env lines for the generated supervisor,

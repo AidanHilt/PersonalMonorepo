@@ -404,7 +404,10 @@ is still open.
 
 `--detached` (on `start-agent.sh`) starts both the session and its
 approval helper in the background; `--audit` passes `--audit-integrity`
-to `nono run`; `--dry-run` prints the resolved command and planned
+to `nono run`; `--allow-launch-services` (macOS only, off by default)
+passes nono's LaunchServices opt-in for the voice trial — see "Voice
+input" below for what it widens; `--dry-run` prints the resolved command
+and planned
 ACL/share actions without running anything. Run any script with
 `--help` for its full flag reference.
 
@@ -561,8 +564,24 @@ One narrow sandbox grant exists for voice input, and nothing else:
   directory another user created first could let them connect to the socket.
   A foreign-owned directory there is reported and left alone rather than
   chmod'd (`pi` then can't bind, which fails closed).
-- `allow_launch_services` is already true in `profiles/work.base.json`; that
-  is the existing mechanism for handing work to a host app.
+- `allow_launch_services` is `true` in both base profiles, but under nono
+  0.82.0 that setting is only the **gate**: it declares the profile willing,
+  and a session still needs nono's own `--allow-launch-services` flag before
+  any open reaches LaunchServices. That flag is NOT on by default here —
+  `start-agent.sh` passes it only when you ask for it explicitly with
+  `--allow-launch-services` (macOS only; refused outright on any other OS),
+  and records the choice per run so `nix run .#shell -- <name>` opens a shell
+  with the same shape. **With the flag on, anything in the session can hand an
+  app launch, file open or URL open straight to macOS LaunchServices, which
+  bypasses `open_urls` brokering and hands the launched app the invoking
+  user's GUI session** — that is exactly why it stays an opt-in trial for the
+  one session that needs voice, never a default:
+
+  ```sh
+  nix run .#start-agent -- --allow-launch-services
+  # or, through the wrapper that injects secrets:
+  start-pi-agent -- --allow-launch-services
+  ```
 - The helper app runs OUTSIDE the nono profile — LaunchServices starts it
   independently — so it inherits neither the Seatbelt/Landlock grants nor
   `pi`'s restricted home.
@@ -630,7 +649,11 @@ decision:
 1. **LaunchServices under the untrusted `pi` user.** `pi` has no GUI login
    session, so `open -n` may refuse to start the app at all ("cannot be
    opened for an unexpected reason") or start it in the same GUI session the
-   invoking user is logged into.
+   invoking user is logged into. This one also needs the launch to be started
+   with `--allow-launch-services` (see "What this stack does" above): without
+   that flag the profile's `allow_launch_services` gate is satisfied but nono
+   still refuses the open, so a `/voice` that reports an open denial is
+   first a missing flag, not necessarily a `pi`-user problem.
 2. **TCC.** Microphone / Speech Recognition consent needs a foreground GUI
    session owned by the user the app runs as. A prompt the `pi` user can
    never see fails closed: no recording, no transcript.
@@ -663,8 +686,10 @@ decision:
 
 Run these in order and record the outcome of each:
 
-1. `nix run .#start-agent` (work persona), then `ls -ld /tmp/picrophone` →
-   the directory exists, is owned by `pi`, mode `0700`.
+1. `nix run .#start-agent -- --allow-launch-services` (work persona) — the
+   opt-in is required for voice, see "What this stack does" above — then
+   `ls -ld /tmp/picrophone` → the directory exists, is owned by `pi`, mode
+   `0700`.
 2. `/voice` → the command exists and reports its (off) state.
 3. `/voice` again → auto mode, and Picrophone.app is running
    (`pgrep -fl Picrophone`). While a recording is open, `ls -l /tmp/picrophone`

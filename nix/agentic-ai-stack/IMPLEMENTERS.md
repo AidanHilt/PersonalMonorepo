@@ -73,7 +73,10 @@ build, one `pi-extra-extensions`/`pi-extra-skills` bundle, one
   `user_caches_{macos,linux}`, `linux_sysfs_read`, `git_config`,
   `unlink_protection`; `security.signal_mode = isolated`;
   `capability_elevation = false`; `open_urls` (`auth.openai.com`,
-  `github.com`, plus `allow_localhost`); `allow_launch_services`.
+  `github.com`, plus `allow_localhost`); `allow_launch_services` (the
+  GATE only — a session also needs the launcher's explicit
+  `--allow-launch-services`, see "Voice input (`picrophone`, macOS only)"
+  below).
   Linux is allow-list only: `filesystem.deny` is never used, since
   Landlock refuses to start with deny-inside-allow — macOS (Seatbelt)
   doesn't have this restriction but the profile stays allow-list-shaped
@@ -378,7 +381,10 @@ above; default `work`), `--workdir PATH` (replaces the invoking shell's
 `start-dm-agent` run nix from the stack flake's own directory while `pi`
 opens in a campaign folder), `--audit` (-> `nono --audit-integrity`),
 `--detached`
-(-> `nono run --detached`), `--add`/`--clone` (real host paths, live-
+(-> `nono run --detached`), `--allow-launch-services` (macOS only ->
+`nono run --allow-launch-services`; default OFF, refused outright on any
+other OS — see "Voice input (`picrophone`, macOS only)" for what it
+widens), `--add`/`--clone` (real host paths, live-
 shared — see "Live file sharing" below), `--secret`/
 `PI_SANDBOX__SECRET__<NAME>`, `--name` (nono's own session name),
 `--resume` (pi's own flag, forwarded after `--`), `--dry-run` (prints the
@@ -505,6 +511,10 @@ workdir-path          <- the single realpath of this run's live-shared
 profile-flag          <- the profile this run was launched with (`work`
                          or `dm`) -- how `shell.sh` follows the run's
                          own profile; absent means `work`
+launch-services       <- `1`/`0`: whether this run was launched with the
+                         macOS LaunchServices opt-in -- how `shell.sh`
+                         opens a shell with the same shape; absent means
+                         `0` (off)
 profile.json          <- the gen-profile.sh output passed to
                          `nono run --profile`
 supervisor.sh, supervisor.log, approval-helper-info.json
@@ -844,7 +854,12 @@ would use it), and it runs `git_author_identity_env` with `--optional`
 there, so a campaign-folder shell only warns about a missing git
 identity instead of refusing to start. A run with no `profile-flag` file
 falls back to `work` and behaves exactly as it did before the DM profile
-existed. `stop.sh` needs no profile knowledge at all: nothing in its code
+existed. The same run-state trick covers the macOS LaunchServices opt-in:
+`launch_services_flag_read` (see `scripts/lib-common.sh` above) returns
+`1` only when the run recorded it, and only then does the shell session's
+`nono run` carry `--allow-launch-services` — a shell is never wider or
+narrower than the run it belongs to. `stop.sh` needs no profile knowledge
+at all: nothing in its code
 path (stop, release shares, wipe the shared nono state dir) touches an
 agent dir.
 
@@ -1197,11 +1212,32 @@ which fails closed, and removing it is a human decision. The launcher's
 `PICROPHONE_SOCKET_DIR` and the profiles' grant path must stay equal, which
 `picrophone-socket-dir` cross-checks.
 
-The profile's existing `allow_launch_services` grant is still the launch path,
-and the helper app runs OUTSIDE the nono profile (LaunchServices starts it), so
-its microphone access, its WhisperKit model cache
-(`~/Library/Caches/picrophone`) and its side of the socket sit outside this
-stack's grants. Whether any of that works under the untrusted, GUI-less `pi`
+**LaunchServices: the profile setting is a gate, not the grant.** Both base
+profiles carry `allow_launch_services: true`, but under nono 0.82.0 that is
+only the per-profile opt-IN — `nono run` additionally requires its own
+`--allow-launch-services` flag before an open is handed to LaunchServices.
+That flag is deliberately NOT part of any default launch: `start-agent.sh`'s
+`--allow-launch-services` (macOS only, refused on any other OS) is the only
+way to pass it, it is recorded per run in `$SESSIONS_ROOT/<name>/
+launch-services` so `shell.sh` can match the run's own shape
+(`launch_services_flag_read`), and it reaches all three command
+constructions from one resolved value: the foreground `NONO_ARGS` array, the
+`--dry-run` line and the `--detached` supervisor's `NONO_RUN_EXTRA_FLAGS`.
+The launch-services-flag check pins default-off, the opt-in, the non-macOS
+refusal and the detached construction.
+
+Why it stays opt-in: with the flag on, a sandboxed process can ask
+LaunchServices to open ANY app, file or URL, and the launched app runs in the
+invoking user's GUI session rather than the sandbox — so it bypasses
+`open_urls` brokering, which is what normally keeps an open to an
+allow-listed origin inside the host browser. It is a voice-trial knob for the
+one session that needs voice, not a default mode.
+
+With the flag passed, the helper app still runs OUTSIDE the nono profile
+(LaunchServices starts it), so its microphone access, its WhisperKit model
+cache (`~/Library/Caches/picrophone`) and its side of the socket sit outside
+this stack's grants. Whether any of that works under the untrusted, GUI-less
+`pi`
 user is UNVERIFIED, and so is whether this bind grant is what the EPERM needed
 (`nono why --unix-socket <path> --socket-op bind` reports macOS socket binds
 as unrestricted under nono 0.82.0's default policy, so the grant may be
@@ -1368,6 +1404,20 @@ Fixtures:
   would let its owner reach the socket). It also requires the call site to
   still be gated on `Darwin`, since picrophone has no Linux implementation.
   No `sudo`, `nono`, npm, network or host launcher.
+- `launch-services-flag` — pins the launcher's macOS LaunchServices opt-in
+  (see "Voice input (`picrophone`, macOS only)" above). It invokes the REAL
+  `scripts/start-agent.sh` with `--dry-run` (no sudo, no nono, no approval
+  helper) against a stub monorepo root, stub `PI_STACK_*_BIN` paths and a
+  throwaway git repo, and shims `uname` so BOTH platform branches are
+  covered on either build host: default launches must print no
+  `--allow-launch-services` on the resolved nono command line, an explicit
+  `--allow-launch-services` must reach it (also under `--detached`), and a
+  non-Darwin host must refuse the flag with a macOS-only error before doing
+  any grant work. `--dry-run` can't reach the real launch paths, so the
+  foreground `NONO_ARGS` array, the `--detached` supervisor's
+  `NONO_RUN_EXTRA_FLAGS` wiring, the per-run record and `shell.sh`'s reading
+  of it are asserted at the source level. No sudo, `nono`, network or host
+  launcher.
 - `picrophone-open-diagnostics` — picrophone's `open`-launch diagnostics: the
   `picrophoneOpenDiagnostics` text `extra-extensions.nix` writes beside
   `mac.ts`, run under `node --test` against a fake clock and a fake child.

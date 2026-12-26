@@ -5,8 +5,9 @@
 # agent_dir_for, plus the live-file-sharing primitives (share_path_check,
 # share_grant, share_release and helpers,
 # git_safe_dir_env/git_author_identity_env, and the
-# RUN_DIR/shared-paths + RUN_DIR/workdir-path + RUN_DIR/profile-flag
-# bookkeeping helpers) used to share -- and later release -- the invoking
+# RUN_DIR/shared-paths + RUN_DIR/workdir-path + RUN_DIR/profile-flag +
+# RUN_DIR/launch-services bookkeeping helpers) used to share -- and later
+# release -- the invoking
 # user's workdir and every
 # --add/--clone extra LIVE at its real host path via ACLs, instead of
 # copying it into a pi-owned location. See each function's own comment
@@ -531,6 +532,29 @@ profile_flag_read() {
     exit 1
   fi
   printf '%s\n' "$flag"
+}
+
+# launch_services_flag_write RUN_DIR FLAG: records FLAG ("1"/"0") in
+# RUN_DIR/launch-services, the per-run record of whether this session was
+# launched with nono's macOS LaunchServices opt-in (start-agent.sh's
+# --allow-launch-services). shell.sh reads it back so a shell attached to
+# that run opens the same shape of session.
+launch_services_flag_write() {
+  local run_dir="$1" flag="$2"
+  printf '%s\n' "$flag" | sudo -u pi tee "$run_dir/launch-services" >/dev/null
+}
+
+# launch_services_flag_read RUN_DIR: prints "1" only when RUN_DIR records the
+# opt-in, "0" for anything else -- an absent or unreadable record means the
+# flag was never requested, which must fail closed rather than default on.
+launch_services_flag_read() {
+  local run_dir="$1" flag
+  flag="$(sudo -u pi cat "$run_dir/launch-services" 2>/dev/null || true)"
+  if [ "$flag" = "1" ]; then
+    printf '1\n'
+    return 0
+  fi
+  printf '0\n'
 }
 
 # share_record_paths RUN_DIR PATH...: appends every PATH (deduped,

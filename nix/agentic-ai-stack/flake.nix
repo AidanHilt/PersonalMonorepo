@@ -613,6 +613,146 @@
                 touch $out
               '';
 
+          # --allow-launch-services is the launcher's ONLY path to nono's macOS
+          # LaunchServices opt-in, and it has to stay explicit and platform-
+          # gated: the profiles' allow_launch_services is just the gate the flag
+          # opens (nono 0.82.0 needs both). --dry-run prints the resolved nono
+          # command without running sudo/nono/the approval helper, so the real
+          # launcher can be invoked here for the default, enabled and refused
+          # cases; its `uname` is shimmed so BOTH platform branches are covered
+          # on either build host. The --detached supervisor builds its command
+          # line itself, so that half is pinned at the source level.
+          launch-services-flag =
+            pkgs.runCommand "launch-services-flag-check"
+              {
+                nativeBuildInputs = [
+                  pkgs.bash
+                  pkgs.coreutils
+                  pkgs.git
+                  pkgs.gnugrep
+                ];
+              }
+              ''
+                set -eu
+
+                fail() {
+                  echo "launch-services-flag-check FAIL: $*" >&2
+                  exit 1
+                }
+
+                launcher=${./scripts/start-agent.sh}
+                shell_sh=${./scripts/shell.sh}
+                stack=${./.}
+                work="$PWD/work"
+                mkdir -p "$work/home" "$work/tmp" "$work/bin" "$work/repo" "$work/mono/nix"
+                export HOME="$work/home"
+                export TMPDIR="$work/tmp"
+
+                # A stand-in monorepo root: the launcher sources lib-common.sh
+                # from $PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack/scripts
+                # and resolves gen-profile.sh against the same path.
+                ln -s "$stack" "$work/mono/nix/agentic-ai-stack"
+                export PERSONAL_MONOREPO_LOCATION="$work/mono"
+
+                # Stub tool paths: resolve_stack_bin only needs absolute,
+                # resolvable paths, and --dry-run invokes none of them.
+                for tool in nono pi jq approval-helper; do
+                  printf '#!/bin/sh\nexit 1\n' > "$work/bin/$tool"
+                  chmod +x "$work/bin/$tool"
+                done
+                export PI_STACK_NONO_BIN="$work/bin/nono"
+                export PI_STACK_PI_BIN="$work/bin/pi"
+                export PI_STACK_JQ_BIN="$work/bin/jq"
+                export PI_STACK_APPROVAL_HELPER_BIN="$work/bin/approval-helper"
+                printf 'ca\n' > "$work/ca-bundle.pem"
+                export PI_STACK_CA_BUNDLE="$work/ca-bundle.pem"
+
+                # --dry-run still resolves the workdir's git author identity
+                # (the work profile hard-fails without one), so the workdir is
+                # a repository that carries it.
+                git -C "$work/repo" init -q
+                git -C "$work/repo" config user.name "Launch Services Check"
+                git -C "$work/repo" config user.email "check@example.invalid"
+                cd "$work/repo"
+
+                # Per-platform `uname` shims (see the comment above the check).
+                # The shim's shebang is this flake's own bash rather than
+                # /bin/sh, which a sandboxed Linux build does not necessarily
+                # have.
+                for pair in linux:Linux darwin:Darwin; do
+                  plat="''${pair%%:*}"
+                  name="''${pair#*:}"
+                  mkdir -p "$work/uname-$plat"
+                  printf '#!%s\necho %s\n' "${pkgs.bash}/bin/bash" "$name" > "$work/uname-$plat/uname"
+                  chmod +x "$work/uname-$plat/uname"
+                done
+
+                # resolved_nono_line LABEL PLATFORM ARGS...: runs the real
+                # launcher's --dry-run under the given uname shim and prints the
+                # resolved nono command line it would have run.
+                resolved_nono_line() {
+                  label="$1"
+                  plat="$2"
+                  shift 2
+                  # dry_out, not out: $out is this runCommand's own output path.
+                  dry_out="$(PATH="$work/uname-$plat:$PATH" bash "$launcher" --dry-run "$@" 2>&1)" ||
+                    fail "$label: the launcher's --dry-run failed: $dry_out"
+                  printf '%s\n' "$dry_out" | grep -F -- '--allow-cwd' ||
+                    fail "$label: the launcher's --dry-run printed no resolved nono command: $dry_out"
+                }
+
+                # 1. Default: the opt-in is off, so nothing on the nono command
+                #    line may hand LaunchServices anything.
+                if resolved_nono_line "default" darwin | grep -Fq -- '--allow-launch-services'; then
+                  fail "--allow-launch-services is passed to nono without being asked for (it must default to off)"
+                fi
+
+                # 2. Enabled: the flag reaches the nono command line.
+                if ! resolved_nono_line "enabled" darwin --allow-launch-services | grep -Fq -- '--allow-launch-services'; then
+                  fail "--allow-launch-services did not reach the resolved nono command line"
+                fi
+
+                # 3. OS behavior: any non-Darwin host refuses the flag outright
+                #    (a Linux session must never inherit a macOS-only widening),
+                #    and the refusal happens before any grant/sudo work.
+                set +e
+                dry_out="$(PATH="$work/uname-linux:$PATH" bash "$launcher" --dry-run --allow-launch-services 2>&1)"
+                status=$?
+                set -e
+                [ "$status" -ne 0 ] ||
+                  fail "the launcher accepted --allow-launch-services on a non-Darwin host (exit $status, output: $dry_out)"
+                case "$dry_out" in
+                *macOS-only*) ;;
+                *) fail "the non-Darwin refusal does not say the flag is macOS-only: $dry_out" ;;
+                esac
+
+                # 4. --detached keeps it too, alongside the detached flag.
+                detached_line="$(resolved_nono_line "detached" darwin --detached --allow-launch-services | grep -F -- '--detached')" ||
+                  fail "--dry-run --detached printed no --detached nono command line"
+                printf '%s\n' "$detached_line" | grep -Fq -- '--allow-launch-services' ||
+                  fail "--detached dropped the LaunchServices opt-in from the resolved nono command line: $detached_line"
+
+                # 5. Both real (non-dry-run) launch paths get it from the same
+                #    resolved value: the foreground NONO_ARGS array, and the
+                #    --detached supervisor's own generated command line (which
+                #    would otherwise silently lose the flag).
+                grep -Fq -- 'NONO_ARGS+=("''${NONO_LAUNCH_SERVICES_ARGS[@]}")' "$launcher" ||
+                  fail "start-agent.sh's foreground nono command no longer takes the LaunchServices opt-in"
+                grep -Fq -- 'NONO_RUN_EXTRA_FLAGS="$NONO_RUN_EXTRA_FLAGS --allow-launch-services"' "$launcher" ||
+                  fail "start-agent.sh's --detached supervisor is no longer given the LaunchServices opt-in"
+                grep -Fq -- '--allow-cwd$NONO_RUN_EXTRA_FLAGS --detached' "$launcher" ||
+                  fail "start-agent.sh's --detached supervisor no longer consumes NONO_RUN_EXTRA_FLAGS in its nono command"
+
+                # 6. The opt-in is recorded per run and shell.sh follows it, so a
+                #    shell session matches the run it belongs to.
+                grep -Fq -- 'launch_services_flag_write "$RUN_DIR" "$LAUNCH_SERVICES_FLAG"' "$launcher" ||
+                  fail "start-agent.sh no longer records the LaunchServices opt-in for the run"
+                grep -Fq -- 'launch_services_flag_read "$RUN_DIR"' "$shell_sh" ||
+                  fail "shell.sh no longer follows the run's recorded LaunchServices opt-in"
+
+                touch $out
+              '';
+
           # picrophone's win32 placeholder (see extensions/README.md): 0.10.3
           # declares an optional dependency that was never published, so the
           # lockfile has to carry a placeholder `npm ci` accepts and lockfile
