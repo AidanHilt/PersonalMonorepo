@@ -1,0 +1,133 @@
+{
+  "name": "pf2monster-preview",
+  "displayName": "pf2monster statblock preview",
+  "description": "Shows pf2monster creature and hazard JSON files as their statblock PDF.",
+  "publisher": "pf2monster",
+  "version": "0.1.0",
+  "private": true,
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./out/extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "extensionKind": [
+    "workspace"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "Runs pf2monster-render and pf2monster on files in the workspace."
+    },
+    "virtualWorkspaces": false
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "pf2monsterPreview.openJson",
+        "title": "Open JSON",
+        "category": "pf2monster"
+      },
+      {
+        "command": "pf2monsterPreview.editInPf2monster",
+        "title": "Edit in pf2monster",
+        "category": "pf2monster"
+      },
+      {
+        "command": "pf2monsterPreview.showPreview",
+        "title": "Show statblock preview",
+        "category": "pf2monster"
+      },
+      {
+        "command": "pf2monsterPreview.renderPreview",
+        "title": "Re-render statblock preview",
+        "category": "pf2monster"
+      }
+    ],
+    "submenus": [
+      {
+        "id": "pf2monsterPreview.actions",
+        "label": "pf2monster"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "submenu": "pf2monsterPreview.actions",
+          "when": "pf2monsterPreview.ownedPreview",
+          "group": "navigation@9"
+        },
+        {
+          "command": "pf2monsterPreview.showPreview",
+          "when": "pf2monsterPreview.suppressedSource",
+          "group": "navigation@9"
+        }
+      ],
+      "pf2monsterPreview.actions": [
+        {
+          "command": "pf2monsterPreview.openJson",
+          "group": "1_open@1"
+        },
+        {
+          "command": "pf2monsterPreview.editInPf2monster",
+          "group": "2_edit@1"
+        },
+        {
+          "command": "pf2monsterPreview.renderPreview",
+          "group": "3_render@1"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "pf2monsterPreview.openJson",
+          "when": "pf2monsterPreview.ownedPreview"
+        },
+        {
+          "command": "pf2monsterPreview.editInPf2monster",
+          "when": "pf2monsterPreview.ownedPreview"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "pf2monster statblock preview",
+      "properties": {
+        "pf2monsterPreview.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show a recognized pf2monster creature or hazard JSON file as its statblock PDF instead of the JSON text."
+        },
+        "pf2monsterPreview.pdfViewType": {
+          "type": "string",
+          "default": "pdf-preview-next.preview",
+          "description": "Editor id used to show the rendered PDF. The PDF Preview Next extension provides this editor."
+        },
+        "pf2monsterPreview.rendererPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to pf2monster-render. Empty uses the binary packaged with this extension, then PATH."
+        },
+        "pf2monsterPreview.editorPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to pf2monster. Empty uses the binary packaged with this extension, then PATH."
+        },
+        "pf2monsterPreview.debounceMs": {
+          "type": "number",
+          "default": 250,
+          "minimum": 0,
+          "description": "Delay before rendering after a save or an on-disk change, so bursts of writes render once."
+        },
+        "pf2monsterPreview.renderTimeoutMs": {
+          "type": "number",
+          "default": 60000,
+          "minimum": 1000,
+          "description": "Time a single render may take before it is stopped and reported as failed."
+        }
+      }
+    }
+  }
+}

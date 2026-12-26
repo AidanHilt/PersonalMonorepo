@@ -77,7 +77,7 @@ Linux tests are opt-in with:
 
 or use pkgs.pf2monster.override { enableTests = true; }. Darwin flake checks only build the applications.
 
-`nix flake check` also runs this flake's own lint (`statix` over the flake's Nix sources) and its `agent-validate` aggregate, which builds both packages without the opt-in test phase; that aggregate is what the agent tooling builds when it validates a change below this directory.
+`nix flake check` also runs this flake's own lint (`statix` over the flake's Nix sources) and its `agent-validate` aggregate, which builds every package without the opt-in test phase; that aggregate is what the agent tooling builds when it validates a change below this directory.
 
 If either source hash disagrees, check the commit before accepting Nix's reported actual hash. Verify using:
 
@@ -134,6 +134,53 @@ Limitations:
 - No automated test is added: the upstream suites drive the widgets and
   several PDF tests shell out to Poppler, and any Nix-time check would run
   where no display or GUI session exists. The native checks below cover it.
+
+## VS Code statblock preview
+
+`pkgs.pf2monster-vscode-preview` (source in `vscode-extension/`) is a VS
+Code extension that shows a recognized pf2monster creature or hazard JSON
+file as the statblock PDF `pf2monster-render` writes, replaces the JSON tab
+with it, and re-renders that same PDF when the file is saved or changed by
+pf2monster. It spawns both programs directly, never through a shell, and
+only for `file` URIs in a trusted workspace.
+
+    nix build .#pf2monster-vscode-preview -L
+
+Its types are the only build-time dependency (`@types/vscode`,
+`@types/node`, both pinned tarballs in `vscode-extension/default.nix`), so
+the package fetches from the npm registry: nothing is installed with npm and
+there is no lockfile. It runs its own node tests in `checkPhase`, so building
+it — including through the aggregate above — type-checks and tests the
+source.
+
+It needs a PDF viewer extension it can hand the file to. [PDF Preview
+Next](https://marketplace.visualstudio.com/items?itemName=RicardoFrantz.pdf-preview-next)
+provides the editor id `pdf-preview-next.preview` the extension asks for
+(`pf2monsterPreview.pdfViewType` changes it). nixpkgs' `vscode-marketplace`
+set does not carry it, so a home-manager `programs.vscode` list adds both by
+hand:
+
+    programs.vscode.profiles.default.extensions = [
+      pkgs.pf2monster-vscode-preview
+    ] ++ (pkgs.vscode-utils.extensionsFromVscodeMarketplace [
+      {
+        name = "pdf-preview-next";
+        publisher = "RicardoFrantz";
+        version = "<marketplace version>";
+        sha256 = "<nix-prefetch-url of the vsix>";
+      }
+    ]);
+
+Without that viewer the extension reports the missing editor and leaves the
+JSON tab open; without a renderer or the `pf2monster` binary it reports the
+missing program.
+
+Status: built and tested by this flake on aarch64-darwin, and dogfooded on
+macOS — the renderer is a windowless Qt program, so it needs a logged-in
+desktop session there. The extension sets `QT_QPA_PLATFORM=offscreen` on a
+headless Linux host but has not been exercised on Linux; native Linux
+verification is deferred. `vscode-extension/README.md` documents the
+recognition rules, the refresh behaviour and the editor-title submenu.
 
 ## Acceptance checks before claiming support
 

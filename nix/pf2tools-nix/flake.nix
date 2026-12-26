@@ -41,10 +41,11 @@
       # scripts flake.
       #
       # An empty-output marker derivation: the real work happens in
-      # buildInputs, so `nix build .#checks.<system>.agent-validate` builds both
-      # packages -- the only automated proof that the packaging, and the patches
+      # buildInputs, so `nix build .#checks.<system>.agent-validate` builds every
+      # package -- the only automated proof that the packaging, and the patches
       # it applies, still build -- and runs statix. The test variants stay out:
-      # they are the opt-in `checks` below.
+      # they are the opt-in `checks` below. The extension's own node tests run
+      # inside its derivation, so building it here runs them.
       aggregateCheck =
         system:
         let
@@ -55,6 +56,7 @@
             buildInputs = [
               pkgs.pf2scribe
               pkgs.pf2monster
+              pkgs.pf2monster-vscode-preview
               (statixCheck system)
             ];
           }
@@ -71,7 +73,7 @@
           pkgs = pkgsFor system;
         in
         {
-          inherit (pkgs) pf2scribe pf2monster;
+          inherit (pkgs) pf2scribe pf2monster pf2monster-vscode-preview;
         }
       );
 
