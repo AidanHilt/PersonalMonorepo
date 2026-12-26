@@ -67,8 +67,14 @@ vscode-utils.buildVscodeExtension {
 
   checkPhase = ''
     runHook preCheck
-    node --test --test-reporter=tap out/test > tests.tap
+    # TAP goes to stdout, so it is spooled to a file that is printed either
+    # way; stderr streams straight to the build log.
+    testStatus=0
+    node --test --test-reporter=tap out/test > tests.tap || testStatus=$?
     cat tests.tap
+    if [ "$testStatus" -ne 0 ]; then
+      exit "$testStatus"
+    fi
     # A compile that produced no tests must not pass as a green check.
     grep -q '^ok [0-9]' tests.tap
     runHook postCheck
