@@ -543,8 +543,24 @@ declared on every platform, so there is still one lockfile and one
 
 ### What this stack does — and deliberately does not do
 
-No sandbox grants were added for voice input:
+One narrow sandbox grant exists for voice input, and nothing else:
 
+- **The socket bind.** `pi` binds the socket at
+  `tmpdir()/picrophone/stt-<pid>-<time>.sock`; the app connects to it from
+  outside. Both base profiles therefore grant
+  `filesystem.unix_socket_dir_bind` on `/tmp/picrophone`, gated with
+  `when: macos` — bind and connect on DIRECT children of that one directory,
+  non-recursive, no other path, no Linux change. `/tmp` being read-write is
+  not enough on its own: Seatbelt treats a pathname AF_UNIX `bind(2)` as a
+  network operation, and the extension failed with `listen EPERM` while the
+  same bind as `pi` succeeded outside nono. The grant implies read-write on
+  that directory, which both profiles already had for all of `/tmp`, so it
+  adds no path reach.
+- `start-agent.sh` creates `/tmp/picrophone` first (macOS only, both
+  personas) as `pi`-owned mode `0700`, because `/tmp` is world-writable: a
+  directory another user created first could let them connect to the socket.
+  A foreign-owned directory there is reported and left alone rather than
+  chmod'd (`pi` then can't bind, which fails closed).
 - `allow_launch_services` is already true in `profiles/work.base.json`; that
   is the existing mechanism for handing work to a host app.
 - The helper app runs OUTSIDE the nono profile — LaunchServices starts it
@@ -554,10 +570,10 @@ No sandbox grants were added for voice input:
   (`trimImmuneDirs`), because deleting files out of a code-signed `.app`
   invalidates its signature.
 
-If the trial turns out to need a grant that is missing, add the narrowest one
-to the profile (or `gen-profile.sh` for a per-launch path) and record the
-evidence here — do not widen the sandbox wholesale, and do not add a
-host-side privilege bridge.
+If the trial turns out to need a grant that is still missing, add the
+narrowest one to the profile (or `gen-profile.sh` for a per-launch path) and
+record the evidence there — do not widen the sandbox wholesale, and do not add
+a host-side privilege bridge.
 
 ### Executable bits
 
@@ -592,9 +608,18 @@ decision:
 2. **TCC.** Microphone / Speech Recognition consent needs a foreground GUI
    session owned by the user the app runs as. A prompt the `pi` user can
    never see fails closed: no recording, no transcript.
-3. **Socket reachability.** The app must connect to the socket the extension
-   created under its own `tmpdir()`. `/tmp` is granted read-write in the work
-   profile, but this stack does not pin the payload's `TMPDIR`.
+3. **Socket reachability.** The extension binds
+   `tmpdir()/picrophone/stt-<pid>-<time>.sock` and the app must connect to it
+   from outside the sandbox. That bind path is granted on both personas
+   (macOS only, direct children of `/tmp/picrophone`, see "What this stack
+   does" above), and the launcher creates the directory `pi`-owned mode
+   `0700` first. Still unverified: whether that grant is what the original
+   `listen EPERM` needed (`nono why --unix-socket <path> --socket-op bind`
+   reports macOS socket binds as unrestricted under nono 0.82.0's default
+   policy), and whether a `pi`-owned socket in a directory the invoking user
+   cannot traverse is reachable by an app started in the user's GUI session
+   — `tmpdir()` for the sandboxed process is `/tmp` because `TMPDIR` is not in
+   the profile's `environment.allow_vars`, but that is not pinned anywhere.
 4. **Signature survival.** The app bundle is copied through the Nix store and
    into `PI_CODING_AGENT_DIR`; if the copy or any store rewriting disturbs
    the bundle, Gatekeeper refuses it and TCC grants tied to the old signature
@@ -612,20 +637,23 @@ decision:
 
 Run these in order and record the outcome of each:
 
-1. `nix run .#start-agent` (work persona), then `/voice` → the command exists
-   and reports its (off) state.
-2. `/voice` again → auto mode, and Picrophone.app is running
-   (`pgrep -fl Picrophone`).
-3. Grant microphone and Speech Recognition when prompted, then `/voice` and
+1. `nix run .#start-agent` (work persona), then `ls -ld /tmp/picrophone` →
+   the directory exists, is owned by `pi`, mode `0700`.
+2. `/voice` → the command exists and reports its (off) state.
+3. `/voice` again → auto mode, and Picrophone.app is running
+   (`pgrep -fl Picrophone`). While a recording is open, `ls -l /tmp/picrophone`
+   should show the live `stt-*.sock` — if it never appears, the bind grant is
+   not what the extension needs and the transcript will report the error.
+4. Grant microphone and Speech Recognition when prompted, then `/voice` and
    speak, pausing at the end → the transcript is sent and the reply is
    spoken.
-4. `/voice` once more → push-to-talk: hold, release → the transcript lands in
+5. `/voice` once more → push-to-talk: hold, release → the transcript lands in
    the editor unsent and nothing is spoken.
-5. `ls ~/Library/Caches/picrophone` → the WhisperKit model is cached there
+6. `ls ~/Library/Caches/picrophone` → the WhisperKit model is cached there
    after the first successful transcription.
-6. End the session, then confirm no `Picrophone` process survives and no
+7. End the session, then confirm no `Picrophone` process survives and no
    socket is left behind.
-7. Relaunch and repeat step 2 → the app starts without re-prompting for
+8. Relaunch and repeat step 3 → the app starts without re-prompting for
    permissions and without re-downloading the model.
 
 ## Agent skills (build-time, pinned)

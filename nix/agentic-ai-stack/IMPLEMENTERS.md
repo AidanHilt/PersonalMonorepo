@@ -79,7 +79,10 @@ build, one `pi-extra-extensions`/`pi-extra-skills` bundle, one
   doesn't have this restriction but the profile stays allow-list-shaped
   on both for consistency. The Nix daemon socket
   (`/nix/var/nix/daemon-socket/socket`) is granted via
-  `filesystem.unix_socket`. `network.allow_domain` is a static host
+  `filesystem.unix_socket`. The only socket BIND grant is
+  `filesystem.unix_socket_dir_bind` on `/tmp/picrophone`, macOS only:
+  picrophone's voice socket, see "Voice input (`picrophone`, macOS only)"
+  below. `network.allow_domain` is a static host
   whitelist (Ollama Cloud (`ollama.com`), GitHub, exa.ai, `auth.openai.com`);
   `network.approval_backends`/`approval_defaults` configure a `webhook`
   backend whose URL is the literal placeholder token
@@ -91,7 +94,14 @@ build, one `pi-extra-extensions`/`pi-extra-skills` bundle, one
   "Checks" below):
   - **no `filesystem.unix_socket` at all** (no Nix daemon socket) and
     **no mediated `nix` command policy** — there is nothing for one to
-    talk to, and that persona has no business evaluating flakes;
+    talk to, and that persona has no business evaluating flakes. The one
+    socket grant it does carry is the same macOS-only
+    `filesystem.unix_socket_dir_bind` on `/tmp/picrophone` the work
+    profile has, because both personas share one extension bundle and so
+    both need picrophone's voice socket to be bindable (see "Voice input
+    (`picrophone`, macOS only)" below); it is direct-children-only and
+    adds no reach beyond `/tmp`, which both profiles already grant
+    read-write;
   - `command_policies.commands` is exactly the six deny-only system
     commands (`update`, `nixos-rebuild`, `darwin-rebuild`,
     `home-manager`, `nix-env`, `nix-channel`), all
@@ -396,7 +406,10 @@ hardcoded persona paths in the launcher:
   `PRESERVE_LIST` entry for them, no Go env lines in the `--detached`
   supervisor heredoc (the two modes stay consistent: the Go exports are
   written into the heredoc from a precomputed string that is empty for
-  DM, the same trick `NONO_RUN_EXTRA_FLAGS` uses);
+  DM, the same trick `NONO_RUN_EXTRA_FLAGS` uses). NOT skipped, deliberately:
+  picrophone's socket directory (see "Voice input (`picrophone`, macOS
+  only)" below) is prepared on macOS for BOTH personas, because both share
+  one extension bundle;
 - **git identity demotion**: `git_author_identity_env` still runs for DM
   but with `--optional`, so a campaign folder with no `user.name`/
   `user.email` warns instead of aborting the launch (commits are not
@@ -1120,15 +1133,58 @@ modes (Darwin only — `picrophone-darwin` is os-gated) and runs that same
 function, extracted from the launcher, hermetically over a store-like source
 over a destination that already lost the exec bit.
 
-No sandbox grant was added for it, deliberately. The profile's
-existing `allow_launch_services` grant is the launch path, and the helper app
-runs OUTSIDE the nono profile (LaunchServices starts it), so its microphone
-access, its WhisperKit model cache (`~/Library/Caches/picrophone`) and its
-Unix-socket callback (`tmpdir()/picrophone`) all sit outside this stack's
-grants. Whether any of that works under the untrusted, GUI-less `pi` user is
-UNVERIFIED — see README.md's "Voice input" section for the failure points
-and the manual validation checklist. Do not add TCC/LaunchServices/socket
-grants on speculation: if the trial needs one, add the narrowest grant to
+**The one socket grant.** `pi` binds the socket the app connects to
+(`tmpdir()/picrophone/stt-<pid>-<time>.sock`), and Seatbelt treats a pathname
+AF_UNIX `bind(2)` as a NETWORK operation: `/tmp` being read-write says nothing
+about it, and the extension logged `listen EPERM` binding that path while the
+same bind succeeded as `pi` outside nono. So both base profiles carry
+
+```json
+"filesystem": {
+  "unix_socket_dir_bind": [
+    { "path": "/tmp/picrophone", "when": "macos" }
+  ]
+}
+```
+
+Four properties make that the narrowest form that can work, and the
+`work-profile`/`dm-profile`/`picrophone-socket-dir` checks pin them:
+
+- `unix_socket_dir_bind`, not `unix_socket` — the filename is generated at
+  runtime (`stt-<pid>-<time>.sock`), so no exact path can be named in advance.
+- `_dir_bind`, not `_subtree_bind` — sockets live DIRECTLY in the directory;
+  the recursive variant would also grant anything an attacker could create in
+  a subdirectory.
+- `when: macos` — picrophone has no Linux implementation, and the Linux
+  profile stays exactly as it was.
+- both personas — the extension bundle is shared, so whichever persona runs
+  can reach `/voice`.
+
+It implies read-write on that one directory, which both profiles already had
+for all of `/tmp`; it grants no new path reach, and it is not a
+TCC/LaunchServices grant.
+
+**Directory preparation.** Because `/tmp` is world-writable, `start-agent.sh`
+creates `/tmp/picrophone` (macOS only, both personas) as `pi`-owned mode
+`0700` before nono starts — a directory another user created first would let
+them connect to the socket the extension binds. A foreign-owned directory is
+reported and left alone rather than chmod'd: `pi` then cannot bind in it,
+which fails closed, and removing it is a human decision. The launcher's
+`PICROPHONE_SOCKET_DIR` and the profiles' grant path must stay equal, which
+`picrophone-socket-dir` cross-checks.
+
+The profile's existing `allow_launch_services` grant is still the launch path,
+and the helper app runs OUTSIDE the nono profile (LaunchServices starts it), so
+its microphone access, its WhisperKit model cache
+(`~/Library/Caches/picrophone`) and its side of the socket sit outside this
+stack's grants. Whether any of that works under the untrusted, GUI-less `pi`
+user is UNVERIFIED, and so is whether this bind grant is what the EPERM needed
+(`nono why --unix-socket <path> --socket-op bind` reports macOS socket binds
+as unrestricted under nono 0.82.0's default policy, so the grant may be
+intent-encoding plus implied filesystem access rather than the operative
+fix) — see README.md's "Voice input" section for the failure points and the
+manual validation checklist. Do not add TCC/LaunchServices/socket grants on
+speculation: if the trial needs one, add the narrowest grant to
 `profiles/work.base.json` (or `gen-profile.sh` for a per-launch path) and
 record the evidence there.
 
@@ -1140,7 +1196,7 @@ record the evidence there.
 - **Changing the DM profile**: edit `profiles/dm.base.json` (static
   content) and/or `scripts/start-agent.sh`'s per-profile `case` block /
   DM skips. The `dm-profile` check pins the reductions that must survive
-  (no socket, no mediated `nix`, six deny-only commands, PF2 egress, no
+  (no daemon socket, no mediated `nix`, six deny-only commands, PF2 egress, no
   `open_port`, no `GO*` env) — extend it, don't relax it, if a real
   requirement changes.
 - **Adding a permanent egress domain**: add it to `work.base.json`'s
@@ -1244,13 +1300,23 @@ Fixtures:
   - the `update`, `nixos-rebuild`, `darwin-rebuild`, `home-manager`,
     `nix-env` and `nix-channel` command policies are still session `deny`;
   - the `nix` invocation allow list still has the exact prefix
-    `["--version"]` (see "Nix daemon access" above).
+    `["--version"]` (see "Nix daemon access" above);
+  - `filesystem.unix_socket_dir_bind` is exactly the one macOS-gated
+    `/tmp/picrophone` direct-child entry, `filesystem.unix_socket` is still
+    exactly the daemon socket, and no `unix_socket_dir`/`unix_socket_subtree*`
+    range is granted (see "Voice input (`picrophone`, macOS only)" above).
 
   It never invokes `nono`, `sudo`, `agent-validate`, or any host launcher.
 - `dm-profile` — the same treatment for `profiles/dm.base.json` (real
   profile, `--os darwin`, `jq` assertions). This is the profile whose
   whole point is having LESS access, so its assertions pin the
-  reductions: `filesystem.unix_socket` is absent/empty; the mediated
+  reductions: no `filesystem.unix_socket` (connect) grant, and
+  `filesystem.unix_socket_dir_bind` is exactly the one macOS-gated
+  `/tmp/picrophone` direct-child entry with no wider socket range — the
+  security property is "no Nix daemon access, no socket reach beyond
+  `/tmp/picrophone`'s direct children", not "no socket grants at all",
+  because the shared extension bundle needs picrophone's voice socket;
+  the mediated
   `nix` command policy is absent entirely; `command_policies.commands`
   is exactly the six deny-only system commands, each `from.session ==
   "deny"`; `network.allow_domain` includes `aonprd.com`,
@@ -1262,6 +1328,19 @@ Fixtures:
   anything about `config/agent-dm/`, which the launcher (not
   `gen-profile.sh`) lays down. Like `work-profile`, it never invokes
   `nono`, `sudo`, `agent-validate`, or any host launcher.
+- `picrophone-socket-dir` — the launcher half of the voice-socket grant. It
+  reads `PICROPHONE_SOCKET_DIR` out of `scripts/start-agent.sh` and asserts
+  both base profiles grant `filesystem.unix_socket_dir_bind` on exactly that
+  path, macOS-gated (the launcher's directory and the sandbox's grant drifting
+  apart would silently leave the bind undone). It then runs the launcher's own
+  `prepare_picrophone_socket_dir` (extracted from `start-agent.sh`, `sudo -u
+  pi` reduced to the command itself) and asserts: an absent directory is
+  created mode `0700`; a pre-existing `0755` directory is tightened to `0700`;
+  a live socket's stand-in inside it survives; and that the function still
+  checks `pi` ownership before chmod'ing (a foreign-owned `/tmp` directory
+  would let its owner reach the socket). It also requires the call site to
+  still be gated on `Darwin`, since picrophone has no Linux implementation.
+  No `sudo`, `nono`, npm, network or host launcher.
 - `picrophone-lockfile` — pins the `picrophone` lockfile special case (see
   [extensions/README.md](extensions/README.md)). Against the REAL
   `extensions/package.json` and `extensions/package-lock.json` it asserts:

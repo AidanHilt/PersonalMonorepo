@@ -175,6 +175,19 @@
                 jq -e "$cmds.nix.from.session.invocation_policy.allow | map(select(.argv.prefix == [\"--version\"])) | length == 1" "$profile" >/dev/null ||
                   fail "the nix invocation allow list is missing the exact prefix [\"--version\"]"
 
+                # 6. picrophone's voice socket is the ONLY place bind is granted,
+                #    and only for DIRECT children of one directory, on macOS
+                #    (seatbelt treats unix-socket bind as a network operation;
+                #    /tmp being read-write does not imply it). Anything wider --
+                #    unix_socket_dir, a subtree grant -- would let the session
+                #    bind sockets anywhere under those roots.
+                jq -e '(.filesystem.unix_socket_dir_bind // []) == [{"path":"/tmp/picrophone","when":"macos"}]' "$profile" >/dev/null ||
+                  fail "the work profile's unix_socket_dir_bind is not the single macOS-only /tmp/picrophone direct-child directory"
+                jq -e '((.filesystem.unix_socket_dir // []) + (.filesystem.unix_socket_subtree // []) + (.filesystem.unix_socket_subtree_bind // [])) | length == 0' "$profile" >/dev/null ||
+                  fail "the work profile grants a Unix socket directory/subtree range wider than direct children of /tmp/picrophone"
+                jq -e '(.filesystem.unix_socket // []) == ["/nix/var/nix/daemon-socket/socket"]' "$profile" >/dev/null ||
+                  fail "the work profile's connect-only unix_socket grants are no longer exactly the Nix daemon socket"
+
                 touch $out
               '';
 
@@ -212,11 +225,19 @@
 
                 cmds='.command_policies.commands'
 
-                # 1. No Nix daemon access at all -- there is no unix_socket
-                #    grant, so nothing here can talk to the daemon through a
-                #    socket even if a nix binary were reachable.
+                # 1. No Nix daemon access at all -- no connect-only unix_socket
+                #    grant for the daemon, so nothing here can talk to it even
+                #    if a nix binary were reachable. The one socket grant the
+                #    persona does carry is picrophone's voice socket, and it is
+                #    only bind/connect on DIRECT children of a single macOS
+                #    directory -- a property worth pinning as such rather than
+                #    by forbidding socket grants wholesale.
                 jq -e '((.filesystem.unix_socket // []) | length) == 0' "$profile" >/dev/null ||
-                  fail "the DM profile still grants filesystem.unix_socket"
+                  fail "the DM profile still grants filesystem.unix_socket (connect) access"
+                jq -e '(.filesystem.unix_socket_dir_bind // []) == [{"path":"/tmp/picrophone","when":"macos"}]' "$profile" >/dev/null ||
+                  fail "the DM profile's Unix socket grant is not the single macOS-only /tmp/picrophone direct-child directory"
+                jq -e '((.filesystem.unix_socket_dir // []) + (.filesystem.unix_socket_subtree // []) + (.filesystem.unix_socket_subtree_bind // [])) | length == 0' "$profile" >/dev/null ||
+                  fail "the DM profile grants a Unix socket directory/subtree range wider than direct children of /tmp/picrophone"
 
                 # 2. Exactly the six system-mutating commands, each deny-only,
                 #    and NO mediated `nix` command policy (there is no socket
@@ -262,6 +283,94 @@
                 got_url="$(jq -r '.network.approval_backends.dialog.url' "$profile")"
                 [ "$got_url" = "$webhook_url" ] ||
                   fail "approval webhook url is '$got_url', expected '$webhook_url'"
+
+                touch $out
+              '';
+
+          # picrophone's voice socket needs TWO halves to line up: the profiles
+          # grant bind on direct children of one directory (macOS only), and the
+          # launcher has to have that same directory existing, pi-owned and mode
+          # 0700, before nono starts. work-profile/dm-profile never run the
+          # launcher, so the cross-check (launcher constant against both base
+          # profiles) and the directory preparation itself are exercised here.
+          picrophone-socket-dir =
+            pkgs.runCommand "picrophone-socket-dir-check"
+              {
+                nativeBuildInputs = [
+                  pkgs.bash
+                  pkgs.coreutils
+                  pkgs.gawk
+                  pkgs.gnugrep
+                  pkgs.jq
+                ];
+                launcher = ./scripts/start-agent.sh;
+                workProfile = ./profiles/work.base.json;
+                dmProfile = ./profiles/dm.base.json;
+              }
+              ''
+                set -eu
+
+                fail() {
+                  echo "picrophone-socket-dir-check FAIL: $*" >&2
+                  exit 1
+                }
+
+                # 1. One directory, one name: the launcher's constant and both
+                #    base profiles' grant have to agree, or the directory the
+                #    launcher prepares is not the one the sandbox lets `pi` bind
+                #    in.
+                sock_dir="$(awk -F'"' '/^PICROPHONE_SOCKET_DIR=/ { print $2; exit }' "$launcher")"
+                case "$sock_dir" in
+                  /*) ;;
+                  *) fail "could not read PICROPHONE_SOCKET_DIR from start-agent.sh (got '$sock_dir')" ;;
+                esac
+                for pair in "work:$workProfile" "dm:$dmProfile"; do
+                  name="''${pair%%:*}"
+                  profile="''${pair#*:}"
+                  [ "$(jq -r '.filesystem.unix_socket_dir_bind[0].path // "<missing>"' "$profile")" = "$sock_dir" ] ||
+                    fail "the $name profile does not grant unix_socket_dir_bind on '$sock_dir' (the launcher's PICROPHONE_SOCKET_DIR)"
+                  [ "$(jq -r '.filesystem.unix_socket_dir_bind[0].when // "<missing>"' "$profile")" = "macos" ] ||
+                    fail "the $name profile's '$sock_dir' socket grant is not gated to macOS"
+                done
+
+                # 2. The preparation is macOS-gated (picrophone has no Linux
+                #    implementation and the grant is macOS-only) and runs for
+                #    whichever persona launched, since both share one bundle.
+                grep -B3 -F 'prepare_picrophone_socket_dir "$PICROPHONE_SOCKET_DIR"' "$launcher" > gate.txt ||
+                  fail "start-agent.sh no longer calls prepare_picrophone_socket_dir for \$PICROPHONE_SOCKET_DIR"
+                grep -Fq 'Darwin' gate.txt ||
+                  fail "prepare_picrophone_socket_dir is no longer gated to macOS"
+
+                # 3. The extracted function, run with `sudo -u pi` reduced to the
+                #    command itself (this build user owns every path here).
+                awk '/^prepare_picrophone_socket_dir\(\)/ { infn = 1 } infn { print } infn && /^}/ { exit }' "$launcher" > fn.sh
+                grep -Fq 'sudo -u pi test -O' fn.sh ||
+                  fail "the preparation no longer verifies that 'pi' owns the socket directory (a foreign-owned /tmp dir would let its owner reach the socket)"
+                grep -Fq 'chmod 700' fn.sh ||
+                  fail "the preparation no longer restricts the socket directory to mode 0700"
+                sudo() {
+                  while [ "$#" -gt 0 ] && [ "$1" = "-u" ]; do shift 2; done
+                  "$@"
+                }
+                . ./fn.sh
+
+                # 4. An absent directory is created, owned by 'pi', mode 0700.
+                prepare_picrophone_socket_dir "$PWD/work/tmp/picrophone" ||
+                  fail "preparing a missing socket directory failed"
+                [ -d "$PWD/work/tmp/picrophone" ] || fail "the socket directory was not created"
+                [ "$(stat -c '%a' "$PWD/work/tmp/picrophone")" = 700 ] ||
+                  fail "socket directory mode is $(stat -c '%a' "$PWD/work/tmp/picrophone"), expected 700"
+
+                # 5. A pre-existing loose directory is tightened, and its
+                #    contents (stand-ins for a live socket) are left alone.
+                printf 'socket\n' > "$PWD/work/tmp/picrophone/stt-1-2.sock"
+                chmod 0755 "$PWD/work/tmp/picrophone"
+                prepare_picrophone_socket_dir "$PWD/work/tmp/picrophone" ||
+                  fail "re-preparing an existing socket directory failed"
+                [ "$(stat -c '%a' "$PWD/work/tmp/picrophone")" = 700 ] ||
+                  fail "an existing 0755 socket directory was not tightened to 700"
+                [ -f "$PWD/work/tmp/picrophone/stt-1-2.sock" ] ||
+                  fail "preparing the socket directory removed its contents"
 
                 touch $out
               '';

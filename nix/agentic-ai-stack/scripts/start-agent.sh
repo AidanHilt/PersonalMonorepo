@@ -18,6 +18,12 @@ GEN_PROFILE_SH="$STACK_DIR/scripts/gen-profile.sh"
 CONFIG_WEB_SEARCH="$STACK_DIR/config/web-search.json"
 GO_CACHE_DIR="/var/lib/pi/Library/Caches"
 GO_PATH_DIR="$FIXED_PI_HOME/go"
+# picrophone's voice socket directory: the extension binds
+# <tmpdir>/picrophone/stt-<pid>-<time>.sock and Picrophone.app connects to it
+# from outside the sandbox. Both base profiles grant bind on DIRECT children
+# of this one directory, macOS only (filesystem.unix_socket_dir_bind), which
+# is why the directory itself has to exist, pi-owned, before nono starts.
+PICROPHONE_SOCKET_DIR="/tmp/picrophone"
 
 PROFILE_FLAG="work"
 AUDIT_FLAG=0
@@ -528,6 +534,7 @@ if [ "$DRY_RUN" = "1" ]; then
   echo "  nono process HOME:   $HOME (inherited untouched -- nono's own environment is never rewritten)" >&2
   echo "  payload HOME:        $PI_USER_HOME (the 'pi' user's own home; assigned to the command nono launches, never to nono itself. The invoking user's HOME=$HOME stays host-side only.)" >&2
   echo "  read roots:          ${READ_ROOTS[*]}" >&2
+  echo "  voice socket dir:    $PICROPHONE_SOCKET_DIR (macOS only: would be created pi-owned, mode 0700, before nono starts -- both profiles grant bind on its direct children)" >&2
   echo "  CA bundle:           $CA_BUNDLE (parent dir $CA_BUNDLE_DIR read-granted)" >&2
   echo "  extra packages:      ${EXTRA_PKGS:-<none>}" >&2
   echo "  exec dirs (command_policies.executable_dirs): ${EXEC_DIRS[*]:-<none>}" >&2
@@ -619,6 +626,26 @@ write_as_pi() {
   sudo -u pi tee "$1" <"$2" >/dev/null
 }
 
+# prepare_picrophone_socket_dir: creates the directory whose direct children
+# both base profiles let `pi` bind (filesystem.unix_socket_dir_bind, macOS
+# only). Mode 0700 and pi ownership, because /tmp is world-writable: a
+# directory another user created first would let them connect to the socket
+# the extension binds in it. Such a foreign directory is reported and left
+# alone rather than chmod'd -- removing it is a human decision, and the bind
+# then fails for `pi` anyway, which fails closed.
+prepare_picrophone_socket_dir() {
+  local dir="$1"
+  if ! sudo -u pi mkdir -p "$dir"; then
+    echo "warning: could not create $dir as 'pi' -- voice input will not work this session." >&2
+    return 0
+  fi
+  if ! sudo -u pi test -O "$dir"; then
+    echo "warning: $dir exists but is not owned by 'pi' -- leaving it alone; voice input will not work until it is removed." >&2
+    return 0
+  fi
+  sudo -u pi chmod 700 "$dir"
+}
+
 seed_shared_auth_link() {
   local agent_dir="$1" shared="$FIXED_PI_HOME/auth.json"
   if sudo -u pi test -e "$agent_dir/auth.json" || sudo -u pi test -L "$agent_dir/auth.json"; then
@@ -641,6 +668,12 @@ if [ "$PROFILE_FLAG" != "dm" ]; then
   SEED_DIRS+=("$GO_CACHE_DIR" "$GO_PATH_DIR" "$NIX_COMMAND_HOME")
 fi
 sudo -u pi mkdir -p "${SEED_DIRS[@]}"
+# Both personas get the same bundle, so whichever one runs, picrophone needs
+# its socket directory in place before nono starts -- macOS only, where
+# picrophone exists at all and where the profiles grant the bind.
+if [ "$(uname -s)" = "Darwin" ]; then
+  prepare_picrophone_socket_dir "$PICROPHONE_SOCKET_DIR"
+fi
 
 echo "==> Live-sharing ${#SHARE_PATHS[@]} path(s) with 'pi': ${SHARE_PATHS[*]}" >&2
 GRANTED_PATHS=()
