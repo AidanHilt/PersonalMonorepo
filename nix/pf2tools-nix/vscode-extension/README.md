@@ -92,7 +92,7 @@ native Linux verification is deferred.
 
 ```
 nix build .#pf2monster-vscode-preview -L   # compile, type-check, run the tests
-node --test out/test                       # after `tsc -p tsconfig.json`
+node --test out/test/*.test.js             # after `tsc -p tsconfig.json`
 ```
 
 The tests cover recognition (`src/test/detect.test.ts`), preview paths

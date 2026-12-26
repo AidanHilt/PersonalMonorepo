@@ -69,8 +69,10 @@ vscode-utils.buildVscodeExtension {
     runHook preCheck
     # TAP goes to stdout, so it is spooled to a file that is printed either
     # way; stderr streams straight to the build log.
+    # Node 22 does not accept a directory as a test target, so the compiled
+    # test files are named explicitly for the shell to expand.
     testStatus=0
-    node --test --test-reporter=tap out/test > tests.tap || testStatus=$?
+    node --test --test-reporter=tap out/test/*.test.js > tests.tap || testStatus=$?
     cat tests.tap
     if [ "$testStatus" -ne 0 ]; then
       exit "$testStatus"
