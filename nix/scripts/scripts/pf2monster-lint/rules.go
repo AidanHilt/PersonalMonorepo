@@ -45,6 +45,11 @@ var tableKinds = map[string]tableKind{
 	"resistance_weakness": kindResistance,
 }
 
+// resistanceCategoryName labels the single range a resistance_weakness level
+// row carries in diagnostics. That table publishes one resistance and weakness
+// benchmark per level rather than a set of named categories.
+const resistanceCategoryName = "typical"
+
 // benchCat is one category value at one level. Exactly one representation is
 // populated, matching the owning table's kind. A JSON null is recorded as a
 // nil *benchCat: present in the rules file, deliberately absent as a value.
@@ -203,7 +208,12 @@ func loadTable(name string, kind tableKind, raw json.RawMessage, problems *ruleP
 			problems.addf("tables.%s.%s: level %d is outside the supported range %d..%d", name, key, level, minLevel, maxLevel)
 			continue
 		}
-		row := loadRow(name, key, level, kind, rows[key], problems, warnings)
+		var row *benchRow
+		if kind == kindResistance {
+			row = loadResistanceRow(name, key, level, rows[key], problems)
+		} else {
+			row = loadRow(name, key, level, kind, rows[key], problems, warnings)
+		}
 		if row != nil {
 			table.Rows[level] = row
 		}
@@ -228,8 +238,6 @@ func loadRow(table, levelKey string, level int, kind tableKind, raw json.RawMess
 		switch kind {
 		case kindDamage:
 			row.Cats[name] = loadDamageCat(path, name, cats[name], problems, warnings)
-		case kindResistance:
-			row.Cats[name] = loadRangeCat(path, name, cats[name], problems)
 		default:
 			row.Cats[name] = loadNumericCat(path, name, cats[name], problems)
 		}
@@ -252,32 +260,39 @@ func loadNumericCat(path, name string, raw json.RawMessage, problems *ruleProble
 	return rangeCategory(path, name, items, problems)
 }
 
-func loadRangeCat(path, name string, raw json.RawMessage, problems *ruleProblems) *benchCat {
+// loadResistanceRow reads one resistance_weakness level row. Unlike every other
+// table the row is the range itself, {"range":[min,max]}, not an object keyed
+// by category name.
+func loadResistanceRow(table, levelKey string, level int, raw json.RawMessage, problems *ruleProblems) *benchRow {
+	base := fmt.Sprintf("tables.%s.%s", table, levelKey)
+	row := &benchRow{Level: level, Cats: map[string]*benchCat{}}
 	if isJSONNull(raw) {
-		return nil
+		return row
 	}
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &obj); err != nil {
-		problems.addf("%s: expected {\"range\":[min,max]} or null, got %s", path, jsonKind(raw))
-		return nil
-	}
-	rangeRaw, ok := obj["range"]
-	if !ok {
-		problems.addf("%s.range: required field is missing", path)
+		problems.addf("%s: expected {\"range\":[min,max]} or null, got %s", base, jsonKind(raw))
 		return nil
 	}
 	for _, key := range sortedKeys(obj) {
-		if key == "range" {
-			continue
+		if key != "range" {
+			problems.addf("%s.%s: unexpected field in a resistance_weakness row (only \"range\" is allowed)", base, key)
 		}
-		problems.addf("%s.%s: unexpected field in a resistance_weakness category (only \"range\" is allowed)", path, key)
+	}
+	rangeRaw, ok := obj["range"]
+	if !ok {
+		problems.addf("%s.range: required field is missing", base)
+		return row
 	}
 	var items []json.RawMessage
 	if err := json.Unmarshal(rangeRaw, &items); err != nil {
-		problems.addf("%s.range: expected an inclusive [min,max] range, got %s", path, jsonKind(rangeRaw))
-		return nil
+		problems.addf("%s.range: expected an inclusive [min,max] range, got %s", base, jsonKind(rangeRaw))
+		return row
 	}
-	return rangeCategory(path+".range", name, items, problems)
+	if cat := rangeCategory(base+".range", resistanceCategoryName, items, problems); cat != nil {
+		row.Cats[resistanceCategoryName] = cat
+	}
+	return row
 }
 
 func rangeCategory(path, name string, items []json.RawMessage, problems *ruleProblems) *benchCat {
@@ -355,8 +370,11 @@ func knownTableNames() []string {
 	return names
 }
 
-// decodeNumber requires a JSON number; strings and null are rejected.
+// decodeNumber requires a JSON number literal; strings and null are rejected.
 func decodeNumber(raw json.RawMessage) (float64, bool) {
+	if jsonKind(raw) != "a number" {
+		return 0, false
+	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
 	var number json.Number

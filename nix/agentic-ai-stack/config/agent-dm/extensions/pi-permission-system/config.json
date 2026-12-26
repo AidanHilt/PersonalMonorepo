@@ -113,7 +113,8 @@
       "kubectl apply *": "deny",
       "kubectl delete *": "deny",
       "kubectl exec *": "allow",
-      "cp *": "deny",
+      "cp": "allow",
+      "cp *": "allow",
       "rm *": "deny",
       "mkdir *": "deny"
     },

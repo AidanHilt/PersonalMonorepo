@@ -98,7 +98,10 @@ cat >"$work/rules.json" <<'JSON'
       }
     },
     "resistance_weakness": {
-      "0": { "typical": { "range": [3, 6] } }
+      "-1": { "range": [1, 2] },
+      "0": { "range": [3, 6] },
+      "1": null,
+      "24": { "range": [10, 15] }
     }
   }
 }
@@ -175,12 +178,28 @@ cat >"$work/strikes.json" <<'JSON'
 }
 JSON
 
+cat >"$work/mixed.json" <<'JSON'
+{ "level": 0, "ac": { "value": 11 }, "hp": { "value": 20 } }
+JSON
+
 cat >"$work/resist.json" <<'JSON'
 {
   "level": 0,
   "resistance": { "value": "fire 4 (except fire)" },
   "weakness": { "value": "poison, death effects" }
 }
+JSON
+
+cat >"$work/resist-levels.json" <<'JSON'
+{ "level": -1, "resistance": { "value": "fire 2" } }
+JSON
+
+cat >"$work/resist-high.json" <<'JSON'
+{ "level": 24, "weakness": { "value": "cold 12, slashing 20" } }
+JSON
+
+cat >"$work/resist-null.json" <<'JSON'
+{ "level": 1, "resistance": { "value": "fire 4" } }
 JSON
 
 cat >"$work/fieldsel.json" <<'JSON'
@@ -216,6 +235,22 @@ JSON
 
 cat >"$work/no-tables.json" <<'JSON'
 { "version": 1, "source": "synthetic" }
+JSON
+
+cat >"$work/bad-resist-range.json" <<'JSON'
+{ "version": 1, "source": "synthetic", "tables": { "resistance_weakness": { "0": { "range": [9, 3] } } } }
+JSON
+
+cat >"$work/bad-resist-missing.json" <<'JSON'
+{ "version": 1, "source": "synthetic", "tables": { "resistance_weakness": { "0": {} } } }
+JSON
+
+cat >"$work/bad-resist-nested.json" <<'JSON'
+{
+  "version": 1,
+  "source": "synthetic",
+  "tables": { "resistance_weakness": { "0": { "typical": { "range": [3, 6] } } } }
+}
 JSON
 
 printf '{"version": 1,' >"$work/bad-rules.json"
@@ -266,33 +301,57 @@ run_lint --rules "$work/no-tables.json" "$work/clean.json"
 assert_status 3 "a rules file without tables is invalid"
 assert_output_has "tables: required object field is missing" "the missing tables object is named"
 
+run_lint --rules "$work/bad-resist-range.json" "$work/clean.json"
+assert_status 3 "a non-ascending resistance_weakness range makes the rules file invalid"
+assert_output_has "tables.resistance_weakness.0.range" "the non-ascending resistance range is located by JSON path"
+assert_output_has "not ascending" "the non-ascending resistance range is explained"
+
+run_lint --rules "$work/bad-resist-missing.json" "$work/clean.json"
+assert_status 3 "a resistance_weakness row without a range is invalid"
+assert_output_has "tables.resistance_weakness.0.range: required field is missing" "the missing resistance range is named"
+
+run_lint --rules "$work/bad-resist-nested.json" "$work/clean.json"
+assert_status 3 "a category-keyed resistance_weakness row is invalid"
+assert_output_has 'tables.resistance_weakness.0.typical: unexpected field' "a category-keyed resistance row is rejected by JSON path"
+
 # --- classification --------------------------------------------------------
 
 run_lint --rules "$work/rules.json" "$work/clean.json"
 assert_status 0 "an in-benchmark creature passes in warn mode"
-assert_output_has "matches" "matching values are classified"
-assert_output_has 'expression "2d6+3 piercing" matches published "2d6+3"' "a published dice expression is matched exactly"
 assert_output_has "result pass" "a clean creature reports pass"
+assert_output_lacks "  ok " "warn mode hides successful classifications"
+
+run_lint --rules "$work/rules.json" --mode report "$work/clean.json"
+assert_status 0 "an in-benchmark creature passes in report mode"
+assert_output_has "  ok " "report mode prints successful classifications"
+assert_output_has 'expression "2d6+3 piercing" matches published "2d6+3"' "a published dice expression is matched exactly"
 
 run_lint --rules "$work/rules.json" "$work/between.json"
 assert_status 0 "numerical warnings do not fail warn mode"
 assert_output_has "falls between" "a value between categories is called out"
 assert_output_has "is above every published category" "a value above the outer bounds is called out"
 assert_output_has "result pass with warnings" "warnings are still reported"
+assert_output_lacks "  ok " "warn mode stays free of successful classifications"
 
 run_lint --rules "$work/rules.json" --mode report "$work/between.json"
-assert_status 1 "numerical warnings fail report mode"
-assert_output_has "result fail" "report mode reports fail"
+assert_status 0 "numerical warnings do not fail report mode"
+assert_output_has "result pass with warnings" "report mode still reports the warnings it finds"
+
+run_lint --rules "$work/rules.json" --mode report "$work/mixed.json"
+assert_status 0 "report mode passes with a mix of matches and warnings"
+assert_output_has "  ok " "report mode prints successful classifications alongside warnings"
+assert_output_has "ac: value 11 matches" "a matching value is classified in report mode"
+assert_output_has "hp: value 20 is above" "a deviating value is warned about in report mode"
 
 run_lint --rules "$work/rules.json" "$work/gap.json"
 assert_status 0 "a missing level row does not fail warn mode"
 assert_output_has 'table "ac" has no row for level 5' "a level gap is named"
 
-run_lint --rules "$work/rules.json" "$work/boundary-low.json"
+run_lint --rules "$work/rules.json" --mode report "$work/boundary-low.json"
 assert_status 0 "level -1 is evaluated"
 assert_output_has 'matches "high" (14)' "the lowest supported level matches"
 
-run_lint --rules "$work/rules.json" "$work/boundary-high.json"
+run_lint --rules "$work/rules.json" --mode report "$work/boundary-high.json"
 assert_status 0 "level 24 is evaluated"
 assert_output_has 'value 44 matches "high" (44)' "the highest supported level matches"
 
@@ -320,6 +379,10 @@ run_lint --rules "$work/rules.json" "$work/bad-type.json"
 assert_status 1 "a wrongly-typed known field is an error"
 assert_output_has "level: expected a number" "the incompatible field type is named"
 
+run_lint --rules "$work/rules.json" --mode report "$work/bad-type.json"
+assert_status 1 "a structural error fails report mode too"
+assert_output_has "level: expected a number" "the structural error is printed in report mode"
+
 run_lint --rules "$work/rules.json" "$work/bad-creature.json"
 assert_status 1 "malformed creature JSON is an error"
 assert_output_has "not a single statblock object" "malformed creature JSON is named"
@@ -327,6 +390,10 @@ assert_output_has "not a single statblock object" "malformed creature JSON is na
 run_lint --rules "$work/rules.json" "$work/hazard.json"
 assert_status 1 "hazards are explicitly unsupported"
 assert_output_has 'unsupported: creature type "hazard"' "the unsupported hazard type is named"
+
+run_lint --rules "$work/rules.json" --mode report "$work/hazard.json"
+assert_status 1 "an unsupported hazard type fails report mode too"
+assert_output_has 'unsupported: creature type "hazard"' "the hazard error is printed in report mode"
 
 run_lint --rules "$work/rules.json" "$work/spellattack.json"
 assert_status 0 "an absent benchmark table does not fail warn mode"
@@ -342,16 +409,34 @@ assert_output_has "alternatives" "an or-alternative damage component is exposed"
 assert_output_has 'unrecognized damage type word "psychic"' "an unrecognized damage component is exposed"
 assert_output_has "persistent damage component" "a persistent damage component is exposed"
 
+run_lint --rules "$work/rules.json" --mode report "$work/strikes.json"
+assert_status 0 "partially parsed damage does not fail report mode"
+assert_output_has "persistent damage component" "a persistent damage component is reported in report mode too"
+
 # --- resistance and weakness ----------------------------------------------
 
 run_lint --rules "$work/rules.json" "$work/resist.json"
 assert_status 0 "resistance parsing findings do not fail warn mode"
-assert_output_has 'entry "fire 4 (except fire)" magnitude 4 matches' "a resistance entry keeps its exception text"
-assert_output_has 'unsupported entry "poison"' "an entry without a magnitude is unsupported"
-assert_output_has 'unsupported entry "death effects"' "each unparseable entry is reported"
+assert_output_has 'unsupported entry "poison"' "an entry without a magnitude is reported"
+assert_output_has 'unsupported entry "death effects"' "each uninterpreted entry is reported"
+assert_output_lacks "  ok " "warn mode hides successful classifications"
 
 run_lint --rules "$work/rules.json" --mode report "$work/resist.json"
-assert_status 1 "unsupported resistance entries fail report mode"
+assert_status 0 "uninterpreted resistance prose does not fail report mode"
+assert_output_has 'entry "fire 4 (except fire)" magnitude 4 matches "typical" (3-6) at level 0' "a resistance entry keeps its exception text and is compared with the level range"
+
+run_lint --rules "$work/rules.json" --mode report "$work/resist-levels.json"
+assert_status 0 "a resistance entry compares at the lowest level"
+assert_output_has 'magnitude 2 matches "typical" (1-2) at level -1' "the level -1 resistance range is used"
+
+run_lint --rules "$work/rules.json" --mode report "$work/resist-high.json"
+assert_status 0 "weakness entries compare at the highest level"
+assert_output_has 'magnitude 12 matches "typical" (10-15) at level 24' "a weakness magnitude inside the level 24 range matches"
+assert_output_has 'magnitude 20 is above every published category (highest is "typical" (10-15))' "a weakness above the level 24 range is called out"
+
+run_lint --rules "$work/rules.json" "$work/resist-null.json"
+assert_status 0 "a null resistance_weakness row does not fail the run"
+assert_output_has "has no category values to compare against" "a null row is reported as uncomparable instead of invented"
 
 # --- field selection -------------------------------------------------------
 

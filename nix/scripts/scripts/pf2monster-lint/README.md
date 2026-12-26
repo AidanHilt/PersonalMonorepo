@@ -53,7 +53,8 @@ the default.
       }
     },
     "resistance_weakness": {
-      "0": { "typical": { "range": [3, 6] } }
+      "-1": { "range": [1, 2] },
+      "0": { "range": [3, 6] }
     }
   }
 }
@@ -73,39 +74,56 @@ the default.
 - Each table is an object keyed by the stringified level, `"-1"` through
   `"24"`. Levels outside that range, and non-integer level keys, make the
   rules file invalid.
-- Each level row is an object keyed by category name. The category names are
-  whatever the rules file calls them (`low`/`moderate`/`high`,
-  `extreme`/`terrible`, ...); the linter never assumes a naming scheme.
+- A level row of every table except `resistance_weakness` is an object keyed
+  by category name. The category names are whatever the rules file calls them
+  (`low`/`moderate`/`high`, `extreme`/`terrible`, ...); the linter never
+  assumes a naming scheme.
+- A `resistance_weakness` level row is the range itself, not a category map:
+  the table publishes one resistance and weakness benchmark per level, and the
+  same range is used for both free-text fields. It is reported under the label
+  `typical`. Any other member of that row is an error.
 - `null` means "this category has no value at this level". It is skipped when
-  the published spans are computed, and never treated as zero.
+  the published spans are computed, and never treated as zero. A `null`
+  `resistance_weakness` row is a row with no comparable range.
 - A missing table, a missing level row, or a row whose categories are all
   `null` is not invented: the affected creature fields are reported as
   uncomparable.
 
 Validation is strict about structure and permissive about extras. Missing or
-wrongly-typed required members, non-ascending ranges, unknown table names and
-unknown rules versions are errors naming the exact JSON path
-(`tables.hp.3.high`). Unknown keys in a `strike_damage` category are warnings;
-unknown top-level keys are warnings.
+wrongly-typed required members, non-ascending ranges, unknown table names,
+unknown members of a `resistance_weakness` row and unknown rules versions are
+errors naming the exact JSON path (`tables.hp.3.high`,
+`tables.resistance_weakness.0.range`). Unknown keys in a `strike_damage`
+category are warnings; unknown top-level keys are warnings.
 
 ## Modes and exit codes
 
-| Mode | Fails on |
+The two modes differ only in what is printed. Neither one fails on a warning:
+benchmark deviations, coverage gaps and creature prose this linter cannot
+interpret are all reported as warnings.
+
+| Mode | Prints |
 | --- | --- |
-| `warn` (default) | structural errors, unsupported content, operational errors |
-| `report` | everything `warn` fails on, plus every numerical warning |
+| `warn` (default) | errors, warnings and the notes that explain a skipped comparison |
+| `report` | everything `warn` prints, plus every successful classification (`ok`) |
+
+Both modes accept `--field`. `report` is the mode to reach for when the
+question is "how does this statblock line up", `warn` when it is "is anything
+wrong with it".
 
 | Exit | Meaning |
 | --- | --- |
-| `0` | no failing findings |
-| `1` | failing findings |
+| `0` | no failing findings, with or without warnings |
+| `1` | failing findings: structural errors and unsupported content |
 | `2` | usage error (bad flag, missing `--rules`, no creature path) |
 | `3` | operational error: the rules file is unreadable or invalid |
 
-Findings carry one of four severities, printed per field: `error` (structural
-or unsupported), `warn` (a numerical or coverage finding), `note`
+Findings carry one of four severities, printed per field: `error` (structural,
+including the unsupported hazard type), `warn` (a numerical or coverage
+finding — including resistance and weakness prose that could not be fully
+parsed, since that is valid creature text rather than an invalid file), `note`
 (informational, e.g. a nonzero `adjust`) and `ok` (a classification that
-matched).
+matched, printed only under `--mode report`).
 
 ## Creature validation
 
@@ -183,10 +201,11 @@ average, e.g. `(22)`, is noted and otherwise ignored.
 The free text is split on commas outside parentheses, and each entry is read
 as a damage type followed by one magnitude, preserving any `(except ...)`
 qualifier or `except ...` tail verbatim in the report. Every parsed magnitude
-is classified against that level's `resistance_weakness` range. An entry with
-no number, several numbers, or no damage type is reported as unsupported and
+is classified against that level's `resistance_weakness` range, which is one
+range per level shared by both fields. An entry with no number, several
+numbers, or no damage type is reported as an uncompared coverage warning and
 not compared — an immunity-style line such as `poison, death effects` is not
-silently accepted as a resistance.
+silently accepted as a resistance, and its prose does not fail the run.
 
 ## What this does not do
 

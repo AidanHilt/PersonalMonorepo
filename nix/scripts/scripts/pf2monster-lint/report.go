@@ -71,8 +71,13 @@ func (d *diags) count(sev severity) int {
 	return total
 }
 
-func (d *diags) print(w io.Writer) {
+// print writes the section's findings. Successful classifications are only
+// printed for callers that asked for the full report.
+func (d *diags) print(w io.Writer, showMatches bool) {
 	for _, item := range d.items {
+		if item.Sev == sevOK && !showMatches {
+			continue
+		}
 		fmt.Fprintf(w, "  %-5s %s: %s\n", item.Sev.label(), item.Field, item.Message)
 	}
 }

@@ -19,7 +19,8 @@ const (
 	exitOperational = 3
 )
 
-// Modes decide which severities fail a run.
+// Modes decide how much of the report is printed. They never change the exit
+// status: numerical, coverage and prose findings are warnings in both modes.
 const (
 	modeWarn   = "warn"
 	modeReport = "report"
@@ -92,10 +93,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return exitOperational
 	}
 
+	showMatches := mode == modeReport
 	fmt.Fprintf(stdout, "%s: mode %s\n", toolName, mode)
 	fmt.Fprintf(stdout, "rules: %s (version %d, source %q)\n", rulesPath, rules.Version, rules.Source)
 	rulesSection := &diags{items: rulesWarnings}
-	rulesSection.print(stdout)
+	rulesSection.print(stdout, showMatches)
 
 	totals := &severityCounts{}
 	totals.add(rulesSection)
@@ -109,14 +111,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 			c.validate(section)
 			evaluateCreature(rules, c, sel, section)
 		}
-		section.print(stdout)
+		section.print(stdout, showMatches)
 		totals.add(section)
 	}
 
 	failing := totals.Errors
-	if mode == modeReport {
-		failing += totals.Warnings
-	}
 	result := "pass"
 	switch {
 	case failing > 0:
@@ -141,8 +140,9 @@ Usage:
 Flags:
   --rules <path>  External benchmark rules JSON. Required, and never bundled:
                   the benchmark data is supplied by the caller.
-  --mode <mode>   warn (default): only structural and operational problems fail.
-                  report: numerical warnings fail the run too.
+  --mode <mode>   warn (default): errors, warnings and coverage notes only.
+                  report: every finding, including successful classifications.
+                  Neither mode fails on a warning.
   --field <name>  Evaluate only this creature field or field group; repeatable
                   and comma-separated. Groups: all, saves, abilities, skills,
                   spells, strikes. Individual fields are the pf2monster keys
@@ -150,7 +150,7 @@ Flags:
 
 Exit codes:
   0  no failing findings
-  1  failing findings (warnings too under --mode report)
+  1  failing findings (errors: structural and unsupported content)
   2  usage error
   3  operational error: the rules file is unreadable or invalid
 
