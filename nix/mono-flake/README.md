@@ -169,6 +169,12 @@ on all hosts). Running `update` with no setup prompts you for a remote
 `nixos-rebuild switch` / `darwin-rebuild switch` accordingly; your
 answers are cached in `~/.atils/update-config.env` for next time.
 
+In local mode, sibling flakes from the same checkout are layered on top of
+whatever `flake.lock` pins, each checked independently: `nix/scripts`
+becomes `--override-input scripts` and `nix/pf2tools-nix` becomes
+`--override-input pf2tools-nix`. A checkout that has one of them but not
+the other still gets the one it has; a remote update overrides nothing.
+
 Homelab nodes (anything importing
 `modules/shared-machine-configs/homelab-node.nix`) additionally run
 [comin](https://github.com/nlewo/comin)
@@ -560,6 +566,32 @@ interactively, so it is not in the repo):
    llama-swap waits on it (its health-check budget is an hour for exactly
    this) — so send one and leave it running; every later request loads the
    quant from disk instead.
+
+## Pathfinder 2e tools
+
+`modules/roles/universal/ttrpgs.nix` installs `pf2scribe` (homebrew document
+editor) and `pf2monster` (creature/hazard builder) from the
+[`nix/pf2tools-nix`](../pf2tools-nix) flake, which `flake.nix` consumes as an
+input and applies as an overlay (so both are plain `pkgs.pf2scribe` /
+`pkgs.pf2monster`). Only two hosts import the role:
+
+- `hyperion` (aarch64-darwin) — both CLIs appear in the system profile's
+  `bin`, with the `.app` bundles under its `Applications`, alongside the
+  Homebrew casks in `modules/roles/darwin/personal.nix`.
+- `big-boi-desktop` (x86_64-linux) — packages plus the `.desktop` entry and
+  icon from upstream's `packaging/`.
+
+Those are the only two platforms `nix/pf2tools-nix` declares support for, so
+the role stays off every other host. `pf2scribe` wraps Ghostscript on its
+`PATH` for PDF export; the fonts it embeds are OFL-licensed and installed
+with the package, while commercially licensed Pathfinder fonts are not —
+install those yourself for pixel-accurate rendering.
+
+`pf2tools-nix` follows this flake's `nixpkgs`, so no second nixpkgs pin is
+pulled in. Unlike `scripts` and `personalMonorepo`, its input tracks `main`
+of this monorepo, so `nix/pf2tools-nix` has to exist on `main` upstream for
+the input to resolve. A local `update` overrides it from your checkout
+regardless (see "Day-to-day updates").
 
 ## Common tasks
 

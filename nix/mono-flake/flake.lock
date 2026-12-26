@@ -538,6 +538,27 @@
         "type": "github"
       }
     },
+    "pf2tools-nix": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "dir": "nix/pf2tools-nix",
+        "owner": "aidanhilt",
+        "repo": "PersonalMonorepo",
+        "rev": "d9c19cdd694975b07c241c5ba7b2cb3970c3f0a7",
+        "type": "github"
+      },
+      "original": {
+        "dir": "nix/pf2tools-nix",
+        "owner": "aidanhilt",
+        "ref": "main",
+        "repo": "PersonalMonorepo",
+        "type": "github"
+      }
+    },
     "plasma-manager": {
       "inputs": {
         "home-manager": [
@@ -576,6 +597,7 @@
         "nixpkgs-unstable": "nixpkgs-unstable_2",
         "nur": "nur",
         "personalMonorepo": "personalMonorepo",
+        "pf2tools-nix": "pf2tools-nix",
         "plasma-manager": "plasma-manager",
         "scripts": "scripts",
         "systems": "systems_2",

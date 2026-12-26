@@ -24,6 +24,11 @@
       url = "github:aidanhilt/PersonalMonorepo/project-lockstep/operator-release-test-18?dir=nix/scripts";
     };
 
+    pf2tools-nix = {
+      url = "github:aidanhilt/PersonalMonorepo/project-clackety-clack/ports?dir=nix/pf2tools-nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+
     comin = {
       url = "github:nlewo/comin";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -103,6 +108,7 @@
         inputs.agenix.overlays.default
         inputs.nix-vscode-extensions.overlays.default
         inputs.nix-cachyos-kernel.overlays.default
+        inputs.pf2tools-nix.overlays.default
       ];
 
       platformOverlays = {
