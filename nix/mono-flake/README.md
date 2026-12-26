@@ -588,10 +588,19 @@ with the package, while commercially licensed Pathfinder fonts are not —
 install those yourself for pixel-accurate rendering.
 
 `pf2tools-nix` follows this flake's `nixpkgs`, so no second nixpkgs pin is
-pulled in. Unlike `scripts` and `personalMonorepo`, its input tracks `main`
-of this monorepo, so `nix/pf2tools-nix` has to exist on `main` upstream for
-the input to resolve. A local `update` overrides it from your checkout
+pulled in. Its input tracks the `project-clackety-clack/ports` branch of
+this monorepo, so `nix/pf2tools-nix` has to exist there upstream for the
+input to resolve. A local `update` overrides it from your checkout
 regardless (see "Day-to-day updates").
+
+Hyperion's `home.nix` also installs the statblock preview into VS Code, on
+top of the extensions `home-manager/modules/vscode.nix` gives every host:
+`pkgs.pf2monster-vscode-preview` from the same overlay, plus
+`RicardoFrantz.pdf-preview-next` from the pinned `nix-vscode-extensions`
+marketplace set — the viewer whose `pdf-preview-next.preview` editor id the
+preview hands its PDF to. Remote `update` installs what `flake.lock` pins
+for both inputs; only a local `update` layers your `nix/pf2tools-nix`
+checkout on top.
 
 ## Common tasks
 

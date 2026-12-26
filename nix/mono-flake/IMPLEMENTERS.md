@@ -126,7 +126,11 @@ discovers and builds every host.
   `machines/aarch64-darwin/hyperion` and
   `machines/x86_64-linux/big-boi-desktop` import it, because the packages it
   installs (`pf2scribe`, `pf2monster`, from the `pf2tools-nix` input's
-  overlay) only support those two platforms. It is the sole consumer of that
+  overlay) only support those two platforms. Hyperion's `home.nix` adds
+  `pf2monster-vscode-preview` and the pinned-marketplace
+  `ricardofrantz.pdf-preview-next` viewer to its `programs.vscode`
+  extensions, which otherwise come from the shared
+  `home-manager/modules/vscode.nix`. It is the sole consumer of that
   overlay, which is why the overlay can sit in `baseOverlays` without forcing
   a build anywhere else.
 - `roles/nixos/server/llama-server.nix` is not part of any bundle: only
@@ -265,13 +269,13 @@ resulting inconsistency with `globals.personalMonorepoBranch`.
 SHAs rather than branches/tags.
 
 `inputs.pf2tools-nix` is the third input cut from this monorepo
-(`dir=nix/pf2tools-nix`). It tracks `main`, not the
-`project-lockstep/operator-release-test-18` branch that `scripts` and
-`personalMonorepo` pin, so `nix/pf2tools-nix` must exist on `main` upstream
-for the input to resolve; `nix flake update pf2tools-nix` refreshes its
-`flake.lock` entry, which carries `rev` only (no `narHash`) until a rev that
-contains the directory is available. Its own `nixpkgs` input follows this
-flake's, so pinning it adds no second nixpkgs checkout — the packages build
+(`dir=nix/pf2tools-nix`). It tracks the `project-clackety-clack/ports`
+branch, not the `project-lockstep/operator-release-test-18` branch that
+`scripts` and `personalMonorepo` pin, so `nix/pf2tools-nix` must exist on
+that branch upstream for the input to resolve; `nix flake update
+pf2tools-nix` refreshes its `flake.lock` entry to that branch's head. Its
+own `nixpkgs` input follows this flake's, so pinning it adds no second
+nixpkgs checkout — the packages build
 against the per-system `pkgsFor`, including `nixpkgs-darwin` on darwin. Its
 overlay is in `baseOverlays`, so every system's package set carries
 `pf2scribe`/`pf2monster`; only the `roles/universal/ttrpgs.nix` importer

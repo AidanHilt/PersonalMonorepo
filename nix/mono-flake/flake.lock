@@ -546,15 +546,17 @@
       },
       "locked": {
         "dir": "nix/pf2tools-nix",
+        "lastModified": 1798252478,
+        "narHash": "sha256-jM6tEzAyVp9M2goym/asu5jMcJ93rWQYfey7ekeF5zE=",
         "owner": "aidanhilt",
         "repo": "PersonalMonorepo",
-        "rev": "d9c19cdd694975b07c241c5ba7b2cb3970c3f0a7",
+        "rev": "a166395d6a37ace527f4264a42b16c853e30eb4b",
         "type": "github"
       },
       "original": {
         "dir": "nix/pf2tools-nix",
         "owner": "aidanhilt",
-        "ref": "main",
+        "ref": "project-clackety-clack/ports",
         "repo": "PersonalMonorepo",
         "type": "github"
       }
