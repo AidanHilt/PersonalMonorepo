@@ -14,5 +14,6 @@
 
     ../../../modules/roles/universal/development-machine.nix
     ../../../modules/roles/universal/personal-development.nix
+    ../../../modules/roles/universal/ttrpgs.nix
   ];
 }

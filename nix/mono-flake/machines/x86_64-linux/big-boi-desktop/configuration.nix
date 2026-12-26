@@ -26,6 +26,7 @@
     ../../../modules/roles/nixos/desktop/virtual-machine.nix
 
     ../../../modules/roles/universal/personal-development.nix
+    ../../../modules/roles/universal/ttrpgs.nix
   ];
 
   services.llama-server.enable = true;

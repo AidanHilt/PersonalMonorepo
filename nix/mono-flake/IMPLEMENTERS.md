@@ -108,7 +108,11 @@ discovers and builds every host.
   `modules/roles/darwin/darwin-universal.nix`, and in turn imports
   `_update.nix` (installs the `update` command, see the README) and
   `_home-manager.nix` (wires up `home-manager.users.${machine-config.username}`
-  from `machines/<machineDir>/home.nix`). Nearly every host imports
+  from `machines/<machineDir>/home.nix`). `_update.nix` only overrides sibling
+  monorepo flakes in its **local** mode: `nix/scripts` and `nix/pf2tools-nix`
+  are each checked for on disk and appended as `--override-input` pairs to a
+  bash array, so one may be present without the other and paths with spaces
+  survive. Remote mode passes no overrides. Nearly every host imports
   `linux-universal.nix` or `darwin-universal.nix` (directly, or via a
   `shared-machine-configs/*.nix` bundle), so this is where truly
   universal config belongs — see the comment at the top of the file.
@@ -118,6 +122,17 @@ discovers and builds every host.
   `roles/nixos/fixed-ip-machine.nix`, plus
   `roles/nixos/server/keepalived.nix` when the host's
   `machine-config.networking.loadBalancerIp` is set.
+- `roles/universal/ttrpgs.nix` is likewise not in any bundle: only
+  `machines/aarch64-darwin/hyperion` and
+  `machines/x86_64-linux/big-boi-desktop` import it, because the packages it
+  installs (`pf2scribe`, `pf2monster`, from the `pf2tools-nix` input's
+  overlay) only support those two platforms. Hyperion's `home.nix` adds
+  `pf2monster-vscode-preview` and the pinned-marketplace
+  `ricardofrantz.pdf-preview-next` viewer to its `programs.vscode`
+  extensions, which otherwise come from the shared
+  `home-manager/modules/vscode.nix`. It is the sole consumer of that
+  overlay, which is why the overlay can sit in `baseOverlays` without forcing
+  a build anywhere else.
 - `roles/nixos/server/llama-server.nix` is not part of any bundle: only
   `machines/x86_64-linux/big-boi-desktop` imports it, because it needs the
   NVIDIA GPU. It owns the `services.llama-server.*` options (`enable`,
@@ -252,6 +267,21 @@ was confirmed unneeded by a trial build) — see
 resulting inconsistency with `globals.personalMonorepoBranch`.
 `kernel70Nixpkgs` and `nix-cachyos-kernel` are pinned to bare commit
 SHAs rather than branches/tags.
+
+`inputs.pf2tools-nix` is the third input cut from this monorepo
+(`dir=nix/pf2tools-nix`). It tracks the `project-clackety-clack/ports`
+branch, not the `project-lockstep/operator-release-test-18` branch that
+`scripts` and `personalMonorepo` pin, so `nix/pf2tools-nix` must exist on
+that branch upstream for the input to resolve; `nix flake update
+pf2tools-nix` refreshes its `flake.lock` entry to that branch's head. Its
+own `nixpkgs` input follows this flake's, so pinning it adds no second
+nixpkgs checkout — the packages build
+against the per-system `pkgsFor`, including `nixpkgs-darwin` on darwin. Its
+overlay is in `baseOverlays`, so every system's package set carries
+`pf2scribe`/`pf2monster`; only the `roles/universal/ttrpgs.nix` importer
+ever forces them, and only hyperion and big-boi-desktop import that role
+(`aarch64-darwin` and `x86_64-linux` are the only platforms the upstream
+build supports).
 
 `overlays/nono.nix` builds `pkgs.nono` (the Landlock/Seatbelt sandbox used
 by `nix/agentic-ai-stack-nono`) from source via `rustPlatform.buildRustPackage`,

@@ -47,7 +47,8 @@
       "2e.aonprd.com",
       "paizo.com",
       "big-boi-desktop.lan",
-      "192.168.86.40"
+      "192.168.86.40",
+      "chatgpt.com"
     ],
     "approval_backends": {
       "dialog": {

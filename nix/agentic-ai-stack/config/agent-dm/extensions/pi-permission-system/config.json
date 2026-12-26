@@ -75,6 +75,8 @@
       "fff *": "allow",
       "agent-plan-create *": "allow",
       "agent-stage *": "allow",
+      "pf2monster-lint": "allow",
+      "pf2monster-lint *": "allow",
       "echo *": "allow",
       "yamlfmt *": "allow",
       "helmfmt *": "allow",
@@ -111,7 +113,8 @@
       "kubectl apply *": "deny",
       "kubectl delete *": "deny",
       "kubectl exec *": "allow",
-      "cp *": "deny",
+      "cp": "allow",
+      "cp *": "allow",
       "rm *": "deny",
       "mkdir *": "deny"
     },

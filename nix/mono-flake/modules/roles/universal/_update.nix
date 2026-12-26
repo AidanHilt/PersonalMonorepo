@@ -133,16 +133,20 @@ let
     fi
     fi
 
-    if [[ -d "$UPDATE__FLAKE_LOCATION" ]] && [[ -n "$PERSONAL_MONOREPO_LOCATION" ]] && [[ -d "$PERSONAL_MONOREPO_LOCATION/nix/scripts" ]]; then
-      replace_flag="--override-input scripts path:$PERSONAL_MONOREPO_LOCATION/nix/scripts"
+    # Each local sibling flake is overridden independently, so a checkout that
+    # carries one of them but not the other still gets the one it has.
+    rebuild_overrides=()
+    if [[ -d "$UPDATE__FLAKE_LOCATION" ]] && [[ -n "$PERSONAL_MONOREPO_LOCATION" ]]; then
+      if [[ -d "$PERSONAL_MONOREPO_LOCATION/nix/scripts" ]]; then
+        rebuild_overrides+=("--override-input" "scripts" "path:$PERSONAL_MONOREPO_LOCATION/nix/scripts")
+      fi
+      if [[ -d "$PERSONAL_MONOREPO_LOCATION/nix/pf2tools-nix" ]]; then
+        rebuild_overrides+=("--override-input" "pf2tools-nix" "path:$PERSONAL_MONOREPO_LOCATION/nix/pf2tools-nix")
+      fi
     fi
 
-    echo "Rebuilding system with flake: $UPDATE__FLAKE_LOCATION#$UPDATE__MACHINE_NAME $replace_flag"
-    if [[ "$replace_flag" ]]; then
-      sudo $rebuildExecutable switch $replace_flag --flake "$UPDATE__FLAKE_LOCATION#$UPDATE__MACHINE_NAME"
-    else
-      sudo $rebuildExecutable switch --flake "$UPDATE__FLAKE_LOCATION#$UPDATE__MACHINE_NAME"
-    fi
+    echo "Rebuilding system with flake: $UPDATE__FLAKE_LOCATION#$UPDATE__MACHINE_NAME ''${rebuild_overrides[*]}"
+    sudo "$rebuildExecutable" switch "''${rebuild_overrides[@]}" --flake "$UPDATE__FLAKE_LOCATION#$UPDATE__MACHINE_NAME"
 
     if [ -z "$UPDATE__NO_SAVE" ]; then
     # List of variables to check and save
