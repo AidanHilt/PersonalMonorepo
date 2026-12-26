@@ -26,6 +26,185 @@ let
     "libc.musl-x86_64.so.1"
   ];
 
+  # picrophone's `open`-launch diagnostics. The installPhase below writes this
+  # file beside picrophone's mac.ts, which wires it to the `open` child, its
+  # stderr and a connect timeout; the `picrophone-open-diagnostics` check runs
+  # this exact text. No imports: mac.ts injects the clock and the sinks, so the
+  # decision logic stays deterministic under `node --test`.
+  picrophoneOpenDiagnostics = ''
+    // Startup diagnostics for the `open` launch of Picrophone.app. `open`
+    // detaches its child and exits at once, so a Launch Services refusal, a
+    // spawn failure or an app that never dials back otherwise leaves voice mode
+    // on "starting…" with no stated reason.
+
+    /** How long Picrophone.app gets to connect back over the voice socket. */
+    export const OPEN_CONNECT_TIMEOUT_MS = 30000;
+
+    /** Bytes of `open`'s stderr kept for a warning; the tail carries the reason. */
+    export const OPEN_STDERR_LIMIT = 2048;
+
+    /** Longest stderr excerpt quoted in a notification. */
+    const STDERR_EXCERPT_LIMIT = 400;
+
+    /**
+     * Keep the last `limit` characters written, plus a count of the dropped ones.
+     * @param {number} [limit]
+     */
+    export function createStderrBuffer(limit = OPEN_STDERR_LIMIT) {
+      let kept = "";
+      let dropped = 0;
+      return {
+        /** @param {string} text */
+        push(text) {
+          if (!text) return;
+          kept += text;
+          const overflow = kept.length - limit;
+          if (overflow > 0) {
+            kept = kept.slice(overflow);
+            dropped += overflow;
+          }
+        },
+        /** One-line excerpt: whitespace collapsed, tail kept, bounded. */
+        excerpt() {
+          let flat = "";
+          let space = false;
+          for (const ch of kept) {
+            if (ch.charCodeAt(0) <= 32) {
+              space = flat.length > 0;
+              continue;
+            }
+            if (space) {
+              flat += " ";
+              space = false;
+            }
+            flat += ch;
+          }
+          if (!flat) return "";
+          const tail = flat.length > STDERR_EXCERPT_LIMIT ? flat.slice(-STDERR_EXCERPT_LIMIT) : flat;
+          return dropped > 0 ? "…" + tail : tail;
+        },
+      };
+    }
+
+    /**
+     * The message's `type` alone. Transcript and audio payloads stay out of the
+     * log file.
+     * @param {unknown} message
+     */
+    export function messageTypeName(message) {
+      if (message && typeof message === "object" && "type" in message) {
+        return String(message.type);
+      }
+      return "unknown";
+    }
+
+    /**
+     * @typedef {object} OpenChildLike
+     * @property {{ on(event: "data", listener: (chunk: unknown) => void): unknown } | null} [stderr]
+     */
+
+    /**
+     * @typedef {object} OpenLaunchOptions
+     * @property {number} [timeoutMs] Bound on waiting for the app to connect back.
+     * @property {(message: { type: "warn", message: string }) => void} onMessage
+     *   Sink for the single `warn` message a failed launch produces.
+     * @property {() => void} [cleanup] Releases the socket and server a failed
+     *   launch leaves behind.
+     * @property {(message: string) => void} [log] Diagnostic trace sink.
+     * @property {(run: () => void, ms: number) => unknown} [schedule] Clock override for tests.
+     * @property {(handle: unknown) => void} [cancel] Clock override for tests.
+     */
+
+    /**
+     * @typedef {object} OpenLaunch
+     * @property {(child: OpenChildLike) => void} track Capture stderr and start the timeout.
+     * @property {(error: unknown) => void} spawnFailed
+     * @property {(code: number | null, signal: string | null) => void} exited
+     * @property {(detail: string) => void} listenFailed
+     * @property {() => void} connected
+     * @property {() => void} stopped
+     */
+
+    /**
+     * @param {OpenLaunchOptions} options
+     * @returns {OpenLaunch}
+     */
+    export function createOpenLaunch(options) {
+      const timeoutMs = options.timeoutMs ?? OPEN_CONNECT_TIMEOUT_MS;
+      const schedule = options.schedule ?? ((run, ms) => setTimeout(run, ms));
+      const cancel = options.cancel ?? ((handle) => clearTimeout(handle));
+      const log = options.log ?? (() => {});
+      const stderr = createStderrBuffer();
+
+      /** @type {"starting" | "failed" | "connected" | "stopped"} */
+      let phase = "starting";
+      /** @type {unknown} */
+      let timer = null;
+
+      const stopTimer = () => {
+        if (timer === null) return;
+        cancel(timer);
+        timer = null;
+      };
+
+      /** @param {string} reason */
+      const fail = (reason) => {
+        if (phase !== "starting") return;
+        phase = "failed";
+        stopTimer();
+        const excerpt = stderr.excerpt();
+        const message = "failed to launch Picrophone.app (" + reason + ")" + (excerpt ? ": " + excerpt : "");
+        log(message);
+        options.cleanup?.();
+        options.onMessage({ type: "warn", message });
+      };
+
+      return {
+        track(child) {
+          if (phase !== "starting") return;
+          child.stderr?.on("data", (chunk) => stderr.push(String(chunk)));
+          timer = schedule(() => {
+            timer = null;
+            fail("nothing connected within " + duration(timeoutMs));
+          }, timeoutMs);
+        },
+        spawnFailed(error) {
+          fail("could not run open: " + describe(error));
+        },
+        exited(code, signal) {
+          log("open exited code=" + code + " signal=" + signal);
+          if (code === 0) return;
+          fail(signal ? "open was killed by " + signal : "open exited with status " + code);
+        },
+        listenFailed(detail) {
+          fail("could not create the voice socket: " + detail);
+        },
+        connected() {
+          if (phase !== "starting") return;
+          phase = "connected";
+          stopTimer();
+        },
+        stopped() {
+          phase = "stopped";
+          stopTimer();
+        },
+      };
+    }
+
+    /** @param {number} ms */
+    function duration(ms) {
+      return ms % 1000 === 0 ? ms / 1000 + "s" : ms + "ms";
+    }
+
+    /** @param {unknown} error */
+    function describe(error) {
+      if (error && typeof error === "object" && "message" in error) {
+        return String(error.message);
+      }
+      return String(error);
+    }
+  '';
+
   npmExtensions = pkgs.buildNpmPackage {
     pname = "pi-extra-extensions-node-modules";
     version = "0.0.0";
@@ -94,6 +273,81 @@ let
       grep -Fq '"add", "-f", "--", ".agent/validated.json"' "$worktreeTs" || {
         echo "ERROR: extra-extensions.nix: the @gotgenes/pi-subagents-worktrees patch did not apply." >&2
         echo "       The extension source changed (version bump?); re-verify the substituteInPlace needle/replacement." >&2
+        exit 1
+      }
+
+      # ---- picrophone: startup diagnostics for the `open` launch -----------
+      # `open` detaches Picrophone.app and exits at once, so a Launch Services
+      # refusal, a spawn failure or an app that never dials back left voice mode
+      # on "starting…" with no reason. The module comes from
+      # picrophoneOpenDiagnostics above (run by the `picrophone-open-diagnostics`
+      # check); mac.ts only gets the one-line wiring edits below.
+      macDir="$out/node_modules/picrophone/extension/voice/native"
+      macTs="$macDir/mac.ts"
+      cp ${pkgs.writeText "open-diagnostics.mjs" picrophoneOpenDiagnostics} "$macDir/open-diagnostics.mjs"
+
+      # Nix indented strings keep backslashes verbatim, so the needles and
+      # replacements below use $'...' (bash ANSI-C quoting) for their escapes.
+      substituteInPlace "$macTs" \
+        --replace $'from "../protocol";' \
+          $'from "../protocol";\nimport { createOpenLaunch, messageTypeName, OPEN_CONNECT_TIMEOUT_MS } from "./open-diagnostics.mjs";'
+
+      substituteInPlace "$macTs" \
+        --replace $'\t\tconn = socket;' \
+          $'\t\tconn = socket;\n\t\tlaunch.connected();'
+
+      substituteInPlace "$macTs" \
+        --replace $'\t\t\t\tlog(`recv: ''${JSON.stringify(obj)}`);' \
+          $'\t\t\t\tlog(`recv type=''${messageTypeName(obj)}`);'
+
+      substituteInPlace "$macTs" \
+        --replace $'\t\t\t\tif (raw.length && raw[0] !== "{") log(`recv (unparsed): ''${raw}`);' \
+          $'\t\t\t\tif (raw.length && raw[0] !== "{") log(`recv (unparsed) ''${raw.length} bytes`);'
+
+      # The wiring sits after cleanup(), which its failure path calls.
+      substituteInPlace "$macTs" \
+        --replace $'\tserver.on("error", (e) => log(`socket server error: ''${String(e)}`));' \
+          $'\tconst launch = createOpenLaunch({ timeoutMs: OPEN_CONNECT_TIMEOUT_MS, log, onMessage, cleanup });\n\n\tserver.on("error", (e) => launch.listenFailed(`socket server error: ''${String(e)}`));'
+
+      substituteInPlace "$macTs" \
+        --replace $'\t\tconst child: ChildProcess = spawn("open", args, { stdio: "ignore" });' \
+          $'\t\tconst child: ChildProcess = spawn("open", args, { stdio: ["ignore", "ignore", "pipe"] });\n\t\tlaunch.track(child);'
+
+      substituteInPlace "$macTs" \
+        --replace $'\t\t\tonMessage({ type: "warn", message: "failed to launch Picrophone.app" });' \
+          $'\t\t\tlaunch.spawnFailed(e);'
+
+      # `close`, not `exit`: stderr must be drained before its tail is quoted.
+      substituteInPlace "$macTs" \
+        --replace $'\t\tchild.on("exit", (code) => log(`open exited code=''${code}`));' \
+          $'\t\tchild.on("close", (code, signal) => launch.exited(code, signal));'
+
+      substituteInPlace "$macTs" \
+        --replace $'\t\t\tstopped = true;' \
+          $'\t\t\tstopped = true;\n\t\t\tlaunch.stopped();'
+
+      # Fail loudly on any drift, above all a version bump that rewrote mac.ts.
+      for needle in \
+        'from "./open-diagnostics.mjs"' \
+        'launch.track(child);' \
+        'launch.connected();' \
+        'launch.stopped();' \
+        'launch.spawnFailed(e);' \
+        'launch.listenFailed(' \
+        'launch.exited(code, signal)' \
+        'messageTypeName(obj)' \
+        'OPEN_CONNECT_TIMEOUT_MS, log, onMessage, cleanup'
+      do
+        grep -Fq "$needle" "$macTs" || {
+          echo "ERROR: extra-extensions.nix: the picrophone open-diagnostics patch did not apply ('$needle' absent)." >&2
+          echo "       The extension source changed (version bump?); re-verify the substituteInPlace needles against the new mac.ts." >&2
+          exit 1
+        }
+      done
+
+      # Transcripts and audio stay out of the log file.
+      ! grep -Fq 'JSON.stringify(obj)' "$macTs" || {
+        echo "ERROR: extra-extensions.nix: mac.ts still logs whole STT messages (transcripts)." >&2
         exit 1
       }
 
@@ -375,5 +629,6 @@ extraExtensions
     packagesListFragment
     linuxOmittedExtensions
     trimImmuneDirs
+    picrophoneOpenDiagnostics
     ;
 }

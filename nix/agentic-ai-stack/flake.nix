@@ -83,6 +83,244 @@
             inherit drv;
           };
 
+        # Test for picrophone's `open`-launch diagnostics, whose payload is
+        # extra-extensions.nix's picrophoneOpenDiagnostics. Every path is driven
+        # by a fake clock and a fake child, so nothing here spawns a process or
+        # opens a socket.
+        picrophoneOpenDiagnosticsTest = ''
+          import assert from "node:assert/strict";
+          import { test } from "node:test";
+
+          import {
+            OPEN_CONNECT_TIMEOUT_MS,
+            OPEN_STDERR_LIMIT,
+            createOpenLaunch,
+            createStderrBuffer,
+            messageTypeName,
+          } from "./open-diagnostics.mjs";
+
+          function fakeChild() {
+            const data = [];
+            return {
+              stderr: {
+                on(event, listener) {
+                  data.push(listener);
+                },
+              },
+              stderrData(text) {
+                for (const listener of data) listener(text);
+              },
+            };
+          }
+
+          function fakeClock() {
+            const timers = [];
+            return {
+              schedule(run, ms) {
+                const timer = { run, ms, cancelled: false };
+                timers.push(timer);
+                return timer;
+              },
+              cancel(timer) {
+                timer.cancelled = true;
+              },
+              get pending() {
+                return timers.filter((timer) => !timer.cancelled);
+              },
+              fire() {
+                for (const timer of this.pending) {
+                  timer.cancelled = true;
+                  timer.run();
+                }
+              },
+            };
+          }
+
+          function harness(overrides = {}) {
+            const clock = fakeClock();
+            const warnings = [];
+            const logs = [];
+            let cleans = 0;
+            const launch = createOpenLaunch({
+              ...overrides,
+              onMessage: (message) => warnings.push(message.message),
+              cleanup: () => {
+                cleans += 1;
+              },
+              log: (message) => logs.push(message),
+              schedule: (run, ms) => clock.schedule(run, ms),
+              cancel: (timer) => clock.cancel(timer),
+            });
+            return { launch, clock, warnings, logs, child: fakeChild(), cleans: () => cleans };
+          }
+
+          test("a spawn error warns once, releases the socket and drops the timeout", () => {
+            const { launch, clock, warnings, child, cleans } = harness();
+            launch.track(child);
+
+            launch.spawnFailed(Object.assign(new Error("spawn open ENOENT"), { code: "ENOENT" }));
+
+            assert.deepEqual(warnings, [
+              "failed to launch Picrophone.app (could not run open: spawn open ENOENT)",
+            ]);
+            assert.equal(cleans(), 1);
+            assert.equal(clock.pending.length, 0, "a reported failure must cancel the timeout");
+          });
+
+          test("a non-zero open exit quotes its status and the bounded stderr tail", () => {
+            const { launch, clock, warnings, child, cleans } = harness();
+            launch.track(child);
+
+            child.stderrData("LSApplicationCheckIn() failed");
+            child.stderrData("LSOpenURLsWithRole() failed with error -10810 for Picrophone.app");
+            launch.exited(1);
+
+            assert.equal(warnings.length, 1);
+            assert.match(warnings[0], /open exited with status 1/);
+            assert.match(warnings[0], /error -10810/);
+            assert.equal(cleans(), 1);
+            assert.equal(clock.pending.length, 0);
+          });
+
+          test("an open exit by signal is reported as such", () => {
+            const { launch, warnings, child } = harness();
+            launch.track(child);
+
+            launch.exited(null, "SIGKILL");
+
+            assert.equal(warnings.length, 1);
+            assert.match(warnings[0], /open was killed by SIGKILL/);
+          });
+
+          test("a zero open exit is expected: the app connects separately", () => {
+            const { launch, warnings, child, cleans } = harness();
+            launch.track(child);
+
+            launch.exited(0);
+
+            assert.deepEqual(warnings, []);
+            assert.equal(cleans(), 0);
+          });
+
+          test("an app that never connects warns once after the timeout, then cleans up", () => {
+            const { launch, clock, warnings, child, cleans } = harness();
+            launch.track(child);
+
+            assert.equal(clock.pending.length, 1);
+            assert.equal(clock.pending[0].ms, OPEN_CONNECT_TIMEOUT_MS);
+            clock.fire();
+
+            assert.deepEqual(warnings, [
+              "failed to launch Picrophone.app (nothing connected within 30s)",
+            ]);
+            assert.equal(cleans(), 1);
+          });
+
+          test("a late failure after the timeout warns and cleans up only once", () => {
+            const { launch, clock, warnings, child, cleans } = harness();
+            launch.track(child);
+            launch.exited(0);
+            clock.fire();
+
+            child.stderrData("too late");
+            launch.exited(1);
+
+            assert.equal(warnings.length, 1);
+            assert.match(warnings[0], /nothing connected within 30s/);
+            assert.equal(cleans(), 1);
+          });
+
+          test("a connection cancels the timeout and silences later events", () => {
+            const { launch, clock, warnings, child, cleans } = harness();
+            launch.track(child);
+
+            launch.connected();
+            assert.equal(clock.pending.length, 0, "connecting must cancel the timeout");
+
+            launch.exited(0);
+            launch.exited(1, null);
+            launch.spawnFailed(new Error("late"));
+            clock.fire();
+
+            assert.deepEqual(warnings, []);
+            assert.equal(cleans(), 0);
+          });
+
+          test("stopping the session silences every later event", () => {
+            const { launch, clock, warnings, child, cleans } = harness();
+            launch.track(child);
+
+            launch.stopped();
+            assert.equal(clock.pending.length, 0, "stopping must cancel the timeout");
+
+            launch.exited(1);
+            clock.fire();
+            launch.spawnFailed(new Error("late"));
+
+            assert.deepEqual(warnings, []);
+            assert.equal(cleans(), 0);
+          });
+
+          test("a stop before the launch is tracked stays silent", () => {
+            const { launch, clock, warnings, child, cleans } = harness();
+            launch.stopped();
+
+            launch.track(child);
+            launch.exited(1);
+
+            assert.deepEqual(warnings, []);
+            assert.equal(clock.pending.length, 0);
+            assert.equal(cleans(), 0);
+          });
+
+          test("a socket that cannot be created is reported as a bind failure", () => {
+            const { launch, clock, warnings, child, cleans } = harness();
+            launch.track(child);
+
+            launch.listenFailed("listen EPERM: operation not permitted");
+
+            assert.equal(warnings.length, 1);
+            assert.match(warnings[0], /could not create the voice socket/);
+            assert.match(warnings[0], /EPERM/);
+            assert.equal(cleans(), 1);
+            assert.equal(clock.pending.length, 0);
+          });
+
+          test("the timeout is configurable and reads out in seconds or milliseconds", () => {
+            const millis = harness({ timeoutMs: 2500 });
+            millis.launch.track(millis.child);
+            assert.equal(millis.clock.pending[0].ms, 2500);
+            millis.clock.fire();
+            assert.match(millis.warnings[0], /nothing connected within 2500ms/);
+
+            const seconds = harness({ timeoutMs: 15000 });
+            seconds.launch.track(seconds.child);
+            seconds.clock.fire();
+            assert.match(seconds.warnings[0], /nothing connected within 15s/);
+          });
+
+          test("the stderr buffer keeps only its tail, bounded and on one line", () => {
+            const bounded = createStderrBuffer(10);
+            bounded.push("1234567890abc");
+            assert.equal(bounded.excerpt(), "…4567890abc");
+
+            const flat = createStderrBuffer();
+            flat.push("  first\n\n\tsecond  ");
+            assert.equal(flat.excerpt(), "first second");
+
+            const huge = createStderrBuffer();
+            huge.push("x".repeat(OPEN_STDERR_LIMIT * 2));
+            assert.ok(huge.excerpt().length <= 401, "the excerpt stays notification-sized");
+          });
+
+          test("only the message type survives logging", () => {
+            assert.equal(messageTypeName({ type: "final", text: "a spoken secret" }), "final");
+            assert.equal(messageTypeName({ type: "partial", text: "a spoken secret" }), "partial");
+            assert.equal(messageTypeName("raw line"), "unknown");
+            assert.equal(messageTypeName(null), "unknown");
+          });
+        '';
+
         fixtureChecks = {
           # approval-helper's package build runs `go test ./...` (see its
           # doCheck/checkPhase above); this named check keeps that tested
@@ -562,6 +800,85 @@
                 #    rewritten.
                 [ "$(stat -c '%a' "$work/src/bin/picrophone")" = 555 ] ||
                   fail "seeding changed the source tree's modes"
+
+                touch $out
+              '';
+
+          # Startup diagnostics for picrophone's `open` launch (see
+          # extra-extensions.nix's picrophoneOpenDiagnostics and IMPLEMENTERS.md
+          # "Voice input (`picrophone`, macOS only)"). The payload's decision
+          # logic runs deterministically under `node --test` with a fake clock
+          # and a fake child, and the source the build actually ships is asserted
+          # to be wired to it.
+          picrophone-open-diagnostics =
+            pkgs.runCommand "picrophone-open-diagnostics-check"
+              {
+                nativeBuildInputs = [
+                  pkgs.bash
+                  pkgs.coreutils
+                  pkgs.gnugrep
+                  pkgs.nodejs_24
+                ];
+                diagnostics = self.packages.${system}.pi-extra-extensions.picrophoneOpenDiagnostics;
+                diagnosticsTest = picrophoneOpenDiagnosticsTest;
+                bundle = self.packages.${system}.pi-extra-extensions;
+              }
+              ''
+                set -eu
+                work="$PWD/work"
+                mkdir -p "$work/home" "$work/tmp"
+                export HOME="$work/home"
+                export TMPDIR="$work/tmp"
+
+                fail() {
+                  echo "picrophone-open-diagnostics-check FAIL: $*" >&2
+                  exit 1
+                }
+
+                # Byte-identical to what installPhase writes beside mac.ts.
+                printf '%s' "$diagnostics" > "$work/open-diagnostics.mjs"
+                printf '%s' "$diagnosticsTest" > "$work/open-diagnostics.test.mjs"
+
+                # Failure, timeout, connection, stop and cleanup decisions, with
+                # no process, socket, or host launcher involved.
+                (cd "$work" && node --test open-diagnostics.test.mjs) ||
+                  fail "the open-launch diagnostics tests failed"
+
+                # The bundle carries the module as mac.ts imports it.
+                native="$bundle/node_modules/picrophone/extension/voice/native"
+                mac="$native/mac.ts"
+                [ -f "$mac" ] || fail "the built bundle is missing $mac"
+                cmp -s "$work/open-diagnostics.mjs" "$native/open-diagnostics.mjs" ||
+                  fail "the module beside mac.ts is not the payload this check ran"
+
+                # One single-line wiring call carries both the failure sink and
+                # the socket release, and the timeout is the module's own bound.
+                grep -Fq 'createOpenLaunch({ timeoutMs: OPEN_CONNECT_TIMEOUT_MS, log, onMessage, cleanup })' "$mac" ||
+                  fail "mac.ts does not wire the diagnostics to open, the warn sink and cleanup"
+
+                for needle in \
+                  'from "./open-diagnostics.mjs"' \
+                  'launch.track(child)' \
+                  'launch.connected()' \
+                  'launch.stopped()' \
+                  'launch.spawnFailed(e)' \
+                  'launch.exited(code, signal)' \
+                  'launch.listenFailed('
+                do
+                  grep -Fq "$needle" "$mac" ||
+                    fail "mac.ts is not wired to the diagnostics ('$needle' absent)"
+                done
+
+                # Stop must silence the pending timeout instead of reporting it.
+                grep -A1 -F 'stopped = true;' "$mac" | grep -Fq 'launch.stopped();' ||
+                  fail "stop() does not tell the diagnostics the session is over"
+
+                # Transcripts and audio never reach the log file.
+                if grep -Fq 'JSON.stringify(obj)' "$mac"; then
+                  fail "mac.ts still logs whole STT messages (transcripts)"
+                fi
+                grep -Fq 'messageTypeName(obj)' "$mac" ||
+                  fail "STT logging does not reduce to the message type"
 
                 touch $out
               '';

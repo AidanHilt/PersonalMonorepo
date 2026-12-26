@@ -569,6 +569,11 @@ One narrow sandbox grant exists for voice input, and nothing else:
 - `picrophone-darwin` is excluded from the bundle's `.d.ts`/`.map` trim
   (`trimImmuneDirs`), because deleting files out of a code-signed `.app`
   invalidates its signature.
+- `extra-extensions.nix` patches picrophone's macOS transport
+  (`extension/voice/native/mac.ts`) at build time and writes a small
+  diagnostics module beside it, so a refused `open` or an app that never
+  connects back is reported instead of leaving `/voice` on "starting…" (see
+  "Launch failures are reported" above, and IMPLEMENTERS.md).
 
 If the trial turns out to need a grant that is still missing, add the
 narrowest one to the profile (or `gen-profile.sh` for a per-launch path) and
@@ -594,6 +599,27 @@ ls -l /var/lib/pi/.pi/agent/extensions/node_modules/picrophone-darwin/bin/
 A relaunch repairs an already-flattened `0644` file. Changing a file's mode
 does not disturb the `.app` signature or its TCC grants — a code signature
 covers file contents, not POSIX modes.
+
+### Launch failures are reported
+
+`open -n` hands the app to Launch Services and exits at once; the app then
+connects back over the socket. Three things that used to leave `/voice` stuck
+on "starting…" now surface as one notification, quoting `open`'s own stderr
+(Launch Services states its reason there):
+
+- `picrophone: failed to launch Picrophone.app (open exited with status N): …`
+  — Launch Services refused the launch. The quoted text is what to capture in a
+  report.
+- `… (could not run open: …)` — `open` itself could not be spawned.
+- `… (nothing connected within 30s)` — the app launched but never dialled back
+  (the TCC prompt the `pi` user cannot see, a re-sign gatekeeper refusal, or a
+  socket the app cannot reach).
+
+Each of those also closes the socket server and removes its `.sock` file, so
+there is no stale path for the next attempt. Turning voice off, a session
+shutdown, or the normal `open` exit that precedes a working app must never
+produce any of these. `/tmp/picrophone-ext.log` keeps a trace of the launch and
+of STT message types only — transcripts are never written to it.
 
 ### Unverified (validate by hand)
 

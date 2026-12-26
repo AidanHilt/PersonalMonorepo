@@ -1070,6 +1070,13 @@ pass. The patch force-adds `.agent/validated.json` right after `stageAll()`,
 tolerating its absence (a no-changes worktree is removed without
 committing, so it has no branch at all).
 
+A second patch covers `picrophone`'s `open` launch, see "Voice input
+(`picrophone`, macOS only)" below. Its payload is the `picrophoneOpenDiagnostics`
+string in `extra-extensions.nix` rather than a `substituteInPlace` block: a
+Nix string in a tracked file is what a flake's git source carries, so the same
+phase writes it beside `mac.ts` as `open-diagnostics.mjs`. `mac.ts` itself only
+gets one-line `substituteInPlace` edits, asserted the same way.
+
 `picrophone`'s dependency tree also has one lockfile-level special case, but it
 belongs to `package-lock.json`, not `installPhase`: 0.10.3 declares an
 optional dependency on `picrophone-win32`, which was never published, so
@@ -1132,6 +1139,23 @@ signed and its TCC grants stand. `extension-bundle-modes` pins the artifact
 modes (Darwin only — `picrophone-darwin` is os-gated) and runs that same
 function, extracted from the launcher, hermetically over a store-like source
 over a destination that already lost the exec bit.
+
+**Startup diagnostics (`open`).** `open -n` hands the app to Launch Services and
+exits immediately, and Picrophone.app calls back over the socket afterwards, so
+`open` exiting `1` (Launch Services refused) or an app that never dials back
+left voice mode on "starting…" with nothing said. `extra-extensions.nix`'s
+`picrophoneOpenDiagnostics` — written beside `mac.ts` as `open-diagnostics.mjs`
+— turns exactly one of three signals into a single `warn` notification: `open`'s
+bounded stderr tail plus a non-zero exit or a kill signal, a spawn error for
+`open` itself, or nothing connecting within `OPEN_CONNECT_TIMEOUT_MS` (30s).
+That path also closes the socket server and unlinks the `.sock`, so a failed
+launch leaves nothing behind to talk to. `connected()` and `stopped()` cancel
+the timeout and silence every later event, so a normal `open` exit, a
+`/voice` off, or a session shutdown never reads as a failure. The diagnostics
+module is pure — mac.ts injects the clock — which is what makes it testable
+without a process or a socket. The extension's own log
+(`/tmp/picrophone-ext.log`) records STT message TYPES only: transcripts and
+audio never reach it.
 
 **The one socket grant.** `pi` binds the socket the app connects to
 (`tmpdir()/picrophone/stt-<pid>-<time>.sock`), and Seatbelt treats a pathname
@@ -1230,7 +1254,10 @@ record the evidence there.
 - **Patching an extension's source**: add the `substituteInPlace` +
   `grep -Fq` assertion pair to `extra-extensions.nix`'s `npmExtensions`
   `installPhase` (see "Extensions build" above). No `npmDepsHash` or
-  lockfile regeneration is involved.
+  lockfile regeneration is involved. A multi-line payload belongs in a Nix
+  string exported from that file (like `picrophoneOpenDiagnostics`), not in a
+  separate repo file: a flake's git source only carries tracked paths, so a
+  new payload file would have to be committed before any build could see it.
 - **Updating pinned skills**: edit `extra-skills.nix` (sources/`enable`
   list) — see README.md's "Agent skills" section.
 - **The `IMPLEMENT` agent definition and worktrees**: `config/agent/
@@ -1341,6 +1368,20 @@ Fixtures:
   would let its owner reach the socket). It also requires the call site to
   still be gated on `Darwin`, since picrophone has no Linux implementation.
   No `sudo`, `nono`, npm, network or host launcher.
+- `picrophone-open-diagnostics` — picrophone's `open`-launch diagnostics: the
+  `picrophoneOpenDiagnostics` text `extra-extensions.nix` writes beside
+  `mac.ts`, run under `node --test` against a fake clock and a fake child.
+  Covered: a spawn error, a non-zero exit quoting its bounded stderr tail, a
+  kill signal, a socket that cannot be created, the 30s connect timeout, a
+  normal `open` exit, a connection, and a stop before/after launch — with
+  exactly one warning and exactly one cleanup in the failure cases and none
+  in the success/stop ones. Also the stderr buffer (tail kept, bounded,
+  flattened) and the type-only message naming. It then asserts the built
+  bundle carries that exact text and that `mac.ts` wires it: the import, one
+  `createOpenLaunch` call handed the warn sink and `cleanup`, every
+  `track`/`connected`/`stopped`/`spawnFailed`/`exited`/`listenFailed` call
+  site, and no whole-message logging. No process, socket, npm or host
+  launcher.
 - `picrophone-lockfile` — pins the `picrophone` lockfile special case (see
   [extensions/README.md](extensions/README.md)). Against the REAL
   `extensions/package.json` and `extensions/package-lock.json` it asserts:

@@ -71,6 +71,15 @@ re-add step. Keep this scoped to picrophone: it is not a general
 optional-dependency workaround, and if picrophone is bumped or dropped the
 placeholder must be re-checked rather than carried along.
 
+0.10.3 is also **source-patched** by `../extra-extensions.nix`, like the
+worktrees patch: its macOS transport (`extension/voice/native/mac.ts`) gets
+one-line `substituteInPlace` edits plus a diagnostics module written beside it
+(`picrophoneOpenDiagnostics`), so a refused `open` or an app that never connects
+back is reported instead of leaving `/voice` on "starting…". A version bump that
+rewrites `mac.ts` fails the build on the `grep -Fq` assertions rather than
+dropping the patch silently; the `picrophone-open-diagnostics` check runs the
+module.
+
 ## Platform-gated extensions
 
 `../extra-extensions.nix` keeps ONE dependency set (one `package-lock.json`,
