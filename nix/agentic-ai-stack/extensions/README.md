@@ -35,6 +35,60 @@ by hand where relevant.
 2. Run `nix run .#update-pi-extensions` to compute and fill in the real hash.
 3. Commit the file.
 
+## `picrophone` (voice) and its win32 placeholder
+
+`picrophone` (0.10.3) is an on-device dictation + text-to-speech pi extension,
+upstream-supported on macOS and Windows. It is pulled in as a **macOS-first
+trial**: on Linux the bundle still builds and `pi` still launches, but the
+extension has no Linux native binary to drive (its only bundled-arch optional
+dependencies are `picrophone-darwin` and `picrophone-win32`), so no Linux voice
+support is claimed or tested.
+
+`picrophone-darwin` is an ordinary optional platform dependency
+(`os: ["darwin"]`): installed on macOS, skipped everywhere else. The
+`picrophone-win32` half is the odd one — it is declared in 0.10.3's
+`optionalDependencies` but **was never published to the registry** (404), which
+two npm modes disagree about:
+
+- `npm install --package-lock-only` (lockfile regeneration, i.e.
+  `nix run .#update-pi-extensions`) cannot resolve it and so drops the entry;
+- the build's `npm ci` (`../extra-extensions.nix`) then refuses the lockfile
+  for the missing dependency, failing the whole extensions build.
+
+So the lockfile carries a hand-maintained **placeholder** entry:
+
+```
+node_modules/picrophone/node_modules/picrophone-win32
+  { "version": "0.10.3", "optional": true }
+```
+
+`npm ci` accepts that tree, and because the entry has no `resolved`/
+`integrity`, nothing is ever fetched for it. `scripts/update-pi-extensions.sh`
+re-adds it (idempotently, picrophone-specific) immediately after regenerating
+the lockfile, so the `sync-pi-extensions` pre-commit hook cannot silently strip
+it. The `picrophone-lockfile` check pins both the placeholder's shape and that
+re-add step. Keep this scoped to picrophone: it is not a general
+optional-dependency workaround, and if picrophone is bumped or dropped the
+placeholder must be re-checked rather than carried along.
+
+## Platform-gated extensions
+
+`../extra-extensions.nix` keeps ONE dependency set (one `package-lock.json`,
+one `npmDepsHash`) for every platform, but two name-keyed lists change what
+the assembled bundle contains. Both are exported from that file and pinned by
+the `picrophone-platform-gating` check:
+
+- `linuxOmittedExtensions` — packages that stay declared as dependencies but
+  are not surfaced flat on Linux, so `pi` never discovers them there. Today:
+  `picrophone` (macOS `.app` helper, no Linux implementation — see
+  `../README.md`'s "Voice input").
+- `trimImmuneDirs` — dependency trees whose `.d.ts`/`.map`/`.tsbuildinfo`
+  files are never trimmed. Today: `picrophone-darwin`, which ships a
+  code-signed `Picrophone.app`; deleting files out of a signed bundle
+  invalidates its signature (and the macOS TCC grants tied to it).
+
+Add a name to either list when adding an extension that needs it.
+
 ## Keeping things in sync
 
 `nix run .#update-pi-extensions` (see `../scripts/update-pi-extensions.sh`)

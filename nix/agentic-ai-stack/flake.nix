@@ -265,6 +265,88 @@
 
                 touch $out
               '';
+
+          # picrophone's win32 placeholder (see extensions/README.md): 0.10.3
+          # declares an optional dependency that was never published, so the
+          # lockfile has to carry a placeholder `npm ci` accepts and lockfile
+          # regeneration has to put it back. Regenerating for real needs npm
+          # plus the registry, so the re-add side is pinned by asserting the
+          # update script still contains it; everything else is checked against
+          # the real lockfile/manifest.
+          picrophone-lockfile =
+            pkgs.runCommand "picrophone-lockfile-check"
+              {
+                nativeBuildInputs = [
+                  pkgs.bash
+                  pkgs.coreutils
+                  pkgs.gnugrep
+                  pkgs.jq
+                ];
+              }
+              ''
+                set -eu
+                lock=${./extensions/package-lock.json}
+                manifest=${./extensions/package.json}
+                update_script=${./scripts/update-pi-extensions.sh}
+                key="node_modules/picrophone/node_modules/picrophone-win32"
+
+                fail() {
+                  echo "picrophone-lockfile-check FAIL: $*" >&2
+                  exit 1
+                }
+
+                jq empty "$lock" || fail "extensions/package-lock.json is not valid JSON"
+
+                want="$(jq -r '.dependencies.picrophone // "<missing>"' "$manifest")"
+                [ "$want" != "<missing>" ] ||
+                  fail "extensions/package.json does not declare picrophone"
+
+                # The declared version, the root lock entry and the resolved
+                # package entry have to agree, or `npm ci` sees a stale tree.
+                got_root="$(jq -r '.packages[""].dependencies.picrophone // "<missing>"' "$lock")"
+                [ "$got_root" = "$want" ] ||
+                  fail "lockfile root dependency for picrophone is '$got_root', package.json says '$want'"
+                got_pkg="$(jq -r '.packages["node_modules/picrophone"].version // "<missing>"' "$lock")"
+                [ "$got_pkg" = "$want" ] ||
+                  fail "lockfile picrophone entry is '$got_pkg', package.json says '$want'"
+
+                # picrophone-win32 is declared optional but was never
+                # published: the placeholder has to exist, be optional, carry
+                # the same version, and resolve/verify nothing -- a resolved or
+                # integrity field would send the npm cache fetch after a 404.
+                jq -e --arg k "$key" --arg v "$want" \
+                  '.packages[$k] | .optional == true and .version == $v' "$lock" >/dev/null ||
+                  fail "missing optional placeholder entry $key at version $want"
+                jq -e --arg k "$key" \
+                  '.packages[$k] | (has("resolved") or has("integrity")) | not' "$lock" >/dev/null ||
+                  fail "placeholder $key carries resolved/integrity"
+
+                # picrophone-darwin is an ordinary os-gated optional dependency.
+                jq -e '.packages["node_modules/picrophone-darwin"] | .optional == true and (.os == ["darwin"])' "$lock" >/dev/null ||
+                  fail "node_modules/picrophone-darwin is not an os-gated optional dependency"
+
+                # Regeneration drops the placeholder, so the update script has
+                # to re-add it (see extensions/README.md).
+                grep -Fq "$key" "$update_script" ||
+                  fail "scripts/update-pi-extensions.sh no longer re-adds $key after lockfile regeneration"
+
+                touch $out
+              '';
+
+          # The two name-keyed gates that keep picrophone honest: dropping
+          # either regresses silently (Linux would discover a /voice that cannot
+          # record, or the .d.ts trim would de-sign Picrophone.app). Asserted at
+          # eval time because a Linux bundle cannot be built on Darwin.
+          picrophone-platform-gating =
+            assert pkgs.lib.assertMsg
+              (builtins.elem "picrophone" self.packages.${system}.pi-extra-extensions.linuxOmittedExtensions)
+              "extra-extensions.nix: picrophone must stay in linuxOmittedExtensions (no Linux voice implementation)";
+            assert pkgs.lib.assertMsg
+              (builtins.elem "picrophone-darwin" self.packages.${system}.pi-extra-extensions.trimImmuneDirs)
+              "extra-extensions.nix: picrophone-darwin must stay in trimImmuneDirs (code-signed Picrophone.app)";
+            pkgs.runCommand "picrophone-platform-gating-check" { } ''
+              touch $out
+            '';
         };
 
         aggregateCheck =

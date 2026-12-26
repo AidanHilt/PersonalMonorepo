@@ -15,7 +15,7 @@ let
   # darwin prebuilds, so the whole patching step is skipped.
   isLinux = pkgs.stdenv.hostPlatform.isLinux;
 
-  npmDepsHash = "sha256-VmLuek6zOZq82Q/mkADUOfcoDHvyu8gfBR9qpO51nPg=";
+  npmDepsHash = "sha256-mmSwZLvNOPuRzsrHvjFOilGS4q3x3WurN41pqEKjHKc=";
 
   nativeRuntimeLibs = [
     pkgs.stdenv.cc.cc.lib
@@ -119,6 +119,29 @@ let
   npmExtensionNames = builtins.attrNames (npmPackageJson.dependencies or { });
 
   npmExtensionDirName = name: lib.last (lib.splitString "/" name);
+
+  # Extensions declared on every platform (one lockfile, one npmDepsHash) but
+  # not surfaced flat on Linux, where pi would discover a command that cannot
+  # work. picrophone drives a macOS .app and has no Linux implementation.
+  linuxOmittedExtensions = [ "picrophone" ];
+
+  unknownOmittedExtensions = lib.filter (
+    n: !(builtins.elem n npmExtensionNames)
+  ) linuxOmittedExtensions;
+
+  flatExtensionNames =
+    assert lib.assertMsg (unknownOmittedExtensions == [ ])
+      "extra-extensions.nix: linuxOmittedExtensions names unknown extension(s): ${lib.concatStringsSep ", " unknownOmittedExtensions}";
+    if isLinux then lib.subtractLists linuxOmittedExtensions npmExtensionNames else npmExtensionNames;
+
+  # Dependency trees the .d.ts/.map trim must leave alone. Deleting a file from
+  # a code-signed .app invalidates the signature, and macOS ties TCC grants to
+  # it. picrophone-darwin ships Picrophone.app.
+  trimImmuneDirs = [ "picrophone-darwin" ];
+
+  pruneTrimImmune = lib.concatMapStringsSep " " (
+    n: ''-path "$out/node_modules/${n}" -prune -o''
+  ) trimImmuneDirs;
 
   # The npm specs a user needs to merge into their own settings.json
   # `packages` array as "npm:<spec>" entries. Derived straight from
@@ -240,13 +263,15 @@ let
 
         # Drop source maps, type declarations and tsbuildinfo from third-party
         # dependencies (never loaded at runtime). Declared extensions' own
-        # directories are skipped (see pruneDeclaredExtensions). Deliberately NOT
+        # directories (see pruneDeclaredExtensions) and signed app bundles
+        # (see pruneTrimImmune) are skipped. Deliberately NOT
         # removing *.md (pi packages ship skills/prompt templates as markdown) or
         # *.ts (pi loads extension TypeScript directly). -exec rather than
         # -delete, because -delete implies -depth and breaks -prune. Done before
         # the flat per-extension copies below, so they inherit the trim.
         find "$out/node_modules" \
           ${pruneDeclaredExtensions} \
+          ${pruneTrimImmune} \
           -type f \( -name '*.map' -o -name '*.d.ts' -o -name '*.d.mts' \
                      -o -name '*.d.cts' -o -name '*.tsbuildinfo' \) \
           -exec rm -f {} +
@@ -255,7 +280,9 @@ let
         # discovers extensions -- <dir> is the package basename with any npm
         # scope stripped (see npmExtensionDirName), matching the flat layout the
         # git extensions already load under. The full scoped package still lives
-        # inside the shared $out/node_modules/ for dependency resolution.
+        # inside the shared $out/node_modules/ for dependency resolution. On
+        # Linux only the platform-gated subset in flatExtensionNames is laid
+        # down; a skipped package stays resolvable in node_modules.
         ${lib.concatStringsSep "\n" (
           map (
             name:
@@ -266,7 +293,7 @@ let
               mkdir -p "$out/${dir}"
               cp -RL "${npmExtensions}/node_modules/${name}/." "$out/${dir}/"
             ''
-          ) npmExtensionNames
+          ) flatExtensionNames
         )}
 
         # Git-sourced extensions: source only. A git checkout ships no
@@ -342,4 +369,11 @@ let
     map (spec: "npm:${spec}") npmExtensionSpecs ++ builtins.attrNames gitExtensions;
 
 in
-extraExtensions // { inherit packagesListFragment; }
+extraExtensions
+// {
+  inherit
+    packagesListFragment
+    linuxOmittedExtensions
+    trimImmuneDirs
+    ;
+}

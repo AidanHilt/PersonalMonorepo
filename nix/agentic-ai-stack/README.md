@@ -482,6 +482,132 @@ extension `deny` rules on `kubectl apply`/`delete`/`exec`
 (`config/agent/extensions/pi-permission-system/config.json`) are defense
 in depth on top of this, not a substitute for it.
 
+## Voice input (`/voice`, macOS trial)
+
+Voice input comes from [picrophone](https://github.com/zenyui/picrophone),
+pinned as an ordinary npm extension in `extensions/package.json`
+(`picrophone` 0.10.3; its `picrophone-darwin` helper-app package comes in as
+upstream's optional dependency), so it builds into the same
+`pi-extra-extensions` bundle as everything else. It is a **macOS-first
+trial**: Linux gets no voice implementation at all (see "Linux" below), and
+nothing about the macOS path has been validated on hardware yet (see
+"Unverified"). Bump the pin by editing that one file and re-running the
+extension update tooling, like any other extension.
+
+Upstream also declares an optional dependency on `picrophone-win32`, which
+was never published; the lockfile carries a placeholder for it so the
+bundle's `npm ci` accepts the tree (see
+[extensions/README.md](extensions/README.md) "`picrophone` (voice) and its
+win32 placeholder").
+
+### Upstream behaviour (retained as-is)
+
+Per upstream's README for 0.10.3 — claimed, not verified here — `/voice`
+cycles through three states, so run it repeatedly to select one:
+
+- **off** — voice input disabled (the startup state).
+- **auto** — records until you pause, transcribes on the pause, sends the
+  transcript as your next turn, and speaks the reply aloud.
+- **push-to-talk** — hold to record, release, and the transcript is placed
+  in the editor unsent, for you to edit and submit with Enter (nothing is
+  spoken).
+
+Transcription defaults to upstream's WhisperKit `base` model; replies use
+`AVSpeechSynthesizer`. Upstream's `docs/engines.md` is the reference for
+swapping engines. macOS 13 or newer is required.
+
+### First use: app, permissions, model
+
+The extension is a thin client: recording, transcription and speech all
+happen in a separately launched **Picrophone.app**, which the extension
+starts with `open -n … --socket <path>` and then talks to over a Unix socket
+under the temp directory (`tmpdir()/picrophone`). So:
+
+1. **Microphone and Speech Recognition prompts (`TCC`) are shown for
+   Picrophone.app, on first launch** — grant them in whatever GUI session
+   the app ends up in. They are tied to the app's signature, so a
+   `picrophone-darwin` version bump can re-prompt.
+2. **The WhisperKit model downloads on first use**, inside the app process,
+   into `~/Library/Caches/picrophone`. That is the app's own home, not
+   `pi`'s sandbox home (`/var/lib/pi`), and the download is outbound from
+   the app rather than from the sandbox — no nono approval is involved.
+   Expect a one-time delay and some network on the first utterance.
+
+### Linux
+
+No voice implementation. `extra-extensions.nix`'s `linuxOmittedExtensions`
+skips the flat per-extension copy of `picrophone` on Linux, so `pi` never
+discovers it and `/voice` does not exist there. The dependency itself stays
+declared on every platform, so there is still one lockfile and one
+`npmDepsHash`: Linux builds resolve it into `node_modules` and ignore it.
+
+### What this stack does — and deliberately does not do
+
+No sandbox grants were added for voice input:
+
+- `allow_launch_services` is already true in `profiles/work.base.json`; that
+  is the existing mechanism for handing work to a host app.
+- The helper app runs OUTSIDE the nono profile — LaunchServices starts it
+  independently — so it inherits neither the Seatbelt/Landlock grants nor
+  `pi`'s restricted home.
+- `picrophone-darwin` is excluded from the bundle's `.d.ts`/`.map` trim
+  (`trimImmuneDirs`), because deleting files out of a code-signed `.app`
+  invalidates its signature.
+
+If the trial turns out to need a grant that is missing, add the narrowest one
+to the profile (or `gen-profile.sh` for a per-launch path) and record the
+evidence here — do not widen the sandbox wholesale, and do not add a
+host-side privilege bridge.
+
+### Unverified (validate by hand)
+
+None of the following has been exercised on hardware. Each is a plausible
+failure point, and any one of them failing blocks the trial pending a design
+decision:
+
+1. **LaunchServices under the untrusted `pi` user.** `pi` has no GUI login
+   session, so `open -n` may refuse to start the app at all ("cannot be
+   opened for an unexpected reason") or start it in the same GUI session the
+   invoking user is logged into.
+2. **TCC.** Microphone / Speech Recognition consent needs a foreground GUI
+   session owned by the user the app runs as. A prompt the `pi` user can
+   never see fails closed: no recording, no transcript.
+3. **Socket reachability.** The app must connect to the socket the extension
+   created under its own `tmpdir()`. `/tmp` is granted read-write in the work
+   profile, but this stack does not pin the payload's `TMPDIR`.
+4. **Signature survival.** The app bundle is copied through the Nix store and
+   into `PI_CODING_AGENT_DIR`; if the copy or any store rewriting disturbs
+   the bundle, Gatekeeper refuses it and TCC grants tied to the old signature
+   stop applying.
+5. **Resource cleanup.** The microphone is held by the app, not by `pi`. If a
+   session dies mid-recording, or you change `--name` with a recording open,
+   quit the helper (`osascript -e 'quit app "Picrophone"'`) and remove any
+   stale socket left under the payload's `tmpdir()/picrophone` before
+   retrying, or the next launch may talk to a dead app. Errors inside a
+   `/voice` turn surface as pi command/tool errors in the transcript rather
+   than being swallowed — that is the intended visibility, and what to
+   capture in a report.
+
+### Manual macOS validation checklist
+
+Run these in order and record the outcome of each:
+
+1. `nix run .#start-agent` (work persona), then `/voice` → the command exists
+   and reports its (off) state.
+2. `/voice` again → auto mode, and Picrophone.app is running
+   (`pgrep -fl Picrophone`).
+3. Grant microphone and Speech Recognition when prompted, then `/voice` and
+   speak, pausing at the end → the transcript is sent and the reply is
+   spoken.
+4. `/voice` once more → push-to-talk: hold, release → the transcript lands in
+   the editor unsent and nothing is spoken.
+5. `ls ~/Library/Caches/picrophone` → the WhisperKit model is cached there
+   after the first successful transcription.
+6. End the session, then confirm no `Picrophone` process survives and no
+   socket is left behind.
+7. Relaunch and repeat step 2 → the app starts without re-prompting for
+   permissions and without re-downloading the model.
+
 ## Agent skills (build-time, pinned)
 
 Like extensions (`extra-extensions.nix`, `extensions/README.md`), skills

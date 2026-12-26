@@ -1053,6 +1053,56 @@ pass. The patch force-adds `.agent/validated.json` right after `stageAll()`,
 tolerating its absence (a no-changes worktree is removed without
 committing, so it has no branch at all).
 
+`picrophone`'s dependency tree also has one lockfile-level special case, but it
+belongs to `package-lock.json`, not `installPhase`: 0.10.3 declares an
+optional dependency on `picrophone-win32`, which was never published, so
+regeneration cannot resolve it and drops it while `npm ci` refuses a lockfile
+without it. The lockfile therefore carries a `{ version, optional: true }`
+placeholder at `node_modules/picrophone/node_modules/picrophone-win32` (no
+`resolved`/`integrity`, so the npm cache — and `npmDepsHash` — never include
+it), and `scripts/update-pi-extensions.sh` re-adds it after every
+regeneration. `picrophone-darwin` needs no such treatment: it is a normal
+os-gated optional dependency, so it installs on Darwin and is skipped
+elsewhere. This is deliberately picrophone-specific rather than a general
+optional-dependency workaround; see
+[extensions/README.md](extensions/README.md) "`picrophone` (voice) and its
+win32 placeholder".
+
+### Voice input (`picrophone`, macOS only)
+
+`picrophone` is pinned like any other npm extension
+(`extensions/package.json`, 0.10.3). Upstream resolves its helper app through
+the `picrophone-darwin` optional dependency, which npm installs only on
+macOS. Two packaging rules exist for it in `extra-extensions.nix`, both
+name-keyed so a version bump needs no other change:
+
+- `linuxOmittedExtensions` skips the flat `$out/<dir>/` copy on Linux, so
+  `pi` never discovers `/voice` there (there is no Linux implementation). The
+  dependency stays declared on every platform, which keeps ONE lockfile and
+  ONE `npmDepsHash`: Linux builds resolve it into the shared `node_modules`
+  and never surface it. Add a name here rather than making `package.json`
+  platform-dependent.
+- `trimImmuneDirs` excludes `picrophone-darwin` from the `.d.ts`/`.map` trim,
+  because it ships a code-signed `Picrophone.app` and removing files from a
+  signed bundle invalidates the signature — which is also what the macOS
+  microphone/speech TCC grants are tied to.
+
+Both lists are exported from `extra-extensions.nix` and pinned by the
+`picrophone-platform-gating` check, since a Linux bundle cannot be built on
+Darwin to prove the gating works.
+
+No sandbox or launcher change was made for it, deliberately. The profile's
+existing `allow_launch_services` grant is the launch path, and the helper app
+runs OUTSIDE the nono profile (LaunchServices starts it), so its microphone
+access, its WhisperKit model cache (`~/Library/Caches/picrophone`) and its
+Unix-socket callback (`tmpdir()/picrophone`) all sit outside this stack's
+grants. Whether any of that works under the untrusted, GUI-less `pi` user is
+UNVERIFIED — see README.md's "Voice input" section for the failure points
+and the manual validation checklist. Do not add TCC/LaunchServices/socket
+grants on speculation: if the trial needs one, add the narrowest grant to
+`profiles/work.base.json` (or `gen-profile.sh` for a per-launch path) and
+record the evidence there.
+
 ## Making changes
 
 - **Changing the work profile**: edit `profiles/work.base.json`
@@ -1083,7 +1133,14 @@ committing, so it has no branch at all).
 - **Updating pinned extensions**: `nix run .#update-pi-extensions`
   (`scripts/update-pi-extensions.sh`) regenerates
   `extensions/package-lock.json`/`git-extensions.nix`; see
-  [extensions/README.md](extensions/README.md).
+  [extensions/README.md](extensions/README.md). It also re-adds the
+  picrophone-win32 placeholder the regeneration drops (see "Voice input
+  (`picrophone`, macOS only)" above).
+- **Voice input**: bump `picrophone` in `extensions/package.json` and run the
+  same update tooling. macOS-only; Linux discovery is gated by
+  `linuxOmittedExtensions` and the signed app bundle is protected by
+  `trimImmuneDirs`, both in `extra-extensions.nix` (see "Voice input
+  (`picrophone`, macOS only)" above).
 - **Patching an extension's source**: add the `substituteInPlace` +
   `grep -Fq` assertion pair to `extra-extensions.nix`'s `npmExtensions`
   `installPhase` (see "Extensions build" above). No `npmDepsHash` or
@@ -1175,6 +1232,28 @@ Fixtures:
   anything about `config/agent-dm/`, which the launcher (not
   `gen-profile.sh`) lays down. Like `work-profile`, it never invokes
   `nono`, `sudo`, `agent-validate`, or any host launcher.
+- `picrophone-lockfile` — pins the `picrophone` lockfile special case (see
+  [extensions/README.md](extensions/README.md)). Against the REAL
+  `extensions/package.json` and `extensions/package-lock.json` it asserts:
+  the manifest declares `picrophone`, the root lock dependency and the
+  resolved package entry agree with it, the
+  `node_modules/picrophone/node_modules/picrophone-win32` placeholder exists
+  with that same version and `optional: true` and carries no
+  `resolved`/`integrity` (nothing to fetch, and the npm cache — hence
+  `npmDepsHash` — never sees it), and `picrophone-darwin` is an os-gated
+  (`darwin`) optional dependency. It also greps
+  `scripts/update-pi-extensions.sh` for that placeholder key, because
+  regeneration drops the entry and only that script puts it back — the only
+  way to pin the regeneration path without npm and the registry in the build
+  sandbox. Pure shell/`jq`/`grep`: no npm, `nix`, `nono`, network or host
+  launcher.
+- `picrophone-platform-gating` — `assert`s at EVAL time that
+  `extra-extensions.nix` still lists `picrophone` in `linuxOmittedExtensions`
+  and `picrophone-darwin` in `trimImmuneDirs` (both lists are exported from
+  that file for this), so either gate cannot be dropped without failing the
+  aggregate. A Linux bundle cannot be built on Darwin, so this asserts the
+  inputs rather than the assembled output. The derivation itself is an empty
+  marker.
 
 Keep new fixtures in `fixtureChecks`, not in `packages`/`apps`: packages
 and apps must stay lazy and must never depend on `checks`, while
