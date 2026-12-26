@@ -559,6 +559,26 @@ to the profile (or `gen-profile.sh` for a per-launch path) and record the
 evidence here — do not widen the sandbox wholesale, and do not add a
 host-side privilege bridge.
 
+### Executable bits
+
+Both binaries — `picrophone-darwin/bin/picrophone` and
+`Picrophone.app/Contents/MacOS/Picrophone` — have to stay executable: the
+extension reads the helper's version by running `picrophone version`, and the
+app is started through `open`. The bundle in the Nix store ships them `0555`;
+the launcher's seeding copy is what carries that mode into the agent dir
+(`agent/` for work, `agent-dm/` under `--profile dm`), so the copy preserves
+modes and then restores owner write, because that directory is reseeded in
+place on every launch. If `/voice` reports `picrophone: failed to read
+version; rebuild the binary.`, check the deployed modes first:
+
+```sh
+ls -l /var/lib/pi/.pi/agent/extensions/node_modules/picrophone-darwin/bin/
+```
+
+A relaunch repairs an already-flattened `0644` file. Changing a file's mode
+does not disturb the `.app` signature or its TCC grants — a code signature
+covers file contents, not POSIX modes.
+
 ### Unverified (validate by hand)
 
 None of the following has been exercised on hardware. Each is a plausible

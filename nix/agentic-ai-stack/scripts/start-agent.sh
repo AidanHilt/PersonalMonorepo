@@ -591,6 +591,24 @@ tar_copy_to_pi() {
   fi
 }
 
+# seed_bundle_as_pi: lays a built bundle (pi-extra-extensions,
+# pi-extra-skills) into a pi-owned directory, keeping the source's file modes
+# -- the store's exec bits are what make picrophone's helper and
+# Picrophone.app's binary runnable once seeded (see IMPLEMENTERS.md, "Voice
+# input (picrophone, macOS only)").
+seed_bundle_as_pi() {
+  local src="$1" dest="$2"
+  sudo -u pi mkdir -p "$dest"
+  # A destination left read-only by an interrupted seed blocks the copy.
+  sudo -u pi chmod -R u+w "$dest"
+  # --preserve=mode carries the exec bits onto the copy, and restores them on
+  # a destination file that already exists without them.
+  sudo -u pi cp -R --preserve=mode "$src/." "$dest/"
+  # Store modes are read-only and this directory is reseeded in place on every
+  # launch. File modes are not part of a Mach-O code signature.
+  sudo -u pi chmod -R u+w "$dest"
+}
+
 # write_as_pi: pipes $2's contents into a pi-owned file at $1 (the
 # invoking user never needs write access into /var/lib/pi for this --
 # only `tee`, running as `pi`, does).
@@ -654,8 +672,8 @@ EXTRA_EXT_PATH="$(nix build "$STACK_DIR#pi-extra-extensions" --no-link --print-o
 EXTRA_SKILLS_PATH="$(nix build "$STACK_DIR#pi-extra-skills" --no-link --print-out-paths)"
 # Nix store paths are world-readable, so `pi` can read them directly --
 # only the destination write needs to run as `pi`.
-sudo -u pi cp -r --no-preserve=mode "$EXTRA_EXT_PATH/." "$AGENT_DIR/extensions/"
-sudo -u pi cp -r --no-preserve=mode "$EXTRA_SKILLS_PATH/." "$AGENT_DIR/skills/"
+seed_bundle_as_pi "$EXTRA_EXT_PATH" "$AGENT_DIR/extensions"
+seed_bundle_as_pi "$EXTRA_SKILLS_PATH" "$AGENT_DIR/skills"
 
 echo "    layering $PROFILE_FLAG's config tree ($CONFIG_AGENT_DIR)..." >&2
 tar_copy_to_pi "$CONFIG_AGENT_DIR" "$AGENT_DIR"

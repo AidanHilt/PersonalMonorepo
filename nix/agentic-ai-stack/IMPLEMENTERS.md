@@ -387,7 +387,10 @@ hardcoded persona paths in the launcher:
 - the seeding destinations (`$AGENT_DIR`) and the DM-only steps below;
   the seeding invariants are unchanged — never delete the agent dir,
   only add/overwrite specific paths, `sudo -u pi` for every write under
-  `/var/lib/pi`, tar-pipe copies;
+  `/var/lib/pi`, tar-pipe copies for the config trees — the
+  extension/skills bundles go through the launcher's own `seed_bundle_as_pi`
+  instead, which keeps the store's file modes; see "Voice input
+  (`picrophone`, macOS only)" below);
 - **DM skips**: no `NIX_COMMAND_HOME` (`/tmp/pi-nix-home`) creation, no
   `GOCACHE`/`GOPATH` export/creation, no `--add` grant or
   `PRESERVE_LIST` entry for them, no Go env lines in the `--detached`
@@ -496,7 +499,8 @@ supervisor.sh, supervisor.log, approval-helper-info.json
 ```
 
 **Idempotent seeding / `--resume`**: every launch re-syncs
-`agent/{extensions,skills}/` (under that profile's own agent dir) and
+`agent/{extensions,skills}/` (under that profile's own agent dir; through
+`seed_bundle_as_pi`, which also restores the store's file modes) and
 layers `config/agent/` (work) or `config/agent-dm/` (DM), plus
 `config/web-search.json`, on top again, but NEVER
 deletes that directory first — it only adds/overwrites those specific
@@ -1091,7 +1095,32 @@ Both lists are exported from `extra-extensions.nix` and pinned by the
 `picrophone-platform-gating` check, since a Linux bundle cannot be built on
 Darwin to prove the gating works.
 
-No sandbox or launcher change was made for it, deliberately. The profile's
+**Executable modes** (`picrophone-darwin/bin/picrophone` and
+`Picrophone.app/Contents/MacOS/Picrophone`): the build output is correct —
+Nix normalizes both to `0555`, and `$out/node_modules` is deliberately
+`chmod -R u+w`'d before the patchelf/trim steps, which never touches exec
+bits. The mode is lost at DEPLOYMENT instead: the launcher's seeding copy
+used `cp -r --no-preserve=mode`, and `--no-preserve=mode` creates each
+destination file with the default `0666`/`0777` masked by the umask, so
+`pi`'s `022` produced `0644` files (and `0755` directories) from `0555`
+sources. A plain copy over an EXISTING destination also keeps whatever mode
+that file already had, so once a bad seed happened, every later reseed left
+the flattened mode in place. The extension then starts, sees both paths via
+`binariesExist()` (`existsSync`), and fails at `execFile(BIN, ["version"])`
+with `EACCES` → `picrophone: failed to read version; rebuild the binary.`
+Seeding now goes through `start-agent.sh`'s `seed_bundle_as_pi`, which copies
+with `cp -R --preserve=mode` (carrying the exec bits onto both new and
+already-existing destination files) and then `chmod -R u+w` to restore owner
+write on the read-only store copy, so the next launch can reseed it in place.
+It `chmod -R u+w`'s the destination once BEFORE the copy as well, so a
+destination left read-only by an interrupted earlier seed cannot block it.
+Modes are not covered by a Mach-O code signature, so `Picrophone.app` stays
+signed and its TCC grants stand. `extension-bundle-modes` pins the artifact
+modes (Darwin only — `picrophone-darwin` is os-gated) and runs that same
+function, extracted from the launcher, hermetically over a store-like source
+over a destination that already lost the exec bit.
+
+No sandbox grant was added for it, deliberately. The profile's
 existing `allow_launch_services` grant is the launch path, and the helper app
 runs OUTSIDE the nono profile (LaunchServices starts it), so its microphone
 access, its WhisperKit model cache (`~/Library/Caches/picrophone`) and its
@@ -1140,7 +1169,8 @@ record the evidence there.
   same update tooling. macOS-only; Linux discovery is gated by
   `linuxOmittedExtensions` and the signed app bundle is protected by
   `trimImmuneDirs`, both in `extra-extensions.nix` (see "Voice input
-  (`picrophone`, macOS only)" above).
+  (`picrophone`, macOS only)" above). Its two binaries' exec bits are carried
+  into the agent dir by `start-agent.sh`'s `seed_bundle_as_pi`.
 - **Patching an extension's source**: add the `substituteInPlace` +
   `grep -Fq` assertion pair to `extra-extensions.nix`'s `npmExtensions`
   `installPhase` (see "Extensions build" above). No `npmDepsHash` or
@@ -1254,6 +1284,23 @@ Fixtures:
   aggregate. A Linux bundle cannot be built on Darwin, so this asserts the
   inputs rather than the assembled output. The derivation itself is an empty
   marker.
+- `extension-bundle-modes` — pins the exec bits on `picrophone-darwin`'s
+  helper and `Picrophone.app/Contents/MacOS/Picrophone` (see "Voice input
+  (`picrophone`, macOS only)" above). Two halves: (a) on Darwin only, both
+  paths exist in the built `pi-extra-extensions` bundle and are executable
+  (`picrophone-darwin` is an os-gated optional dependency, so a Linux bundle
+  has neither path); (b) on every platform, the launcher's own
+  `seed_bundle_as_pi` is EXTRACTED from `start-agent.sh` (`awk` over the
+  function, plus a `sudo` shim that drops `-u pi`) and run hermetically
+  against a store-like source (`0555` binaries, `0444` data, read-only
+  directories) over a destination that already carries a `0644` binary from
+  an earlier `--no-preserve=mode` seed. It asserts the contents are replaced,
+  both files come back executable OWNER-WRITABLE (so the next launch can
+  reseed in place), a second run is idempotent, and the source's modes are
+  never rewritten. It also requires the two
+  `seed_bundle_as_pi "..."` call sites in `start-agent.sh`, and that neither
+  the launcher nor the extracted function reintroduces `--no-preserve=mode`.
+  No `sudo`, `nono`, npm or network.
 
 Keep new fixtures in `fixtureChecks`, not in `packages`/`apps`: packages
 and apps must stay lazy and must never depend on `checks`, while

@@ -347,6 +347,115 @@
             pkgs.runCommand "picrophone-platform-gating-check" { } ''
               touch $out
             '';
+
+          # The picrophone helper and Picrophone.app's binary have to be
+          # EXECUTABLE at both ends of their trip: in the built bundle (where
+          # Nix normalizes modes) and in the pi-owned agent dir the launcher
+          # reseeds on every launch. Both were 0644 on a real deployment, so
+          # `picrophone version` failed with EACCES and the extension reported
+          # "failed to read version". The seeding half runs the launcher's OWN
+          # seed_bundle_as_pi (extracted from start-agent.sh, with a `sudo`
+          # shim) against a store-like source and a destination that already
+          # lost the exec bit, so it covers both platforms; the built bundle's
+          # own modes are only asserted on Darwin, where picrophone-darwin is
+          # installed.
+          extension-bundle-modes =
+            pkgs.runCommand "extension-bundle-modes-check"
+              {
+                nativeBuildInputs = [
+                  pkgs.bash
+                  pkgs.coreutils
+                  pkgs.gawk
+                  pkgs.gnugrep
+                ];
+                bundle = self.packages.${system}.pi-extra-extensions;
+                isDarwin = if pkgs.stdenv.hostPlatform.isDarwin then "1" else "0";
+              }
+              ''
+                set -eu
+
+                fail() {
+                  echo "extension-bundle-modes-check FAIL: $*" >&2
+                  exit 1
+                }
+
+                launcher=${./scripts/start-agent.sh}
+
+                # 1. Both bundles are seeded through the mode-preserving
+                #    function, and nothing copies with --no-preserve=mode again
+                #    (`--no-preserve=mode` creates each destination file with
+                #    the default 0666/0777 masked by the umask, dropping the
+                #    exec bits).
+                seeded="$(grep -Fc 'seed_bundle_as_pi "' "$launcher" || true)"
+                [ "$seeded" = 2 ] ||
+                  fail "start-agent.sh seeds $seeded bundle(s) through seed_bundle_as_pi, expected 2 (extensions and skills)"
+                if grep -Fq -- '--no-preserve=mode' "$launcher"; then
+                  fail "start-agent.sh still copies with --no-preserve=mode, which drops the store's exec bits"
+                fi
+
+                # 2. The built bundle ships both binaries executable.
+                helper="$bundle/node_modules/picrophone-darwin/bin/picrophone"
+                app="$bundle/node_modules/picrophone-darwin/bin/Picrophone.app/Contents/MacOS/Picrophone"
+                if [ "$isDarwin" = 1 ]; then
+                  for bin in "$helper" "$app"; do
+                    [ -f "$bin" ] || fail "the built bundle is missing $bin"
+                    [ -x "$bin" ] ||
+                      fail "not executable in the built bundle: $bin (mode $(stat -c '%a' "$bin"))"
+                  done
+                fi
+
+                # 3. Seeding: a read-only store-like source over a destination
+                #    that an earlier mode-dropping copy already flattened.
+                work="$PWD/work"
+                mkdir -p "$work/src/bin/Picrophone.app/Contents/MacOS" "$work/dest/bin"
+                printf 'helper\n' > "$work/src/bin/picrophone"
+                printf 'app\n' > "$work/src/bin/Picrophone.app/Contents/MacOS/Picrophone"
+                printf '{}\n' > "$work/src/package.json"
+                printf 'stale\n' > "$work/dest/bin/picrophone"
+                chmod 0555 "$work/src/bin" "$work/src/bin/Picrophone.app/Contents/MacOS"
+                chmod 0555 "$work/src/bin/picrophone" "$work/src/bin/Picrophone.app/Contents/MacOS/Picrophone"
+                chmod 0444 "$work/src/package.json"
+                chmod 0644 "$work/dest/bin/picrophone"
+
+                # The real function body, run with `sudo -u pi` reduced to the
+                # command itself (the build user owns every path here).
+                awk '/^seed_bundle_as_pi/ { infn = 1 } infn { print } infn && /^}/ { exit }' "$launcher" > "$work/seed_fn.sh"
+                grep -Fq -- 'cp -R --preserve=mode' "$work/seed_fn.sh" ||
+                  fail "start-agent.sh's seed_bundle_as_pi no longer copies with --preserve=mode"
+                grep -Fq -- 'chmod -R u+w' "$work/seed_fn.sh" ||
+                  fail "start-agent.sh's seed_bundle_as_pi no longer restores owner write on the copy"
+                sudo() {
+                  while [ "$#" -gt 0 ] && [ "$1" = "-u" ]; do shift 2; done
+                  "$@"
+                }
+                . "$work/seed_fn.sh"
+
+                seed_bundle_as_pi "$work/src" "$work/dest" ||
+                  fail "seed_bundle_as_pi failed"
+
+                [ "$(cat "$work/dest/bin/picrophone")" = helper ] ||
+                  fail "seeding did not replace an existing destination file's contents"
+                for f in "$work/dest/bin/picrophone" "$work/dest/bin/Picrophone.app/Contents/MacOS/Picrophone" \
+                  "$work/dest/bin" "$work/dest/bin/Picrophone.app/Contents/MacOS"; do
+                  [ -x "$f" ] || fail "not executable after seeding: $f (mode $(stat -c '%a' "$f"))"
+                  [ -w "$f" ] || fail "not owner-writable after seeding, so the next launch cannot reseed: $f"
+                done
+                [ -x "$work/dest/bin/picrophone" ] ||
+                  fail "reseeding did not restore the exec bit on a destination file that had lost it"
+
+                # 4. A second seed over the freshly seeded tree is idempotent.
+                seed_bundle_as_pi "$work/src" "$work/dest" ||
+                  fail "a second seeding run over an existing destination failed"
+                [ -x "$work/dest/bin/picrophone" ] ||
+                  fail "a second seeding run lost the exec bit"
+
+                # 5. The read-only source (a stand-in for the store) is never
+                #    rewritten.
+                [ "$(stat -c '%a' "$work/src/bin/picrophone")" = 555 ] ||
+                  fail "seeding changed the source tree's modes"
+
+                touch $out
+              '';
         };
 
         aggregateCheck =
