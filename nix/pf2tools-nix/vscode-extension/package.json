@@ -51,7 +51,8 @@
     "submenus": [
       {
         "id": "pf2monsterPreview.actions",
-        "label": "pf2monster"
+        "label": "pf2monster",
+        "icon": "$(book)"
       }
     ],
     "menus": {
