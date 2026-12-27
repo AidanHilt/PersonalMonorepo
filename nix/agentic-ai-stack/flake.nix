@@ -538,6 +538,176 @@
           });
         '';
 
+        # Test for picrophone's `picrophone tts` playback diagnostics, whose
+        # payload is extra-extensions.nix's picrophoneTtsDiagnostics. Every path is
+        # driven by a fake child and an explicit timeout, so nothing here spawns a
+        # process or waits on a real one.
+        picrophoneTtsDiagnosticsTest = ''
+          import assert from "node:assert/strict";
+          import { test } from "node:test";
+
+          import {
+            REDACTED_TEXT,
+            TTS_STDERR_LIMIT,
+            createStderrBuffer,
+            createTtsRun,
+            redactSpokenText,
+          } from "./tts-diagnostics.mjs";
+
+          const SPOKEN = "the deployment finished at noon";
+
+          function fakeChild() {
+            const listeners = [];
+            return {
+              stderr: {
+                on(event, listener) {
+                  listeners.push(listener);
+                },
+              },
+              stderrData(text) {
+                for (const listener of listeners) listener(text);
+              },
+            };
+          }
+
+          function harness(options = {}) {
+            const warnings = [];
+            const logs = [];
+            const run = createTtsRun({
+              warn: (message) => warnings.push(message),
+              log: (message) => logs.push(message),
+              engine: options.engine,
+              timeoutMs: options.timeoutMs,
+              redact: options.redact === undefined ? redactSpokenText(SPOKEN) : options.redact,
+            });
+            const child = fakeChild();
+            run.track(child);
+            return { run, child, warnings, logs };
+          }
+
+          test("a normal exit reports nothing, stderr or not", () => {
+            const quiet = harness();
+            quiet.run.exited(0, null);
+            assert.deepEqual(quiet.warnings, []);
+
+            const noisy = harness();
+            noisy.child.stderrData("warning: voice data missing\n");
+            noisy.run.exited(0, null);
+            assert.deepEqual(noisy.warnings, [], "stderr alone is not a failure");
+          });
+
+          test("a nonzero exit quotes the engine, the status and the stderr tail", () => {
+            const { run, child, warnings } = harness({ engine: "av" });
+            child.stderrData("error: " + SPOKEN + " (AVSpeech: no voice installed)");
+            run.exited(1, null);
+
+            assert.equal(warnings.length, 1);
+            assert.match(warnings[0], /^picrophone tts \(av\) exited with status 1: /);
+            assert.match(warnings[0], /no voice installed/);
+            assert.ok(warnings[0].includes(REDACTED_TEXT), "the spoken text is scrubbed");
+            assert.equal(warnings[0].includes(SPOKEN), false, "the spoken text never reaches the warning");
+          });
+
+          test("a nonzero exit without stderr still reports the status", () => {
+            const { run, warnings } = harness({ engine: "say" });
+            run.exited(2, null);
+            assert.deepEqual(warnings, ["picrophone tts (say) exited with status 2"]);
+          });
+
+          test("an unspecified engine is reported as auto", () => {
+            const { run, warnings } = harness();
+            run.exited(1, null);
+            assert.match(warnings[0], /^picrophone tts \(auto\) exited with status 1$/);
+          });
+
+          test("a spawn failure reports its reason", () => {
+            const { run, warnings, logs } = harness({ engine: "av" });
+            run.spawnFailed(new Error("spawn /nix/store/x/bin/picrophone ENOENT"));
+
+            assert.equal(warnings.length, 1);
+            assert.match(warnings[0], /^picrophone tts \(av\) could not start: spawn .* ENOENT$/);
+            assert.deepEqual(logs, warnings, "the trace keeps the reported warning, not the text");
+          });
+
+          test("an intentional stop stays silent", () => {
+            const { run, child, warnings } = harness();
+            child.stderrData("terminated\n");
+            run.stopped();
+            run.exited(null, "SIGTERM");
+            assert.deepEqual(warnings, [], "barge-in and voice-off are not failures");
+          });
+
+          test("an unexpected signal is reported", () => {
+            const { run, warnings } = harness({ engine: "av" });
+            run.exited(null, "SIGSEGV");
+            assert.equal(warnings.length, 1);
+            assert.match(warnings[0], /was killed by SIGSEGV/);
+          });
+
+          test("a close without a status is reported", () => {
+            const { run, warnings } = harness();
+            run.exited(null, null);
+            assert.match(warnings[0], /exited without a status/);
+          });
+
+          test("a timeout reports once and the kill it triggers stays silent", () => {
+            const { run, warnings } = harness({ timeoutMs: 15000 });
+            run.timedOut();
+            run.exited(null, "SIGKILL");
+            assert.equal(warnings.length, 1);
+            assert.match(warnings[0], /produced no completion within 15s/);
+          });
+
+          test("a timeout quotes its own bound", () => {
+            const { run, warnings } = harness({ timeoutMs: 14500 });
+            run.timedOut();
+            assert.match(warnings[0], /within 14500ms/);
+          });
+
+          test("one playback reports at most one warning", () => {
+            const { run, child, warnings } = harness();
+            child.stderrData("boom\n");
+            run.exited(1, null);
+            run.exited(1, null);
+            run.timedOut();
+            run.spawnFailed(new Error("late"));
+            run.stopped();
+            run.exited(null, "SIGKILL");
+            assert.equal(warnings.length, 1);
+          });
+
+          test("the stderr buffer keeps only its tail, bounded and on one line", () => {
+            const bounded = createStderrBuffer(10);
+            bounded.push("1234567890abc");
+            assert.equal(bounded.excerpt(), "…4567890abc");
+
+            const flat = createStderrBuffer();
+            flat.push("  first\n\n\tsecond  ");
+            assert.equal(flat.excerpt(), "first second");
+
+            const huge = createStderrBuffer();
+            huge.push("x".repeat(TTS_STDERR_LIMIT));
+            huge.push("error: " + SPOKEN);
+            assert.ok(huge.excerpt().length <= 401, "the excerpt stays notification-sized");
+            assert.ok(huge.excerpt().startsWith("…"), "the dropped head is marked");
+          });
+
+          test("the scrubber hides the spoken text and its lines", () => {
+            const redact = redactSpokenText("first line of speech\nsecond line of speech");
+            assert.equal(redact("heard: first line of speech"), "heard: " + REDACTED_TEXT);
+            assert.equal(redact("first line of speech second line of speech"), REDACTED_TEXT);
+            assert.equal(redact("something else entirely"), "something else entirely");
+            assert.equal(redactSpokenText("ok")("smoke ok"), "smoke ok", "two letters are not a needle");
+          });
+
+          test("a scrubber given no text leaves stderr alone", () => {
+            const { child, warnings, run } = harness({ redact: redactSpokenText("") });
+            child.stderrData("error: nothing to speak");
+            run.exited(1, null);
+            assert.deepEqual(warnings, ["picrophone tts (auto) exited with status 1: error: nothing to speak"]);
+          });
+        '';
+
         fixtureChecks = {
           # approval-helper's package build runs `go test ./...` (see its
           # doCheck/checkPhase above); this named check keeps that tested
@@ -1547,6 +1717,104 @@
                 fi
                 grep -Fq 'messageTypeName(obj)' "$mac" ||
                   fail "STT logging does not reduce to the message type"
+
+                touch $out
+              '';
+
+          # Playback diagnostics for picrophone's `picrophone tts` child (see
+          # extra-extensions.nix's picrophoneTtsDiagnostics and IMPLEMENTERS.md
+          # "Voice input (picrophone, macOS only)"). The payload's decision logic
+          # runs deterministically under `node --test` against a fake child, and the
+          # source the build actually ships is asserted to be wired to it, all the
+          # way out to Pi's UI.
+          picrophone-tts-diagnostics =
+            pkgs.runCommand "picrophone-tts-diagnostics-check"
+              {
+                nativeBuildInputs = [
+                  pkgs.bash
+                  pkgs.coreutils
+                  pkgs.gnugrep
+                  pkgs.nodejs_24
+                ];
+                ttsDiagnostics = self.packages.${system}.pi-extra-extensions.picrophoneTtsDiagnostics;
+                ttsDiagnosticsTest = picrophoneTtsDiagnosticsTest;
+                bundle = self.packages.${system}.pi-extra-extensions;
+              }
+              ''
+                set -eu
+                work="$PWD/work"
+                mkdir -p "$work/home" "$work/tmp"
+                export HOME="$work/home"
+                export TMPDIR="$work/tmp"
+
+                fail() {
+                  echo "picrophone-tts-diagnostics-check FAIL: $*" >&2
+                  exit 1
+                }
+
+                # Byte-identical to what installPhase writes beside mac.ts.
+                printf '%s' "$ttsDiagnostics" > "$work/tts-diagnostics.mjs"
+                printf '%s' "$ttsDiagnosticsTest" > "$work/tts-diagnostics.test.mjs"
+
+                # Success, exit statuses, a signal, a stop, a timeout, the stderr
+                # tail and the scrubber, with no process involved.
+                (cd "$work" && node --test tts-diagnostics.test.mjs) ||
+                  fail "the tts playback diagnostics tests failed"
+
+                native="$bundle/node_modules/picrophone/extension/voice/native"
+                voice="$bundle/node_modules/picrophone/extension/voice"
+                mac="$native/mac.ts"
+                index="$bundle/node_modules/picrophone/extension/index.ts"
+                [ -f "$mac" ] || fail "the built bundle is missing $mac"
+                cmp -s "$work/tts-diagnostics.mjs" "$native/tts-diagnostics.mjs" ||
+                  fail "the module beside mac.ts is not the payload this check ran"
+
+                # The synth's stderr is captured, so its tail can be quoted.
+                grep -Fq 'stdio: ["pipe", "ignore", "pipe"]' "$mac" ||
+                  fail "speak() does not capture the tts child's stderr"
+
+                for needle in \
+                  'from "./tts-diagnostics.mjs"' \
+                  'createTtsRun({' \
+                  'warn: opts.warn' \
+                  'redact: redactSpokenText(text)' \
+                  'tts.track(child)' \
+                  'tts.exited(code, signal)' \
+                  'tts.spawnFailed(e)' \
+                  'tts.timedOut()' \
+                  'tts.stopped()'
+                do
+                  grep -Fq "$needle" "$mac" ||
+                    fail "mac.ts is not wired to the tts diagnostics ('$needle' absent)"
+                done
+
+                # The safety timer reports the timeout before the SIGKILL it fires.
+                grep -A3 -F 'tts.timedOut();' "$mac" | grep -Fq 'child.kill("SIGKILL")' ||
+                  fail "the speak() safety timer does not end the run's timeout"
+
+                # An intentional kill silences the warning it would otherwise raise.
+                grep -A2 -F 'kill: () => {' "$mac" | grep -Fq 'tts.stopped();' ||
+                  fail "SpeakHandle.kill() does not tell the diagnostics the playback was stopped"
+
+                # The sink travels from the UI to speak(), through the providers.
+                grep -Fq 'warn?: (message: string) => void;' "$voice/protocol.ts" ||
+                  fail "SpeakOptions carries no warn sink"
+                for provider in "$voice/tts/system.ts" "$voice/tts/qwen.ts"; do
+                  grep -Fq 'warn: opts.warn' "$provider" ||
+                    fail "$(basename "$provider") does not pass the warn sink to speak()"
+                done
+                grep -Fq 'ctx.ui.notify("picrophone: " + message, "error")' "$index" ||
+                  fail "index.ts does not route the tts warning to Pi's UI"
+                [ "$(grep -Fc 'warn })' "$index")" = 2 ] ||
+                  fail "not both speak() calls in index.ts carry the warn sink"
+
+                # The spoken text is neither logged nor persisted.
+                if grep -Eq 'log\([^)]*text' "$mac"; then
+                  fail "mac.ts logs the spoken text"
+                fi
+                if grep -Fq 'appendFileSync' "$work/tts-diagnostics.mjs"; then
+                  fail "the tts diagnostics module writes to disk"
+                fi
 
                 touch $out
               '';

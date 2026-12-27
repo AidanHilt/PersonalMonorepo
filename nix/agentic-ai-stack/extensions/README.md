@@ -73,15 +73,20 @@ placeholder must be re-checked rather than carried along.
 
 0.10.3 is also **source-patched** by `../extra-extensions.nix`, like the
 worktrees patch: its macOS transport (`extension/voice/native/mac.ts`) gets
-one-line `substituteInPlace` edits plus two modules written beside it
-(`picrophoneOpenDiagnostics` and `picrophoneVoiceLaunch`). The launch goes to
+one-line `substituteInPlace` edits plus three modules written beside it
+(`picrophoneOpenDiagnostics`, `picrophoneVoiceLaunch` and
+`picrophoneTtsDiagnostics`). The launch goes to
 the host-side `voice-launch-helper` rather than to `open` (the sandbox has no
 LaunchServices access at all), and a refused request or an app that never
-connects back is reported instead of leaving `/voice` on "starting…". A version
+connects back is reported instead of leaving `/voice` on "starting…". Its TTS
+child (`picrophone tts`) now gets its stderr captured and its exit status
+inspected, and a synth that fails, dies on a signal or times out is reported
+through `SpeakOptions.warn` to Pi's UI. A version
 bump that
 rewrites `mac.ts` fails the build on the `grep -Fq` assertions rather than
-dropping the patch silently; the `picrophone-open-diagnostics` and
-`picrophone-voice-launch` checks run those modules.
+dropping the patch silently; the `picrophone-open-diagnostics`,
+`picrophone-voice-launch` and `picrophone-tts-diagnostics` checks run those
+modules.
 
 ## Platform-gated extensions
 

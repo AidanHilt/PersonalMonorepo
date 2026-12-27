@@ -1088,13 +1088,14 @@ pass. The patch force-adds `.agent/validated.json` right after `stageAll()`,
 tolerating its absence (a no-changes worktree is removed without
 committing, so it has no branch at all).
 
-Further patches cover `picrophone`'s launch, see "Voice input
+Further patches cover `picrophone`'s launch and its playback, see "Voice input
 (`picrophone`, macOS only)" below. Their payloads are the
-`picrophoneOpenDiagnostics` and `picrophoneVoiceLaunch`
+`picrophoneOpenDiagnostics`, `picrophoneVoiceLaunch` and
+`picrophoneTtsDiagnostics`
 strings in `extra-extensions.nix` rather than `substituteInPlace` blocks: a
 Nix string in a tracked file is what a flake's git source carries, so the same
-phase writes them beside `mac.ts` as `open-diagnostics.mjs` and
-`voice-launch.mjs`. `mac.ts` itself only
+phase writes them beside `mac.ts` as `open-diagnostics.mjs`,
+`voice-launch.mjs` and `tts-diagnostics.mjs`. `mac.ts` itself only
 gets one-line `substituteInPlace` edits, asserted the same way.
 
 `picrophone`'s dependency tree also has one lockfile-level special case, but it
@@ -1174,8 +1175,28 @@ the timeout and silence every later event, so a normal `open` exit, a
 `/voice` off, or a session shutdown never reads as a failure. The diagnostics
 module is pure — mac.ts injects the clock — which is what makes it testable
 without a process or a socket. The extension's own log
-(`/tmp/picrophone-ext.log`) records STT message TYPES only: transcripts and
-audio never reach it.
+(`/tmp/picrophone-ext.log`) records STT message TYPES plus each tts child's
+exit code and signal: transcripts and audio never reach it.
+
+**Playback diagnostics.** A reply is spoken by a `picrophone tts` child that
+reads the text from stdin, and `speak()` used to ignore that child's stderr and
+count exit, close and error alike as a reply that had played — so an engine that
+produced no audio (av and say both observed doing it) said nothing at all.
+`extra-extensions.nix`'s `picrophoneTtsDiagnostics` — written beside `mac.ts` as
+`tts-diagnostics.mjs` — turns exactly one of those signals into a single
+`warn`: a nonzero exit status, an unexpected signal, a spawn failure, or the
+safety timer's own timeout, each quoting the engine plus a bounded, scrubbed
+stderr tail. The sink travels through `SpeakOptions.warn` — `protocol.ts`
+declares it, `tts/system.ts` and `tts/qwen.ts` pass it on, and `index.ts` is the
+one place that owns a UI, so it answers with `ctx.ui.notify(…, "error")`.
+`exited(0, …)` and `stopped()` (barge-in, `/voice` off, session shutdown) settle
+the run without a word, and every later event on a settled run is inert, so one
+playback can never produce two warnings. The text handed to the synth is never
+logged: `redactSpokenText()` is built from it up front and replaces the whole
+text, its whitespace-collapsed form and each of its lines with `[spoken text]`
+before stderr is buffered, so the log file and the notification stay free of
+it. The module is pure — mac.ts injects the sinks and the safety bound — which
+is what makes it testable without a process.
 
 **The one socket grant.** `pi` binds the socket the app connects to
 (`tmpdir()/picrophone/stt-<pid>-<time>.sock`), and Seatbelt treats a pathname
@@ -1381,8 +1402,8 @@ per-launch path) and record the evidence there.
   `grep -Fq` assertion pair to `extra-extensions.nix`'s `npmExtensions`
   `installPhase` (see "Extensions build" above). No `npmDepsHash` or
   lockfile regeneration is involved. A multi-line payload belongs in a Nix
-  string exported from that file (like `picrophoneOpenDiagnostics` and
-  `picrophoneVoiceLaunch`), not in a
+  string exported from that file (like `picrophoneOpenDiagnostics`,
+  `picrophoneVoiceLaunch` and `picrophoneTtsDiagnostics`), not in a
   separate repo file: a flake's git source only carries tracked paths, so a
   new payload file would have to be committed before any build could see it.
 - **Updating pinned skills**: edit `extra-skills.nix` (sources/`enable`
@@ -1591,6 +1612,27 @@ Fixtures:
   `track`/`connected`/`stopped`/`spawnFailed`/`exited`/`listenFailed` call
   site, and no whole-message logging. No process, socket, npm or host
   launcher.
+- `picrophone-tts-diagnostics` — picrophone's playback diagnostics: the
+  `picrophoneTtsDiagnostics` text `extra-extensions.nix` writes beside `mac.ts`
+  as `tts-diagnostics.mjs`, run under `node --test` against a fake child.
+  Covered: a normal exit reporting nothing (with or without stderr), a nonzero
+  exit quoting the engine, the status and the redacted stderr tail, a nonzero
+  exit without stderr, an unspecified engine reported as `auto`, a spawn
+  failure carrying its reason, a signal nobody sent, a close without a status,
+  an intentional stop staying silent, the timeout reporting once with the
+  SIGKILL it triggers silent, a custom bound quoted as such, one playback never
+  reporting twice, and the stderr buffer (tail kept, bounded, flattened). Also
+  the scrubber: the spoken text and each of its lines become `[spoken text]`,
+  unrelated text survives, and a two-letter text — a common word rather than a
+  needle — is left alone. It then asserts the built bundle carries that exact
+  text and that `mac.ts` wires it: stderr is piped, one `createTtsRun` call is
+  handed the warn sink, the timeout and the scrubber, every
+  `track`/`exited`/`spawnFailed`/`timedOut`/`stopped` call site, the timeout
+  reporting before its SIGKILL, `kill()` marking the run stopped, no logging of
+  the spoken text, and no file writes from the module. Finally it follows the
+  sink out to the UI: `SpeakOptions.warn` in `protocol.ts`, both TTS providers
+  passing `opts.warn` on, and both `speak()` calls in `index.ts` handed
+  `ctx.ui.notify`. No process, socket, npm or host launcher.
 - `picrophone-lockfile` — pins the `picrophone` lockfile special case (see
   [extensions/README.md](extensions/README.md)). Against the REAL
   `extensions/package.json` and `extensions/package-lock.json` it asserts:

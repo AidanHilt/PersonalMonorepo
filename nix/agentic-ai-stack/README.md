@@ -679,10 +679,11 @@ One narrow sandbox grant exists for voice input, and nothing else:
   (`trimImmuneDirs`), because deleting files out of a code-signed `.app`
   invalidates its signature.
 - `extra-extensions.nix` patches picrophone's macOS transport
-  (`extension/voice/native/mac.ts`) at build time and writes a small
-  diagnostics module beside it, so a refused `open` or an app that never
-  connects back is reported instead of leaving `/voice` on "starting…" (see
-  "Launch failures are reported" above, and IMPLEMENTERS.md).
+  (`extension/voice/native/mac.ts`) at build time and writes small diagnostics
+  modules beside it, so a refused `open`, an app that never connects back, or a
+  spoken reply that never played is reported instead of passing silently (see
+  "Launch failures are reported" and "Playback failures are reported" above,
+  and IMPLEMENTERS.md).
 
 If the trial turns out to need a grant that is still missing, add the
 narrowest one to the profile (or `gen-profile.sh` for a per-launch path) and
@@ -730,8 +731,27 @@ now surface as one notification:
 Each of those also closes the socket server and removes its `.sock` file, so
 there is no stale path for the next attempt. Turning voice off, a session
 shutdown, or a normal accepted launch must never produce any of these.
-`/tmp/picrophone-ext.log` keeps a trace of the launch and of STT message types
-only — transcripts are never written to it.
+`/tmp/picrophone-ext.log` keeps a trace of the launch, of STT message types
+and of each `tts` child's exit code and signal — never of the text itself.
+
+### Playback failures are reported
+
+A reply is spoken by a `picrophone tts` child that reads the text from stdin.
+That child's stderr used to be discarded and every ending counted as a reply
+that had played, so a synth that produced no audio said nothing. It now
+reports itself, naming the engine (`auto` when the config picks none):
+
+- `picrophone: picrophone tts (av) exited with status 1: …` — the synth
+  failed. The quoted stderr tail is what to capture in a report.
+- `… was killed by SIGSEGV` — the synth died on a signal nobody sent.
+- `… could not start: …` — the binary could not be executed at all.
+- `… produced no completion within 15s` — the safety cap killed it. That bound
+  scales with the reply, from 15s up to 120s.
+
+Barge-in, `/voice` off, a session shutdown and every normal reply stay silent.
+Anything stderr echoes back from the reply is scrubbed to `[spoken text]`
+before it is shown, and the reply itself is never written to
+`/tmp/picrophone-ext.log`.
 
 ### Unverified (validate by hand)
 
