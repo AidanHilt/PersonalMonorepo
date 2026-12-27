@@ -1090,12 +1090,13 @@ committing, so it has no branch at all).
 
 Further patches cover `picrophone`'s launch and its playback, see "Voice input
 (`picrophone`, macOS only)" below. Their payloads are the
-`picrophoneOpenDiagnostics`, `picrophoneVoiceLaunch` and
-`picrophoneTtsDiagnostics`
+`picrophoneOpenDiagnostics`, `picrophoneVoiceLaunch`,
+`picrophoneTtsDiagnostics` and `picrophoneTtsPlayback`
 strings in `extra-extensions.nix` rather than `substituteInPlace` blocks: a
 Nix string in a tracked file is what a flake's git source carries, so the same
 phase writes them beside `mac.ts` as `open-diagnostics.mjs`,
-`voice-launch.mjs` and `tts-diagnostics.mjs`. `mac.ts` itself only
+`voice-launch.mjs`, `tts-diagnostics.mjs` and `tts-playback.mjs`. `mac.ts`
+itself only
 gets one-line `substituteInPlace` edits, asserted the same way.
 
 `picrophone`'s dependency tree also has one lockfile-level special case, but it
@@ -1178,15 +1179,29 @@ without a process or a socket. The extension's own log
 (`/tmp/picrophone-ext.log`) records STT message TYPES plus each tts child's
 exit code and signal: transcripts and audio never reach it.
 
-**Playback diagnostics.** A reply is spoken by a `picrophone tts` child that
-reads the text from stdin, and `speak()` used to ignore that child's stderr and
-count exit, close and error alike as a reply that had played — so an engine that
-produced no audio (av and say both observed doing it) said nothing at all.
-`extra-extensions.nix`'s `picrophoneTtsDiagnostics` — written beside `mac.ts` as
-`tts-diagnostics.mjs` — turns exactly one of those signals into a single
-`warn`: a nonzero exit status, an unexpected signal, a spawn failure, or the
-safety timer's own timeout, each quoting the engine plus a bounded, scrubbed
-stderr tail. The sink travels through `SpeakOptions.warn` — `protocol.ts`
+**Playback diagnostics and the host-helper playback.** A reply is spoken by `picrophone tts`, whose process runs on the HOST: the sandbox cannot reach macOS audio (`tts say`/`tts av` are silent as `pi` while audible as the invoking user), so `speak()` no longer spawns it. `extra-extensions.nix`'s
+`picrophoneTtsPlayback` — written beside `mac.ts` as `tts-playback.mjs` — sends
+one authenticated `{token, tts: {text, engine, voice}}` request to the same
+helper socket the launch uses and keeps that connection open until the audio has
+finished, so the helper's answer IS the playback's outcome. `mac.ts` drives the
+returned handle exactly like the child it replaced (`stdin.end(text)`,
+`close`/`error`, `kill`), which is what keeps `SpeakHandle.done` and barge-in
+sequential: `done` resolves only when the host answered, and `kill()` closes the
+socket, which the helper treats as a hang-up and answers by killing the
+process group it started. There is deliberately no direct-spawn fallback; a
+session without `--voice` reports the actionable warning instead. The text is
+never in argv, never in the helper's environment, never in a log line and never
+in an error.
+
+A playback that produced no audio used to say nothing, because the old
+in-sandbox child had its stderr discarded and every ending counted as a reply
+that had played. `extra-extensions.nix`'s `picrophoneTtsDiagnostics` — written
+beside `mac.ts` as `tts-diagnostics.mjs` — still turns exactly one such signal
+into a single `warn`: the host's nonzero exit status, an unexpected signal, a
+helper refusal or timeout, or the safety timer's own timeout, each quoting the
+engine plus a bounded, scrubbed stderr tail (the helper hands back no synth
+output at all, so in practice the tail is empty).
+The sink travels through `SpeakOptions.warn` — `protocol.ts`
 declares it, `tts/system.ts` and `tts/qwen.ts` pass it on, and `index.ts` is the
 one place that owns a UI, so it answers with `ctx.ui.notify(…, "error")`.
 `exited(0, …)` and `stopped()` (barge-in, `/voice` off, session shutdown) settle
@@ -1195,8 +1210,8 @@ playback can never produce two warnings. The text handed to the synth is never
 logged: `redactSpokenText()` is built from it up front and replaces the whole
 text, its whitespace-collapsed form and each of its lines with `[spoken text]`
 before stderr is buffered, so the log file and the notification stay free of
-it. The module is pure — mac.ts injects the sinks and the safety bound — which
-is what makes it testable without a process.
+it. Both modules are pure — mac.ts injects the sinks and the safety bound — which
+is what makes them testable without a process.
 
 **The one socket grant.** `pi` binds the socket the app connects to
 (`tmpdir()/picrophone/stt-<pid>-<time>.sock`), and Seatbelt treats a pathname
@@ -1319,19 +1334,37 @@ the launcher) is the only way it starts:
   info file, the same trap that covers every startup failure between the
   helper's start and the `nono run`; the helper itself removes its socket
   and directory on every exit path, including a startup failure.
-- **Request.** One newline-terminated JSON object, bounded to 4096 bytes:
-  `{"token": ..., "argv": [...]}`. The helper compares the token in
-  constant time, accepts only picrophone's own `stt` option list
-  (`--socket`, `--silence-ms` 1..60000, `--locale`, `--on-device`,
-  `--engine apple|whisper`, `--model`), refuses every other token and any
-  repeat, requires the `--socket` value to be a direct child of
-  `/tmp/picrophone` named `stt-<pid>-<time>.sock`, a real socket (not a
-  symlink, not reached through one) owned by the `pi` account, and then
-  runs the fixed `/usr/bin/open` with an argv it builds itself. The app is
+- **Request.** One newline-terminated JSON object per connection, carrying
+  exactly one of `argv` (a launch) or `tts` (a playback). The helper compares
+  the token in constant time, refuses a request that carries both or neither,
+  and refuses any other field. A launch is bounded to 4096 bytes and accepts
+  only picrophone's own `stt` option list — `--socket`, `--silence-ms`
+  (1..60000), `--locale`, `--on-device`, `--engine apple|whisper`, `--model`
+  — each value validated and every other token refused; it then requires the
+  `--socket` value to be a direct child of `/tmp/picrophone` named
+  `stt-<pid>-<time>.sock`, a real socket (not a symlink, not reached through
+  one) owned by the `pi` account, and runs the fixed `/usr/bin/open` with an
+  argv it builds itself. The app is
   `--app` from the launcher — the read-only `pi-extra-extensions`
   `Picrophone.app` bundle, refused unless it is inside `/nix/store`, named
   `Picrophone.app` and not group/other-writable — never anything from a
   request. No shell is involved anywhere.
+- **The playback request.** `{"token": ..., "tts": {"text", "engine", "voice"}}`,
+  whose line is bounded to 32 KiB of text. The engine is `auto`, `av`, `say`,
+  `qwen` or absent; the voice is a bounded voice-identifier pattern or absent;
+  the text must be non-blank, valid UTF-8, NUL-free and inside the bound. The
+  child is the `picrophone` CLI in the same validated `--app` directory (never
+  a request-supplied path), run with the fixed argv `tts [--engine <e>]
+  [--voice <v>]` and the text on its **stdin** — never in argv, the
+  environment, a file or a log. Its stdout and stderr are discarded rather
+  than quoted, because an engine may echo the text; a failure is reported as
+  the status or signal alone. The connection stays open until the audio has
+  finished, so `{"ok":true}` means played. The child runs in its own process
+  group, and a client hang-up, an explicit stop, the request's own bound
+  (40s..3min, scaled by the text) or a helper shutdown each cancel it: SIGTERM
+  to the group, SIGKILL after `ttsStopGrace`, so a synth the binary forked
+  cannot outlive its playback. A shutdown also waits for the requests it
+  cancelled before the helper exits.
 - **What it does not authenticate.** The token authenticates a request, not
   a process: anything else running as `pi` reads the same environment and
   could speak for the session. The trust boundary is `pi`-as-session, the
@@ -1583,6 +1616,23 @@ Fixtures:
   puts the token in neither stdout nor stderr, removes its socket directory
   on shutdown, writes no info file at all when the ACL step fails, and
   refuses an info-file path that already exists.
+
+  The playback half is covered the same way, with the process itself a seam:
+  a request's text, engine and voice are validated against the allow lists (a
+  blank, NUL-carrying, non-UTF-8 or oversized text, an engine outside
+  `auto|av|say|qwen`, a path-shaped voice and a request carrying both a launch
+  and a playback all refused, and a refused request runs nothing); the argv the
+  helper builds is the fixed `tts` line and never carries the text; the
+  `picrophone` binary beside `--app` must be a regular, executable,
+  symlink-free, not-group/other-writable file inside the store root (absent,
+  relative, outside the store, a directory, non-executable and group-writable
+  all refused, and `run` refuses to start without it); the playback's bound is
+  floored at 40s, scaled by the text and capped at 3min; and over a real socket
+  pair the answer arrives only after the playback finished, with the text in
+  neither it nor the log. A client hang-up, the timeout and a helper shutdown
+  each cancel the playback's context (with the cause the refusal names), and a
+  nonzero status is reported as the fixed binary's own status. `runTTS` itself
+  is not executed: the pinned binary never runs in a check.
 - `picrophone-voice-launch` — picrophone's launch request: the
   `picrophoneVoiceLaunch` text `extra-extensions.nix` writes beside `mac.ts`
   as `voice-launch.mjs`, run under `node --test` against a fake clock and a
@@ -1598,6 +1648,25 @@ Fixtures:
   `requestVoiceLaunch({ argv: args.slice(3), log })`, keeps
   `launch.track(child)`, no longer spawns `open` itself, and never sends the
   app bundle. No process, socket, npm or host launcher.
+- `picrophone-tts-playback` — picrophone's spoken reply, which the HOST helper
+  produces: the `picrophoneTtsPlayback` text `extra-extensions.nix` writes
+  beside `mac.ts` as `tts-playback.mjs`, run under `node --test` against a fake
+  clock and a fake socket. Covered: no helper configured reports the actionable
+  `--voice` warning and connects nowhere; exactly one newline-terminated
+  `{token, tts}` request travels, carrying the text, the engine and the voice
+  and naming no executable and no app; an unset engine and voice are left out;
+  a partial answer settles nothing and an accepted one reports status 0 only
+  once the playback finished; a refusal quotes its bounded reason; an oversized
+  or unparseable answer is refused; a socket error, a bare close and a transport
+  that cannot be created are each reported; `kill()` releases the socket, settles
+  once and is not a failure; and nothing after the first outcome reports a
+  second one. Every case also asserts the spoken text reaches neither a log nor
+  an error. It then asserts the built bundle carries that exact text, that
+  `mac.ts` imports it and builds its playback handle with
+  `requestTtsPlayback(`, that `speak()` no longer builds a `tts` command line or
+  spawns the synth in the sandbox, and that neither `mac.ts` nor the module logs
+  the text.
+  No process, socket, npm or host launcher.
 - `picrophone-open-diagnostics` — picrophone's launch diagnostics: the
   `picrophoneOpenDiagnostics` text `extra-extensions.nix` writes beside
   `mac.ts`, run under `node --test` against a fake clock and a fake child.
@@ -1625,11 +1694,12 @@ Fixtures:
   the scrubber: the spoken text and each of its lines become `[spoken text]`,
   unrelated text survives, and a two-letter text — a common word rather than a
   needle — is left alone. It then asserts the built bundle carries that exact
-  text and that `mac.ts` wires it: stderr is piped, one `createTtsRun` call is
+  text and that `mac.ts` wires it: one `createTtsRun` call is
   handed the warn sink, the timeout and the scrubber, every
   `track`/`exited`/`spawnFailed`/`timedOut`/`stopped` call site, the timeout
   reporting before its SIGKILL, `kill()` marking the run stopped, no logging of
-  the spoken text, and no file writes from the module. Finally it follows the
+  the spoken text, no file writes from the module, and no in-sandbox tts spawn
+  left in `speak()`. Finally it follows the
   sink out to the UI: `SpeakOptions.warn` in `protocol.ts`, both TTS providers
   passing `opts.warn` on, and both `speak()` calls in `index.ts` handed
   `ctx.ui.notify`. No process, socket, npm or host launcher.

@@ -708,6 +708,271 @@
           });
         '';
 
+        # Test for picrophone's helper-hosted speech output, whose payload is
+        # extra-extensions.nix's picrophoneTtsPlayback. Every path is driven by a
+        # fake clock and a fake socket, so nothing here opens a connection or
+        # starts a process.
+        picrophoneTtsPlaybackTest = ''
+          import assert from "node:assert/strict";
+          import { EventEmitter } from "node:events";
+          import { test } from "node:test";
+
+          import {
+            TTS_PLAYBACK_NOT_ENABLED,
+            TTS_PLAYBACK_RESPONSE_LIMIT,
+            TTS_PLAYBACK_SOCKET_VAR,
+            TTS_PLAYBACK_TOKEN_VAR,
+            requestTtsPlayback,
+          } from "./tts-playback.mjs";
+
+          const SPOKEN = "the deployment finished at noon";
+
+          function fakeClock() {
+            const timers = [];
+            return {
+              schedule(run, ms) {
+                const timer = { run, ms, cancelled: false };
+                timers.push(timer);
+                return timer;
+              },
+              cancel(timer) {
+                timer.cancelled = true;
+              },
+              get pending() {
+                return timers.filter((timer) => !timer.cancelled);
+              },
+              fire() {
+                for (const timer of this.pending) {
+                  timer.cancelled = true;
+                  timer.run();
+                }
+              },
+            };
+          }
+
+          function fakeSocket() {
+            const emitter = new EventEmitter();
+            const socket = {
+              written: [],
+              destroyed: false,
+              on(event, listener) {
+                emitter.on(event, listener);
+                return socket;
+              },
+              setEncoding() {},
+              write(text) {
+                socket.written.push(text);
+              },
+              destroy() {
+                socket.destroyed = true;
+              },
+              emit(event, ...args) {
+                emitter.emit(event, ...args);
+              },
+            };
+            return socket;
+          }
+
+          function harness(options = {}) {
+            const clock = fakeClock();
+            const socket = fakeSocket();
+            const errors = [];
+            const closes = [];
+            const logs = [];
+            const connects = [];
+            const handle = requestTtsPlayback({
+              text: options.text === undefined ? SPOKEN : options.text,
+              engine: options.engine,
+              voiceId: options.voiceId,
+              env: options.env || {},
+              log: (message) => logs.push(message),
+              connect: (path) => {
+                connects.push(path);
+                if (options.connectThrows) throw new Error("no such socket");
+                return socket;
+              },
+              schedule: (run, ms) => clock.schedule(run, ms),
+            });
+            handle.on("error", (error) => errors.push(error.message));
+            handle.on("close", (code, signal) => closes.push({ code, signal }));
+            return { handle, socket, clock, errors, closes, logs, connects };
+          }
+
+          const enabled = {
+            [TTS_PLAYBACK_SOCKET_VAR]: "/tmp/pi-voice-abc/launch.sock",
+            [TTS_PLAYBACK_TOKEN_VAR]: "0f1e2d3c",
+          };
+
+          function leaksText(value) {
+            return String(value).includes(SPOKEN);
+          }
+
+          test("without the helper nothing is spoken and the warning says what to do", () => {
+            const { handle, socket, clock, errors, logs, connects } = harness({ env: {} });
+
+            handle.stdin.end();
+
+            assert.deepEqual(connects, []);
+            assert.deepEqual(errors, [], "the warning is delivered asynchronously");
+            assert.equal(socket.written.length, 0, "nothing may be spoken without the helper");
+            assert.equal(clock.pending.length, 1);
+
+            clock.fire();
+
+            assert.deepEqual(errors, [TTS_PLAYBACK_NOT_ENABLED]);
+            assert.match(errors[0], /--voice/);
+            assert.equal(leaksText(errors[0]), false);
+            assert.equal(leaksText(logs.join("\n")), false);
+          });
+
+          test("one authenticated request carries the text and names no executable", () => {
+            const { handle, socket, clock, errors, closes, logs } = harness({
+              env: enabled,
+              engine: "av",
+              voiceId: "com.apple.voice.compact.en-US.Samantha",
+            });
+
+            assert.equal(socket.written.length, 0, "the request waits for the text");
+            handle.stdin.end(SPOKEN);
+            socket.emit("connect");
+
+            assert.equal(socket.written.length, 1);
+            assert.ok(socket.written[0].endsWith("\n"), "the request is newline-terminated");
+            const request = JSON.parse(socket.written[0]);
+            assert.deepEqual(Object.keys(request).sort(), ["token", "tts"]);
+            assert.equal(request.token, enabled[TTS_PLAYBACK_TOKEN_VAR]);
+            assert.deepEqual(request.tts, {
+              text: SPOKEN,
+              engine: "av",
+              voice: "com.apple.voice.compact.en-US.Samantha",
+            });
+            assert.equal(socket.written[0].includes("picrophone"), false, "the request names no executable");
+            assert.equal(socket.written[0].includes("Picrophone.app"), false, "the request names no app");
+            assert.equal(leaksText(logs.join("\n")), false, "the trace keeps no part of the text");
+            assert.equal(clock.pending.length, 0, "a started playback schedules nothing");
+
+            socket.emit("data", '{"ok":true}\n');
+
+            assert.deepEqual(errors, []);
+            assert.deepEqual(closes, [{ code: 0, signal: null }]);
+            assert.equal(socket.destroyed, true, "the request socket is released");
+          });
+
+          test("an unset engine and voice are left out of the request", () => {
+            const { handle, socket } = harness({ env: enabled });
+            handle.stdin.end(SPOKEN);
+            socket.emit("connect");
+            assert.deepEqual(Object.keys(JSON.parse(socket.written[0]).tts), ["text"]);
+          });
+
+          test("the close reports a finished playback, not an accepted request", () => {
+            const { handle, socket, closes } = harness({ env: enabled });
+            handle.stdin.end(SPOKEN);
+            socket.emit("connect");
+            socket.emit("data", '{"ok"');
+            assert.deepEqual(closes, [], "a partial answer settles nothing");
+          });
+
+          test("a refusal quotes the helper's bounded reason and never the text", () => {
+            const { handle, socket, clock, errors, closes, logs } = harness({ env: enabled, engine: "say" });
+            handle.stdin.end(SPOKEN);
+            socket.emit("connect");
+            socket.emit("data", '{"ok":false,"error":"the tts text is 0 bytes, at most 32768 are allowed"}\n');
+            clock.fire();
+
+            assert.deepEqual(closes, []);
+            assert.equal(errors.length, 1);
+            assert.match(errors[0], /refused the playback/);
+            assert.match(errors[0], /at most 32768/);
+            assert.equal(leaksText(errors[0]), false);
+            assert.equal(leaksText(logs.join("\n")), false);
+          });
+
+          test("an answer without a reason still reports the refusal", () => {
+            const { handle, socket, clock, errors } = harness({ env: enabled });
+            handle.stdin.end(SPOKEN);
+            socket.emit("connect");
+            socket.emit("data", '{"ok":false}\n');
+            clock.fire();
+            assert.match(errors[0], /no reason given/);
+          });
+
+          test("an oversized or unparseable answer is refused", () => {
+            const huge = harness({ env: enabled });
+            huge.handle.stdin.end(SPOKEN);
+            huge.socket.emit("connect");
+            huge.socket.emit("data", "x".repeat(TTS_PLAYBACK_RESPONSE_LIMIT + 1));
+            huge.clock.fire();
+            assert.equal(huge.errors.length, 1);
+            assert.match(huge.errors[0], /larger than/);
+
+            const malformed = harness({ env: enabled });
+            malformed.handle.stdin.end(SPOKEN);
+            malformed.socket.emit("connect");
+            malformed.socket.emit("data", "not json\n");
+            malformed.clock.fire();
+            assert.match(malformed.errors[0], /not JSON/);
+          });
+
+          test("a socket error, a bare close and a transport failure are reported", () => {
+            const failed = harness({ env: enabled });
+            failed.handle.stdin.end(SPOKEN);
+            failed.socket.emit("connect");
+            failed.socket.emit("error", new Error("connect ENOENT"));
+            failed.clock.fire();
+            assert.equal(failed.errors.length, 1);
+            assert.match(failed.errors[0], /could not reach the voice helper/);
+            assert.match(failed.errors[0], /connect ENOENT/);
+
+            const closed = harness({ env: enabled });
+            closed.handle.stdin.end(SPOKEN);
+            closed.socket.emit("close");
+            closed.clock.fire();
+            assert.match(closed.errors[0], /closed the connection before the playback finished/);
+
+            const transport = harness({ env: enabled, connectThrows: true });
+            transport.handle.stdin.end(SPOKEN);
+            transport.clock.fire();
+            assert.match(transport.errors[0], /could not reach the voice helper: no such socket/);
+          });
+
+          test("kill stops the playback and settles the run once", () => {
+            const { handle, socket, errors, closes, logs } = harness({ env: enabled });
+            handle.stdin.end(SPOKEN);
+            socket.emit("connect");
+
+            handle.kill("SIGTERM");
+
+            assert.equal(socket.destroyed, true, "the helper sees the connection go away");
+            assert.deepEqual(closes, [{ code: null, signal: "SIGTERM" }]);
+            assert.deepEqual(errors, [], "a stop is not a failure");
+            assert.equal(leaksText(logs.join("\n")), false);
+
+            socket.emit("data", '{"ok":false,"error":"late"}\n');
+            socket.emit("close");
+            handle.kill("SIGKILL");
+
+            assert.deepEqual(closes, [{ code: null, signal: "SIGTERM" }]);
+            assert.deepEqual(errors, []);
+          });
+
+          test("nothing after the first outcome reports a second one", () => {
+            const { handle, socket, clock, errors, closes } = harness({ env: enabled });
+            handle.stdin.end(SPOKEN);
+            socket.emit("connect");
+            socket.emit("data", '{"ok":true}\n');
+
+            socket.emit("data", '{"ok":false,"error":"late"}\n');
+            socket.emit("error", new Error("late"));
+            socket.emit("close");
+            handle.kill("SIGTERM");
+            clock.fire();
+
+            assert.deepEqual(errors, []);
+            assert.deepEqual(closes, [{ code: 0, signal: null }]);
+          });
+        '';
+
         fixtureChecks = {
           # approval-helper's package build runs `go test ./...` (see its
           # doCheck/checkPhase above); this named check keeps that tested
@@ -1769,9 +2034,11 @@
                 cmp -s "$work/tts-diagnostics.mjs" "$native/tts-diagnostics.mjs" ||
                   fail "the module beside mac.ts is not the payload this check ran"
 
-                # The synth's stderr is captured, so its tail can be quoted.
-                grep -Fq 'stdio: ["pipe", "ignore", "pipe"]' "$mac" ||
-                  fail "speak() does not capture the tts child's stderr"
+                # The synth itself never runs in the sandbox: speak() asks the host
+                # helper instead (see the picrophone-tts-playback check).
+                if grep -Fq 'spawn(BIN, args, { stdio: ["pipe", "ignore", "ignore"] });' "$mac"; then
+                  fail "speak() still spawns the tts binary inside the sandbox"
+                fi
 
                 for needle in \
                   'from "./tts-diagnostics.mjs"' \
@@ -1814,6 +2081,83 @@
                 fi
                 if grep -Fq 'appendFileSync' "$work/tts-diagnostics.mjs"; then
                   fail "the tts diagnostics module writes to disk"
+                fi
+
+                touch $out
+              '';
+
+          # picrophone's speech output goes to the host helper instead of a
+          # sandboxed `picrophone tts` child (see extra-extensions.nix's
+          # picrophoneTtsPlayback and IMPLEMENTERS.md "Voice input (picrophone,
+          # macOS only)"). The payload's decision logic runs deterministically
+          # under `node --test` with a fake clock and a fake socket, and the source
+          # the build actually ships is asserted to be wired to it, with the spoken
+          # text confined to the request body.
+          picrophone-tts-playback =
+            pkgs.runCommand "picrophone-tts-playback-check"
+              {
+                nativeBuildInputs = [
+                  pkgs.bash
+                  pkgs.coreutils
+                  pkgs.gnugrep
+                  pkgs.nodejs_24
+                ];
+                ttsPlayback = self.packages.${system}.pi-extra-extensions.picrophoneTtsPlayback;
+                ttsPlaybackTest = picrophoneTtsPlaybackTest;
+                bundle = self.packages.${system}.pi-extra-extensions;
+              }
+              ''
+                set -eu
+                work="$PWD/work"
+                mkdir -p "$work/home" "$work/tmp"
+                export HOME="$work/home"
+                export TMPDIR="$work/tmp"
+
+                fail() {
+                  echo "picrophone-tts-playback-check FAIL: $*" >&2
+                  exit 1
+                }
+
+                # Byte-identical to what installPhase writes beside mac.ts.
+                printf '%s' "$ttsPlayback" > "$work/tts-playback.mjs"
+                printf '%s' "$ttsPlaybackTest" > "$work/tts-playback.test.mjs"
+
+                # No helper, one request, a finished playback, a refusal, a broken
+                # transport, a barge-in and the no-second-outcome rule, all with no
+                # process or socket involved.
+                (cd "$work" && node --test tts-playback.test.mjs) ||
+                  fail "the tts playback request tests failed"
+
+                native="$bundle/node_modules/picrophone/extension/voice/native"
+                mac="$native/mac.ts"
+                [ -f "$mac" ] || fail "the built bundle is missing $mac"
+                cmp -s "$work/tts-playback.mjs" "$native/tts-playback.mjs" ||
+                  fail "the module beside mac.ts is not the payload this check ran"
+
+                for needle in \
+                  'from "./tts-playback.mjs"' \
+                  'requestTtsPlayback({' \
+                  'tts.track(child);'
+                do
+                  grep -Fq "$needle" "$mac" ||
+                    fail "mac.ts is not wired to the host helper ('$needle' absent)"
+                done
+
+                # The synth never runs in the sandbox, and the text is never an
+                # argument to anything.
+                if grep -Fq 'args.push("--voice", opts.voiceId);' "$mac"; then
+                  fail "mac.ts still builds the tts command line inside the sandbox"
+                fi
+                if grep -Fq 'spawn(BIN, args, { stdio: ["pipe", "ignore", "ignore"] });' "$mac"; then
+                  fail "speak() still spawns the tts binary inside the sandbox"
+                fi
+
+                # The spoken text reaches neither the log file nor a module's log.
+                if grep -Eq 'log\([^)]*text' "$mac"; then
+                  fail "mac.ts logs the spoken text"
+                fi
+                if grep -Eq 'log\([^)]*(text|spoken)' "$work/tts-playback.mjs"; then
+                  fail "tts-playback.mjs logs the spoken text"
                 fi
 
                 touch $out

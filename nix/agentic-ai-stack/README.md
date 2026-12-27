@@ -522,8 +522,10 @@ swapping engines. macOS 13 or newer is required.
 
 ### First use: app, permissions, model
 
-The extension is a thin client: recording, transcription and speech all
-happen in a separately launched **Picrophone.app**. Because nothing in the
+The extension is a thin client: recording and transcription happen in a
+separately launched **Picrophone.app**, and speech output is produced by the
+pinned `picrophone` binary through the same host-side helper (see "Playback
+failures are reported" below). Because nothing in the
 sandbox may reach macOS LaunchServices, the app is started for the session by
 a small **host-side helper** (`voice-launch-helper`, run as you, from the
 `--voice` launch — see "What this stack does" below): the extension sends it
@@ -651,7 +653,10 @@ One narrow sandbox grant exists for voice input, and nothing else:
   launcher's own `EXIT` trap — the same teardown that covers every startup
   failure.
 - **The request, and what the helper refuses.** One newline-terminated JSON
-  object per launch: `{"token": ..., "argv": [...]}`. The helper
+  object per connection, carrying exactly one of a launch
+  (`{"token": ..., "argv": [...]}`) or a playback
+  (`{"token": ..., "tts": {"text": ..., "engine": ..., "voice": ...}}`). The
+  helper refuses a request that carries both or neither. For a launch it
   (a) compares the token in constant time, (b) accepts only picrophone's own
   `stt` option list — `--socket`, `--silence-ms`, `--locale`, `--on-device`,
   `--engine apple|whisper`, `--model` — each value validated and every other
@@ -663,6 +668,11 @@ One narrow sandbox grant exists for voice input, and nothing else:
   choice: the read-only `pi-extra-extensions` store output, refused unless it
   is inside `/nix/store`, named `Picrophone.app` and not group/other-writable.
   Launch failures come back as one bounded message quoting `open`'s stderr.
+  A playback is bounded to 32 KiB of text, an engine from `auto|av|say|qwen`
+  and a voice identifier, and runs the `picrophone` binary from that same
+  bundle with the text on stdin; it answers after the audio finished, reports
+  only a status or signal, and is killed as a process group if the connection
+  closes, the bound expires or the helper shuts down.
   Without `--voice` there is no helper and no fallback: `/voice` reports that
   voice input is not enabled for this session and that it should be relaunched
   with `start-agent.sh --voice`, which is also what a `nix run .#shell`
@@ -736,17 +746,31 @@ and of each `tts` child's exit code and signal — never of the text itself.
 
 ### Playback failures are reported
 
-A reply is spoken by a `picrophone tts` child that reads the text from stdin.
-That child's stderr used to be discarded and every ending counted as a reply
-that had played, so a synth that produced no audio said nothing. It now
-reports itself, naming the engine (`auto` when the config picks none):
+A reply is spoken by `picrophone tts` on the HOST: the sandboxed process cannot
+start the synth itself (as `pi`, both `tts say` and `tts av` exited 0 and
+produced no audio, while the same commands were audible as the invoking user),
+so `speak()` asks the same host helper that launches the app, and the helper
+runs the pinned `picrophone` binary from the app's own bundle as you. The text
+travels on the child's stdin, never in an argument, an environment variable, a
+file or a log.
 
-- `picrophone: picrophone tts (av) exited with status 1: …` — the synth
-  failed. The quoted stderr tail is what to capture in a report.
+The request's connection stays open until the audio has finished, so the
+helper's answer is the real outcome, and a failed one is reported, naming the
+engine (`auto` when the config picks none):
+
+- `picrophone: picrophone tts (av) exited with status 1` — the synth failed.
+  The text itself never comes back: an engine may echo it, so the helper
+  discards the synth's output and reports only its status.
 - `… was killed by SIGSEGV` — the synth died on a signal nobody sent.
-- `… could not start: …` — the binary could not be executed at all.
+- `… could not start: …` — the helper refused the request or could not run the
+  pinned binary (an option outside picrophone's own list, a text past the
+  32 KiB bound, no `--voice` in this session).
 - `… produced no completion within 15s` — the safety cap killed it. That bound
-  scales with the reply, from 15s up to 120s.
+  scales with the reply, from 15s up to 120s; the helper applies its own
+  backstop of 40s to 3min.
+- `… was cancelled: the client closed the connection` — barge-in, `/voice` off
+  or a dead session took the playback with it (the helper kills the whole
+  process group it started, so a forked synth cannot survive).
 
 Barge-in, `/voice` off, a session shutdown and every normal reply stay silent.
 Anything stderr echoes back from the reply is scrubbed to `[spoken text]`
@@ -791,7 +815,13 @@ decision:
    into `PI_CODING_AGENT_DIR`; if the copy or any store rewriting disturbs
    the bundle, Gatekeeper refuses it and TCC grants tied to the old signature
    stop applying.
-5. **Resource cleanup.** The microphone is held by the app, not by `pi`. If a
+5. **Speech output through the helper.** A reply's audio is produced by the
+   pinned `picrophone` binary run by the host helper as you (the sandboxed
+   synth produced no sound while both `tts say` and `tts av` exited 0). That
+   the helper runs it, streams the text on stdin and reports the real status is
+   pinned by its own tests and the extension's, but whether audio actually
+   reaches the speakers this way has not been exercised on hardware.
+6. **Resource cleanup.** The microphone is held by the app, not by `pi`. If a
    session dies mid-recording, or you change `--name` with a recording open,
    quit the helper (`osascript -e 'quit app "Picrophone"'`) and remove any
    stale socket left under the payload's `tmpdir()/picrophone` before

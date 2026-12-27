@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"os"
 	"os/exec"
@@ -15,6 +16,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -79,12 +81,17 @@ func (c *fakeConn) SetDeadline(time.Time) error      { return nil }
 func (c *fakeConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *fakeConn) SetWriteDeadline(time.Time) error { return nil }
 
-// harness serves one request through a server whose app launch is stubbed,
-// capturing the argv the helper would have handed to /usr/bin/open.
+// harness serves one request through a server whose app launch and playback
+// are stubbed, capturing the argv the helper would have handed to /usr/bin/open,
+// the invocation a playback would have run, and everything the helper logged.
 type harness struct {
 	srv      *server
+	ctx      context.Context
+	stop     context.CancelFunc
 	sttDir   string
 	launched []string
+	plays    []ttsInvocation
+	logs     bytes.Buffer
 }
 
 func newHarness(t *testing.T, token string) *harness {
@@ -95,10 +102,17 @@ func newHarness(t *testing.T, token string) *harness {
 	if err != nil {
 		t.Fatalf("newSocketValidator: %v", err)
 	}
-	h := &harness{srv: newServer("/nix/store/x/Picrophone.app", validator, token, nil), sttDir: sttDir}
+	ctx, stop := context.WithCancel(context.Background())
+	t.Cleanup(stop)
+	h := &harness{ctx: ctx, stop: stop, sttDir: sttDir}
+	h.srv = newServer(ctx, "/nix/store/x/Picrophone.app", "/nix/store/x/picrophone", validator, token, log.New(&h.logs, "", 0))
 	h.srv.runOpen = func(_ context.Context, argv []string) (string, error) {
 		h.launched = argv
 		return "", nil
+	}
+	h.srv.play = func(_ context.Context, inv ttsInvocation) error {
+		h.plays = append(h.plays, inv)
+		return nil
 	}
 	return h
 }
@@ -110,6 +124,68 @@ func (h *harness) sttSocket(t *testing.T, name string) string {
 		socketFixture(t, h.sttDir, name)
 	}
 	return path
+}
+
+// pipe is one request served over a real duplex socket pair: the client side
+// stays open, and under the test's control, for as long as the helper is
+// watching it for a hang-up.
+type pipe struct {
+	client net.Conn
+	sent   chan struct{}
+	done   chan struct{}
+}
+
+// servePipe starts one request on a pipe and returns its client side.
+func (h *harness) servePipe(t *testing.T, request string) *pipe {
+	t.Helper()
+	client, server := net.Pipe()
+	p := &pipe{client: client, sent: make(chan struct{}), done: make(chan struct{})}
+	go func() {
+		h.srv.handle(server)
+		close(p.done)
+	}()
+	go func() {
+		defer close(p.sent)
+		_, _ = client.Write([]byte(request))
+	}()
+	t.Cleanup(func() { client.Close() })
+	return p
+}
+
+// readResponse reads one decoded answer, on a deadline so a helper that never
+// answers fails the test instead of hanging it.
+func readResponse(t *testing.T, conn net.Conn) (launchResponse, string) {
+	t.Helper()
+	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatalf("setting a read deadline: %v", err)
+	}
+	var raw strings.Builder
+	buf := make([]byte, 256)
+	for !strings.Contains(raw.String(), "\n") {
+		n, err := conn.Read(buf)
+		if n > 0 {
+			raw.Write(buf[:n])
+		}
+		if err != nil && !strings.Contains(raw.String(), "\n") {
+			t.Fatalf("reading the answer %q: %v", raw.String(), err)
+		}
+	}
+	line := raw.String()[:strings.Index(raw.String(), "\n")]
+	var resp launchResponse
+	if err := json.Unmarshal([]byte(line), &resp); err != nil {
+		t.Fatalf("decoding the answer %q: %v", line, err)
+	}
+	return resp, raw.String()
+}
+
+// ttsLine renders one playback request in the shape the extension sends it.
+func ttsLine(t *testing.T, token string, req ttsRequest) string {
+	t.Helper()
+	data, err := json.Marshal(launchRequest{Token: token, TTS: &req})
+	if err != nil {
+		t.Fatalf("encoding the request: %v", err)
+	}
+	return string(data) + "\n"
 }
 
 // do serves one request through handle() and returns both the decoded answer
@@ -693,6 +769,399 @@ func TestHandleReportsAFailedLaunch(t *testing.T) {
 	}
 }
 
+func TestParseTTSRequestAcceptsAllowListedOptions(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		req  ttsRequest
+		want []string
+	}{
+		{
+			name: "the text alone",
+			req:  ttsRequest{Text: "the deployment finished at noon"},
+			want: []string{"tts"},
+		},
+		{
+			name: "every option",
+			req:  ttsRequest{Text: "the deployment finished at noon", Engine: "av", Voice: "com.apple.voice.compact.en-US.Samantha"},
+			want: []string{"tts", "--engine", "av", "--voice", "com.apple.voice.compact.en-US.Samantha"},
+		},
+		{
+			name: "auto as the engine",
+			req:  ttsRequest{Text: "hello", Engine: "auto"},
+			want: []string{"tts", "--engine", "auto"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts, err := parseTTSRequest(&tc.req)
+			if err != nil {
+				t.Fatalf("parseTTSRequest: %v", err)
+			}
+			if opts.text != tc.req.Text {
+				t.Errorf("text = %q, want the request's own text", opts.text)
+			}
+			if got := strings.Join(opts.argv(), " "); got != strings.Join(tc.want, " ") {
+				t.Errorf("argv = %q, want %q", opts.argv(), tc.want)
+			}
+		})
+	}
+}
+
+func TestParseTTSRequestRejectsEverythingElse(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		req  *ttsRequest
+	}{
+		{"no request", nil},
+		{"empty text", &ttsRequest{Text: ""}},
+		{"blank text", &ttsRequest{Text: " \n\t "}},
+		{"text past the bound", &ttsRequest{Text: strings.Repeat("a", maxTTSBytes+1)}},
+		{"a NUL byte in the text", &ttsRequest{Text: "hello\x00world"}},
+		{"invalid UTF-8", &ttsRequest{Text: "hello\xff"}},
+		{"an engine outside the list", &ttsRequest{Text: "hi", Engine: "open"}},
+		{"an engine that is a command line", &ttsRequest{Text: "hi", Engine: "say --volume 0"}},
+		{"an engine with a path", &ttsRequest{Text: "hi", Engine: "/bin/sh"}},
+		{"a voice that is a path", &ttsRequest{Text: "hi", Voice: "../../bin/sh"}},
+		{"a voice with punctuation", &ttsRequest{Text: "hi", Voice: "Samantha; rm -rf /"}},
+		{"a voice past the bound", &ttsRequest{Text: "hi", Voice: strings.Repeat("v", 65)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parseTTSRequest(tc.req); err == nil {
+				t.Fatalf("parseTTSRequest(%+v) accepted an invalid playback request", tc.req)
+			}
+		})
+	}
+}
+
+// The text is spoken through stdin only: no request can put it in the argv the
+// helper builds, and the helper never runs an executable a request named.
+func TestTTSArgvPinsTheSubcommandAndKeepsTheTextOffIt(t *testing.T) {
+	if ttsBinaryName != "picrophone" {
+		t.Fatalf("ttsBinaryName = %q, want the fixed picrophone CLI", ttsBinaryName)
+	}
+	const spoken = "a spoken secret"
+	opts := ttsOptions{text: spoken, engine: "qwen", voice: "Vivian"}
+	argv := opts.argv()
+	if len(argv) == 0 || argv[0] != "tts" {
+		t.Fatalf("argv = %q, want the fixed tts subcommand first", argv)
+	}
+	for _, arg := range argv {
+		if strings.Contains(arg, spoken) {
+			t.Fatalf("argv = %q carries the spoken text", argv)
+		}
+		if strings.ContainsAny(arg, "/\n\x00") {
+			t.Fatalf("argv = %q carries a path or a control byte", argv)
+		}
+	}
+}
+
+func TestTTSTimeoutScalesWithTheTextAndStaysBounded(t *testing.T) {
+	if got := ttsPlaybackTimeout(1); got != ttsPlaybackMin {
+		t.Errorf("ttsPlaybackTimeout(1) = %s, want the floor %s", got, ttsPlaybackMin)
+	}
+	if got := ttsPlaybackTimeout(400); got != 100*time.Second {
+		t.Errorf("ttsPlaybackTimeout(400) = %s, want 100s", got)
+	}
+	if got := ttsPlaybackTimeout(maxTTSBytes); got != ttsPlaybackMax {
+		t.Errorf("ttsPlaybackTimeout(maxTTSBytes) = %s, want the ceiling %s", got, ttsPlaybackMax)
+	}
+}
+
+func TestValidateTTSBinaryPinsTheStoreBinary(t *testing.T) {
+	store := shortTempDir(t)
+	binDir := filepath.Join(store, "abc-pi-extra-extensions", "node_modules", "picrophone-darwin", "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("creating the fixture bin directory: %v", err)
+	}
+	binary := filepath.Join(binDir, ttsBinaryName)
+	if err := os.WriteFile(binary, []byte("#!/bin/sh\n"), 0o555); err != nil {
+		t.Fatalf("creating the fixture binary: %v", err)
+	}
+	realStore, err := filepath.EvalSymlinks(store)
+	if err != nil {
+		t.Fatalf("resolving the fixture store: %v", err)
+	}
+	realBinary := filepath.Join(realStore, "abc-pi-extra-extensions", "node_modules", "picrophone-darwin", "bin", ttsBinaryName)
+	got, err := validateTTSBinary(binary, store)
+	if err != nil {
+		t.Fatalf("validateTTSBinary(%q): %v", binary, err)
+	}
+	if got != realBinary {
+		t.Errorf("validateTTSBinary = %q, want the resolved %q", got, realBinary)
+	}
+
+	// Each refusal names the binary, so each fixture sits in its own directory.
+	fixture := func(t *testing.T, dir string, perm os.FileMode) string {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("creating %s: %v", dir, err)
+		}
+		path := filepath.Join(dir, ttsBinaryName)
+		if err := os.WriteFile(path, []byte("#!/bin/sh\n"), perm); err != nil {
+			t.Fatalf("creating %s: %v", path, err)
+		}
+		// Explicit, because the process umask clears write bits on create.
+		if err := os.Chmod(path, perm); err != nil {
+			t.Fatalf("setting %s's mode: %v", path, err)
+		}
+		return path
+	}
+
+	// A directory where the binary should be is not the binary either.
+	directoryCase := filepath.Join(binDir, "directory", ttsBinaryName)
+	if err := os.MkdirAll(directoryCase, 0o755); err != nil {
+		t.Fatalf("creating the directory fixture: %v", err)
+	}
+	outside := fixture(t, shortTempDir(t), 0o555)
+	notExecutable := fixture(t, filepath.Join(binDir, "not-executable"), 0o644)
+	groupWritable := fixture(t, filepath.Join(binDir, "group-writable"), 0o575)
+
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"empty", ""},
+		{"relative", ttsBinaryName},
+		{"outside the store", outside},
+		{"a directory", directoryCase},
+		{"absent", filepath.Join(binDir, "absent", ttsBinaryName)},
+		{"not executable", notExecutable},
+		{"group writable", groupWritable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := validateTTSBinary(tc.path, store); err == nil {
+				t.Fatalf("validateTTSBinary(%q) accepted an unpinned binary", tc.path)
+			}
+		})
+	}
+}
+
+// gatePlay installs a playback that blocks until its context is cancelled, and
+// reports the cause that cancelled it.
+func (h *harness) gatePlay(t *testing.T) (<-chan struct{}, <-chan error) {
+	t.Helper()
+	started := make(chan struct{})
+	causes := make(chan error, 1)
+	var once sync.Once
+	h.srv.play = func(ctx context.Context, _ ttsInvocation) error {
+		once.Do(func() { close(started) })
+		<-ctx.Done()
+		causes <- context.Cause(ctx)
+		return ctx.Err()
+	}
+	return started, causes
+}
+
+// waitFor returns the next value on ch, or fails the test.
+func waitFor[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	select {
+	case value := <-ch:
+		return value
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+	var zero T
+	return zero
+}
+
+// One playback runs the pinned binary with the request's options, keeps the
+// connection open until the audio has played, and answers only then.
+func TestHandleTTSPlaysThroughThePinnedBinary(t *testing.T) {
+	h := newHarness(t, "session-token")
+	const spoken = "the deployment finished at noon"
+	started := make(chan ttsInvocation, 1)
+	release := make(chan struct{})
+	h.srv.play = func(ctx context.Context, inv ttsInvocation) error {
+		started <- inv
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	p := h.servePipe(t, ttsLine(t, "session-token", ttsRequest{Text: spoken, Engine: "av", Voice: "Samantha"}))
+	inv := waitFor(t, started, "the playback to start")
+	if inv.binary != h.srv.ttsBin {
+		t.Fatalf("playback binary = %q, want the pinned %q", inv.binary, h.srv.ttsBin)
+	}
+	if got := strings.Join(inv.argv, " "); got != "tts --engine av --voice Samantha" {
+		t.Fatalf("playback argv = %q, want the fixed tts command line", got)
+	}
+	if inv.text != spoken {
+		t.Fatalf("playback text = %q, want the request's text on stdin", inv.text)
+	}
+
+	// Nothing is answered while the audio is still playing.
+	if err := p.client.SetReadDeadline(time.Now().Add(150 * time.Millisecond)); err != nil {
+		t.Fatalf("setting a read deadline: %v", err)
+	}
+	if _, err := p.client.Read(make([]byte, 64)); err == nil {
+		t.Fatal("the helper answered before the playback finished")
+	}
+
+	close(release)
+	resp, raw := readResponse(t, p.client)
+	if !resp.OK || resp.Error != "" {
+		t.Fatalf("response = %+v, want the playback to have been accepted", resp)
+	}
+	if strings.Contains(raw, spoken) {
+		t.Fatalf("the answer carries the spoken text: %q", raw)
+	}
+	if logs := h.logs.String(); strings.Contains(logs, spoken) {
+		t.Fatalf("the log carries the spoken text: %q", logs)
+	}
+	waitFor(t, p.done, "the request to finish")
+}
+
+func TestHandleTTSRefusesBadRequests(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		request func(h *harness) string
+		want    string
+	}{
+		{
+			name:    "a bad token",
+			request: func(*harness) string { return ttsLine(t, "wrong", ttsRequest{Text: "hi"}) },
+			want:    "invalid session token",
+		},
+		{
+			name: "both a launch and a playback",
+			request: func(h *harness) string {
+				data, err := json.Marshal(launchRequest{
+					Token: "session-token",
+					Argv:  []string{"stt", "--socket", h.sttSocket(t, "stt-81-1700000000.sock")},
+					TTS:   &ttsRequest{Text: "hi"},
+				})
+				if err != nil {
+					t.Fatalf("encoding the request: %v", err)
+				}
+				return string(data) + "\n"
+			},
+			want: "both",
+		},
+		{
+			name:    "neither a launch nor a playback",
+			request: func(*harness) string { return `{"token":"session-token"}` + "\n" },
+			want:    "neither",
+		},
+		{
+			name: "an unknown field",
+			request: func(*harness) string {
+				return `{"token":"session-token","tts":{"text":"hi"},"exec":"/bin/sh"}` + "\n"
+			},
+			want: "not valid JSON",
+		},
+		{
+			name:    "blank text",
+			request: func(*harness) string { return ttsLine(t, "session-token", ttsRequest{Text: "  \n\t "}) },
+			want:    "no text",
+		},
+		{
+			name:    "an engine outside the list",
+			request: func(*harness) string { return ttsLine(t, "session-token", ttsRequest{Text: "hi", Engine: "open"}) },
+			want:    "not one of",
+		},
+		{
+			name:    "a voice that is a path",
+			request: func(*harness) string { return ttsLine(t, "session-token", ttsRequest{Text: "hi", Voice: "/bin/sh"}) },
+			want:    "voice",
+		},
+		{
+			name: "text past the bound",
+			request: func(*harness) string {
+				return ttsLine(t, "session-token", ttsRequest{Text: strings.Repeat("a", maxTTSBytes+1)})
+			},
+			want: "at most",
+		},
+		{
+			name:    "a request line past the bound",
+			request: func(*harness) string { return strings.Repeat("a", maxRequestBytes+16) + "\n" },
+			want:    "larger than",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, "session-token")
+			resp, _ := h.do(t, tc.request(h))
+			if resp.OK || !strings.Contains(resp.Error, tc.want) {
+				t.Fatalf("response = %+v, want a refusal mentioning %q", resp, tc.want)
+			}
+			if len(h.plays) != 0 {
+				t.Fatalf("a rejected playback still ran %+v", h.plays)
+			}
+			if h.launched != nil {
+				t.Fatalf("a rejected playback still launched %q", h.launched)
+			}
+		})
+	}
+}
+
+// A client that hangs up is barge-in: the host process behind the playback is
+// cancelled with it.
+func TestHandleTTSCancelsOnClientDisconnect(t *testing.T) {
+	h := newHarness(t, "session-token")
+	const spoken = "a spoken secret"
+	started, causes := h.gatePlay(t)
+	p := h.servePipe(t, ttsLine(t, "session-token", ttsRequest{Text: spoken}))
+	waitFor(t, started, "the playback to start")
+	if err := p.client.Close(); err != nil {
+		t.Fatalf("closing the client side: %v", err)
+	}
+	if cause := waitFor(t, causes, "the playback to be cancelled"); !errors.Is(cause, errClientGone) {
+		t.Fatalf("cause = %v, want the client-gone cause", cause)
+	}
+	waitFor(t, p.done, "the request to finish")
+	if logs := h.logs.String(); strings.Contains(logs, spoken) {
+		t.Fatalf("the log carries the spoken text: %q", logs)
+	}
+}
+
+func TestHandleTTSTimesOut(t *testing.T) {
+	h := newHarness(t, "session-token")
+	h.srv.ttsTimeout = func(int) time.Duration { return 30 * time.Millisecond }
+	_, causes := h.gatePlay(t)
+	p := h.servePipe(t, ttsLine(t, "session-token", ttsRequest{Text: "hi"}))
+	if cause := waitFor(t, causes, "the playback to time out"); !errors.Is(cause, errPlaybackTimeout) {
+		t.Fatalf("cause = %v, want the timeout cause", cause)
+	}
+	resp, _ := readResponse(t, p.client)
+	if resp.OK || !strings.Contains(resp.Error, "did not finish") {
+		t.Fatalf("response = %+v, want a timeout refusal", resp)
+	}
+}
+
+// A helper shutting down takes the playback with it instead of leaving a synth
+// running on the host.
+func TestHandleTTSCancelsOnSessionShutdown(t *testing.T) {
+	h := newHarness(t, "session-token")
+	started, causes := h.gatePlay(t)
+	p := h.servePipe(t, ttsLine(t, "session-token", ttsRequest{Text: "hi"}))
+	waitFor(t, started, "the playback to start")
+	h.stop()
+	if cause := waitFor(t, causes, "the playback to be cancelled"); !errors.Is(cause, context.Canceled) {
+		t.Fatalf("cause = %v, want the session's own cancellation", cause)
+	}
+	resp, _ := readResponse(t, p.client)
+	if resp.OK || !strings.Contains(resp.Error, "shutting down") {
+		t.Fatalf("response = %+v, want a shutdown refusal", resp)
+	}
+}
+
+func TestHandleTTSReportsAFailedPlayback(t *testing.T) {
+	h := newHarness(t, "session-token")
+	const spoken = "the deployment finished at noon"
+	h.srv.play = func(context.Context, ttsInvocation) error { return errors.New("exit status 3") }
+	p := h.servePipe(t, ttsLine(t, "session-token", ttsRequest{Text: spoken}))
+	resp, raw := readResponse(t, p.client)
+	if resp.OK || !strings.Contains(resp.Error, "exit status 3") {
+		t.Fatalf("response = %+v, want the fixed binary's own status", resp)
+	}
+	if strings.Contains(raw, spoken) || strings.Contains(h.logs.String(), spoken) {
+		t.Fatalf("the failure carries the spoken text: %q / %q", raw, h.logs.String())
+	}
+}
+
 func TestBoundedBufferKeepsTheTail(t *testing.T) {
 	buf := &boundedBuffer{limit: 8}
 	buf.Write([]byte("1234"))
@@ -728,6 +1197,29 @@ func TestRunRefusesAnUnpinnedApp(t *testing.T) {
 	}
 }
 
+// A pinned app without its sibling picrophone CLI stops startup: the playback
+// binary is never taken from anywhere else, and never from a request.
+func TestRunRefusesAnUnpinnedTTSBinary(t *testing.T) {
+	store := shortTempDir(t)
+	binDir := filepath.Join(store, "abc-pi-extra-extensions", "node_modules", "picrophone-darwin", "bin")
+	app := filepath.Join(binDir, appBundleName)
+	if err := os.MkdirAll(app, 0o755); err != nil {
+		t.Fatalf("creating the fixture bundle: %v", err)
+	}
+	if err := os.Chmod(app, 0o555); err != nil {
+		t.Fatalf("making the fixture bundle read-only: %v", err)
+	}
+	original := storeRootPrefix
+	storeRootPrefix = store
+	t.Cleanup(func() { storeRootPrefix = original })
+
+	var stdout, stderr strings.Builder
+	err := run([]string{"--app", app, "--info-file", filepath.Join(shortTempDir(t), "info.json")}, &stdout, &stderr)
+	if err == nil || !strings.Contains(err.Error(), ttsBinaryName) {
+		t.Fatalf("run without a pinned tts binary returned %v, want it named", err)
+	}
+}
+
 func TestNewTokenIsLongAndUnique(t *testing.T) {
 	first, err := newToken()
 	if err != nil {
@@ -752,7 +1244,7 @@ func TestReadRequestLineTimesOut(t *testing.T) {
 	defer client.Close()
 	defer server.Close()
 	start := time.Now()
-	if _, err := readRequestLine(server); err == nil {
+	if _, err := readRequestLine(server, maxRequestBytes); err == nil {
 		t.Fatal("readRequestLine accepted a request that was never written")
 	}
 	if elapsed := time.Since(start); elapsed > requestReadTimeout+2*time.Second {
@@ -761,16 +1253,24 @@ func TestReadRequestLineTimesOut(t *testing.T) {
 }
 
 // storeFixture builds a pinned-bundle shape inside a throwaway store root and
-// points storeRootPrefix at it for the duration of the test.
+// points storeRootPrefix at it for the duration of the test. The picrophone CLI
+// sits beside the app bundle, as it does in the real output.
 func storeFixture(t *testing.T) string {
 	t.Helper()
 	store := shortTempDir(t)
-	app := filepath.Join(store, "abc-pi-extra-extensions", "node_modules", "picrophone-darwin", "bin", appBundleName)
+	binDir := filepath.Join(store, "abc-pi-extra-extensions", "node_modules", "picrophone-darwin", "bin")
+	app := filepath.Join(binDir, appBundleName)
 	if err := os.MkdirAll(app, 0o755); err != nil {
 		t.Fatalf("creating the fixture bundle: %v", err)
 	}
 	if err := os.Chmod(app, 0o555); err != nil {
 		t.Fatalf("making the fixture bundle read-only: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, ttsBinaryName), []byte("#!/bin/sh\n"), 0o555); err != nil {
+		t.Fatalf("creating the fixture tts binary: %v", err)
+	}
+	if err := os.Chmod(filepath.Join(binDir, ttsBinaryName), 0o555); err != nil {
+		t.Fatalf("making the fixture tts binary read-only: %v", err)
 	}
 	original := storeRootPrefix
 	storeRootPrefix = store

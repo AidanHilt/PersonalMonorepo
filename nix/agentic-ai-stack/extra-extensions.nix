@@ -556,6 +556,209 @@ let
     }
   '';
 
+  # picrophone's speech output. A sandboxed `pi` cannot run the synth, so
+  # speak() asks the launcher's host helper to run `picrophone tts` as the
+  # invoking user with the text on the child's stdin. The installPhase below
+  # writes this file beside picrophone's mac.ts, which drives it exactly like the
+  # child process it replaces; the `picrophone-tts-playback` check runs this exact
+  # text under `node --test`.
+  #
+  # The spoken text leaves the process in exactly one place, the authenticated
+  # request body: it is never in argv, never in the helper's environment, never
+  # in a log line and never in an error.
+  # No template literals anywhere, so nothing here needs Nix escaping.
+  picrophoneTtsPlayback = ''
+    // Speech output through the host-side voice helper.
+    //
+    // The sandboxed process cannot run the synth: the launcher instead runs
+    // voice-launch-helper as the invoking user, and the helper runs the pinned
+    // Picrophone.app bundle's own `picrophone tts` binary. There is deliberately
+    // no direct-spawn fallback: without the helper this module reports what to do
+    // instead.
+    //
+    // The returned handle is driven exactly like the child process speak() used to
+    // spawn: the text goes in through stdin, "close" carries status 0 once the
+    // audio finished, "error" carries a bounded reason when it did not, and
+    // kill() stops the playback. The connection to the helper stays open until
+    // the audio has finished, which is what makes "close" mean "played", not
+    // "request accepted".
+
+    import { EventEmitter } from "node:events";
+    import { connect as netConnect } from "node:net";
+
+    /** Environment variables the launcher exports into the session. */
+    export const TTS_PLAYBACK_SOCKET_VAR = "PI_VOICE_LAUNCH_SOCKET";
+    export const TTS_PLAYBACK_TOKEN_VAR = "PI_VOICE_LAUNCH_TOKEN";
+
+    /** Bound on the helper's answer, in characters. */
+    export const TTS_PLAYBACK_RESPONSE_LIMIT = 4096;
+
+    /** Longest helper reason quoted in a warning. */
+    const REASON_LIMIT = 200;
+
+    /** The one message a session without the host helper reports. */
+    export const TTS_PLAYBACK_NOT_ENABLED =
+      "voice output is not enabled for this session: relaunch it as `nix run .#start-agent -- --voice` (macOS, foreground only)";
+
+    /**
+     * @typedef {object} TtsPlaybackOptions
+     * @property {string} text The text to speak: it travels on stdin only.
+     * @property {string} [engine] Engine hint (av, say, qwen); omitted for auto.
+     * @property {string} [voiceId] AVSpeech voice or a Qwen3 speaker id.
+     * @property {Record<string, string | undefined>} [env] Environment source.
+     * @property {(message: string) => void} [log] Diagnostic trace sink.
+     * @property {(path: string) => any} [connect] Transport override for tests.
+     * @property {(run: () => void, ms: number) => unknown} [schedule] Clock override for tests.
+     */
+
+    /**
+     * @param {TtsPlaybackOptions} options
+     */
+    export function requestTtsPlayback(options = {}) {
+      const emitter = new EventEmitter();
+      const log = options.log || (() => {});
+      const env = options.env || process.env;
+      const schedule = options.schedule || ((run, ms) => setTimeout(run, ms));
+      const connect = options.connect || ((path) => netConnect({ path }));
+      const text = typeof options.text === "string" ? options.text : "";
+      const socketPath = env[TTS_PLAYBACK_SOCKET_VAR] || "";
+      const token = env[TTS_PLAYBACK_TOKEN_VAR] || "";
+
+      /** @type {any} */
+      let socket = null;
+      let settled = false;
+
+      /** @param {Error | null} error */
+      const settle = (error) => {
+        if (settled) return;
+        settled = true;
+        if (socket) {
+          try {
+            socket.destroy();
+          } catch {}
+        }
+        if (error) {
+          log("tts playback failed: " + error.message);
+          emitter.emit("error", error);
+          return;
+        }
+        log("tts playback finished");
+        emitter.emit("close", 0, null);
+      };
+
+      /**
+       * Report one failure. Deferred, so the listeners attached after this call
+       * are already in place.
+       * @param {Error} error
+       */
+      const fail = (error) => {
+        if (settled) return;
+        schedule(() => settle(error), 0);
+      };
+
+      /** @param {unknown} value */
+      const speak = (value) => {
+        if (settled) return;
+        const spoken = typeof value === "string" ? value : text;
+        if (!socketPath || !token) {
+          fail(new Error(TTS_PLAYBACK_NOT_ENABLED));
+          return;
+        }
+        let opened;
+        try {
+          opened = connect(socketPath);
+        } catch (error) {
+          fail(new Error("could not reach the voice helper: " + describe(error)));
+          return;
+        }
+        socket = opened;
+        let answer = "";
+
+        socket.setEncoding("utf8");
+        socket.on("connect", () => {
+          /** @type {{ token: string, tts: Record<string, string> }} */
+          const request = { token, tts: { text: spoken } };
+          if (options.engine) request.tts.engine = String(options.engine);
+          if (options.voiceId) request.tts.voice = String(options.voiceId);
+          const size = spoken.length;
+          log("tts playback requested (" + size + " characters)");
+          socket.write(JSON.stringify(request) + "\n");
+        });
+        socket.on("data", (chunk) => {
+          answer += String(chunk);
+          if (answer.length > TTS_PLAYBACK_RESPONSE_LIMIT) {
+            fail(new Error("the voice helper's answer was larger than " + TTS_PLAYBACK_RESPONSE_LIMIT + " characters"));
+            return;
+          }
+          const newline = answer.indexOf("\n");
+          if (newline < 0) return;
+          let parsed;
+          try {
+            parsed = JSON.parse(answer.slice(0, newline));
+          } catch {
+            fail(new Error("the voice helper's answer is not JSON"));
+            return;
+          }
+          if (parsed && parsed.ok === true) {
+            settle(null);
+            return;
+          }
+          const reason = String((parsed && parsed.error) || "no reason given").slice(0, REASON_LIMIT);
+          fail(new Error("the voice helper refused the playback: " + reason));
+        });
+        socket.on("error", (error) => {
+          fail(new Error("could not reach the voice helper: " + describe(error)));
+        });
+        socket.on("close", () => {
+          fail(new Error("the voice helper closed the connection before the playback finished"));
+        });
+      };
+
+      const handle = {
+        /** The child-shaped stdin speak() writes the text into. */
+        stdin: {
+          on() {},
+          /** @param {unknown} value */
+          end(value) {
+            speak(value);
+          },
+        },
+        /** No stderr: the helper never hands the synth's output back. */
+        stderr: null,
+        /**
+         * @param {string} event
+         * @param {(...args: any[]) => void} listener
+         */
+        on(event, listener) {
+          emitter.on(event, listener);
+          return handle;
+        },
+        /** @param {string} [signal] */
+        kill(signal) {
+          if (settled) return;
+          settled = true;
+          if (socket) {
+            try {
+              socket.destroy();
+            } catch {}
+          }
+          const name = String(signal || "SIGTERM");
+          log("tts playback stopped (" + name + ")");
+          emitter.emit("close", null, name);
+        },
+      };
+      return handle;
+    }
+
+    /** @param {unknown} error */
+    function describe(error) {
+      if (error && typeof error === "object" && "message" in error) {
+        return String(error.message);
+      }
+      return String(error);
+    }
+  '';
+
   npmExtensions = pkgs.buildNpmPackage {
     pname = "pi-extra-extensions-node-modules";
     version = "0.0.0";
@@ -741,28 +944,46 @@ let
       }
 
       # ---- picrophone: playback diagnostics for the tts child --------------
-      # `picrophone tts` reads its text from stdin and its stderr was ignored, so a
+      # The synth used to run INSIDE the sandbox and its stderr was ignored, so a
       # synth that exits nonzero, dies on a signal or wedges until the safety cap
-      # read as a reply that had played. The module comes from
+      # read as a reply that had played. The playback itself now belongs to the
+      # host helper (see the tts-playback patch below): what stays here is the
+      # outcome reporting, one warning per failed utterance. The module comes from
       # picrophoneTtsDiagnostics above (run by the `picrophone-tts-diagnostics`
-      # check); mac.ts only gets the wiring edits below, and the one warning it
-      # produces travels back through the TTS provider that started the utterance
+      # check); mac.ts only gets the wiring edits below, and the warning travels
+      # back through the TTS provider that started the utterance
       # (SpeakOptions.warn) to Pi's UI.
       cp ${pkgs.writeText "tts-diagnostics.mjs" picrophoneTtsDiagnostics} "$macDir/tts-diagnostics.mjs"
 
       substituteInPlace "$macTs" \
         --replace $'from "../protocol";' \
-          $'from "../protocol";\nimport { createTtsRun, redactSpokenText } from "./tts-diagnostics.mjs";'
+          $'from "../protocol";\nimport { createTtsRun, redactSpokenText } from "./tts-diagnostics.mjs";\nimport { requestTtsPlayback } from "./tts-playback.mjs";'
 
       # SpeakOptions carries the warn sink, so speak() can report.
       substituteInPlace "$macTs" \
         --replace $'export function speak(text: string, opts: { engine?: string; voiceId?: string } = {}): SpeakHandle {' \
           $'export function speak(text: string, opts: { engine?: string; voiceId?: string; warn?: (message: string) => void } = {}): SpeakHandle {'
 
-      # stderr must be drained, not ignored, for its tail to be quotable.
+      # ---- picrophone: speak() goes through the host helper ----------------
+      # The sandbox cannot run the synth, so the argv build-up and the local
+      # child are replaced by one authenticated request to the helper, which runs
+      # the pinned binary as the invoking user. The module comes from
+      # picrophoneTtsPlayback above (run by the `picrophone-tts-playback` check).
+      cp ${pkgs.writeText "tts-playback.mjs" picrophoneTtsPlayback} "$macDir/tts-playback.mjs"
+
+      # The local command line goes first: `args` is what the two pushes below
+      # fill in, and the request that replaces it needs neither.
+      substituteInPlace "$macTs" \
+        --replace $'\tconst args = ["tts"];' \
+          $'\t// The text, the engine and the voice travel to the host helper, never to\n\t// a local child: nothing in the sandbox can run the synth.'
+      substituteInPlace "$macTs" \
+        --replace $'\tif (opts.engine) args.push("--engine", opts.engine);' ""
+      substituteInPlace "$macTs" \
+        --replace $'\tif (opts.voiceId) args.push("--voice", opts.voiceId);' ""
+
       substituteInPlace "$macTs" \
         --replace $'\tconst child = spawn(BIN, args, { stdio: ["pipe", "ignore", "ignore"] });' \
-          $'\tconst child = spawn(BIN, args, { stdio: ["pipe", "ignore", "pipe"] });'
+          $'\tconst child = requestTtsPlayback({\n\t\ttext,\n\t\tengine: opts.engine,\n\t\tvoiceId: opts.voiceId,\n\t\tlog,\n\t});'
 
       # One diagnostics run per utterance, bounded by the existing safety timer.
       substituteInPlace "$macTs" \
@@ -821,15 +1042,16 @@ let
       # Fail loudly on any drift, above all a version bump that rewrote speak().
       for needle in \
         'from "./tts-diagnostics.mjs"' \
+        'from "./tts-playback.mjs"' \
         'createTtsRun({' \
         'warn: opts.warn' \
         'redact: redactSpokenText(text)' \
+        'requestTtsPlayback({' \
         'tts.track(child);' \
         'tts.exited(code, signal);' \
         'tts.spawnFailed(e);' \
         'tts.timedOut();' \
-        'tts.stopped();' \
-        'stdio: ["pipe", "ignore", "pipe"]'
+        'tts.stopped();'
       do
         grep -Fq "$needle" "$macTs" || {
           echo "ERROR: extra-extensions.nix: the picrophone tts-diagnostics patch did not apply ('$needle' absent)." >&2
@@ -857,9 +1079,20 @@ let
         exit 1
       }
 
-      # Spoken text stays out of the log file, and out of the module's hands.
+      # The synth itself never runs in the sandbox any more: speak() builds no
+      # command line of its own.
+      ! grep -Fq 'args.push("--voice", opts.voiceId);' "$macTs" || {
+        echo "ERROR: extra-extensions.nix: mac.ts still builds the tts command line inside the sandbox." >&2
+        exit 1
+      }
+
+      # Spoken text stays out of the log file, and out of the modules' hands.
       ! grep -Eq 'log\([^)]*text' "$macTs" || {
         echo "ERROR: extra-extensions.nix: mac.ts logs the spoken text." >&2
+        exit 1
+      }
+      ! grep -Eq 'log\([^)]*(text|spoken)' "$macDir/tts-playback.mjs" || {
+        echo "ERROR: extra-extensions.nix: tts-playback.mjs logs the spoken text." >&2
         exit 1
       }
       ! grep -Fq 'appendFileSync' "$macDir/tts-diagnostics.mjs" || {
@@ -1148,5 +1381,6 @@ extraExtensions
     picrophoneOpenDiagnostics
     picrophoneVoiceLaunch
     picrophoneTtsDiagnostics
+    picrophoneTtsPlayback
     ;
 }
