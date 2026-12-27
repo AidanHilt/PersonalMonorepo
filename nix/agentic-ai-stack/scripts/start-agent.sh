@@ -96,8 +96,16 @@ Flags:
                              voice/LaunchServices trial for the single session
                              that needs it, never as a default: leave it off
                              for ordinary coding sessions, and expect it to
-                             be revisited once the trial reports back. The
-                             choice is recorded per run ($SESSIONS_ROOT/
+                             be revisited once the trial reports back. A
+                             voice launch also grants YOU two PERSISTENT ACL
+                             entries on /tmp/picrophone -- search on the
+                             directory, plus write inherited by (only) the
+                             sockets `pi` binds inside it -- because
+                             Picrophone.app reaches the socket from outside
+                             the sandbox. They survive the session, and a
+                             launch without this flag neither adds nor
+                             removes them; see README.md's "Voice input".
+                             The choice is recorded per run ($SESSIONS_ROOT/
                              <name>/launch-services), so `nix run .#shell --
                              <name>` opens a shell with the same shape.
   --detached                 Pass `--detached` to `nono run`: the session
@@ -587,6 +595,9 @@ if [ "$DRY_RUN" = "1" ]; then
   echo "  payload HOME:        $PI_USER_HOME (the 'pi' user's own home; assigned to the command nono launches, never to nono itself. The invoking user's HOME=$HOME stays host-side only.)" >&2
   echo "  read roots:          ${READ_ROOTS[*]}" >&2
   echo "  voice socket dir:    $PICROPHONE_SOCKET_DIR (macOS only: would be created pi-owned, mode 0700, before nono starts -- both profiles grant bind on its direct children)" >&2
+  if [ "$LAUNCH_SERVICES_FLAG" = "1" ]; then
+    echo "  voice socket ACLs:   /bin/chmod +a 'user:$(id -un) allow search' $PICROPHONE_SOCKET_DIR; /bin/chmod +a 'user:$(id -un) allow write,file_inherit,only_inherit' $PICROPHONE_SOCKET_DIR (persistent -- no launch removes them, including one without --allow-launch-services)" >&2
+  fi
   echo "  CA bundle:           $CA_BUNDLE (parent dir $CA_BUNDLE_DIR read-granted)" >&2
   echo "  extra packages:      ${EXTRA_PKGS:-<none>}" >&2
   echo "  exec dirs (command_policies.executable_dirs): ${EXEC_DIRS[*]:-<none>}" >&2
@@ -684,24 +695,197 @@ write_as_pi() {
   sudo -u pi tee "$1" <"$2" >/dev/null
 }
 
-# prepare_picrophone_socket_dir: creates the directory whose direct children
-# both base profiles let `pi` bind (filesystem.unix_socket_dir_bind, macOS
-# only). Mode 0700 and pi ownership, because /tmp is world-writable: a
-# directory another user created first would let them connect to the socket
-# the extension binds in it. Such a foreign directory is reported and left
-# alone rather than chmod'd -- removing it is a human decision, and the bind
-# then fails for `pi` anyway, which fails closed.
+# --- picrophone's socket directory (macOS only) -------------------------
+# Picrophone.app runs OUTSIDE the nono profile, in the invoking user's GUI
+# session, and the socket `pi` binds in this directory carries no
+# authentication. So the directory stays pi-owned mode 0700 -- nothing else
+# may create a socket there or reach one -- plus, for a voice launch,
+# EXACTLY two macOS ACL entries for the invoking user: search on the
+# directory, and write inherited by (only) the children created in it, since
+# the app's connect(2) needs write on the socket itself. Mode 0700 alone can
+# never be enough: those bits describe the owner (pi), and the invoking user
+# is somebody else.
+#
+# Both ACL primitives go through `sudo -u pi` (the directory's owner, so the
+# only identity that may change its ACL without root) and use absolute /bin
+# paths: only macOS's own chmod speaks -a/+a/-a#, and only macOS's own ls
+# prints entries in the "<index>: <principal> allow|deny <perms>" form parsed
+# below. GNU variants on PATH differ.
+
+# picrophone_socket_dir_acl_list DIR: DIR's ACL entries, one per line.
+picrophone_socket_dir_acl_list() {
+  sudo -u pi /bin/ls -lde "$1" | awk '/^[[:space:]]*[0-9]+:/'
+}
+
+# picrophone_socket_dir_acl OP SPEC DIR: one ACL operation on DIR.
+picrophone_socket_dir_acl() {
+  sudo -u pi /bin/chmod "$1" "$2" "$3"
+}
+
+# picrophone_socket_dir_acl_normalize PERMS: PERMS' permission tokens, sorted
+# and comma-joined, so an entry's own token order never decides whether it
+# already matches the shape this launcher wants.
+picrophone_socket_dir_acl_normalize() {
+  local perms="${1:-}" token normalized=""
+  while IFS= read -r token; do
+    [ -n "$token" ] || continue
+    normalized="${normalized:+$normalized,}$token"
+  done < <(printf '%s\n' "$perms" | tr ',' '\n' | sort)
+  printf '%s\n' "$normalized"
+}
+
+# picrophone_socket_dir_acl_specs: the two permission lists the app's side of
+# the socket needs, and nothing else. `search` traverses the directory;
+# `write,file_inherit,only_inherit` puts an inherited write ACE on every child
+# `pi` creates in it (the only thing making the unauthenticated socket
+# reachable) while only_inherit keeps that write off the directory itself.
+picrophone_socket_dir_acl_specs() {
+  printf '%s\n' "search"
+  printf '%s\n' "write,file_inherit,only_inherit"
+}
+
+# picrophone_socket_dir_acl_desired: the specs above, normalized and sorted --
+# the exact shape the invoking user's entries on DIR must have.
+picrophone_socket_dir_acl_desired() {
+  local spec
+  while IFS= read -r spec; do
+    [ -n "$spec" ] || continue
+    picrophone_socket_dir_acl_normalize "$spec"
+  done < <(picrophone_socket_dir_acl_specs) | sort
+}
+
+# picrophone_socket_dir_acl_current DIR INVOKER: INVOKER's entries on DIR,
+# normalized and sorted (a duplicated entry therefore shows up twice, which is
+# exactly what makes a repeat run detectable as not-yet-idempotent).
+picrophone_socket_dir_acl_current() {
+  local dir="$1" invoker="$2" entry principal perms
+  while IFS= read -r entry; do
+    principal="$(printf '%s\n' "$entry" | awk '{ print $2 }')"
+    [ "$principal" = "user:$invoker" ] || continue
+    case "$entry" in
+    *" deny "*) continue ;;
+    esac
+    perms="$(printf '%s\n' "$entry" | awk '{ print $4 }')"
+    picrophone_socket_dir_acl_normalize "$perms"
+  done < <(picrophone_socket_dir_acl_list "$dir") | sort
+}
+
+# picrophone_socket_dir_acl_strip DIR INVOKER: deletes every ACL entry DIR
+# carries for INVOKER (there should be none, or exactly the two this launcher
+# adds) and leaves every other principal alone. Descending index order,
+# because deleting an entry renumbers the ones after it.
+picrophone_socket_dir_acl_strip() {
+  local dir="$1" invoker="$2" index
+  while IFS= read -r index; do
+    [ -n "$index" ] || continue
+    picrophone_socket_dir_acl -a# "$index" "$dir" || return 1
+  done < <(picrophone_socket_dir_acl_list "$dir" |
+    awk -v want="user:$invoker" '$2 == want { sub(/:$/, "", $1); print $1 }' |
+    sort -rn)
+}
+
+# picrophone_socket_dir_acl_apply DIR: makes DIR carry exactly the entries
+# picrophone_socket_dir_acl_specs lists for the invoking user. A repeat run is
+# a no-op rather than another pair of entries, so successive and concurrent
+# sessions converge on the same grant instead of accumulating duplicates.
+picrophone_socket_dir_acl_apply() {
+  local dir="$1" invoker current spec
+  invoker="$(id -un)"
+  current="$(picrophone_socket_dir_acl_current "$dir" "$invoker")"
+  if [ "$current" = "$(picrophone_socket_dir_acl_desired)" ]; then
+    return 0
+  fi
+  if [ -n "$current" ]; then
+    picrophone_socket_dir_acl_strip "$dir" "$invoker" || return 1
+  fi
+  while IFS= read -r spec; do
+    [ -n "$spec" ] || continue
+    picrophone_socket_dir_acl +a "user:$invoker allow $spec" "$dir" || return 1
+  done < <(picrophone_socket_dir_acl_specs)
+}
+
+# picrophone_socket_dir_acl_conflict DIR INVOKER: prints every allow entry
+# that would give anyone other than 'pi' or INVOKER reach into DIR --
+# traversal (list/search/execute), a write-ish grant, or inheritance into the
+# children created there. A file_inherit entry applies to future children
+# generally, so such an entry is refused rather than chmod'd: DIR has to stay
+# a dedicated single-user directory for the grant above to mean what this
+# launcher thinks it means.
+picrophone_socket_dir_acl_conflict() {
+  local dir="$1" invoker="$2" entry principal perms token
+  local -a tokens=()
+  while IFS= read -r entry; do
+    principal="$(printf '%s\n' "$entry" | awk '{ print $2 }')"
+    case "$principal" in
+    "user:$invoker" | user:pi | owner) continue ;;
+    esac
+    case "$entry" in
+    *" deny "*) continue ;;
+    esac
+    perms="$(printf '%s\n' "$entry" | awk '{ print $4 }')"
+    tokens=()
+    IFS=, read -r -a tokens <<<"$perms"
+    for token in "${tokens[@]:-}"; do
+      case "$token" in
+      list | search | execute | write | append | add_file | add_subdirectory | \
+        delete | delete_child | writeattr | writeextattr | \
+        file_inherit | directory_inherit | only_inherit | inherit_only)
+        printf '%s\n' "$entry"
+        break
+        ;;
+      esac
+    done
+  done < <(picrophone_socket_dir_acl_list "$dir")
+}
+
+# prepare_picrophone_socket_dir DIR [VOICE]: creates DIR (pi-owned, mode 0700)
+# and, when VOICE is 1 (this launch carries --allow-launch-services), grants
+# the invoking user the two ACL entries above. Every failure says what to do
+# about it; a VOICE launch then returns non-zero so the caller refuses to
+# start voice input on a socket Picrophone.app could never reach, while a
+# non-voice launch keeps the older warn-and-continue behaviour and never
+# touches DIR's ACLs at all -- so a session that needs no voice can neither
+# add nor remove the entries a concurrent voice session depends on.
 prepare_picrophone_socket_dir() {
-  local dir="$1"
+  local dir="$1" voice="${2:-0}" conflict
+  local prefix="warning" consequence=""
+  if [ "$voice" = "1" ]; then
+    prefix="error"
+    consequence=" --allow-launch-services was requested, so this launch stops here rather than start voice input on a socket Picrophone.app cannot reach."
+  fi
+
+  if [ -L "$dir" ]; then
+    echo "$prefix: $dir is a symlink -- voice input needs a real pi-owned directory there, and following a symlink would put the socket somewhere this launcher never verified.$consequence" >&2
+    [ "$voice" = "1" ] && return 1
+    return 0
+  fi
   if ! sudo -u pi mkdir -p "$dir"; then
-    echo "warning: could not create $dir as 'pi' -- voice input will not work this session." >&2
+    echo "$prefix: could not create $dir as 'pi' -- voice input will not work this session.$consequence" >&2
+    [ "$voice" = "1" ] && return 1
     return 0
   fi
   if ! sudo -u pi test -O "$dir"; then
-    echo "warning: $dir exists but is not owned by 'pi' -- leaving it alone; voice input will not work until it is removed." >&2
+    echo "$prefix: $dir exists but is not owned by 'pi' -- leaving it alone; voice input will not work until it is removed.$consequence" >&2
+    [ "$voice" = "1" ] && return 1
     return 0
   fi
   sudo -u pi chmod 700 "$dir"
+
+  # Nothing below runs without the opt-in: a non-voice launch must leave the
+  # ACLs exactly as another session left them.
+  [ "$voice" = "1" ] || return 0
+
+  conflict="$(picrophone_socket_dir_acl_conflict "$dir" "$(id -un)")"
+  if [ -n "$conflict" ]; then
+    echo "error: $dir carries ACL entries that reach it or the sockets inside it for someone other than 'pi' and you, so this launcher will not change anything there:" >&2
+    echo "         $conflict" >&2
+    echo "         Remove them (e.g. '/bin/chmod -a# <index> $dir') or delete the directory, then relaunch.$consequence" >&2
+    return 1
+  fi
+  if ! picrophone_socket_dir_acl_apply "$dir"; then
+    echo "error: could not grant you access to the socket $dir will hold (macOS '/bin/chmod +a' failed).$consequence" >&2
+    return 1
+  fi
 }
 
 seed_shared_auth_link() {
@@ -728,9 +912,14 @@ fi
 sudo -u pi mkdir -p "${SEED_DIRS[@]}"
 # Both personas get the same bundle, so whichever one runs, picrophone needs
 # its socket directory in place before nono starts -- macOS only, where
-# picrophone exists at all and where the profiles grant the bind.
+# picrophone exists at all and where the profiles grant the bind. This launch's
+# own --allow-launch-services state decides whether the invoking user's ACL
+# entries are granted too; a voice launch that cannot get them refuses to
+# start rather than open a `/voice` that could never connect.
 if [ "$(uname -s)" = "Darwin" ]; then
-  prepare_picrophone_socket_dir "$PICROPHONE_SOCKET_DIR"
+  if ! prepare_picrophone_socket_dir "$PICROPHONE_SOCKET_DIR" "$LAUNCH_SERVICES_FLAG"; then
+    exit 1
+  fi
 fi
 
 echo "==> Live-sharing ${#SHARE_PATHS[@]} path(s) with 'pi': ${SHARE_PATHS[*]}" >&2

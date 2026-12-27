@@ -564,6 +564,47 @@ One narrow sandbox grant exists for voice input, and nothing else:
   directory another user created first could let them connect to the socket.
   A foreign-owned directory there is reported and left alone rather than
   chmod'd (`pi` then can't bind, which fails closed).
+- **Two ACL entries, and only for a voice launch.** `0700` keeps every other
+  user out — including you: Picrophone.app runs outside the sandbox in your own
+  GUI session, and connecting to a socket in a `pi`-owned `0700` directory
+  fails with `EACCES` for a non-owner. So when the launch carries
+  `--allow-launch-services`, the launcher adds exactly two macOS ACL entries
+  on `/tmp/picrophone`, for the invoking user:
+
+  ```sh
+  /bin/chmod +a "user:$USER allow search" /tmp/picrophone
+  /bin/chmod +a "user:$USER allow write,file_inherit,only_inherit" /tmp/picrophone
+  ```
+
+  `search` lets you traverse the directory. The second entry is inherited by
+  the children created in it (`file_inherit`) and applies to nothing else
+  (`only_inherit`), so every socket `pi` binds there arrives with a `write`
+  ACE for you — the app needs `write` to `connect(2)`, and the directory
+  itself gains no write. Nothing else is inherited, and no other principal is
+  granted anything.
+
+  Both entries are **persistent, not per-session**:
+
+  - No launch removes them — not the session's own shutdown, not
+    `nix run .#stop`, and not a launch *without* `--allow-launch-services`,
+    which does not touch the ACLs at all. That is what a second, concurrent
+    Pi session relies on.
+  - Re-applying is idempotent: re-running the launcher strips the invoking
+    user's existing entries before adding these two, so repeated launches
+    neither accumulate duplicates nor leave an older, wider grant in place.
+  - Any *other* principal's entry that would let it traverse the directory or
+    reach its future children is refused rather than worked around. Without
+    `--allow-launch-services` that is a warning and the launch continues with
+    voice unavailable; with the flag it is a hard error and the session does
+    not start. A directory that is not `pi`-owned, or a symlink at that path,
+    is handled the same way.
+  - The trust this encodes: **the invoking user is as trusted as `pi` for this
+    socket**. The extension's socket has no authentication, so whoever can
+    reach it can speak for the app. That is acceptable because this stack
+    assumes exactly one logged-in host user (multiple concurrent Pi sessions
+    are fine — they share the same two entries), and it is the reason the
+    directory stays dedicated, `pi`-owned and `0700` instead of being widened
+    generally.
 - `allow_launch_services` is `true` in both base profiles, but under nono
   0.82.0 that setting is only the **gate**: it declares the profile willing,
   and a session still needs nono's own `--allow-launch-services` flag before
@@ -662,13 +703,17 @@ decision:
    from outside the sandbox. That bind path is granted on both personas
    (macOS only, direct children of `/tmp/picrophone`, see "What this stack
    does" above), and the launcher creates the directory `pi`-owned mode
-   `0700` first. Still unverified: whether that grant is what the original
-   `listen EPERM` needed (`nono why --unix-socket <path> --socket-op bind`
-   reports macOS socket binds as unrestricted under nono 0.82.0's default
-   policy), and whether a `pi`-owned socket in a directory the invoking user
-   cannot traverse is reachable by an app started in the user's GUI session
-   — `tmpdir()` for the sandboxed process is `/tmp` because `TMPDIR` is not in
-   the profile's `environment.allow_vars`, but that is not pinned anywhere.
+   `0700` and grants the invoking user the two ACL entries described there.
+   The ACL half was established on a macOS host: with only a `search` entry
+   the connect still failed `EACCES`, and with the inheriting `write` entry a
+   freshly created socket connected successfully. Still unverified: whether
+   that bind grant is what the original `listen EPERM` needed
+   (`nono why --unix-socket <path> --socket-op bind` reports macOS socket
+   binds as unrestricted under nono 0.82.0's default policy), and whether the
+   app's own callback works end to end from the user's GUI session — that part
+   is only covered by the manual checklist below. `tmpdir()` for the sandboxed
+   process is `/tmp` because `TMPDIR` is not in the profile's
+   `environment.allow_vars`, but that is not pinned anywhere.
 4. **Signature survival.** The app bundle is copied through the Nix store and
    into `PI_CODING_AGENT_DIR`; if the copy or any store rewriting disturbs
    the bundle, Gatekeeper refuses it and TCC grants tied to the old signature
@@ -689,7 +734,8 @@ Run these in order and record the outcome of each:
 1. `nix run .#start-agent -- --allow-launch-services` (work persona) — the
    opt-in is required for voice, see "What this stack does" above — then
    `ls -ld /tmp/picrophone` → the directory exists, is owned by `pi`, mode
-   `0700`.
+   `0700`; `ls -le /tmp/picrophone` → exactly two ACL entries for you
+   (`allow search` and `allow write,file_inherit,only_inherit`).
 2. `/voice` → the command exists and reports its (off) state.
 3. `/voice` again → auto mode, and Picrophone.app is running
    (`pgrep -fl Picrophone`). While a recording is open, `ls -l /tmp/picrophone`

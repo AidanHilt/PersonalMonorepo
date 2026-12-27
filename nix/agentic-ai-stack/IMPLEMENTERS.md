@@ -1212,6 +1212,54 @@ which fails closed, and removing it is a human decision. The launcher's
 `PICROPHONE_SOCKET_DIR` and the profiles' grant path must stay equal, which
 `picrophone-socket-dir` cross-checks.
 
+**The invoking user's two ACL entries.** `0700` excludes the one client that
+has to connect: Picrophone.app runs outside the sandbox in the invoking user's
+GUI session, so `connect(2)` on a `pi`-owned `0700` directory fails `EACCES`
+for a non-owner. When (and only when) the launch carries
+`--allow-launch-services`, `prepare_picrophone_socket_dir` therefore makes the
+directory carry exactly two ACL entries for the invoking user:
+
+- `user:<invoker> allow search` — traversal.
+- `user:<invoker> allow write,file_inherit,only_inherit` — an inherited `write`
+  ACE on the children `pi` creates there, and nothing on the directory itself.
+  The app needs `write` on the socket to connect; a `search` entry alone was
+  measured to still fail `EACCES` on the host.
+
+Both go through `sudo -u pi /bin/chmod` — `pi` owns the directory, so it is the
+only identity that can rewrite its ACL without root — and inspection uses
+`sudo -u pi /bin/ls -lde`, whose ` N: <principal> allow|deny <perms>` lines are
+the format the launcher parses. Absolute `/bin` paths deliberately: the GNU
+variants on PATH have no `-a`/`+a` and no ACL view.
+
+Properties the launcher enforces, and `picrophone-socket-acl` pins:
+
+- **Idempotent, never cumulative.** If the invoking user's entries already
+  normalize to exactly those two, nothing is run at all. Otherwise every
+  entry for that user is deleted (by descending index) and the two are
+  re-added, so a repeat launch cannot duplicate entries and a stale, wider
+  grant of that user's cannot survive. Other principals' entries are never
+  touched.
+- **Fails closed on anything else.** An `allow` entry for any principal other
+  than `pi` and the invoking user that grants traversal (`list`/`search`/
+  `execute`), a write-ish permission, or inheritance into children makes the
+  launcher refuse to modify the directory. A file-inherit entry applies to
+  future children generally, which is only acceptable because the directory is
+  dedicated to this one socket. A directory that is not `pi`-owned, or a
+  symlink at that path, is refused too (checked before anything is touched).
+  Deny entries grant nothing and are preserved.
+- **Persistence beats tidiness.** A voice launch that cannot prepare the
+  directory exits non-zero instead of starting `/voice` on an unreachable
+  socket; a launch *without* the flag only warns and continues, and never
+  touches the ACLs — so neither a non-voice session nor any shutdown path
+  (the launcher's `trap`, the detached wrapper, `nix run .#stop`) removes
+  entries a concurrent voice session depends on. Nothing at shutdown knows
+  `PICROPHONE_SOCKET_DIR` at all: only `prepare_picrophone_socket_dir` applies
+  the grant, and `lib-common.sh`/`stop.sh`/`shell.sh` never mention the path.
+- **One trusted host user.** The socket is unauthenticated, so the invoking
+  user is as trusted as `pi` for it. That is why the directory stays
+  dedicated, `pi`-owned and `0700` rather than being widened, and why the
+  entries are exactly two.
+
 **LaunchServices: the profile setting is a gate, not the grant.** Both base
 profiles carry `allow_launch_services: true`, but under nono 0.82.0 that is
 only the per-profile opt-IN — `nono run` additionally requires its own
@@ -1404,6 +1452,25 @@ Fixtures:
   would let its owner reach the socket). It also requires the call site to
   still be gated on `Darwin`, since picrophone has no Linux implementation.
   No `sudo`, `nono`, npm, network or host launcher.
+- `picrophone-socket-acl` — the invoking-user half of the same preparation
+  (see "Voice input (`picrophone`, macOS only)" above). macOS's ACL engine is
+  unavailable to the build, so the launcher's two ACL primitives are replaced
+  with a simulated entry list (`/bin/ls -lde` output) and a recorder that
+  replays `+a`/`-a#` against it; every function of the preparation path is
+  EXTRACTED from `start-agent.sh` by name and the real decision logic runs.
+  Covered: a voice launch grants exactly the two entries and leaves other
+  principals' entries alone; a repeat launch issues no chmod at all; a stale,
+  wider entry for the invoking user is replaced rather than kept; a launch
+  without `--allow-launch-services` adds, removes and chmods nothing (on a
+  granted and on a fresh directory); an `everyone`/group entry that grants
+  traversal, write or inheritance is refused untouched (hard failure for a
+  voice launch, warning-and-continue otherwise); a deny entry is not a
+  conflict and survives; a foreign-owned directory and a symlink are refused;
+  and persistence — the grant has exactly one call site, and
+  `lib-common.sh`/`stop.sh`/`shell.sh` never mention `PICROPHONE_SOCKET_DIR`,
+  so no shutdown path can drop the entries. Source-level assertions keep
+  `/bin/ls -lde`, `/bin/chmod` and the `sudo -u pi` owner requirement. No
+  `sudo`, `nono`, `chmod`, `ls` or host launcher is ever executed.
 - `launch-services-flag` — pins the launcher's macOS LaunchServices opt-in
   (see "Voice input (`picrophone`, macOS only)" above). It invokes the REAL
   `scripts/start-agent.sh` with `--dry-run` (no sudo, no nono, no approval
