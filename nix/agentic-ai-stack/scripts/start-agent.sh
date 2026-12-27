@@ -28,11 +28,11 @@ PICROPHONE_SOCKET_DIR="/tmp/picrophone"
 PROFILE_FLAG="work"
 AUDIT_FLAG=0
 DETACHED_FLAG=0
-# nono's --allow-launch-services opt-in: macOS only, and DEFAULT OFF. The base
-# profiles' `allow_launch_services: true` is only the gate a run must also
-# carry this flag to pass -- the flag is what actually hands opens to
-# LaunchServices (see print_help's security note).
-LAUNCH_SERVICES_FLAG=0
+# picrophone's voice opt-in: macOS only, foreground only, and DEFAULT OFF.
+# The sandbox cannot launch Picrophone.app at all; this flag starts the
+# host-side voice-launch-helper and grants the generated profile connect
+# access to exactly one per-session socket (see print_help's --voice note).
+VOICE_FLAG=0
 NAME_FLAG=""
 RESUME_FLAG=0
 DRY_RUN=0
@@ -74,40 +74,35 @@ Flags:
                              session at a campaign folder while nix itself
                              still runs from the stack flake.
   --audit                    Pass `--audit-integrity` to `nono run`.
-  --allow-launch-services    Pass nono's `--allow-launch-services` to this
-                             session's `nono run` (macOS only, and refused
-                             outright on any other OS). DEFAULT OFF, and it is
-                             a deliberate trial opt-in rather than a normal
-                             mode. Both base profiles already set
-                             `allow_launch_services: true`, but under nono
-                             0.82.0 that setting is only the GATE: a session
-                             additionally needs this flag before a sandboxed
-                             process may hand an app launch, file open or URL
-                             open to macOS LaunchServices.
-                             SECURITY IMPACT: with the flag on, anything
-                             running in this session can ask LaunchServices to
-                             open arbitrary apps, files and URLs directly.
-                             That bypasses `open_urls` brokering, which is
-                             what otherwise keeps an open to an
-                             allow-listed origin going through the host
-                             browser, and it hands the launched app the
-                             invoking user's GUI session rather than the
-                             sandbox's restricted one. Treat it as an opt-in
-                             voice/LaunchServices trial for the single session
-                             that needs it, never as a default: leave it off
-                             for ordinary coding sessions, and expect it to
-                             be revisited once the trial reports back. A
-                             voice launch also grants YOU two PERSISTENT ACL
+  --voice                    Enable picrophone's `/voice` for this session
+                             (macOS only, foreground only -- refused
+                             outright on any other OS and with
+                             --detached). DEFAULT OFF. The sandboxed
+                             process cannot start Picrophone.app itself, so
+                             this launch starts a small host-side helper
+                             (`voice-launch-helper`) as YOU, on a private
+                             per-session Unix socket, and the generated
+                             profile is granted connect access to exactly
+                             that socket. `/voice` sends one
+                             token-authenticated request per launch; the
+                             helper runs /usr/bin/open on the pinned
+                             pi-extra-extensions Picrophone.app bundle and
+                             never takes an executable or an app path from
+                             the request.
+                             The sandbox keeps NO LaunchServices access: the
+                             helper, not the sandbox, launches the app, so
+                             `open_urls` brokering is untouched. A voice
+                             launch also grants YOU two PERSISTENT ACL
                              entries on /tmp/picrophone -- search on the
                              directory, plus write inherited by (only) the
                              sockets `pi` binds inside it -- because
-                             Picrophone.app reaches the socket from outside
+                             Picrophone.app reaches that socket from outside
                              the sandbox. They survive the session, and a
-                             launch without this flag neither adds nor
-                             removes them; see README.md's "Voice input".
-                             The choice is recorded per run ($SESSIONS_ROOT/
-                             <name>/launch-services), so `nix run .#shell --
-                             <name>` opens a shell with the same shape.
+                             launch without --voice neither adds nor removes
+                             them; see README.md's "Voice input".
+                             Nothing is recorded per run: `nix run .#shell`
+                             never carries voice, and `/voice` there reports
+                             the actionable warning instead.
   --detached                 Pass `--detached` to `nono run`: the session
                              (and its approval helper) outlive this
                              launcher process -- see "Detached sessions"
@@ -165,10 +160,11 @@ Environment variables:
                                a --secret flag with the same NAME wins).
   PERSONAL_MONOREPO_LOCATION   Path to the monorepo checkout (required).
   PI_STACK_NONO_BIN, PI_STACK_PI_BIN, PI_STACK_JQ_BIN,
-  PI_STACK_APPROVAL_HELPER_BIN
+  PI_STACK_APPROVAL_HELPER_BIN, PI_STACK_VOICE_LAUNCH_HELPER_BIN
                                Absolute store paths for nono/pi/jq/the
-                               approval helper, set automatically by
-                               flake.nix's apps.start-agent wrapper (this
+                               approval helper/the voice launch helper, set
+                               automatically by flake.nix's apps.start-agent
+                               wrapper (this
                                flake provisions nono+pi itself, from
                                nixpkgs-unstable). Only needed manually if
                                running this script directly instead of via
@@ -335,8 +331,8 @@ while [ $# -gt 0 ]; do
     AUDIT_FLAG=1
     shift
     ;;
-  --allow-launch-services)
-    LAUNCH_SERVICES_FLAG=1
+  --voice)
+    VOICE_FLAG=1
     shift
     ;;
   --detached)
@@ -428,12 +424,14 @@ dm)
 esac
 AGENT_DIR="$(agent_dir_for "$PROFILE_FLAG")"
 
-# LaunchServices is a macOS mechanism; nono's flag is macOS-only too. Refuse
-# the combination on any other host rather than passing a flag whose effect
-# there is an open question -- a Linux launch must never inherit this
-# widening silently (see print_help's --allow-launch-services note).
-if [ "$LAUNCH_SERVICES_FLAG" = "1" ] && [ "$(uname -s)" != "Darwin" ]; then
-  echo "error: --allow-launch-services is macOS-only ($(uname -s) is not Darwin) -- nono's direct-LaunchServices opt-in has no equivalent here, so this launcher refuses it rather than launching a session with an unclear grant. Drop the flag for this run." >&2
+# Voice is a macOS mechanism and its helper must share this launcher's
+# lifetime, so the combination is refused rather than silently narrowed.
+if [ "$VOICE_FLAG" = "1" ] && [ "$(uname -s)" != "Darwin" ]; then
+  echo "error: --voice is macOS-only ($(uname -s) is not Darwin) -- picrophone has no implementation here, so this launcher refuses it rather than starting a session with an unclear grant. Drop the flag for this run." >&2
+  exit 1
+fi
+if [ "$VOICE_FLAG" = "1" ] && [ "$DETACHED_FLAG" = "1" ]; then
+  echo "error: --voice cannot be combined with --detached -- the voice launch helper is tied to this launcher process and is torn down with it, so a detached session would lose voice as soon as this process exits. Run the voice session in the foreground." >&2
   exit 1
 fi
 if [ "$RESUME_FLAG" = "1" ] && [ -n "$NAME_FLAG" ]; then
@@ -572,14 +570,6 @@ if [ "$PROFILE_FLAG" != "dm" ]; then
   PRESERVE_LIST="$PRESERVE_LIST,GOCACHE,GOPATH"
 fi
 
-# The one place --allow-launch-services becomes a nono argument: the foreground
-# NONO_ARGS array, the generated --detached supervisor and the --dry-run line
-# all take it from here, so no path can acquire it without the other two.
-NONO_LAUNCH_SERVICES_ARGS=()
-if [ "$LAUNCH_SERVICES_FLAG" = "1" ]; then
-  NONO_LAUNCH_SERVICES_ARGS=(--allow-launch-services)
-fi
-
 if [ "$DRY_RUN" = "1" ]; then
   echo "==> --dry-run: no directories created, no helper started, no sudo/nono/setfacl/chmod commands run." >&2
   echo "Resolved (illustrative -- the real webhook URL/profile path are only known once this actually runs):" >&2
@@ -595,8 +585,11 @@ if [ "$DRY_RUN" = "1" ]; then
   echo "  payload HOME:        $PI_USER_HOME (the 'pi' user's own home; assigned to the command nono launches, never to nono itself. The invoking user's HOME=$HOME stays host-side only.)" >&2
   echo "  read roots:          ${READ_ROOTS[*]}" >&2
   echo "  voice socket dir:    $PICROPHONE_SOCKET_DIR (macOS only: would be created pi-owned, mode 0700, before nono starts -- both profiles grant bind on its direct children)" >&2
-  if [ "$LAUNCH_SERVICES_FLAG" = "1" ]; then
-    echo "  voice socket ACLs:   /bin/chmod +a 'user:$(id -un) allow search' $PICROPHONE_SOCKET_DIR; /bin/chmod +a 'user:$(id -un) allow write,file_inherit,only_inherit' $PICROPHONE_SOCKET_DIR (persistent -- no launch removes them, including one without --allow-launch-services)" >&2
+  if [ "$VOICE_FLAG" = "1" ]; then
+    echo "  voice:               ON (macOS) -- would start the host-side voice-launch-helper as you, then grant the generated profile connect access to its one per-session socket; /voice then launches Picrophone.app through it (the sandbox keeps NO LaunchServices access)" >&2
+    echo "  voice socket ACLs:   /bin/chmod +a 'user:$(id -un) allow search' $PICROPHONE_SOCKET_DIR; /bin/chmod +a 'user:$(id -un) allow write,file_inherit,only_inherit' $PICROPHONE_SOCKET_DIR (persistent -- no launch removes them, including one without --voice)" >&2
+  else
+    echo "  voice:               off (no host-side launch helper is started; /voice reports an actionable warning)" >&2
   fi
   echo "  CA bundle:           $CA_BUNDLE (parent dir $CA_BUNDLE_DIR read-granted)" >&2
   echo "  extra packages:      ${EXTRA_PKGS:-<none>}" >&2
@@ -605,11 +598,6 @@ if [ "$DRY_RUN" = "1" ]; then
   echo "  --add (live-shared): ${ADD_PATHS[*]:-<none>}" >&2
   echo "  --clone (live-shared, as --add): ${CLONE_PATHS[*]:-<none>}" >&2
   echo "  secrets (names only, values redacted): ${SECRET_NAMES[*]:-<none>}" >&2
-  LAUNCH_SERVICES_NOTE="off (default)"
-  if [ "$LAUNCH_SERVICES_FLAG" = "1" ]; then
-    LAUNCH_SERVICES_NOTE="ON (macOS LaunchServices opens are handed to the sandbox -- this bypasses open_urls brokering; trial only)"
-  fi
-  echo "  --allow-launch-services: $LAUNCH_SERVICES_NOTE" >&2
   echo "  allow-listed into profile.json environment.allow_vars (names only): ${ALLOW_VAR_NAMES[*]:-<none>}" >&2
   GIT_IDENTITY_NOTE=""
   [ "$PROFILE_FLAG" = "dm" ] && GIT_IDENTITY_NOTE=" (best-effort under --profile dm: a missing identity only warns)"
@@ -630,7 +618,6 @@ if [ "$DRY_RUN" = "1" ]; then
   echo "Resolved command (would run as the 'pi' user):" >&2
   nono_run_line="  $NONO_BIN run --profile $SESSIONS_ROOT/$SESSION_NAME/profile.json --allow-cwd"
   [ "$AUDIT_FLAG" = "1" ] && nono_run_line="$nono_run_line --audit-integrity"
-  [ "$LAUNCH_SERVICES_FLAG" = "1" ] && nono_run_line="$nono_run_line --allow-launch-services"
   [ "$DETACHED_FLAG" = "1" ] && nono_run_line="$nono_run_line --detached"
   nono_run_line="$nono_run_line --name $SESSION_NAME --"
   payload_line="sh -c \"export HOME=\\\"$PI_USER_HOME\\\"; exec \\\"\$@\\\"\" sh $PI_BIN"
@@ -839,7 +826,7 @@ picrophone_socket_dir_acl_conflict() {
 }
 
 # prepare_picrophone_socket_dir DIR [VOICE]: creates DIR (pi-owned, mode 0700)
-# and, when VOICE is 1 (this launch carries --allow-launch-services), grants
+# and, when VOICE is 1 (this launch carries --voice), grants
 # the invoking user the two ACL entries above. Every failure says what to do
 # about it; a VOICE launch then returns non-zero so the caller refuses to
 # start voice input on a socket Picrophone.app could never reach, while a
@@ -851,7 +838,7 @@ prepare_picrophone_socket_dir() {
   local prefix="warning" consequence=""
   if [ "$voice" = "1" ]; then
     prefix="error"
-    consequence=" --allow-launch-services was requested, so this launch stops here rather than start voice input on a socket Picrophone.app cannot reach."
+    consequence=" --voice was requested, so this launch stops here rather than start voice input on a socket Picrophone.app cannot reach."
   fi
 
   if [ -L "$dir" ]; then
@@ -913,11 +900,11 @@ sudo -u pi mkdir -p "${SEED_DIRS[@]}"
 # Both personas get the same bundle, so whichever one runs, picrophone needs
 # its socket directory in place before nono starts -- macOS only, where
 # picrophone exists at all and where the profiles grant the bind. This launch's
-# own --allow-launch-services state decides whether the invoking user's ACL
+# own --voice state decides whether the invoking user's ACL
 # entries are granted too; a voice launch that cannot get them refuses to
 # start rather than open a `/voice` that could never connect.
 if [ "$(uname -s)" = "Darwin" ]; then
-  if ! prepare_picrophone_socket_dir "$PICROPHONE_SOCKET_DIR" "$LAUNCH_SERVICES_FLAG"; then
+  if ! prepare_picrophone_socket_dir "$PICROPHONE_SOCKET_DIR" "$VOICE_FLAG"; then
     exit 1
   fi
 fi
@@ -946,10 +933,6 @@ share_write_workdir_path "$RUN_DIR" "$WORKDIR"
 # and make the same profile-specific decisions instead of assuming work
 # (lib-common.sh's profile_flag_read falls back to "work" when absent).
 profile_flag_write "$RUN_DIR" "$PROFILE_FLAG"
-# Same idea for the LaunchServices opt-in: shell.sh opens its own nono
-# session for this run, and it has to match the run's own sandbox rather
-# than quietly falling back to the (narrower) default.
-launch_services_flag_write "$RUN_DIR" "$LAUNCH_SERVICES_FLAG"
 
 echo "    building pi-extra-extensions/pi-extra-skills..." >&2
 EXTRA_EXT_PATH="$(nix build "$STACK_DIR#pi-extra-extensions" --no-link --print-out-paths)"
@@ -999,12 +982,21 @@ if [ "$DETACHED_FLAG" != "1" ]; then
   # lifetime. ---------------------------------------------------------
   INFO_FILE="$(mktemp -u)"
   HELPER_PID=""
+  VOICE_HELPER_PID=""
+  VOICE_INFO_FILE=""
+  VOICE_GEN_ARGS=()
   # shellcheck disable=SC2329 # invoked indirectly via `trap ... EXIT` below
   stop_helper() {
     if [ -n "$HELPER_PID" ] && kill -0 "$HELPER_PID" 2>/dev/null; then
       kill "$HELPER_PID" 2>/dev/null || true
     fi
+    if [ -n "$VOICE_HELPER_PID" ] && kill -0 "$VOICE_HELPER_PID" 2>/dev/null; then
+      kill "$VOICE_HELPER_PID" 2>/dev/null || true
+    fi
     rm -f "$INFO_FILE"
+    if [ -n "$VOICE_INFO_FILE" ]; then
+      rm -f "$VOICE_INFO_FILE"
+    fi
     local shared_path
     while IFS= read -r shared_path; do
       [ -n "$shared_path" ] || continue
@@ -1012,6 +1004,42 @@ if [ "$DETACHED_FLAG" != "1" ]; then
     done < <(share_read_paths "$RUN_DIR")
   }
   trap stop_helper EXIT
+
+  # --- Voice: the host-side launch helper (macOS, --voice only) ---------
+  # Picrophone.app cannot be started from inside the sandbox, so the helper
+  # runs as the invoking user on a private per-session socket, and the
+  # generated profile gets connect access to exactly that socket. Its token
+  # reaches `pi` through the environment only -- never argv, never a log.
+  if [ "$VOICE_FLAG" = "1" ]; then
+    VOICE_LAUNCH_HELPER_BIN="$(resolve_stack_bin PI_STACK_VOICE_LAUNCH_HELPER_BIN voice-launch-helper)"
+    VOICE_APP_BUNDLE="$EXTRA_EXT_PATH/node_modules/picrophone-darwin/bin/Picrophone.app"
+    VOICE_INFO_FILE="$(mktemp -u)"
+    "$VOICE_LAUNCH_HELPER_BIN" --info-file "$VOICE_INFO_FILE" --parent-pid "$$" \
+      --app "$VOICE_APP_BUNDLE" --stt-dir "$PICROPHONE_SOCKET_DIR" &
+    VOICE_HELPER_PID=$!
+    for _ in $(seq 1 50); do
+      [ -s "$VOICE_INFO_FILE" ] && break
+      if ! kill -0 "$VOICE_HELPER_PID" 2>/dev/null; then
+        echo "error: voice launch helper (pid $VOICE_HELPER_PID) exited before writing its startup info file -- see its stderr output above for why. --voice needs the pinned Picrophone.app in $EXTRA_EXT_PATH and a pi-owned $PICROPHONE_SOCKET_DIR." >&2
+        exit 1
+      fi
+      sleep 0.1
+    done
+    if [ ! -s "$VOICE_INFO_FILE" ]; then
+      echo "error: voice launch helper never wrote its startup info file -- check its stderr output above." >&2
+      exit 1
+    fi
+    PI_VOICE_LAUNCH_SOCKET="$("$JQ_BIN" -r .socket "$VOICE_INFO_FILE")"
+    PI_VOICE_LAUNCH_TOKEN="$("$JQ_BIN" -r .token "$VOICE_INFO_FILE")"
+    if [ -z "$PI_VOICE_LAUNCH_SOCKET" ] || [ -z "$PI_VOICE_LAUNCH_TOKEN" ]; then
+      echo "error: the voice launch helper's info file carries no socket or token." >&2
+      exit 1
+    fi
+    export PI_VOICE_LAUNCH_SOCKET PI_VOICE_LAUNCH_TOKEN
+    PRESERVE_LIST="$PRESERVE_LIST,PI_VOICE_LAUNCH_SOCKET,PI_VOICE_LAUNCH_TOKEN"
+    VOICE_GEN_ARGS=(--unix-socket "$PI_VOICE_LAUNCH_SOCKET")
+    echo "==> Voice: Picrophone.app launches through $PI_VOICE_LAUNCH_SOCKET (helper pid $VOICE_HELPER_PID, app $VOICE_APP_BUNDLE)." >&2
+  fi
 
   "$APPROVAL_HELPER_BIN" --ui auto --info-file "$INFO_FILE" --parent-pid "$$" &
   HELPER_PID=$!
@@ -1040,7 +1068,7 @@ if [ "$DETACHED_FLAG" != "1" ]; then
   # further down, nothing hardcoded or foreground-only left here.
   "$GEN_PROFILE_SH" --base "$BASE_PROFILE" --out "$TMP_PROFILE" \
     --webhook-url "$WEBHOOK_URL" --workdir "$WORKDIR" --state-dir "$STATE_DIR" \
-    "${EXTRA_GEN_ARGS[@]}" "${READ_ROOT_ARGS[@]}" "${EXEC_DIR_ARGS[@]}"
+    "${EXTRA_GEN_ARGS[@]}" "${READ_ROOT_ARGS[@]}" "${EXEC_DIR_ARGS[@]}" "${VOICE_GEN_ARGS[@]}"
   write_as_pi "$RUN_DIR/profile.json" "$TMP_PROFILE"
   rm -f "$TMP_PROFILE"
 
@@ -1057,9 +1085,6 @@ if [ "$DETACHED_FLAG" != "1" ]; then
 
   NONO_ARGS=(run --profile "$RUN_DIR/profile.json" --allow-cwd)
   [ "$AUDIT_FLAG" = "1" ] && NONO_ARGS+=(--audit-integrity)
-  if [ "${#NONO_LAUNCH_SERVICES_ARGS[@]}" -gt 0 ]; then
-    NONO_ARGS+=("${NONO_LAUNCH_SERVICES_ARGS[@]}")
-  fi
   NONO_ARGS+=(--name "$SESSION_NAME" --)
   PAYLOAD_ARGS=(sh -c "export HOME=\"$PI_USER_HOME\"; exec \"\$@\"" sh "$PI_BIN")
   [ "$RESUME_FLAG" = "1" ] && PAYLOAD_ARGS+=(--resume)
@@ -1088,13 +1113,6 @@ GEN_ARGS_QUOTED="$(printf '%q ' "${EXTRA_GEN_ARGS[@]}" "${READ_ROOT_ARGS[@]}" "$
 # backslash escaping inside an already-escaped heredoc.
 NONO_RUN_EXTRA_FLAGS=""
 [ "$AUDIT_FLAG" = "1" ] && NONO_RUN_EXTRA_FLAGS=" --audit-integrity"
-# The detached supervisor builds its own nono command line, so it has to
-# carry the same --allow-launch-services opt-in this launch resolved above
-# (an opt-in that only reached the foreground path would make --detached
-# sessions silently narrower).
-if [ "$LAUNCH_SERVICES_FLAG" = "1" ]; then
-  NONO_RUN_EXTRA_FLAGS="$NONO_RUN_EXTRA_FLAGS --allow-launch-services"
-fi
 PI_RESUME_SUFFIX=""
 [ "$RESUME_FLAG" = "1" ] && PI_RESUME_SUFFIX=" --resume"
 # GO_ENV_EXPORTS: the Go toolchain env lines for the generated supervisor,

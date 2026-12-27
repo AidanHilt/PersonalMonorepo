@@ -184,7 +184,6 @@ if [ "$DRY_RUN" = "1" ]; then
   echo "  shell profile: $SHELL_PROFILE (a copy of the run profile with only its webhook URL rewritten)" >&2
   echo "  workdir:       <recorded in $RUN_DIR/workdir-path by start-agent.sh -- re-shared (not re-copied) with 'pi' on start, released on exit>" >&2
   echo "  shared paths:  <recorded in $RUN_DIR/shared-paths -- all re-shared with 'pi' on start, released on exit>" >&2
-  echo "  launch services: <recorded in $RUN_DIR/launch-services by start-agent.sh -- '1' adds nono's macOS --allow-launch-services to this shell session, absent/'0' means it is left off>" >&2
   echo "  CA bundle:     $CA_BUNDLE (parent dir $CA_BUNDLE_DIR read-granted; see PI_STACK_CA_BUNDLE below)" >&2
   echo "  extra PATH prefix: ${EXTRA_PATH:-<none>}" >&2
   echo >&2
@@ -192,7 +191,7 @@ if [ "$DRY_RUN" = "1" ]; then
   echo "  sudo -u pi --preserve-env=PI_CODING_AGENT_DIR,XDG_STATE_HOME,SSL_CERT_FILE,NIX_SSL_CERT_FILE,NODE_EXTRA_CA_CERTS,<git config vars> -- \\" >&2
   echo "    (<git config vars> = safe.directory for every shared path, plus the run's repository author identity user.name/user.email -- both resolved from the recorded workdir once it is read, i.e. not in --dry-run)" >&2
   echo "    sh -c \"cd \\\"\$1\\\"; shift; export PATH=\\\"${EXTRA_PATH:+$EXTRA_PATH:}\$PATH\\\"; exec \\\"\$@\\\"\" sh <recorded workdir> \\" >&2
-  echo "    $NONO_BIN run --profile $SHELL_PROFILE --allow-cwd [--allow-launch-services when the run recorded it] --name $SESSION_NAME -- \\" >&2
+  echo "    $NONO_BIN run --profile $SHELL_PROFILE --allow-cwd --name $SESSION_NAME -- \\" >&2
   echo "      sh -c \"export HOME=\\\"$PI_USER_HOME\\\"; exec \\\"\$@\\\"\" sh $BASH_BIN -i" >&2
   exit 0
 fi
@@ -203,11 +202,6 @@ fi
 # profile_flag_read.
 PROFILE_FLAG="$(profile_flag_read "$RUN_DIR")"
 AGENT_DIR="$(agent_dir_for "$PROFILE_FLAG")"
-# Follow the run's own LaunchServices opt-in (recorded by start-agent.sh;
-# anything but '1' means off). A shell session that quietly dropped the flag
-# would be narrower than the run it belongs to, and one that added it would
-# widen a run that never asked for it.
-LAUNCH_SERVICES_FLAG="$(launch_services_flag_read "$RUN_DIR")"
 
 if [ "$PROFILE_FLAG" != "dm" ]; then
   sudo -u pi mkdir -p "$NIX_COMMAND_HOME"
@@ -361,13 +355,10 @@ export NIX_SSL_CERT_FILE="$CA_BUNDLE"
 export NODE_EXTRA_CA_CERTS="$CA_BUNDLE"
 
 echo "==> Starting a bash shell inside nono as 'pi' (session: $SESSION_NAME, nono HOME: $HOME, payload HOME: $PI_USER_HOME)..." >&2
-# --allow-launch-services only when this run recorded the opt-in (see
-# launch_services_flag_read above), so a shell is never wider than its run.
+# A shell session never carries voice: the voice launch helper is tied to
+# the launcher process that started it, so `/voice` here reports the
+# actionable "relaunch with --voice" warning instead.
 NONO_ARGS=(run --profile "$SHELL_PROFILE" --allow-cwd)
-if [ "$LAUNCH_SERVICES_FLAG" = "1" ]; then
-  echo "==> this run was launched with --allow-launch-services -- passing nono's macOS LaunchServices opt-in to this shell session too." >&2
-  NONO_ARGS+=(--allow-launch-services)
-fi
 NONO_ARGS+=(--name "$SESSION_NAME" --)
 sudo -u pi --preserve-env="$PRESERVE_LIST" -- \
   sh -c "cd \"\$1\"; shift; export PATH=\"${EXTRA_PATH:+$EXTRA_PATH:}\$PATH\"; exec \"\$@\"" sh "$WORKDIR" \

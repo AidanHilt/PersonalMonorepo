@@ -404,9 +404,10 @@ is still open.
 
 `--detached` (on `start-agent.sh`) starts both the session and its
 approval helper in the background; `--audit` passes `--audit-integrity`
-to `nono run`; `--allow-launch-services` (macOS only, off by default)
-passes nono's LaunchServices opt-in for the voice trial — see "Voice
-input" below for what it widens; `--dry-run` prints the resolved command
+to `nono run`; `--voice` (macOS only, foreground only, off by default)
+turns on picrophone's `/voice` by starting the host-side
+`voice-launch-helper` — see "Voice input" below for what it does and
+what it grants; `--dry-run` prints the resolved command
 and planned
 ACL/share actions without running anything. Run any script with
 `--help` for its full flag reference.
@@ -522,9 +523,13 @@ swapping engines. macOS 13 or newer is required.
 ### First use: app, permissions, model
 
 The extension is a thin client: recording, transcription and speech all
-happen in a separately launched **Picrophone.app**, which the extension
-starts with `open -n … --socket <path>` and then talks to over a Unix socket
-under the temp directory (`tmpdir()/picrophone`). So:
+happen in a separately launched **Picrophone.app**. Because nothing in the
+sandbox may reach macOS LaunchServices, the app is started for the session by
+a small **host-side helper** (`voice-launch-helper`, run as you, from the
+`--voice` launch — see "What this stack does" below): the extension sends it
+one token-authenticated request over a private socket, and the helper runs
+`/usr/bin/open` on the pinned `Picrophone.app` bundle for the socket `pi`
+binds under the temp directory (`tmpdir()/picrophone`). So:
 
 1. **Microphone and Speech Recognition prompts (`TCC`) are shown for
    Picrophone.app, on first launch** — grant them in whatever GUI session
@@ -568,7 +573,7 @@ One narrow sandbox grant exists for voice input, and nothing else:
   user out — including you: Picrophone.app runs outside the sandbox in your own
   GUI session, and connecting to a socket in a `pi`-owned `0700` directory
   fails with `EACCES` for a non-owner. So when the launch carries
-  `--allow-launch-services`, the launcher adds exactly two macOS ACL entries
+  `--voice`, the launcher adds exactly two macOS ACL entries
   on `/tmp/picrophone`, for the invoking user:
 
   ```sh
@@ -586,7 +591,7 @@ One narrow sandbox grant exists for voice input, and nothing else:
   Both entries are **persistent, not per-session**:
 
   - No launch removes them — not the session's own shutdown, not
-    `nix run .#stop`, and not a launch *without* `--allow-launch-services`,
+    `nix run .#stop`, and not a launch *without* `--voice`,
     which does not touch the ACLs at all. That is what a second, concurrent
     Pi session relies on.
   - Re-applying is idempotent: re-running the launcher strips the invoking
@@ -594,7 +599,7 @@ One narrow sandbox grant exists for voice input, and nothing else:
     neither accumulate duplicates nor leave an older, wider grant in place.
   - Any *other* principal's entry that would let it traverse the directory or
     reach its future children is refused rather than worked around. Without
-    `--allow-launch-services` that is a warning and the launch continues with
+    `--voice` that is a warning and the launch continues with
     voice unavailable; with the flag it is a hard error and the session does
     not start. A directory that is not `pi`-owned, or a symlink at that path,
     is handled the same way.
@@ -605,27 +610,71 @@ One narrow sandbox grant exists for voice input, and nothing else:
     are fine — they share the same two entries), and it is the reason the
     directory stays dedicated, `pi`-owned and `0700` instead of being widened
     generally.
-- `allow_launch_services` is `true` in both base profiles, but under nono
-  0.82.0 that setting is only the **gate**: it declares the profile willing,
-  and a session still needs nono's own `--allow-launch-services` flag before
-  any open reaches LaunchServices. That flag is NOT on by default here —
-  `start-agent.sh` passes it only when you ask for it explicitly with
-  `--allow-launch-services` (macOS only; refused outright on any other OS),
-  and records the choice per run so `nix run .#shell -- <name>` opens a shell
-  with the same shape. **With the flag on, anything in the session can hand an
-  app launch, file open or URL open straight to macOS LaunchServices, which
-  bypasses `open_urls` brokering and hands the launched app the invoking
-  user's GUI session** — that is exactly why it stays an opt-in trial for the
-  one session that needs voice, never a default:
+- **The app is launched by a host helper, never by the sandbox.** The
+  sandbox keeps NO LaunchServices access at all — `open_urls` brokering is
+  untouched, and nothing in the session can hand an app, file or URL to macOS
+  LaunchServices. `--voice` (macOS only, refused on any other OS, refused
+  together with `--detached` since the helper lives exactly as long as the
+  launcher) starts `voice-launch-helper`, a small stdlib-only Go binary, as
+  **you**:
 
   ```sh
-  nix run .#start-agent -- --allow-launch-services
+  nix run .#start-agent -- --voice
   # or, through the wrapper that injects secrets:
-  start-pi-agent -- --allow-launch-services
+  start-pi-agent -- --voice
   ```
-- The helper app runs OUTSIDE the nono profile — LaunchServices starts it
-  independently — so it inherits neither the Seatbelt/Landlock grants nor
-  `pi`'s restricted home.
+
+  The helper binds a Unix socket in a fresh `0700` directory under `/tmp`
+  and leaves both owner-only (`0600` socket), then grants exactly the
+  sandboxed `pi` account the two entries it needs — `search` on that
+  directory and `write` (what `connect(2)` checks) on the socket:
+
+  ```sh
+  /bin/chmod +a "user:pi allow search" <session directory>
+  /bin/chmod +a "user:pi allow write"  <session directory>/launch.sock
+  ```
+
+  No group or world bit is ever involved, and no other principal is named.
+  Both entries are applied after `bind(2)` and re-read with `/bin/ls -lde`
+  before the helper announces anything; if either one cannot be applied and
+  verified, the helper exits instead of publishing a socket the session could
+  never reach. That ordering is what makes the launcher's "the info file
+  exists" gate also mean "the access is in place". The helper then writes its
+  socket path and a 256-bit random per-session token to a `0600` info file
+  (created exclusively, so a file already at that path is never written into)
+  and prints neither to any log. The launcher reads that file, exports
+  `PI_VOICE_LAUNCH_SOCKET`/`PI_VOICE_LAUNCH_TOKEN` into the session
+  (environment only — never argv), and passes `--unix-socket <path>` to
+  `gen-profile.sh`, so the generated profile grants
+  `filesystem.unix_socket` (connect) on exactly that socket and nothing else.
+  The helper is killed, and its socket and directory removed, by the
+  launcher's own `EXIT` trap — the same teardown that covers every startup
+  failure.
+- **The request, and what the helper refuses.** One newline-terminated JSON
+  object per launch: `{"token": ..., "argv": [...]}`. The helper
+  (a) compares the token in constant time, (b) accepts only picrophone's own
+  `stt` option list — `--socket`, `--silence-ms`, `--locale`, `--on-device`,
+  `--engine apple|whisper`, `--model` — each value validated and every other
+  token refused, (c) requires the `--socket` path to be a direct child of
+  `/tmp/picrophone` named `stt-<pid>-<time>.sock`, a **real** socket (not a
+  symlink, and not reached through one) owned by `pi`, and (d) runs the fixed
+  `/usr/bin/open` with an argv it builds itself — never a shell, never an
+  executable or an app path from the request. The app bundle is the launcher's
+  choice: the read-only `pi-extra-extensions` store output, refused unless it
+  is inside `/nix/store`, named `Picrophone.app` and not group/other-writable.
+  Launch failures come back as one bounded message quoting `open`'s stderr.
+  Without `--voice` there is no helper and no fallback: `/voice` reports that
+  voice input is not enabled for this session and that it should be relaunched
+  with `start-agent.sh --voice`, which is also what a `nix run .#shell`
+  session reports (shells never carry voice).
+- **What the token does not buy.** It authenticates a request; it does not
+  isolate anything else running as the same `pi` identity, which can read the
+  same environment and speak for the session. The trust boundary is
+  `pi`-as-session, exactly as it is for picrophone's own unauthenticated
+  callback socket.
+- The helper app runs OUTSIDE the nono profile — the helper starts it as you,
+  so it inherits neither the Seatbelt/Landlock grants nor `pi`'s restricted
+  home.
 - `picrophone-darwin` is excluded from the bundle's `.d.ts`/`.map` trim
   (`trimImmuneDirs`), because deleting files out of a code-signed `.app`
   invalidates its signature.
@@ -662,24 +711,27 @@ covers file contents, not POSIX modes.
 
 ### Launch failures are reported
 
-`open -n` hands the app to Launch Services and exits at once; the app then
-connects back over the socket. Three things that used to leave `/voice` stuck
-on "starting…" now surface as one notification, quoting `open`'s own stderr
-(Launch Services states its reason there):
+The helper runs `open -n` and answers with its outcome; the app then connects
+back over the socket. Things that used to leave `/voice` stuck on "starting…"
+now surface as one notification:
 
-- `picrophone: failed to launch Picrophone.app (open exited with status N): …`
-  — Launch Services refused the launch. The quoted text is what to capture in a
-  report.
-- `… (could not run open: …)` — `open` itself could not be spawned.
-- `… (nothing connected within 30s)` — the app launched but never dialled back
-  (the TCC prompt the `pi` user cannot see, a re-sign gatekeeper refusal, or a
-  socket the app cannot reach).
+- `picrophone: failed to launch Picrophone.app (the voice launch helper refused
+  the launch: …)` — the helper refused the request (bad token, a socket that is
+  not this session's, an option outside picrophone's list). The quoted reason is
+  what to capture in a report.
+- `… (could not start the launch: …)` — the request itself could not be made
+  (most often: no `--voice`, so there is no helper to ask).
+- `… (could not reach the voice launch helper: …)` — nothing accepted the
+  connection on the helper's socket.
+- `… (nothing connected within 30s)` — the helper launched the app but it never
+  dialled back (the TCC prompt the `pi` user cannot see, a re-sign gatekeeper
+  refusal, or a socket the app cannot reach).
 
 Each of those also closes the socket server and removes its `.sock` file, so
 there is no stale path for the next attempt. Turning voice off, a session
-shutdown, or the normal `open` exit that precedes a working app must never
-produce any of these. `/tmp/picrophone-ext.log` keeps a trace of the launch and
-of STT message types only — transcripts are never written to it.
+shutdown, or a normal accepted launch must never produce any of these.
+`/tmp/picrophone-ext.log` keeps a trace of the launch and of STT message types
+only — transcripts are never written to it.
 
 ### Unverified (validate by hand)
 
@@ -687,14 +739,15 @@ None of the following has been exercised on hardware. Each is a plausible
 failure point, and any one of them failing blocks the trial pending a design
 decision:
 
-1. **LaunchServices under the untrusted `pi` user.** `pi` has no GUI login
-   session, so `open -n` may refuse to start the app at all ("cannot be
-   opened for an unexpected reason") or start it in the same GUI session the
-   invoking user is logged into. This one also needs the launch to be started
-   with `--allow-launch-services` (see "What this stack does" above): without
-   that flag the profile's `allow_launch_services` gate is satisfied but nono
-   still refuses the open, so a `/voice` that reports an open denial is
-   first a missing flag, not necessarily a `pi`-user problem.
+1. **The host helper's own socket.** The sandboxed `pi` account reaches the
+   helper's socket as a different uid, through a `0700` directory and a `0600`
+   socket in `/tmp`, reached only through the two per-user ACL entries the
+   helper applies and re-reads (`user:pi allow search` on the directory,
+   `user:pi allow write` on the socket) and authenticated by the per-session
+   token. The token half and the ACL mechanics are pinned by the helper's own
+   tests; still unverified on hardware is whether nono's exact
+   `filesystem.unix_socket` connect grant is what `connect(2)` needs for a
+   path outside `/nix/store`.
 2. **TCC.** Microphone / Speech Recognition consent needs a foreground GUI
    session owned by the user the app runs as. A prompt the `pi` user can
    never see fails closed: no recording, no transcript.
@@ -731,8 +784,8 @@ decision:
 
 Run these in order and record the outcome of each:
 
-1. `nix run .#start-agent -- --allow-launch-services` (work persona) — the
-   opt-in is required for voice, see "What this stack does" above — then
+1. `nix run .#start-agent -- --voice` (work persona) — the opt-in is required
+   for voice, see "What this stack does" above — then
    `ls -ld /tmp/picrophone` → the directory exists, is owned by `pi`, mode
    `0700`; `ls -le /tmp/picrophone` → exactly two ACL entries for you
    (`allow search` and `allow write,file_inherit,only_inherit`).

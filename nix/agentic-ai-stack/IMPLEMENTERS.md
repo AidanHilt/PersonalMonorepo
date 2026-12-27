@@ -73,10 +73,9 @@ build, one `pi-extra-extensions`/`pi-extra-skills` bundle, one
   `user_caches_{macos,linux}`, `linux_sysfs_read`, `git_config`,
   `unlink_protection`; `security.signal_mode = isolated`;
   `capability_elevation = false`; `open_urls` (`auth.openai.com`,
-  `github.com`, plus `allow_localhost`); `allow_launch_services` (the
-  GATE only — a session also needs the launcher's explicit
-  `--allow-launch-services`, see "Voice input (`picrophone`, macOS only)"
-  below).
+  `github.com`, plus `allow_localhost`). There is deliberately NO
+  `allow_launch_services`: nothing in the sandbox may reach macOS
+  LaunchServices (see "Voice input (`picrophone`, macOS only)" below).
   Linux is allow-list only: `filesystem.deny` is never used, since
   Landlock refuses to start with deny-inside-allow — macOS (Seatbelt)
   doesn't have this restriction but the profile stays allow-list-shaped
@@ -136,7 +135,9 @@ build, one `pi-extra-extensions`/`pi-extra-skills` bundle, one
   profile plus per-launch filesystem grants, per-launch environment
   variable NAMES to allow-list (`--allow-var`, see "Environment variable
   filtering" below) and per-launch exec directories for multi-call tools
-  (`--exec-dir`, see "Exec gate under command mediation" below). Never
+  (`--exec-dir`, see "Exec gate under command mediation" below) and
+  per-launch Unix socket paths to grant connect access to (`--unix-socket`,
+  see "Voice input (`picrophone`, macOS only)" below). Never
   calls `nono` itself —
   it only produces the JSON `nono run --profile <out>` is later given.
   `--self-test` exercises its dedupe/substitution logic against fixture
@@ -195,7 +196,13 @@ build, one `pi-extra-extensions`/`pi-extra-skills` bundle, one
    multi-call tools' libexec directories (`git`'s `libexec/git-core`),
    which nono's tool sandbox denies for exec unless they are listed there
    — see "Exec gate under command mediation" below.
-8. Validates the result with `jq empty` and writes it atomically (a temp
+8. Appends every `--unix-socket` path to the top-level
+   `filesystem.unix_socket` array (the CONNECT grant) after any entries the
+   base profile already lists, through the same order-preserving dedupe, so
+   a per-launch socket (the voice launch helper's) can be granted as exactly
+   one path instead of a directory range. Nothing is written when no
+   `--unix-socket` is given.
+9. Validates the result with `jq empty` and writes it atomically (a temp
    file in `--out`'s own directory, then `mv -f` over the final path).
 
 **Exec ceiling (Linux)**: the nono read-grant list *is* the exec ceiling
@@ -381,10 +388,11 @@ above; default `work`), `--workdir PATH` (replaces the invoking shell's
 `start-dm-agent` run nix from the stack flake's own directory while `pi`
 opens in a campaign folder), `--audit` (-> `nono --audit-integrity`),
 `--detached`
-(-> `nono run --detached`), `--allow-launch-services` (macOS only ->
-`nono run --allow-launch-services`; default OFF, refused outright on any
-other OS — see "Voice input (`picrophone`, macOS only)" for what it
-widens), `--add`/`--clone` (real host paths, live-
+(-> `nono run --detached`), `--voice` (macOS only, foreground only ->
+starts the host-side `voice-launch-helper` and grants the generated
+profile connect access to exactly its socket; default OFF, refused
+outright on any other OS and together with `--detached` — see "Voice
+input (`picrophone`, macOS only)" for what it does), `--add`/`--clone` (real host paths, live-
 shared — see "Live file sharing" below), `--secret`/
 `PI_SANDBOX__SECRET__<NAME>`, `--name` (nono's own session name),
 `--resume` (pi's own flag, forwarded after `--`), `--dry-run` (prints the
@@ -511,10 +519,6 @@ workdir-path          <- the single realpath of this run's live-shared
 profile-flag          <- the profile this run was launched with (`work`
                          or `dm`) -- how `shell.sh` follows the run's
                          own profile; absent means `work`
-launch-services       <- `1`/`0`: whether this run was launched with the
-                         macOS LaunchServices opt-in -- how `shell.sh`
-                         opens a shell with the same shape; absent means
-                         `0` (off)
 profile.json          <- the gen-profile.sh output passed to
                          `nono run --profile`
 supervisor.sh, supervisor.log, approval-helper-info.json
@@ -854,11 +858,10 @@ would use it), and it runs `git_author_identity_env` with `--optional`
 there, so a campaign-folder shell only warns about a missing git
 identity instead of refusing to start. A run with no `profile-flag` file
 falls back to `work` and behaves exactly as it did before the DM profile
-existed. The same run-state trick covers the macOS LaunchServices opt-in:
-`launch_services_flag_read` (see `scripts/lib-common.sh` above) returns
-`1` only when the run recorded it, and only then does the shell session's
-`nono run` carry `--allow-launch-services` — a shell is never wider or
-narrower than the run it belongs to. `stop.sh` needs no profile knowledge
+existed. A shell session never carries voice: the voice launch helper is
+tied to the launcher process that started it, so `/voice` inside a shell
+reports the same "relaunch with `--voice`" warning a non-voice session
+does. `stop.sh` needs no profile knowledge
 at all: nothing in its code
 path (stop, release shares, wipe the shared nono state dir) touches an
 agent dir.
@@ -1085,11 +1088,13 @@ pass. The patch force-adds `.agent/validated.json` right after `stageAll()`,
 tolerating its absence (a no-changes worktree is removed without
 committing, so it has no branch at all).
 
-A second patch covers `picrophone`'s `open` launch, see "Voice input
-(`picrophone`, macOS only)" below. Its payload is the `picrophoneOpenDiagnostics`
-string in `extra-extensions.nix` rather than a `substituteInPlace` block: a
+Further patches cover `picrophone`'s launch, see "Voice input
+(`picrophone`, macOS only)" below. Their payloads are the
+`picrophoneOpenDiagnostics` and `picrophoneVoiceLaunch`
+strings in `extra-extensions.nix` rather than `substituteInPlace` blocks: a
 Nix string in a tracked file is what a flake's git source carries, so the same
-phase writes it beside `mac.ts` as `open-diagnostics.mjs`. `mac.ts` itself only
+phase writes them beside `mac.ts` as `open-diagnostics.mjs` and
+`voice-launch.mjs`. `mac.ts` itself only
 gets one-line `substituteInPlace` edits, asserted the same way.
 
 `picrophone`'s dependency tree also has one lockfile-level special case, but it
@@ -1155,14 +1160,14 @@ modes (Darwin only — `picrophone-darwin` is os-gated) and runs that same
 function, extracted from the launcher, hermetically over a store-like source
 over a destination that already lost the exec bit.
 
-**Startup diagnostics (`open`).** `open -n` hands the app to Launch Services and
-exits immediately, and Picrophone.app calls back over the socket afterwards, so
-`open` exiting `1` (Launch Services refused) or an app that never dials back
-left voice mode on "starting…" with nothing said. `extra-extensions.nix`'s
+**Startup diagnostics.** A launch hands the app to the host helper, which runs
+`/usr/bin/open` and answers with its outcome, and Picrophone.app calls back over
+the socket afterwards, so a refusal or an app that never dials back left voice
+mode on "starting…" with nothing said. `extra-extensions.nix`'s
 `picrophoneOpenDiagnostics` — written beside `mac.ts` as `open-diagnostics.mjs`
-— turns exactly one of three signals into a single `warn` notification: `open`'s
-bounded stderr tail plus a non-zero exit or a kill signal, a spawn error for
-`open` itself, or nothing connecting within `OPEN_CONNECT_TIMEOUT_MS` (30s).
+— turns exactly one of those signals into a single `warn` notification: a failed
+launch request (with its bounded reason), or nothing connecting within
+`OPEN_CONNECT_TIMEOUT_MS` (30s).
 That path also closes the socket server and unlinks the `.sock`, so a failed
 launch leaves nothing behind to talk to. `connected()` and `stopped()` cancel
 the timeout and silence every later event, so a normal `open` exit, a
@@ -1216,7 +1221,7 @@ which fails closed, and removing it is a human decision. The launcher's
 has to connect: Picrophone.app runs outside the sandbox in the invoking user's
 GUI session, so `connect(2)` on a `pi`-owned `0700` directory fails `EACCES`
 for a non-owner. When (and only when) the launch carries
-`--allow-launch-services`, `prepare_picrophone_socket_dir` therefore makes the
+`--voice`, `prepare_picrophone_socket_dir` therefore makes the
 directory carry exactly two ACL entries for the invoking user:
 
 - `user:<invoker> allow search` — traversal.
@@ -1249,7 +1254,7 @@ Properties the launcher enforces, and `picrophone-socket-acl` pins:
   Deny entries grant nothing and are preserved.
 - **Persistence beats tidiness.** A voice launch that cannot prepare the
   directory exits non-zero instead of starting `/voice` on an unreachable
-  socket; a launch *without* the flag only warns and continues, and never
+  socket; a launch *without* `--voice` only warns and continues, and never
   touches the ACLs — so neither a non-voice session nor any shutdown path
   (the launcher's `trap`, the detached wrapper, `nix run .#stop`) removes
   entries a concurrent voice session depends on. Nothing at shutdown knows
@@ -1260,41 +1265,78 @@ Properties the launcher enforces, and `picrophone-socket-acl` pins:
   dedicated, `pi`-owned and `0700` rather than being widened, and why the
   entries are exactly two.
 
-**LaunchServices: the profile setting is a gate, not the grant.** Both base
-profiles carry `allow_launch_services: true`, but under nono 0.82.0 that is
-only the per-profile opt-IN — `nono run` additionally requires its own
-`--allow-launch-services` flag before an open is handed to LaunchServices.
-That flag is deliberately NOT part of any default launch: `start-agent.sh`'s
-`--allow-launch-services` (macOS only, refused on any other OS) is the only
-way to pass it, it is recorded per run in `$SESSIONS_ROOT/<name>/
-launch-services` so `shell.sh` can match the run's own shape
-(`launch_services_flag_read`), and it reaches all three command
-constructions from one resolved value: the foreground `NONO_ARGS` array, the
-`--dry-run` line and the `--detached` supervisor's `NONO_RUN_EXTRA_FLAGS`.
-The launch-services-flag check pins default-off, the opt-in, the non-macOS
-refusal and the detached construction.
+**The host helper launches the app; the sandbox cannot.** A sandboxed `pi`
+has no GUI session and no LaunchServices access at all — both profiles
+carry no `allow_launch_services`, and the launcher passes nono no
+`--allow-launch-services`, so `open_urls` brokering stays the only way an
+open or URL leaves the sandbox. Picrophone's app is started by
+`voice-launch-helper` instead (a sibling of `approval-helper`: stdlib-only
+Go, `buildGoModule`, `vendorHash = null`, `go test ./...` in its package
+build). `start-agent.sh`'s `--voice` (macOS only, foreground only — refused
+on any other OS and together with `--detached`, since the helper dies with
+the launcher) is the only way it starts:
 
-Why it stays opt-in: with the flag on, a sandboxed process can ask
-LaunchServices to open ANY app, file or URL, and the launched app runs in the
-invoking user's GUI session rather than the sandbox — so it bypasses
-`open_urls` brokering, which is what normally keeps an open to an
-allow-listed origin inside the host browser. It is a voice-trial knob for the
-one session that needs voice, not a default mode.
+- **Socket, token, grant.** The helper binds a Unix socket in a fresh
+  `0700` directory under `/tmp` and keeps both owner-only (`0600` socket),
+  then adds exactly two macOS ACL entries — `user:pi allow search` on the
+  directory and `user:pi allow write` (what `connect(2)` checks) on the
+  socket — with `/bin/chmod`, and re-reads them with `/bin/ls -lde` before
+  it announces anything. Both commands are absolute-path, never a PATH
+  lookup. The ACL step runs after `bind(2)` and *before* the info file is
+  written, so the launcher's "info file exists" gate also means "access is
+  in place", and any chmod failure or entry that did not take aborts
+  startup. It then writes `{socket, token}` to a `0600` info file
+  (`O_EXCL`, so a file already at that path is never written into), and
+  never prints the token. The launcher reads that file, exports
+  `PI_VOICE_LAUNCH_SOCKET`/`PI_VOICE_LAUNCH_TOKEN` (environment only — the
+  `PI_*` `allow_vars` pattern carries them, and they never reach argv or a
+  log), and passes `gen-profile.sh --unix-socket <path>` so the generated
+  profile adds that one path to `filesystem.unix_socket`. This is why the
+  helper starts BEFORE the profile is generated, and why `gen-profile.sh`
+  grew `--unix-socket` rather than the base profiles growing a range.
+- **Teardown.** The launcher's `EXIT` trap kills the helper and removes its
+  info file, the same trap that covers every startup failure between the
+  helper's start and the `nono run`; the helper itself removes its socket
+  and directory on every exit path, including a startup failure.
+- **Request.** One newline-terminated JSON object, bounded to 4096 bytes:
+  `{"token": ..., "argv": [...]}`. The helper compares the token in
+  constant time, accepts only picrophone's own `stt` option list
+  (`--socket`, `--silence-ms` 1..60000, `--locale`, `--on-device`,
+  `--engine apple|whisper`, `--model`), refuses every other token and any
+  repeat, requires the `--socket` value to be a direct child of
+  `/tmp/picrophone` named `stt-<pid>-<time>.sock`, a real socket (not a
+  symlink, not reached through one) owned by the `pi` account, and then
+  runs the fixed `/usr/bin/open` with an argv it builds itself. The app is
+  `--app` from the launcher — the read-only `pi-extra-extensions`
+  `Picrophone.app` bundle, refused unless it is inside `/nix/store`, named
+  `Picrophone.app` and not group/other-writable — never anything from a
+  request. No shell is involved anywhere.
+- **What it does not authenticate.** The token authenticates a request, not
+  a process: anything else running as `pi` reads the same environment and
+  could speak for the session. The trust boundary is `pi`-as-session, the
+  same one picrophone's own unauthenticated callback socket rests on.
+- **No fallback.** `mac.ts`'s `open` child is replaced by
+  `requestVoiceLaunch` (`voice-launch.mjs`, also shipped from
+  `extra-extensions.nix`), which reports the actionable
+  "relaunch with `--voice`" warning when the socket or token is absent. A
+  `nix run .#shell` session never carries voice, so that is what `/voice`
+  reports there.
 
-With the flag passed, the helper app still runs OUTSIDE the nono profile
-(LaunchServices starts it), so its microphone access, its WhisperKit model
+The helper app therefore runs OUTSIDE the nono profile, started by the
+helper as the invoking user: its microphone access, its WhisperKit model
 cache (`~/Library/Caches/picrophone`) and its side of the socket sit outside
-this stack's grants. Whether any of that works under the untrusted, GUI-less
-`pi`
-user is UNVERIFIED, and so is whether this bind grant is what the EPERM needed
-(`nono why --unix-socket <path> --socket-op bind` reports macOS socket binds
-as unrestricted under nono 0.82.0's default policy, so the grant may be
-intent-encoding plus implied filesystem access rather than the operative
-fix) — see README.md's "Voice input" section for the failure points and the
-manual validation checklist. Do not add TCC/LaunchServices/socket grants on
-speculation: if the trial needs one, add the narrowest grant to
-`profiles/work.base.json` (or `gen-profile.sh` for a per-launch path) and
-record the evidence there.
+this stack's grants — which is also what makes TCC prompts reachable at all.
+Whether the sandbox can reach the helper's socket (the two per-user ACL
+entries plus nono's exact `filesystem.unix_socket` connect grant for a `/tmp`
+path) is UNVERIFIED on hardware, and so is whether this bind grant is what
+the original EPERM needed (`nono why --unix-socket <path> --socket-op bind`
+reports macOS socket binds as unrestricted under nono 0.82.0's default
+policy, so the grant may be intent-encoding plus implied filesystem access
+rather than the operative fix) — see README.md's "Voice input" section for
+the failure points and the manual validation checklist. Do not add TCC/
+LaunchServices/socket grants on speculation: if the trial needs one, add the
+narrowest grant to `profiles/work.base.json` (or `gen-profile.sh` for a
+per-launch path) and record the evidence there.
 
 ## Making changes
 
@@ -1339,7 +1381,8 @@ record the evidence there.
   `grep -Fq` assertion pair to `extra-extensions.nix`'s `npmExtensions`
   `installPhase` (see "Extensions build" above). No `npmDepsHash` or
   lockfile regeneration is involved. A multi-line payload belongs in a Nix
-  string exported from that file (like `picrophoneOpenDiagnostics`), not in a
+  string exported from that file (like `picrophoneOpenDiagnostics` and
+  `picrophoneVoiceLaunch`), not in a
   separate repo file: a flake's git source only carries tracked paths, so a
   new payload file would have to be committed before any build could see it.
 - **Updating pinned skills**: edit `extra-skills.nix` (sources/`enable`
@@ -1461,7 +1504,7 @@ Fixtures:
   Covered: a voice launch grants exactly the two entries and leaves other
   principals' entries alone; a repeat launch issues no chmod at all; a stale,
   wider entry for the invoking user is replaced rather than kept; a launch
-  without `--allow-launch-services` adds, removes and chmods nothing (on a
+  without `--voice` adds, removes and chmods nothing (on a
   granted and on a fresh directory); an `everyone`/group entry that grants
   traversal, write or inheritance is refused untouched (hard failure for a
   voice launch, warning-and-continue otherwise); a deny entry is not a
@@ -1471,21 +1514,70 @@ Fixtures:
   so no shutdown path can drop the entries. Source-level assertions keep
   `/bin/ls -lde`, `/bin/chmod` and the `sudo -u pi` owner requirement. No
   `sudo`, `nono`, `chmod`, `ls` or host launcher is ever executed.
-- `launch-services-flag` — pins the launcher's macOS LaunchServices opt-in
-  (see "Voice input (`picrophone`, macOS only)" above). It invokes the REAL
-  `scripts/start-agent.sh` with `--dry-run` (no sudo, no nono, no approval
-  helper) against a stub monorepo root, stub `PI_STACK_*_BIN` paths and a
-  throwaway git repo, and shims `uname` so BOTH platform branches are
-  covered on either build host: default launches must print no
-  `--allow-launch-services` on the resolved nono command line, an explicit
-  `--allow-launch-services` must reach it (also under `--detached`), and a
-  non-Darwin host must refuse the flag with a macOS-only error before doing
-  any grant work. `--dry-run` can't reach the real launch paths, so the
-  foreground `NONO_ARGS` array, the `--detached` supervisor's
-  `NONO_RUN_EXTRA_FLAGS` wiring, the per-run record and `shell.sh`'s reading
-  of it are asserted at the source level. No sudo, `nono`, network or host
-  launcher.
-- `picrophone-open-diagnostics` — picrophone's `open`-launch diagnostics: the
+- `voice-flag` — pins the launcher's `--voice` opt-in and the removal of
+  nono's LaunchServices opt-in (see "Voice input (`picrophone`, macOS only)"
+  above). It invokes the REAL `scripts/start-agent.sh` with `--dry-run` (no
+  sudo, no nono, no helper) against a stub monorepo root, stub `PI_STACK_*_BIN`
+  paths and a throwaway git repo, and shims `uname` so BOTH platform branches
+  are covered on either build host: the default launch reports voice off and
+  puts no `--allow-launch-services` on the resolved nono command line, `--voice`
+  reports the host-side helper and still puts nothing on that line, a
+  non-Darwin host refuses `--voice` with a macOS-only error before any grant
+  work, and `--voice --detached` is refused. It also greps the launcher, the
+  shell and the shared library for any trace of `--allow-launch-services`/
+  `launch_services_flag`, greps both base profiles for
+  `allow_launch_services`, and pins the launch wiring at the source level:
+  the helper block sits inside the foreground branch, starts with
+  `--info-file`/`--parent-pid`, is handed the
+  `pi-extra-extensions` `Picrophone.app`, exports
+  `PI_VOICE_LAUNCH_SOCKET`/`PI_VOICE_LAUNCH_TOKEN` rather than putting a
+  token on a command line, passes `--unix-socket <that socket>` to
+  `gen-profile.sh`, and runs before the profile is generated. No sudo, `nono`,
+  network or host launcher.
+- `voice-launch-helper-tests` — `packages.<system>.voice-launch-helper`
+  itself, whose package build runs `go test ./...`. Covered: picrophone's
+  `stt` argv is the only accepted one (unknown tokens, a client-supplied
+  executable or app, duplicates, out-of-range `--silence-ms`, non-locale
+  `--locale`, path-shaped `--model` all refused); the app bundle must be the
+  named bundle inside the store root, symlink-free and not group/other-
+  writable; the requested stt socket must be a direct child of the stt
+  directory, named `stt-<pid>-<time>.sock`, a real socket owned by the pi
+  account and not reached through a symlink (a plain file, a directory, an
+  absent path, a subdirectory, a traversal and another directory are all
+  refused); and through `handle()`, a bad token, an unknown JSON field, a
+  missing newline and an oversized request are each refused without
+  launching, while a good one launches the configured app with `open`'s
+  `-n <app> --args` prefix. Two concurrent sessions are shown to share
+  neither token nor socket directory. `open` is pinned to `/usr/bin/open`
+  and never runs in the tests (the launch is a seam).
+
+  The IPC access is covered the same way: the two rules are exactly
+  `/bin/chmod +a 'user:<account> allow search' <dir>` and
+  `/bin/chmod +a 'user:<account> allow write' <socket>` (never a PATH
+  lookup), the directory is `0700` and the socket `0600`, `applyIPCAccess`
+  runs both chmods, then re-reads both entries with `/bin/ls -lde` and stops
+  on a chmod failure, a failed listing or an entry that did not take, and a
+  real-filesystem test (Darwin only) applies the entries and reads them back.
+  End to end, `run` publishes an owner-only socket and `0600` info file and
+  puts the token in neither stdout nor stderr, removes its socket directory
+  on shutdown, writes no info file at all when the ACL step fails, and
+  refuses an info-file path that already exists.
+- `picrophone-voice-launch` — picrophone's launch request: the
+  `picrophoneVoiceLaunch` text `extra-extensions.nix` writes beside `mac.ts`
+  as `voice-launch.mjs`, run under `node --test` against a fake clock and a
+  fake socket. Covered: no helper configured reports the actionable
+  `--voice` warning and connects nowhere; exactly one newline-terminated
+  `{token, argv}` request travels, naming no executable and no app; an
+  accepted answer reports status 0 and leaves the caller waiting for the app
+  to dial back; a refusal quotes its bounded reason; a socket error, a bare
+  close and the timeout each warn once; an oversized or unparseable answer is
+  refused; a transport that cannot be created is reported rather than thrown;
+  and nothing after the first outcome reports a second one. It then asserts
+  the built bundle carries that exact text and that `mac.ts` imports it, calls
+  `requestVoiceLaunch({ argv: args.slice(3), log })`, keeps
+  `launch.track(child)`, no longer spawns `open` itself, and never sends the
+  app bundle. No process, socket, npm or host launcher.
+- `picrophone-open-diagnostics` — picrophone's launch diagnostics: the
   `picrophoneOpenDiagnostics` text `extra-extensions.nix` writes beside
   `mac.ts`, run under `node --test` against a fake clock and a fake child.
   Covered: a spawn error, a non-zero exit quoting its bounded stderr tail, a

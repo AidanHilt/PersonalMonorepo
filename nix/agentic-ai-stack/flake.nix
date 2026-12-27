@@ -158,10 +158,10 @@
             const { launch, clock, warnings, child, cleans } = harness();
             launch.track(child);
 
-            launch.spawnFailed(Object.assign(new Error("spawn open ENOENT"), { code: "ENOENT" }));
+            launch.spawnFailed(Object.assign(new Error("voice launch helper is not configured"), { code: "ENOENT" }));
 
             assert.deepEqual(warnings, [
-              "failed to launch Picrophone.app (could not run open: spawn open ENOENT)",
+              "failed to launch Picrophone.app (could not start the launch: voice launch helper is not configured)",
             ]);
             assert.equal(cleans(), 1);
             assert.equal(clock.pending.length, 0, "a reported failure must cancel the timeout");
@@ -321,11 +321,233 @@
           });
         '';
 
+        # Test for the host-helper launch request, whose payload is
+        # extra-extensions.nix's picrophoneVoiceLaunch. Every path is driven by a
+        # fake clock and a fake socket, so nothing here opens a connection or
+        # starts a process.
+        picrophoneVoiceLaunchTest = ''
+          import assert from "node:assert/strict";
+          import { EventEmitter } from "node:events";
+          import { test } from "node:test";
+
+          import {
+            VOICE_LAUNCH_NOT_ENABLED,
+            VOICE_LAUNCH_RESPONSE_LIMIT,
+            VOICE_LAUNCH_SOCKET_VAR,
+            VOICE_LAUNCH_TIMEOUT_MS,
+            VOICE_LAUNCH_TOKEN_VAR,
+            requestVoiceLaunch,
+          } from "./voice-launch.mjs";
+
+          const STT_SOCKET = "/tmp/picrophone/stt-4242-1700000000.sock";
+
+          function fakeClock() {
+            const timers = [];
+            return {
+              schedule(run, ms) {
+                const timer = { run, ms, cancelled: false };
+                timers.push(timer);
+                return timer;
+              },
+              cancel(timer) {
+                timer.cancelled = true;
+              },
+              get pending() {
+                return timers.filter((timer) => !timer.cancelled);
+              },
+              fire() {
+                for (const timer of this.pending) {
+                  timer.cancelled = true;
+                  timer.run();
+                }
+              },
+            };
+          }
+
+          function fakeSocket() {
+            const emitter = new EventEmitter();
+            const socket = {
+              written: [],
+              ended: false,
+              destroyed: false,
+              on(event, listener) {
+                emitter.on(event, listener);
+                return socket;
+              },
+              setEncoding() {},
+              write(text) {
+                socket.written.push(text);
+              },
+              end() {
+                socket.ended = true;
+              },
+              destroy() {
+                socket.destroyed = true;
+              },
+              emit(event, ...args) {
+                emitter.emit(event, ...args);
+              },
+            };
+            return socket;
+          }
+
+          function harness(options = {}) {
+            const clock = fakeClock();
+            const socket = fakeSocket();
+            const errors = [];
+            const closes = [];
+            const logs = [];
+            const connects = [];
+            const launch = requestVoiceLaunch({
+              env: options.env || {},
+              argv: options.argv || ["stt", "--socket", STT_SOCKET, "--engine", "apple"],
+              log: (message) => logs.push(message),
+              connect: (path) => {
+                connects.push(path);
+                if (options.connectThrows) throw new Error("no such socket");
+                return socket;
+              },
+              schedule: (run, ms) => clock.schedule(run, ms),
+              cancel: (timer) => clock.cancel(timer),
+            });
+            launch.on("error", (error) => errors.push(error.message));
+            launch.on("close", (code) => closes.push(code));
+            return { launch, socket, clock, errors, closes, logs, connects };
+          }
+
+          const enabled = {
+            [VOICE_LAUNCH_SOCKET_VAR]: "/tmp/pi-voice-abc/launch.sock",
+            [VOICE_LAUNCH_TOKEN_VAR]: "0f1e2d3c",
+          };
+
+          test("without the helper it reports the actionable warning and connects to nothing", () => {
+            const { socket, clock, errors, logs, connects } = harness({ env: {} });
+
+            assert.deepEqual(connects, []);
+            assert.deepEqual(errors, []);
+            assert.deepEqual(logs, [VOICE_LAUNCH_NOT_ENABLED]);
+            assert.equal(clock.pending.length, 1);
+            assert.equal(clock.pending[0].ms, 0, "the warning is delivered asynchronously");
+
+            clock.fire();
+
+            assert.deepEqual(errors, [VOICE_LAUNCH_NOT_ENABLED]);
+            assert.match(errors[0], /--voice/);
+            assert.equal(socket.written.length, 0, "nothing may be launched without the helper");
+          });
+
+          test("exactly one token-authenticated request travels, with no executable or app", () => {
+            const { socket, errors, closes } = harness({ env: enabled });
+
+            socket.emit("connect");
+            assert.equal(socket.written.length, 1);
+            assert.ok(socket.written[0].endsWith("\n"), "the request is newline-terminated");
+            const request = JSON.parse(socket.written[0]);
+            assert.deepEqual(Object.keys(request).sort(), ["argv", "token"]);
+            assert.equal(request.token, enabled[VOICE_LAUNCH_TOKEN_VAR]);
+            assert.deepEqual(request.argv, ["stt", "--socket", STT_SOCKET, "--engine", "apple"]);
+            assert.equal(socket.written[0].includes("open"), false, "the request names no executable");
+            assert.equal(socket.written[0].includes("Picrophone.app"), false, "the request names no app");
+
+            socket.emit("data", '{"ok":true}\n');
+
+            assert.deepEqual(errors, []);
+            assert.deepEqual(closes, [0]);
+            assert.equal(socket.destroyed, true, "the request socket is released");
+          });
+
+          test("an accepted launch leaves the caller waiting for the app to dial back", () => {
+            const { socket, clock, closes } = harness({ env: enabled });
+            socket.emit("connect");
+            socket.emit("data", '{"ok":true}\n');
+            assert.deepEqual(closes, [0]);
+            assert.deepEqual(clock.pending, [], "the request timeout is dropped once answered");
+          });
+
+          test("a refusal quotes the helper's bounded reason", () => {
+            const { socket, errors, closes } = harness({ env: enabled });
+            socket.emit("connect");
+            socket.emit("data", '{"ok":false,"error":"invalid session token"}\n');
+
+            assert.deepEqual(closes, []);
+            assert.equal(errors.length, 1);
+            assert.match(errors[0], /refused the launch/);
+            assert.match(errors[0], /invalid session token/);
+          });
+
+          test("an answer without a reason still reports the refusal", () => {
+            const { socket, errors } = harness({ env: enabled });
+            socket.emit("connect");
+            socket.emit("data", '{"ok":false}\n');
+            assert.match(errors[0], /no reason given/);
+          });
+
+          test("a socket error, a bare close and a timeout each warn once", () => {
+            const failed = harness({ env: enabled });
+            failed.socket.emit("error", new Error("connect ENOENT"));
+            assert.equal(failed.errors.length, 1);
+            assert.match(failed.errors[0], /could not reach the voice launch helper/);
+            assert.match(failed.errors[0], /connect ENOENT/);
+
+            const closed = harness({ env: enabled });
+            closed.socket.emit("close");
+            assert.equal(closed.errors.length, 1);
+            assert.match(closed.errors[0], /without answering/);
+
+            const timedOut = harness({ env: enabled });
+            assert.equal(timedOut.clock.pending[0].ms, VOICE_LAUNCH_TIMEOUT_MS);
+            timedOut.clock.fire();
+            assert.equal(timedOut.errors.length, 1);
+            assert.match(timedOut.errors[0], /did not answer within 10s/);
+          });
+
+          test("an oversized, malformed or unparseable answer is refused", () => {
+            const huge = harness({ env: enabled });
+            huge.socket.emit("connect");
+            huge.socket.emit("data", "x".repeat(VOICE_LAUNCH_RESPONSE_LIMIT + 1));
+            assert.equal(huge.errors.length, 1);
+            assert.match(huge.errors[0], /larger than/);
+
+            const malformed = harness({ env: enabled });
+            malformed.socket.emit("connect");
+            malformed.socket.emit("data", "not json\n");
+            assert.match(malformed.errors[0], /not JSON/);
+          });
+
+          test("a transport that cannot be created is reported, not thrown", () => {
+            const { clock, errors } = harness({ env: enabled, connectThrows: true });
+            assert.deepEqual(errors, []);
+            assert.equal(clock.pending.length, 1, "the request timeout is dropped first");
+            clock.fire();
+            assert.equal(errors.length, 1);
+            assert.match(errors[0], /could not reach the voice launch helper/);
+          });
+
+          test("nothing after the first outcome reports a second one", () => {
+            const { socket, clock, errors, closes } = harness({ env: enabled });
+            socket.emit("connect");
+            socket.emit("data", '{"ok":true}\n');
+
+            socket.emit("data", '{"ok":false,"error":"late"}\n');
+            socket.emit("error", new Error("late"));
+            socket.emit("close");
+            clock.fire();
+
+            assert.deepEqual(errors, []);
+            assert.deepEqual(closes, [0]);
+          });
+        '';
+
         fixtureChecks = {
           # approval-helper's package build runs `go test ./...` (see its
           # doCheck/checkPhase above); this named check keeps that tested
           # derivation in the aggregate even if `packages` ever drops it.
           approval-helper-tests = self.packages.${system}.approval-helper;
+
+          # Same for the voice launch helper: its behavioural tests (token
+          # auth, socket ownership/symlink handling, option and app pins) run as
+          # part of the package build.
+          voice-launch-helper-tests = self.packages.${system}.voice-launch-helper;
 
           gen-profile-self-test =
             pkgs.runCommand "gen-profile-self-test"
@@ -757,12 +979,12 @@
                   fail "the stale wider entry for $invoker is still present"
                 fi
 
-                # 4. A launch WITHOUT --allow-launch-services neither adds nor
+                # 4. A launch WITHOUT --voice neither adds nor
                 #    removes anything, on a granted directory or a fresh one, so a
                 #    concurrent voice session keeps the socket it is serving.
                 : > "$acl_ops"
                 prepare_picrophone_socket_dir "$work/sock" 0 ||
-                  fail "a launch without --allow-launch-services failed on a granted directory"
+                  fail "a launch without --voice failed on a granted directory"
                 if [ -s "$acl_ops" ]; then
                   fail "a non-voice launch touched the socket directory's ACLs: $(cat "$acl_ops")"
                 fi
@@ -773,7 +995,7 @@
                 : > "$acl_file"
                 : > "$acl_ops"
                 prepare_picrophone_socket_dir "$work/plain" 0 ||
-                  fail "a launch without --allow-launch-services failed on a fresh directory"
+                  fail "a launch without --voice failed on a fresh directory"
                 if [ -s "$acl_ops" ] || [ -s "$acl_file" ]; then
                   fail "a non-voice launch invented ACL entries: $(cat "$acl_ops")"
                 fi
@@ -800,7 +1022,7 @@
                   fi
                   reset_acl "user:pi allow read" "$unsafe"
                   prepare_picrophone_socket_dir "$work/sock" 0 2>/dev/null ||
-                    fail "a launch without --allow-launch-services stopped on an unsafe entry ('$unsafe')"
+                    fail "a launch without --voice stopped on an unsafe entry ('$unsafe')"
                   if [ -s "$acl_ops" ]; then
                     fail "a non-voice launch chmod'd an unsafe entry ('$unsafe')"
                   fi
@@ -826,7 +1048,7 @@
                 grep -Fq "not owned by 'pi'" "$work/acl/err" ||
                   fail "the refusal no longer explains that the directory is not owned by 'pi'"
                 foreign=1 prepare_picrophone_socket_dir "$work/sock" 0 2>/dev/null ||
-                  fail "a launch without --allow-launch-services stopped on a foreign-owned directory"
+                  fail "a launch without --voice stopped on a foreign-owned directory"
                 [ "$(cat "$acl_file")" = "$before" ] ||
                   fail "a foreign-owned socket directory had its ACLs changed"
 
@@ -851,26 +1073,26 @@
                     fail "$(basename "$other") references PICROPHONE_SOCKET_DIR, so a shutdown path can reach the socket directory's ACLs"
                   fi
                 done
-                grep -Fq 'prepare_picrophone_socket_dir "$PICROPHONE_SOCKET_DIR" "$LAUNCH_SERVICES_FLAG"' "$launcher" ||
-                  fail "the socket directory is no longer prepared with this launch's LaunchServices state, so a non-voice launch could grant (or remove) the entries"
-                grep -A2 -F 'prepare_picrophone_socket_dir "$PICROPHONE_SOCKET_DIR" "$LAUNCH_SERVICES_FLAG"' "$launcher" |
+                grep -Fq 'prepare_picrophone_socket_dir "$PICROPHONE_SOCKET_DIR" "$VOICE_FLAG"' "$launcher" ||
+                  fail "the socket directory is no longer prepared with this launch's --voice state, so a non-voice launch could grant (or remove) the entries"
+                grep -A2 -F 'prepare_picrophone_socket_dir "$PICROPHONE_SOCKET_DIR" "$VOICE_FLAG"' "$launcher" |
                   grep -Fq 'exit 1' ||
                   fail "the launcher no longer stops when a voice launch cannot prepare the socket directory safely"
 
                 touch $out
               '';
 
-          # --allow-launch-services is the launcher's ONLY path to nono's macOS
-          # LaunchServices opt-in, and it has to stay explicit and platform-
-          # gated: the profiles' allow_launch_services is just the gate the flag
-          # opens (nono 0.82.0 needs both). --dry-run prints the resolved nono
-          # command without running sudo/nono/the approval helper, so the real
-          # launcher can be invoked here for the default, enabled and refused
-          # cases; its `uname` is shimmed so BOTH platform branches are covered
-          # on either build host. The --detached supervisor builds its command
-          # line itself, so that half is pinned at the source level.
-          launch-services-flag =
-            pkgs.runCommand "launch-services-flag-check"
+          # --voice is the launcher's ONLY path to picrophone's voice input, and
+          # it has to stay explicit, platform-gated and foreground-only: the
+          # sandbox gets NO LaunchServices access at all, the host-side helper
+          # launches the app instead. --dry-run prints the resolved nono command
+          # without running sudo/nono/the helpers, so the real launcher can be
+          # invoked here for the default, enabled and refused cases; its `uname`
+          # is shimmed so BOTH platform branches are covered on either build
+          # host. The helper's own launch path is only reachable after the
+          # dry-run exit, so that half is pinned at the source level.
+          voice-flag =
+            pkgs.runCommand "voice-flag-check"
               {
                 nativeBuildInputs = [
                   pkgs.bash
@@ -883,12 +1105,15 @@
                 set -eu
 
                 fail() {
-                  echo "launch-services-flag-check FAIL: $*" >&2
+                  echo "voice-flag-check FAIL: $*" >&2
                   exit 1
                 }
 
                 launcher=${./scripts/start-agent.sh}
                 shell_sh=${./scripts/shell.sh}
+                common_sh=${./scripts/lib-common.sh}
+                work_profile=${./profiles/work.base.json}
+                dm_profile=${./profiles/dm.base.json}
                 stack=${./.}
                 work="$PWD/work"
                 mkdir -p "$work/home" "$work/tmp" "$work/bin" "$work/repo" "$work/mono/nix"
@@ -903,7 +1128,7 @@
 
                 # Stub tool paths: resolve_stack_bin only needs absolute,
                 # resolvable paths, and --dry-run invokes none of them.
-                for tool in nono pi jq approval-helper; do
+                for tool in nono pi jq approval-helper voice-launch-helper; do
                   printf '#!/bin/sh\nexit 1\n' > "$work/bin/$tool"
                   chmod +x "$work/bin/$tool"
                 done
@@ -911,6 +1136,7 @@
                 export PI_STACK_PI_BIN="$work/bin/pi"
                 export PI_STACK_JQ_BIN="$work/bin/jq"
                 export PI_STACK_APPROVAL_HELPER_BIN="$work/bin/approval-helper"
+                export PI_STACK_VOICE_LAUNCH_HELPER_BIN="$work/bin/voice-launch-helper"
                 printf 'ca\n' > "$work/ca-bundle.pem"
                 export PI_STACK_CA_BUNDLE="$work/ca-bundle.pem"
 
@@ -918,7 +1144,7 @@
                 # (the work profile hard-fails without one), so the workdir is
                 # a repository that carries it.
                 git -C "$work/repo" init -q
-                git -C "$work/repo" config user.name "Launch Services Check"
+                git -C "$work/repo" config user.name "Voice Flag Check"
                 git -C "$work/repo" config user.email "check@example.invalid"
                 cd "$work/repo"
 
@@ -948,54 +1174,109 @@
                     fail "$label: the launcher's --dry-run printed no resolved nono command: $dry_out"
                 }
 
-                # 1. Default: the opt-in is off, so nothing on the nono command
-                #    line may hand LaunchServices anything.
-                if resolved_nono_line "default" darwin | grep -Fq -- '--allow-launch-services'; then
-                  fail "--allow-launch-services is passed to nono without being asked for (it must default to off)"
+                # dry_run LABEL PLATFORM ARGS...: the launcher's whole --dry-run
+                # output under the given uname shim.
+                dry_run() {
+                  label="$1"
+                  plat="$2"
+                  shift 2
+                  PATH="$work/uname-$plat:$PATH" bash "$launcher" --dry-run "$@" 2>&1 ||
+                    fail "$label: the launcher's --dry-run failed (see above)"
+                }
+
+                # 1. Default: voice is off, so no host helper is involved and
+                #    nothing on the nono command line hands out LaunchServices.
+                default_out="$(dry_run "default" darwin)"
+                printf '%s\n' "$default_out" | grep -Fq -- 'off (no host-side launch helper' ||
+                  fail "--dry-run does not report voice as off by default: $default_out"
+                if printf '%s\n' "$default_out" | grep -Fq -- '--allow-launch-services'; then
+                  fail "the launcher still passes nono's LaunchServices opt-in"
                 fi
 
-                # 2. Enabled: the flag reaches the nono command line.
-                if ! resolved_nono_line "enabled" darwin --allow-launch-services | grep -Fq -- '--allow-launch-services'; then
-                  fail "--allow-launch-services did not reach the resolved nono command line"
+                # 2. --voice is reported, and the sandbox still gets NO
+                #    LaunchServices access: the host helper launches the app.
+                voice_out="$(dry_run "voice" darwin --voice)"
+                printf '%s\n' "$voice_out" | grep -Fq -- 'ON (macOS) -- would start the host-side voice-launch-helper' ||
+                  fail "--dry-run does not report the voice helper with --voice: $voice_out"
+                if printf '%s\n' "$voice_out" | grep -Fq -- '--allow-launch-services'; then
+                  fail "--voice handed the sandbox LaunchServices access: $voice_out"
                 fi
 
-                # 3. OS behavior: any non-Darwin host refuses the flag outright
-                #    (a Linux session must never inherit a macOS-only widening),
-                #    and the refusal happens before any grant/sudo work.
+                # 3. OS behavior: any non-Darwin host refuses --voice outright,
+                #    before any grant/sudo work.
                 set +e
-                dry_out="$(PATH="$work/uname-linux:$PATH" bash "$launcher" --dry-run --allow-launch-services 2>&1)"
+                dry_out="$(PATH="$work/uname-linux:$PATH" bash "$launcher" --dry-run --voice 2>&1)"
                 status=$?
                 set -e
                 [ "$status" -ne 0 ] ||
-                  fail "the launcher accepted --allow-launch-services on a non-Darwin host (exit $status, output: $dry_out)"
+                  fail "the launcher accepted --voice on a non-Darwin host (exit $status, output: $dry_out)"
                 case "$dry_out" in
                 *macOS-only*) ;;
-                *) fail "the non-Darwin refusal does not say the flag is macOS-only: $dry_out" ;;
+                *) fail "the non-Darwin refusal does not say --voice is macOS-only: $dry_out" ;;
                 esac
 
-                # 4. --detached keeps it too, alongside the detached flag.
-                detached_line="$(resolved_nono_line "detached" darwin --detached --allow-launch-services | grep -F -- '--detached')" ||
+                # 4. --voice cannot be combined with --detached: the helper is
+                #    torn down with this launcher process.
+                set +e
+                dry_out="$(PATH="$work/uname-darwin:$PATH" bash "$launcher" --dry-run --voice --detached 2>&1)"
+                status=$?
+                set -e
+                [ "$status" -ne 0 ] ||
+                  fail "the launcher accepted --voice with --detached (exit $status, output: $dry_out)"
+                case "$dry_out" in
+                *--detached*) ;;
+                *) fail "the --voice/--detached refusal does not name --detached: $dry_out" ;;
+                esac
+
+                # 5. --detached without voice still resolves, and carries no
+                #    voice wiring at all.
+                detached_line="$(resolved_nono_line "detached" darwin --detached | grep -F -- '--detached')" ||
                   fail "--dry-run --detached printed no --detached nono command line"
-                printf '%s\n' "$detached_line" | grep -Fq -- '--allow-launch-services' ||
-                  fail "--detached dropped the LaunchServices opt-in from the resolved nono command line: $detached_line"
+                if printf '%s\n' "$detached_line" | grep -Fq -- 'allow-launch-services'; then
+                  fail "--detached still carries a LaunchServices opt-in: $detached_line"
+                fi
 
-                # 5. Both real (non-dry-run) launch paths get it from the same
-                #    resolved value: the foreground NONO_ARGS array, and the
-                #    --detached supervisor's own generated command line (which
-                #    would otherwise silently lose the flag).
-                grep -Fq -- 'NONO_ARGS+=("''${NONO_LAUNCH_SERVICES_ARGS[@]}")' "$launcher" ||
-                  fail "start-agent.sh's foreground nono command no longer takes the LaunchServices opt-in"
-                grep -Fq -- 'NONO_RUN_EXTRA_FLAGS="$NONO_RUN_EXTRA_FLAGS --allow-launch-services"' "$launcher" ||
-                  fail "start-agent.sh's --detached supervisor is no longer given the LaunchServices opt-in"
-                grep -Fq -- '--allow-cwd$NONO_RUN_EXTRA_FLAGS --detached' "$launcher" ||
-                  fail "start-agent.sh's --detached supervisor no longer consumes NONO_RUN_EXTRA_FLAGS in its nono command"
+                # 6. The widened option and its per-run record are gone from every
+                #    script that carried them, and neither profile opens nono's
+                #    LaunchServices gate any more.
+                for script in "$launcher" "$shell_sh" "$common_sh"; do
+                  if grep -Fq -- '--allow-launch-services' "$script"; then
+                    fail "$(basename "$script") still passes nono's LaunchServices opt-in"
+                  fi
+                  if grep -Fq 'launch_services_flag' "$script"; then
+                    fail "$(basename "$script") still records or reads the LaunchServices opt-in"
+                  fi
+                done
+                for profile in "$work_profile" "$dm_profile"; do
+                  if grep -Fq 'allow_launch_services' "$profile"; then
+                    fail "$(basename "$profile") still opens nono's LaunchServices gate"
+                  fi
+                done
 
-                # 6. The opt-in is recorded per run and shell.sh follows it, so a
-                #    shell session matches the run it belongs to.
-                grep -Fq -- 'launch_services_flag_write "$RUN_DIR" "$LAUNCH_SERVICES_FLAG"' "$launcher" ||
-                  fail "start-agent.sh no longer records the LaunchServices opt-in for the run"
-                grep -Fq -- 'launch_services_flag_read "$RUN_DIR"' "$shell_sh" ||
-                  fail "shell.sh no longer follows the run's recorded LaunchServices opt-in"
+                # 7. The voice helper is started from the FOREGROUND path only,
+                #    with the store app bundle, before the profile that grants its
+                #    socket is generated, and with the token never on argv.
+                block_line="$(grep -n -F '# --- Voice: the host-side launch helper' "$launcher" | cut -d: -f1)"
+                [ -n "$block_line" ] || fail "start-agent.sh no longer has a voice helper block"
+                fg_line="$(grep -n -F 'if [ "$DETACHED_FLAG" != "1" ]; then' "$launcher" | cut -d: -f1)"
+                [ -n "$fg_line" ] || fail "start-agent.sh no longer has a foreground branch"
+                [ "$block_line" -gt "$fg_line" ] ||
+                  fail "the voice helper block is not inside the foreground branch"
+                grep -Fq -- '--info-file "$VOICE_INFO_FILE" --parent-pid "$$"' "$launcher" ||
+                  fail "the voice helper is not started as a child of this launcher"
+                grep -Fq '"$EXTRA_EXT_PATH/node_modules/picrophone-darwin/bin/Picrophone.app"' "$launcher" ||
+                  fail "the voice helper is not given the pinned pi-extra-extensions app bundle"
+                grep -Fq 'VOICE_GEN_ARGS=(--unix-socket "$PI_VOICE_LAUNCH_SOCKET")' "$launcher" ||
+                  fail "the generated profile is no longer granted connect access to exactly the helper's socket"
+                grep -Fq 'export PI_VOICE_LAUNCH_SOCKET PI_VOICE_LAUNCH_TOKEN' "$launcher" ||
+                  fail "the voice helper's socket and token no longer reach pi through the environment"
+                if grep -Fq -- '--token' "$launcher"; then
+                  fail "start-agent.sh puts a token on a command line"
+                fi
+                helper_line="$(grep -n -F -- '--info-file "$VOICE_INFO_FILE"' "$launcher" | cut -d: -f1)"
+                gen_line="$(grep -n -F '"$GEN_PROFILE_SH" --base "$BASE_PROFILE"' "$launcher" | head -1 | cut -d: -f1)"
+                [ -n "$helper_line" ] && [ -n "$gen_line" ] && [ "$helper_line" -lt "$gen_line" ] ||
+                  fail "the voice helper's socket is not bound before the profile that grants it is generated"
 
                 touch $out
               '';
@@ -1269,6 +1550,72 @@
 
                 touch $out
               '';
+
+          # picrophone's launch request goes to the host helper instead of `open`
+          # (see extra-extensions.nix's picrophoneVoiceLaunch and
+          # IMPLEMENTERS.md "Voice input (picrophone, macOS only)"). The payload's
+          # decision logic runs deterministically under `node --test` with a fake
+          # clock and a fake socket, and the source the build actually ships is
+          # asserted to be wired to it with no direct-open fallback.
+          picrophone-voice-launch =
+            pkgs.runCommand "picrophone-voice-launch-check"
+              {
+                nativeBuildInputs = [
+                  pkgs.bash
+                  pkgs.coreutils
+                  pkgs.gnugrep
+                  pkgs.nodejs_24
+                ];
+                voiceLaunch = self.packages.${system}.pi-extra-extensions.picrophoneVoiceLaunch;
+                voiceLaunchTest = picrophoneVoiceLaunchTest;
+                bundle = self.packages.${system}.pi-extra-extensions;
+              }
+              ''
+                set -eu
+                work="$PWD/work"
+                mkdir -p "$work/home" "$work/tmp"
+                export HOME="$work/home"
+                export TMPDIR="$work/tmp"
+
+                fail() {
+                  echo "picrophone-voice-launch-check FAIL: $*" >&2
+                  exit 1
+                }
+
+                # Byte-identical to what installPhase writes beside mac.ts.
+                printf '%s' "$voiceLaunch" > "$work/voice-launch.mjs"
+                printf '%s' "$voiceLaunchTest" > "$work/voice-launch.test.mjs"
+
+                (cd "$work" && node --test voice-launch.test.mjs) ||
+                  fail "the voice launch request tests failed"
+
+                native="$bundle/node_modules/picrophone/extension/voice/native"
+                mac="$native/mac.ts"
+                [ -f "$mac" ] || fail "the built bundle is missing $mac"
+                cmp -s "$work/voice-launch.mjs" "$native/voice-launch.mjs" ||
+                  fail "the module beside mac.ts is not the payload this check ran"
+
+                for needle in \
+                  'from "./voice-launch.mjs"' \
+                  'requestVoiceLaunch({ argv: args.slice(3), log })' \
+                  'launch.track(child);'
+                do
+                  grep -Fq "$needle" "$mac" ||
+                    fail "mac.ts is not wired to the host helper ('$needle' absent)"
+                done
+
+                # The sandbox never hands an app to LaunchServices itself, and the
+                # app bundle/executable are the helper's to choose -- never
+                # picrophone's to send.
+                if grep -Fq 'spawn("open"' "$mac"; then
+                  fail "mac.ts still spawns open directly"
+                fi
+                if grep -Fq 'args.slice(0)' "$mac"; then
+                  fail "mac.ts sends the app bundle to the host helper"
+                fi
+
+                touch $out
+              '';
         };
 
         aggregateCheck =
@@ -1318,6 +1665,23 @@
               runHook postCheck
             '';
           };
+
+          # Host-side launcher for picrophone's macOS voice app (see
+          # voice-launch-helper/main.go). Started only by a --voice foreground
+          # launch; stdlib-only, so there is nothing to vendor.
+          voice-launch-helper = pkgs.buildGoModule {
+            pname = "voice-launch-helper";
+            version = "0.1.0";
+            src = ./voice-launch-helper;
+            vendorHash = null;
+
+            doCheck = true;
+            checkPhase = ''
+              runHook preCheck
+              go test ./...
+              runHook postCheck
+            '';
+          };
         };
 
         apps = {
@@ -1342,6 +1706,9 @@
                 export PI_STACK_PI_BIN=${pkgsUnstable.pi-coding-agent}/bin/pi
                 export PI_STACK_JQ_BIN=${pkgs.jq}/bin/jq
                 export PI_STACK_APPROVAL_HELPER_BIN=${self.packages.${system}.approval-helper}/bin/approval-helper
+                export PI_STACK_VOICE_LAUNCH_HELPER_BIN=${
+                  self.packages.${system}.voice-launch-helper
+                }/bin/voice-launch-helper
                 export PI_STACK_EXTRA_PKGS="${pkgs.lib.concatMapStringsSep " " (p: "${p}") extraPackages}"
                 export PI_STACK_EXTRA_PATH="${pkgs.lib.makeBinPath extraPackages}"
               ''
