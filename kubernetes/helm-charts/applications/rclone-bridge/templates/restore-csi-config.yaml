@@ -21,6 +21,9 @@ data:
   RESTORE_CSI_BACKUP_BUCKET: {{ required "restoreCSI.backup.bucket is required when restoreCSI.enabled is true" $csi.backup.bucket | quote }}
   RESTORE_CSI_BACKUP_PREFIX: {{ $csi.backup.prefix | quote }}
   RESTORE_CSI_BACKUP_REGION: {{ $csi.backup.region | quote }}
+  # The legacy `spec.fromBackup` scanner beside the CSI reconciler. Present as an explicit switch rather than absent-by-default
+  # so a cut-over is a value in GitOps and not a manifest edit: "false" leaves only the CSI path running.
+  RESTORE_LEGACY_ENABLED: {{ $csi.legacyScanner.enabled | quote }}
   # No RESTORE_CSI_HOLDER_IDENTITY: the function falls back to the pod's own name, which is what keeps two replicas (or a
   # replacement pod) distinguishable in the reconcile lease.
 {{- end }}

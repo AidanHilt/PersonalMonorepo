@@ -43,6 +43,15 @@
 #          replacement stay untested, and it is never part of `all`: an
 #          environment that has not opted into CSI reconciliation has nothing for
 #          it to verify.
+#   tier-auto
+#          Automatic admission restore, on one claim of this run's own: the claim is
+#          backed up, deleted and re-created WITHOUT a data source, and the
+#          cluster's admission has to bind it to the snapshot prepared for that
+#          backup. It asserts the admitted object's own `spec.dataSource`, that it
+#          mounts a newly provisioned Longhorn volume, and that the data it serves
+#          is byte-identical. Nothing here creates a data source by hand, and it is
+#          never part of `all`: it needs an opted-in index, a prepared pair and an
+#          enabled admission policy, and a cluster without those is not broken.
 #
 # --longhorn-only narrows every tier to the Longhorn consumer: the bridge backup
 # plane, Longhorn's own credentials, backup and PVC restore drills, and (with
@@ -88,12 +97,12 @@ TIMEOUT_MULTIPLIER="1"
 OUTAGE_SECONDS="30"
 FILER_METADATA_PVC=""
 
-args_description "Verify the Google Drive backup stack (rclone-bridge planes, Longhorn, CNPG, SeaweedFS, restore-scanner) end to end, tier by tier. Consume-only: it asserts the stack's resources, never deploys them. tier-csi verifies the CSI restore index and prepared snapshot wrapper for one claim of its own, then restores that snapshot into a second claim and compares its data."
+args_description "Verify the Google Drive backup stack (rclone-bridge planes, Longhorn, CNPG, SeaweedFS, restore-scanner) end to end, tier by tier. Consume-only: it asserts the stack's resources, never deploys them. tier-csi verifies the CSI restore index and prepared snapshot wrapper for one claim of its own, then restores that snapshot into a second claim and compares its data. tier-auto verifies the admission half: a claim re-created with no data source has to be bound to that snapshot by the cluster's own policy, and its data has to match."
 args_example "$(basename "$0") tier0"
 args_example "$(basename "$0") all --timeout-multiplier 3"
 args_example "$(basename "$0") tier3 --destructive --outage-seconds 60"
 args_example "$(basename "$0") all --longhorn-only --ephemeral-recurring-job"
-args_positional "TIER" TIER "tier0 | tier1 | tier2 | tier3 | tier-csi | all" required
+args_positional "TIER" TIER "tier0 | tier1 | tier2 | tier3 | tier-csi | tier-auto | all" required
 args_value "-n" "--namespace" NAMESPACE "NAMESPACE" "Namespace for this script's own test fixtures (default: backup-test). A second, concurrent run needs its own: a namespace that already holds another run's fixture claims is refused rather than adopted"
 args_value "" "--job-group" JOB_GROUP "GROUP" "Longhorn recurring-job group the scratch PVC's Longhorn volume is labelled with. The rclone-bridge chart provisions 'standard' (daily, 14 kept) and 'frequent' (4-hourly, 7 kept); a PVC in a group with no enabled RecurringJob is never backed up, so with no chart-provisioned job for the group the recurring-job gate fails, unless --ephemeral-recurring-job is given, which applies a minutes-cadence fixture job for the group instead (default: standard)"
 args_flag "" "--ephemeral-recurring-job" EPHEMERAL_JOB "Let the recurring-job gate apply its own short-lived backup RecurringJob when no chart-provisioned one groups --job-group, so a drill's first backup waits a few minutes instead of a cron interval; cleanup deletes it again"
@@ -161,10 +170,22 @@ readonly CSI_RETAIN_POLICY="Retain"
 readonly CSI_HANDLE_SCHEME="bak://"
 # The index document's schema version (restoreindex.Version).
 readonly CSI_INDEX_VERSION="1"
-readonly CSI_FIXTURE_PVC="scratch-csi"
+# The claim each CSI tier works on. tier-csi uses it as its source; tier-auto deletes
+# and re-creates it, so it points at that tier's own fixture and every index and
+# wrapper check below resolves against whichever tier is running.
+CSI_FIXTURE_PVC="scratch-csi"
 # The second claim tier-csi provisions: its data source is the prepared wrapper of
 # the backup the index records, never the source claim or the source volume.
 readonly CSI_RESTORE_PVC="scratch-csi-restore"
+# The automatic admission restore path (tier-auto), all of it a hard contract with
+# the chart, the miura funcrepo and the Kyverno policy.
+readonly AUTO_FIXTURE_PVC="scratch-auto"
+readonly AUTO_FUNCTION="restore-decision"
+readonly AUTO_DECISION_SA="restore-decision"
+readonly AUTO_POLICY="pvc-auto-restore"
+# The one opt-out a claim can carry: the exact label and value the policy honors.
+readonly AUTO_RESTORE_OPTOUT_LABEL="miura.io/auto-restore"
+readonly AUTO_RESTORE_OPTOUT_VALUE="false"
 # How the restore is actually initiated (see functions/restore-scanner): Longhorn
 # 1.8 has no PVC-annotation restore mechanism, so the scanner sets spec.fromBackup
 # on the Longhorn Volume CR named `pvc-<claim uid>` (CSI's external-provisioner
@@ -2541,10 +2562,16 @@ csi_tier() {
   [[ "$TIER" == "tier-csi" ]]
 }
 
+# auto_tier - true when this invocation is the automatic admission restore tier,
+# which is Longhorn-scoped by construction too.
+auto_tier() {
+  [[ "$TIER" == "tier-auto" ]]
+}
+
 # longhorn_scope - true when this run must not touch another consumer: an explicit
 # --longhorn-only, or a tier that only ever looks at Longhorn's own objects.
 longhorn_scope() {
-  longhorn_only || csi_tier
+  longhorn_only || csi_tier || auto_tier
 }
 
 # pair_field DOCUMENT JQ-FILTER - one value out of a JSON document this script
@@ -3363,6 +3390,281 @@ tier_csi() {
   return 0
 }
 
+#--- Automatic admission restore (tier-auto) --------------------------------
+#
+# tier-auto verifies the admission half of the restore path on one claim of this run's
+# own, and creates no data source by hand: the claim is backed up, deleted and
+# re-created without a `spec.dataSource`, and the cluster's own `MutatingPolicy` is
+# what has to bind it to the snapshot prepared for that backup. A pass therefore
+# means an admitted object carries the expected CSI source, mounts a newly
+# provisioned Longhorn volume and serves this run's marker bytes and blob digest.
+#
+# It is Longhorn-scoped by construction and runs no legacy `spec.fromBackup` drill:
+# the only claim it deletes is its own fixture, it reads and writes no restore
+# reference, and it never deletes a wrapper, a backup or the index object.
+
+# auto_policy_installed - the policy that asks the decision Function exists on this
+# cluster. Without it no claim create reaches the Function, so there is nothing to
+# verify and a pass would be a lie.
+auto_policy_installed() {
+  if kc get mutatingpolicy "$AUTO_POLICY" >/dev/null 2>&1; then
+    return 0
+  fi
+  print_error "MutatingPolicy ${AUTO_POLICY} does not exist: this cluster's admission never asks the restore decision Function (k8s-resources/kyverno-policies values pvc-auto-restore.enabled), so a claim re-created without a data source is provisioned empty and this tier has nothing to verify"
+  return 1
+}
+
+# auto_decision_installed - the cluster-local decision Function is Ready and has the
+# ServiceAccount the chart provisions for it.
+auto_decision_installed() {
+  if ! kc -n "$MIURA_NS" get functions.miura.io "$AUTO_FUNCTION" >/dev/null 2>&1; then
+    print_error "Function ${MIURA_NS}/${AUTO_FUNCTION} does not exist (functions/restore-decision/miura.yaml, owned by the miura-funcrepo): nothing answers the policy's question, so every claim create it sees is refused"
+    return 1
+  fi
+  if ! wait_for "Function ${MIURA_NS}/${AUTO_FUNCTION} Ready" "$(scaled "$BASE_WAIT")" \
+    "$MIURA_NS" "function.miura.io/${AUTO_FUNCTION}" function_ready "$AUTO_FUNCTION"; then
+    return 1
+  fi
+  if ! kc -n "$MIURA_NS" get serviceaccount "$AUTO_DECISION_SA" >/dev/null 2>&1; then
+    print_error "ServiceAccount ${MIURA_NS}/${AUTO_DECISION_SA} is missing: the rclone-bridge chart provisions it (restoreCSI.enabled) with read-only access to storage classes and snapshot objects"
+    return 1
+  fi
+  return 0
+}
+
+# auto_assert_no_optout - the fixture claim carries no opt-out, so the policy has to
+# decide about it rather than skipping it.
+auto_assert_no_optout() {
+  local value
+  # shellcheck disable=SC2016 # single-quoted on purpose: this is jq syntax, not shell
+  value="$(kc -n "$NAMESPACE" get pvc "$AUTO_FIXTURE_PVC" -o json 2>/dev/null |
+    "$JQ" -r --arg label "$AUTO_RESTORE_OPTOUT_LABEL" '.metadata.labels[$label] // ""')" || return 1
+  if [[ -n "$value" ]]; then
+    print_error "PVC ${NAMESPACE}/${AUTO_FIXTURE_PVC} carries ${AUTO_RESTORE_OPTOUT_LABEL}=${value}; the only value the policy reads as an opt-out is ${AUTO_RESTORE_OPTOUT_VALUE}, and the fixture that has to be restored carries no such label at all"
+    return 1
+  fi
+  return 0
+}
+
+# auto_source_storage_class - the class the source claim was provisioned through:
+# its own spec.storageClassName, or its PV's when the class was defaulted.
+auto_source_storage_class() {
+  local class pv
+  class="$(kc -n "$NAMESPACE" get pvc "$AUTO_FIXTURE_PVC" -o jsonpath='{.spec.storageClassName}' 2>/dev/null || true)"
+  if [[ -n "$class" ]]; then
+    printf '%s' "$class"
+    return 0
+  fi
+  pv="$(kc -n "$NAMESPACE" get pvc "$AUTO_FIXTURE_PVC" -o jsonpath='{.spec.volumeName}' 2>/dev/null || true)"
+  if [[ -z "$pv" ]]; then
+    return 1
+  fi
+  kc get pv "$pv" -o jsonpath='{.spec.storageClassName}' 2>/dev/null
+}
+
+# auto_recreate_pvc CLASS SIZE - re-create the fixture claim in the source claim's
+# own class and size with NO data source. The source the admitted object ends up
+# with is the policy's doing, which is the point: nothing here names a snapshot.
+auto_recreate_pvc() {
+  local class="$1"
+  local size="$2"
+  if kc -n "$NAMESPACE" get pvc "$AUTO_FIXTURE_PVC" >/dev/null 2>&1; then
+    print_error "PVC ${NAMESPACE}/${AUTO_FIXTURE_PVC} still exists, so it cannot be re-created without a data source"
+    return 1
+  fi
+  if ! kc apply -f - >/dev/null <<EOF; then
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ${AUTO_FIXTURE_PVC}
+  namespace: ${NAMESPACE}
+  labels:
+    app.kubernetes.io/managed-by: backup-stack-tests
+    ${RUN_ID_LABEL}: ${RUN_ID}
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: $(yaml_str "$class")
+  resources:
+    requests:
+      storage: $(yaml_str "$size")
+EOF
+    print_error "the API server rejected the re-created PVC ${NAMESPACE}/${AUTO_FIXTURE_PVC} (its refusal is above): with the policy enabled that refusal is the restore decision, and the decision Function's own log names why"
+    return 1
+  fi
+  return 0
+}
+
+# auto_assert_admitted_source SNAPSHOT - the stored object carries exactly the CSI
+# snapshot source the policy was expected to inject, and no dataSourceRef: what the
+# API stored is what provisioning reads, not the manifest this script handed over.
+auto_assert_admitted_source() {
+  local snapshot="$1"
+  local kind group name ref_kind ref_group ref_name
+  kind="$(kc -n "$NAMESPACE" get pvc "$AUTO_FIXTURE_PVC" -o jsonpath='{.spec.dataSource.kind}' 2>/dev/null || true)"
+  group="$(kc -n "$NAMESPACE" get pvc "$AUTO_FIXTURE_PVC" -o jsonpath='{.spec.dataSource.apiGroup}' 2>/dev/null || true)"
+  name="$(kc -n "$NAMESPACE" get pvc "$AUTO_FIXTURE_PVC" -o jsonpath='{.spec.dataSource.name}' 2>/dev/null || true)"
+  if [[ "$kind" != "VolumeSnapshot" || "$group" != "snapshot.storage.k8s.io" || "$name" != "$snapshot" ]]; then
+    print_error "the admitted PVC ${NAMESPACE}/${AUTO_FIXTURE_PVC} reads back data source ${group:-no group}/${kind:-no kind} ${name:-no name}, not snapshot.storage.k8s.io/VolumeSnapshot ${snapshot}: admission did not bind it to the prepared snapshot"
+    return 1
+  fi
+  ref_kind="$(kc -n "$NAMESPACE" get pvc "$AUTO_FIXTURE_PVC" -o jsonpath='{.spec.dataSourceRef.kind}' 2>/dev/null || true)"
+  ref_group="$(kc -n "$NAMESPACE" get pvc "$AUTO_FIXTURE_PVC" -o jsonpath='{.spec.dataSourceRef.apiGroup}' 2>/dev/null || true)"
+  ref_name="$(kc -n "$NAMESPACE" get pvc "$AUTO_FIXTURE_PVC" -o jsonpath='{.spec.dataSourceRef.name}' 2>/dev/null || true)"
+  if [[ -n "$ref_kind$ref_group$ref_name" ]]; then
+    print_error "the admitted PVC ${NAMESPACE}/${AUTO_FIXTURE_PVC} carries dataSourceRef ${ref_group:-no group}/${ref_kind:-no kind} ${ref_name:-no name}: the policy never injects one, so something else set it"
+    return 1
+  fi
+  return 0
+}
+
+# auto_assert_restored_volume SOURCE-VOLUME SNAPSHOT - the re-created claim is bound
+# to a Longhorn volume of its own, not to the volume its backup came from.
+auto_assert_restored_volume() {
+  local source_volume="$1"
+  local snapshot="$2"
+  local pv handle
+  if ! pvc_bound "$NAMESPACE" "$AUTO_FIXTURE_PVC"; then
+    print_error "PVC ${NAMESPACE}/${AUTO_FIXTURE_PVC} is not bound, so nothing was provisioned from snapshot ${snapshot}"
+    return 1
+  fi
+  if ! pvc_is_longhorn_backed "$NAMESPACE" "$AUTO_FIXTURE_PVC"; then
+    return 1
+  fi
+  pv="$(kc -n "$NAMESPACE" get pvc "$AUTO_FIXTURE_PVC" -o jsonpath='{.spec.volumeName}' 2>/dev/null || true)"
+  if [[ -z "$pv" ]]; then
+    print_error "PVC ${NAMESPACE}/${AUTO_FIXTURE_PVC} is bound but names no PV, so its volume cannot be shown to be its own"
+    return 1
+  fi
+  if ! handle="$(pvc_volume_handle "$NAMESPACE" "$AUTO_FIXTURE_PVC")" || [[ -z "$handle" ]]; then
+    print_error "PV ${pv} of ${NAMESPACE}/${AUTO_FIXTURE_PVC} carries no CSI volume handle"
+    return 1
+  fi
+  if [[ "$handle" == "$source_volume" ]]; then
+    print_error "the re-created claim ${NAMESPACE}/${AUTO_FIXTURE_PVC} is bound to the source volume ${source_volume}: it was not provisioned from snapshot ${snapshot}"
+    return 1
+  fi
+  print_status "the re-created ${NAMESPACE}/${AUTO_FIXTURE_PVC} was admitted with snapshot ${snapshot} and provisioned into the new volume ${handle}"
+  return 0
+}
+
+tier_auto() {
+  section "Tier AUTO: automatic admission restore"
+
+  # Every index and wrapper check below resolves against the claim this tier
+  # re-creates, so the shared helpers work on it.
+  CSI_FIXTURE_PVC="$AUTO_FIXTURE_PVC"
+
+  if ! create_namespace; then
+    check_fail "could not create the test namespace ${NAMESPACE}"
+    return 1
+  fi
+  if ! step "fixture namespace ${NAMESPACE} holds no fixture PVC from another run" \
+    assert_no_foreign_fixtures "$NAMESPACE"; then
+    return 1
+  fi
+
+  if ! step "ConfigMap ${MIURA_NS}/${CSI_CONFIGMAP} carries this environment's CSI restore configuration" \
+    load_csi_config; then
+    check_fail "automatic restore: without an opted-in index there is no history for admission to restore from"
+    return 1
+  fi
+  step "VolumeSnapshotClass ${CSI_SNAPSHOT_CLASS} is the ${CSI_RETAIN_POLICY}-policy ${CSI_DRIVER} class every wrapper names" \
+    assert_csi_snapshot_class
+  step "Secret ${MIURA_NS}/${SECRET_RESTORE_CSI} carries the reconciler's backup-plane key pair" \
+    assert_secret_keys "$MIURA_NS" "$SECRET_RESTORE_CSI" "$CSI_ACCESS_KEY_ID" "$CSI_SECRET_ACCESS_KEY"
+  step "restore-scanner Function is Ready in ${MIURA_NS} (it records the history the decision reads)" \
+    assert_restore_scanner
+
+  if ! step "MutatingPolicy ${AUTO_POLICY} exists, so a claim create reaches the decision Function before it is provisioned" \
+    auto_policy_installed; then
+    return 1
+  fi
+  if ! step "Function ${MIURA_NS}/${AUTO_FUNCTION} is Ready with the ServiceAccount the chart provisions for it" \
+    auto_decision_installed; then
+    check_fail "automatic restore: without the decision Function nothing answers the policy, so every claim create it sees is refused"
+    return 1
+  fi
+
+  if ! step "Longhorn has an enabled RecurringJob for backup group '${JOB_GROUP}'" ensure_recurring_job_for_group; then
+    check_fail "automatic restore: no RecurringJob groups '${JOB_GROUP}', so this run's claim is never backed up and there is no history to restore from"
+    return 1
+  fi
+  if ! step "scratch PVC ${NAMESPACE}/${AUTO_FIXTURE_PVC} is Longhorn-backed, filled with marker data and backed up" \
+    ensure_backed_up_pvc "$AUTO_FIXTURE_PVC"; then
+    return 1
+  fi
+
+  if ! CSI_VOLUME="$(pvc_volume_handle "$NAMESPACE" "$AUTO_FIXTURE_PVC")" || [[ -z "$CSI_VOLUME" ]]; then
+    check_fail "automatic restore: ${NAMESPACE}/${AUTO_FIXTURE_PVC} has no Longhorn volume handle"
+    return 1
+  fi
+  if ! CSI_CLAIM_UID="$(claim_uid "$NAMESPACE" "$AUTO_FIXTURE_PVC")" || [[ -z "$CSI_CLAIM_UID" ]]; then
+    check_fail "automatic restore: ${NAMESPACE}/${AUTO_FIXTURE_PVC} carries no uid, so the index cannot be matched to it"
+    return 1
+  fi
+  local expected source_class source_size
+  if ! expected="$(expected_csi_backup "$CSI_VOLUME")" || [[ -z "$expected" ]]; then
+    check_fail "automatic restore: no completed Longhorn backup of ${CSI_VOLUME} records a readable creation time, so the index has nothing to be verified against"
+    return 1
+  fi
+  IFS=$'\t' read -r CSI_EXPECTED_BACKUP CSI_EXPECTED_CREATED_AT <<<"$expected"
+  if ! source_class="$(auto_source_storage_class)" || [[ -z "$source_class" ]]; then
+    check_fail "automatic restore: ${NAMESPACE}/${AUTO_FIXTURE_PVC} carries no storage class, so the re-created claim cannot be held to the class that produced its backup"
+    return 1
+  fi
+  source_size="$(kc -n "$NAMESPACE" get pvc "$AUTO_FIXTURE_PVC" -o jsonpath='{.spec.resources.requests.storage}' 2>/dev/null || true)"
+  if [[ -z "$source_size" ]]; then
+    check_fail "automatic restore: ${NAMESPACE}/${AUTO_FIXTURE_PVC} requests no storage size, so the re-created claim has no compatible size to request"
+    return 1
+  fi
+
+  if ! step "the restore index ${CSI_BUCKET}/${CSI_INDEX_KEY} records ${NAMESPACE}/${CSI_FIXTURE_PVC} at volume ${CSI_VOLUME} with completed backup ${CSI_EXPECTED_BACKUP}" \
+    wait_for_csi_index; then
+    return 1
+  fi
+  if ! step "a managed VolumeSnapshot and VolumeSnapshotContent exist once for backup ${CSI_EXPECTED_BACKUP} and both report readyToUse" \
+    wait_for_csi_pair; then
+    check_fail "automatic restore: without a verified ready wrapper pair there is no snapshot admission could bind the claim to"
+    return 1
+  fi
+  if ! CSI_SNAPSHOT_NAME="$(csi_snapshot_name)" || [[ -z "$CSI_SNAPSHOT_NAME" ]]; then
+    check_fail "automatic restore: the verified wrapper pair carries no VolumeSnapshot name, so there is no source admission could name"
+    return 1
+  fi
+  if ! step "the fixture claim carries no ${AUTO_RESTORE_OPTOUT_LABEL} opt-out" auto_assert_no_optout; then
+    return 1
+  fi
+
+  # The drill proper: the same claim name comes back with no data source, and what
+  # binds it to the snapshot is the cluster's admission, never this script.
+  if ! step "PVC ${NAMESPACE}/${AUTO_FIXTURE_PVC} is deleted" delete_pvc "$AUTO_FIXTURE_PVC"; then
+    check_fail "automatic restore: could not delete ${NAMESPACE}/${AUTO_FIXTURE_PVC}"
+    return 1
+  fi
+  if ! step "PVC ${NAMESPACE}/${AUTO_FIXTURE_PVC} is re-created with no data source" \
+    auto_recreate_pvc "$source_class" "$source_size"; then
+    check_fail "automatic restore: the re-create did not complete, so admission did not bind it to snapshot ${CSI_SNAPSHOT_NAME}"
+    return 1
+  fi
+  if ! step "the admitted object carries snapshot.storage.k8s.io/VolumeSnapshot ${CSI_SNAPSHOT_NAME} as its data source and no dataSourceRef" \
+    auto_assert_admitted_source "$CSI_SNAPSHOT_NAME"; then
+    check_fail "automatic restore: the claim was provisioned without the source the policy decides about, which is an empty volume where data exists"
+    return 1
+  fi
+  if ! step "mounting ${NAMESPACE}/${AUTO_FIXTURE_PVC} yields the marker bytes and blob digest this run wrote before its backup" \
+    verify_marker "$AUTO_FIXTURE_PVC"; then
+    dump_diagnostics "$NAMESPACE" "pvc/${AUTO_FIXTURE_PVC}"
+    check_fail "automatic restore: the claim admission provisioned from snapshot ${CSI_SNAPSHOT_NAME} did not serve this run's data"
+    return 1
+  fi
+  step "the re-created PVC ${NAMESPACE}/${AUTO_FIXTURE_PVC} is bound to a newly provisioned ${CSI_DRIVER} volume, not the source volume ${CSI_VOLUME}" \
+    auto_assert_restored_volume "$CSI_VOLUME" "$CSI_SNAPSHOT_NAME"
+
+  print_status "automatic restore is verified on this cluster: the re-created claim was admitted with snapshot ${CSI_SNAPSHOT_NAME} and serves this run's data on a new volume. The index entry, the wrapper pair and the backup behind it stay; nothing here deletes a wrapper or a backup, and cluster replacement stays untested"
+  return 0
+}
+
 #--- Cleanup ----------------------------------------------------------------
 
 # purge_canary_objects - best-effort removal of everything this run wrote into
@@ -3425,6 +3727,10 @@ cleanup() {
     if csi_tier; then
       print_warning "  the claims ${NAMESPACE}/${CSI_FIXTURE_PVC} and ${NAMESPACE}/${CSI_RESTORE_PVC} with the Longhorn volumes behind them"
       print_warning "  the wrapper pair prepared for ${NAMESPACE}/${CSI_FIXTURE_PVC} and the Longhorn backup it names: nothing here deletes a wrapper or a backup, and the index entry the reconciler wrote stays"
+    fi
+    if auto_tier; then
+      print_warning "  the re-created claim ${NAMESPACE}/${AUTO_FIXTURE_PVC} with the Longhorn volume admission provisioned for it"
+      print_warning "  the wrapper pair prepared for ${NAMESPACE}/${AUTO_FIXTURE_PVC} and the Longhorn backup it names: nothing here deletes a wrapper or a backup, and the index entry the reconciler wrote stays"
     fi
     if longhorn_scope; then
       print_warning "  test objects under ${OBJECT_PREFIX}/${RUN_ID}/ in ${BUCKET_LONGHORN}"
@@ -3519,9 +3825,9 @@ validate_options() {
     return 1
   fi
   case "$TIER" in
-  tier0 | tier1 | tier2 | tier3 | tier-csi | all) ;;
+  tier0 | tier1 | tier2 | tier3 | tier-csi | tier-auto | all) ;;
   *)
-    print_error "unknown tier '${TIER}': expected tier0, tier1, tier2, tier3, tier-csi or all"
+    print_error "unknown tier '${TIER}': expected tier0, tier1, tier2, tier3, tier-csi, tier-auto or all"
     return 1
     ;;
   esac
@@ -3540,6 +3846,7 @@ run_tier() {
   tier2) tier2 ;;
   tier3) tier3 ;;
   tier-csi) tier_csi ;;
+  tier-auto) tier_auto ;;
   esac
   if [[ "${#FAILED[@]}" -gt "$before" ]]; then
     print_warning "$1 recorded failures; the later tiers build on it, so the run stops here"
@@ -3568,15 +3875,19 @@ main() {
   if csi_tier; then
     print_status "CSI restore mode: the restore index and the wrapper pair of this run's own claim are verified, then that snapshot is provisioned into a second claim whose data is compared with this run's source claim - no legacy restore drill, no other consumer, no deletion of a wrapper, and admission and cluster replacement stay untested"
   fi
+  if auto_tier; then
+    print_status "automatic admission restore mode: this run's own claim is backed up, deleted and re-created with no data source, and the cluster's MutatingPolicy has to bind it to the prepared snapshot - no data source is created by hand, no legacy restore drill runs, no other consumer is touched, no wrapper or backup is deleted, and cluster replacement is not tested"
+  fi
   if [[ "$DESTRUCTIVE" != true ]]; then
     print_status "non-destructive mode: no live stack object is deleted or scaled"
   fi
 
   case "$TIER" in
   all)
-    # Deliberately not including tier-csi: an environment that has not opted into
-    # CSI reconciliation has no index and no wrapper, so folding it into `all`
-    # would fail every cluster that has not opted in.
+    # Deliberately not including tier-csi or tier-auto: an environment that has not
+    # opted into CSI reconciliation has no index and no wrapper, and one without the
+    # admission policy admits nothing, so folding either into `all` would fail every
+    # cluster that has not opted in.
     tiers=(tier0 tier1 tier2)
     if [[ "$DESTRUCTIVE" == true ]]; then
       tiers+=(tier3)

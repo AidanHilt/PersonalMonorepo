@@ -172,3 +172,19 @@ pure, table-tested logic (the controller only orchestrates it), and
 is the whole layout in one `Synced=False` message, never a partial sync,
 and a funcrepo never adopts a name another funcrepo or a user already
 owns in the namespace.
+
+**Triggerless cluster-local Functions are a future enhancement.** The
+`triggers` level requires at least one of `http`, `events` or `schedules`
+(CEL-enforced), so a Function whose only caller is another in-cluster client
+still has to declare a trigger nothing uses. `functions/restore-decision` is
+that case today: the Kyverno `pvc-auto-restore` policy is its only caller, so
+it declares one daily `schedules` entry as a placeholder and its HTTP server
+acknowledges a delivery without running a decision. The shape a real fix would
+take is a cluster-local Function with no trigger at all — `triggers` optional
+when nothing is wanted, the Knative Service still created with
+`networking.knative.dev/visibility: cluster-local` and no `PingSource`/
+`Trigger` children — which is strictly a relaxation of the existing CEL rule
+plus the empty-trigger arm of the child sweep, not a new routing model. It is
+deliberately not part of this round: the placeholder tick costs one no-op
+delivery a day, while an API relaxation is a versioned change to a schema the
+funcrepo validates as a whole.

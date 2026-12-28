@@ -248,7 +248,10 @@ false`; turning it on is a per-cluster decision in that cluster's `master-stack`
 environment that sets it true today.
 
 The legacy `spec.fromBackup` path is still the only path that ever initiates a restore, and it is unchanged here: it does not
-work on Longhorn 1.7 (the chart this repo pins today) and stays running as-is until the CSI path replaces it.
+work on Longhorn 1.7 (the chart this repo pins today) and stays running as-is until the CSI path replaces it. A cluster that
+has cut over turns it off explicitly with `restoreCSI.legacyScanner.enabled: false`, which renders
+`RESTORE_LEGACY_ENABLED: "false"` into `restore-csi-config`; the chart default is `true`, so no environment's behavior changes
+unless it says so. `staging-cluster` is the one place that turns it off.
 
 | `restoreCSI.enabled: true` renders | Purpose |
 | --- | --- |
@@ -256,6 +259,7 @@ work on Longhorn 1.7 (the chart this repo pins today) and stays running as-is un
 | ConfigMap `restore-csi-config` in `<restoreCSI.namespace>` | the reconciler's non-secret configuration; the function reads it through `runtime.envFrom` |
 | `Role`/`RoleBinding` `<release>-restore-scanner-lease` | `get`/`create`/`update` on `leases` in `<restoreCSI.namespace>`, the lease that keeps overlapping runs apart |
 | two rules on `<release>-restore-scanner` ClusterRole | `get` on `namespaces`, and `get`/`create` on `volumesnapshots` plus `volumesnapshotcontents` |
+| `ServiceAccount` `<restoreCSI.decision.serviceAccountName>` and `ClusterRole`/`ClusterRoleBinding` `<release>-restore-decision` | the admission-time decision function's own least-privilege identity: `get`/`list` on `storageclasses`, and `get` on `volumesnapshots` and `volumesnapshotcontents`. Read-only, no Secret access, no writes |
 
 `helm lint` only renders the default values, where `restoreCSI.enabled` is false and all of the above is absent, so render the
 opted-in branch after changing anything here:
@@ -266,13 +270,17 @@ helm dependency build "$chart"
 render="$(helm template rclone-bridge "$chart" --set restoreCSI.enabled=true \
   --set restoreCSI.environment=example --set restoreCSI.backup.bucket=longhorn-backups)"
 printf '%s' "$render" | grep -A 4 'kind: VolumeSnapshotClass'
-printf '%s' "$render" | grep -A 14 'restore-csi-config$'
+printf '%s' "$render" | grep -A 16 'restore-csi-config$'
 printf '%s' "$render" | grep -B 1 -A 12 'restore-scanner-lease$'
+printf '%s' "$render" | grep -B 1 -A 8 'restore-decision$'
 ```
 
 What one tick does, once enabled: it grows the environment's index from what the cluster currently binds and from the
 Longhorn `Backup` CRs, writes it back unconditionally, then makes a pair exist for each retained reference. It **admits
-nothing**: no PVC, no `VolumeSnapshot` consumer and no policy reads it, and there is no admission implementation yet. It also
+nothing**: no PVC, no `VolumeSnapshot` consumer and no policy reads its report. Admission is a separate object —
+`functions/restore-decision`, called by the Kyverno `pvc-auto-restore` policy in `k8s-resources/kyverno-policies` and enabled
+per cluster by that chart's own `pvc-auto-restore.enabled` value, which `staging-cluster` alone turns on. Neither the policy nor
+the function has been validated against a live staging create yet. It also
 **deletes nothing**: no wrapper is ever removed, adopted, overwritten or pointed somewhere else, and the `Retain` policy is
 what keeps a wrapper's deletion from touching the backup behind it.
 

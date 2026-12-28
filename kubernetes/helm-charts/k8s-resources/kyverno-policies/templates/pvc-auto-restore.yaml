@@ -1,0 +1,95 @@
+{{- if index .Values "pvc-auto-restore" "enabled" }}
+  {{- $restore := index .Values "pvc-auto-restore" }}
+# Automatic CSI restore for a re-created claim. See this chart's README.md,
+# "PVC auto-restore contract".
+#
+# The decision is not made here: the cluster-local `restore-decision` Function
+# answers it (functions/restore-decision), because it needs the restore index, the
+# backup plane and the live snapshot pair — none of which a policy can read. This
+# object asks the question, validates the answer strictly, and turns it into a
+# patch or a refusal.
+#
+# A MutatingPolicy has no deny verb: `failurePolicy: Fail` plus a CEL runtime error
+# IS the refusal. Every answer that is not a usable `fresh` or a verified `restore`
+# therefore patches a value that cannot be computed at request time — a
+# string-to-int conversion of the claim's own name — which aborts evaluation. It
+# must be computed from the request: a constant expression is rejected when the
+# policy is written. No branch may fall through to "no patch", because an unpatched
+# create would provision an empty volume over data that exists. A `fresh` answer is
+# exactly one field and a `restore` answer exactly three, so an answer carrying
+# anything else is refused rather than read as the action it names.
+apiVersion: policies.kyverno.io/v1
+kind: MutatingPolicy
+metadata:
+  name: pvc-auto-restore
+  annotations:
+    policies.kyverno.io/title: PVC Auto Restore
+    policies.kyverno.io/description: >-
+      Binds a newly created claim to the snapshot the restore decision Function
+      prepared for its previous volume, refuses the create when no such snapshot
+      can be verified, and leaves a claim with no history alone.
+spec:
+  # A claim this policy cannot decide about is refused, never admitted unpatched.
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["persistentvolumeclaims"]
+  variables:
+    # Either source already on the object is preserved, whoever wrote it: a claim
+    # that names a source has been decided about by something this policy trusts. A
+    # key that is present but null names no source, so it is not one.
+    - name: sourced
+      expression: >-
+        (has(object.spec.dataSource) && object.spec.dataSource != null) ||
+        (has(object.spec.dataSourceRef) && object.spec.dataSourceRef != null)
+    # The only opt-out, matched exactly. Nothing else is read as one.
+    - name: optedOut
+      expression: >-
+        has(object.metadata.labels) &&
+        'miura.io/auto-restore' in object.metadata.labels &&
+        object.metadata.labels['miura.io/auto-restore'] == 'false'
+    # Whether the claim names a class at all, and whether it names one that is not
+    # null: an absent class (the cluster default applies) and an explicit empty one
+    # (no dynamic provisioning) are different requests and never collapse into one.
+    - name: classSet
+      expression: >-
+        has(object.spec.storageClassName) && object.spec.storageClassName != null
+  mutations:
+    - patchType: JSONPatch
+      jsonPatch:
+        # The request is the claim's namespace, its name and its own storage-class
+        # field, and nothing else: no annotation, no client-written field and no
+        # cached state is ever part of the question.
+        expression: >-
+          cel.bind(answer,
+            variables.optedOut || variables.sourced
+              ? {'action': 'fresh'}
+              : http.Post(
+                  '{{ $restore.endpoint }}',
+                  {
+                    'namespace': string(object.metadata.namespace),
+                    'claim': string(object.metadata.name),
+                    'storageClassName': variables.classSet ? string(object.spec.storageClassName) : '',
+                    'storageClassSpecified': variables.classSet ? 'true' : 'false'
+                  },
+                  {'Content-Type': 'application/json'}),
+            cel.bind(action,
+              has(answer.action) && type(answer.action) == string ? string(answer.action) : 'malformed',
+              cel.bind(targetNamespace,
+                has(answer.namespace) && type(answer.namespace) == string ? string(answer.namespace) : '',
+                cel.bind(snapshot,
+                  has(answer.snapshot) && type(answer.snapshot) == string ? string(answer.snapshot) : '',
+                  action == 'fresh' && answer.size() == 1
+                    ? []
+                    : action == 'restore' &&
+                      answer.size() == 3 &&
+                      targetNamespace == string(object.metadata.namespace) &&
+                      snapshot.size() > 0 &&
+                      snapshot.size() <= 253 &&
+                      snapshot.matches('^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$')
+                      ? [JSONPatch{op: 'add', path: '/spec/dataSource', value: {'apiGroup': 'snapshot.storage.k8s.io', 'kind': 'VolumeSnapshot', 'name': snapshot}}]
+                      : [JSONPatch{op: 'add', path: '/spec/dataSource', value: {'name': int(string(object.metadata.name) + ' is not a restore decision')}}]))))
+{{- end }}

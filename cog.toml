@@ -31,3 +31,4 @@ path = "kubernetes/operators/operators/miura"
 changelog_path = "kubernetes/operators/operators/miura/CHANGELOG.md"
 public_api = false
 pre_bump_hooks = ["sed -i 's/^.*$/{{version}}/' VERSION"]
+

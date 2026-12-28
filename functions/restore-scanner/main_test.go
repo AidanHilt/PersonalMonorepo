@@ -385,3 +385,54 @@ func TestRestoreDoesNothingWithoutAPath(t *testing.T) {
 		t.Fatalf("restore = %+v, want no outcome", outcomes)
 	}
 }
+
+func TestLegacyEnabledIsOnByDefault(t *testing.T) {
+	for _, env := range []map[string]string{nil, {envLegacyEnabled: ""}, {envLegacyEnabled: "true"}} {
+		enabled, err := legacyEnabled(envLookup(env))
+		if err != nil {
+			t.Fatalf("legacyEnabled(%v) = %v, want no error", env, err)
+		}
+		if !enabled {
+			t.Errorf("legacyEnabled(%v) turned the legacy path off, want it on", env)
+		}
+	}
+}
+
+func TestLegacyEnabledIsOffOnAnExplicitFalse(t *testing.T) {
+	enabled, err := legacyEnabled(envLookup(map[string]string{envLegacyEnabled: "false"}))
+	if err != nil {
+		t.Fatalf("legacyEnabled = %v, want no error", err)
+	}
+	if enabled {
+		t.Fatal("legacyEnabled left the legacy path on for an explicit false")
+	}
+}
+
+func TestLegacyEnabledRejectsAnUnreadableSwitch(t *testing.T) {
+	enabled, err := legacyEnabled(envLookup(map[string]string{envLegacyEnabled: "no"}))
+	if err == nil {
+		t.Fatal("legacyEnabled accepted an unreadable switch")
+	}
+	if enabled {
+		t.Fatal("legacyEnabled turned the legacy path on from an unreadable switch")
+	}
+	if !strings.Contains(err.Error(), envLegacyEnabled) {
+		t.Errorf("error %q does not name the switch", err)
+	}
+}
+
+func TestLegacyPathFromEnvBuildsNoPathWhenOff(t *testing.T) {
+	path, err := legacyPathFromEnv(envLookup(map[string]string{envLegacyEnabled: "false"}))
+	if err != nil {
+		t.Fatalf("legacyPathFromEnv = %v, want no error", err)
+	}
+	if path != nil {
+		t.Fatal("legacyPathFromEnv built a path, want the legacy path off")
+	}
+}
+
+func TestConfiguredRunFailsOnAnUnreadableSwitch(t *testing.T) {
+	if _, err := configuredRun(envLookup(map[string]string{envLegacyEnabled: "off"})); err == nil {
+		t.Fatal("configuredRun accepted an unreadable legacy switch")
+	}
+}

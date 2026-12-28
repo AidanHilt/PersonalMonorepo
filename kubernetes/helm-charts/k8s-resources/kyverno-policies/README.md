@@ -2,13 +2,14 @@
 
 Kyverno policies that every cluster running this repository applies through the
 `master-stack` chart's `kyverno-policies` dependentApp (so they are installed
-whenever `kyverno.enabled` is set for that cluster). Two independent policy
+whenever `kyverno.enabled` is set for that cluster). Three independent policy
 sets:
 
 | Source | Policy resources | Effect |
 | --- | --- | --- |
 | `templates/istio-namespace-labeler.yaml` | `MutatingPolicy/default-istio-injection` | labels new namespaces `istio-injection: enabled`, except excluded names and opted-out namespaces |
 | `templates/nvidia-request.yaml` | `ValidatingPolicy/block-nvidia-direct-access-pods`, `ValidatingPolicy/block-nvidia-direct-access-workloads` | denies direct GPU access unless a container carries an `nvidia.com/gpu: 1` limit |
+| `templates/pvc-auto-restore.yaml` | `MutatingPolicy/pvc-auto-restore` | binds a re-created claim to the CSI snapshot of its previous volume, or refuses the create (see "PVC auto-restore contract") |
 
 They target Kyverno 1.20 (chart `3.10.0`, pinned in
 [`master-stack/values.yaml`](../master-stack/values.yaml)) and are written in
@@ -16,9 +17,10 @@ the CEL policy types (`policies.kyverno.io/v1`: `MutatingPolicy`,
 `ValidatingPolicy`). Kyverno 1.20 does not execute the legacy
 `kyverno.io/v1` `ClusterPolicy` resources this chart used to ship.
 
-`values.yaml` gates only the injection policy: set
-`istio-namespace-labeler.enabled: false` in a cluster's `master-stack` values
-override to stop labelling namespaces. The GPU policies are always rendered.
+`values.yaml` gates two of the three sets: set `istio-namespace-labeler.enabled:
+false` in a cluster's `master-stack` values override to stop labelling namespaces,
+and `pvc-auto-restore.enabled: true` to turn automatic restore on (see "PVC
+auto-restore contract"). The GPU policies are always rendered.
 
 ## Sidecar injection contract
 
@@ -98,7 +100,80 @@ Kyverno 1.20 supports Kubernetes 1.34–1.37. Check a cluster's version before
 applying; staging runs v1.34.11+rke2r1, the other environments' versions are not
 pinned in this repository (they follow the `rke2` package from nixpkgs).
 
-The CSI restore policy is deliberately **not** part of this chart.
+## PVC auto-restore contract
+
+`MutatingPolicy/pvc-auto-restore` (values `pvc-auto-restore.*`, **off by default**)
+is the admission half of the CSI restore path. It matches `CREATE` on
+`v1/persistentvolumeclaims` in any namespace and makes one HTTP call per create to
+the cluster-local `restore-decision` Function (values `pvc-auto-restore.endpoint`,
+`http://restore-decision.miura.svc.cluster.local/decide`). Everything that decides
+is behind that call: the Function resolves the claim's Longhorn storage class, reads
+the environment's restore index from the backup plane, selects the newest backup
+whose metadata still exists, and validates the prepared
+`VolumeSnapshot`/`VolumeSnapshotContent` pair against the cluster as it is at that
+moment. The policy only asks, validates the answer, and patches or refuses.
+
+What the four answers mean:
+
+| Answer | What the policy does |
+| --- | --- |
+| `fresh` | no patch: the claim is created untouched. The answer must be that one field and nothing else; a `fresh` carrying any other member is refused |
+| `restore` | patches `spec.dataSource` to `snapshot.storage.k8s.io/VolumeSnapshot` named by the answer, after checking the answer is exactly `action`, `namespace` and `snapshot`, all strings, in the claim's own namespace and with a non-empty, at-most-253-character DNS subdomain snapshot name. An answer with a fourth member is refused |
+| `deny` | refuses the create |
+| anything else, or no answer at all | refuses the create |
+
+The call is `http.Post(url, payload, headers)`: the payload is the JSON object
+`{namespace, claim, storageClassName, storageClassSpecified}` and the response is
+the decoded object `http.Post` returns — there is no `.body` member to read. The
+payload is one homogeneous string map, because a map literal with a boolean in it is
+rejected before the policy is stored, so `storageClassSpecified` is sent as the
+string `"true"` or `"false"` and the Function requires exactly that form (the only
+place the bool exists). Every string the policy compares or patches is cast with
+`string(...)`, and every field it reads is type-checked first, so a
+dynamically-typed answer cannot reach a patch by accident. The two actions it
+accepts are exact shapes — one member for `fresh`, three for `restore` — checked with
+`answer.size()`, so an answer carrying anything else is refused rather than read as
+the action it names.
+
+Guarantees that are worth reading the expression for:
+
+- **An existing source is preserved.** A claim that already carries `spec.dataSource`
+  or `spec.dataSourceRef` is not patched, whoever wrote it: the policy never
+  removes, replaces or overrides a source. What it does not do is re-verify that
+  source, so a *later* mutating webhook that removes or replaces this policy's own
+  patch is outside its control. Webhook ordering is a cluster property: this policy
+  assumes every other source-mutating webhook either does not touch a claim's source
+  or is trusted to do what it says.
+- **One opt-out, matched exactly:** the label `miura.io/auto-restore: "false"`. No
+  annotation opts out, no other value does, and there is no implicit exemption —
+  including for CloudNativePG: a CNPG-owned claim is decided like any other.
+- **No annotation is trusted.** There is no decision annotation, no cached index and
+  no way for a caller to answer the question by writing a field: the only input the
+  Function reads is the namespace, the claim name and the claim's own storage-class
+  field.
+- **Fail-closed is a CEL runtime error.** A `MutatingPolicy` has no deny verb, so
+  `failurePolicy: Fail` and an evaluation error are the refusal: a `deny` answer, a
+  malformed or unrecognised answer, a network failure, a timeout and an evaluation
+  error all end in the same refusal instead of an unpatched create. An unpatched
+  create would provision an empty volume over data that exists. The refusal is
+  raised by converting the claim's own name to an integer inside a patch value,
+  which cannot succeed and cannot be folded away: a constant error expression is
+  rejected when the policy is written, so the failing value has to be computed from
+  the request.
+- **Bounded.** The Function's own decision deadline is 8s and its Knative
+  `runtime.timeout` is 10s, both under Kyverno's webhook timeout. A slow backup
+  plane therefore refuses the create rather than stalling kube-apiserver.
+
+This is a staging activation, and it can block PVC creates in staging: it is on in
+`staging-cluster` only, while every other environment keeps the chart default
+(`enabled: false`). To turn it off, set `pvc-auto-restore.enabled: false` in that
+cluster's `master-stack` values (`kubernetes/argocd/configuration-data/<cluster>/master-stack.yaml`,
+under `kyverno.dependentApps.kyverno-policies.defaultValues`) and let ArgoCD prune
+the policy; the Function it calls stays installed and answers nothing.
+
+Nothing here is a bootstrap or a cluster-replacement mechanism: it decides about a
+claim that is being **re-created on a cluster that already has the index and the
+prepared pair**, and a cluster rebuilt from backups is still the documented runbook.
 
 ## Tests
 
@@ -174,6 +249,11 @@ Not established by the offline suite:
   the mutation cases accept `PASS` or `SKIP` and decide on the mutated labels,
 - the `string(...)` comparison of a `resource.Quantity` limit used to detect
   `nvidia.com/gpu: 1`,
+- the CEL the `pvc-auto-restore` policy depends on: `type(...) == string`, the
+  `answer.size()` shape checks, and the `snapshot.matches(...)` DNS-subdomain test
+  that a `restore` answer has to pass. All are standard CEL on cel-go, and none has
+  run on a Kyverno 1.20 server beyond the dry-run type check recorded under
+  "Rendered policy check".
 - the resulting labels of the `unchanged` namespace fixtures. `kyverno apply`
   has not been observed to echo a resource whose mutation patches nothing, so
   those cases assert the policy's `--explain` scope for the fixture and that
@@ -183,3 +263,53 @@ Not established by the offline suite:
   probe above used a copy of the policy pinned to match nothing; the chart's own
   policy is a different object, and what it generates live is checked against
   the cluster, not here.
+- anything about `MutatingPolicy/pvc-auto-restore`. It is off by default, so
+  `helm template` in this suite does not render it and no fixture reaches it; with
+  it rendered every fixture that names a claim would need the cluster-local
+  `restore-decision` service to answer, which an offline CLI cannot dial. Its
+  decision logic is covered by that function's own Go tests, and its branches
+  (existing source, exact opt-out, refusal) by the staging probes behind the
+  contract above. Running the suite against an enabled chart, and the remaining
+  live checks, are separate steps.
+
+## Rendered policy check
+
+`tests/policy-render.sh` covers the part of that gap that needs no Kyverno and no
+cluster: it renders the chart twice (`bash tests/policy-render.sh`, `helm` on
+`PATH`, `HELM` overrides it) and asserts the enabled policy's own text — the
+`CREATE` rule on claims, `failurePolicy: Fail`, the exact opt-out, the
+`http.Post(url, payload, headers)` call with the claim question as its payload and
+no `.body` member, the non-reserved `targetNamespace` binding, the exact
+`fresh`/`restore` answer shapes, the verified-`restore` condition and the refusal
+branch — and that the chart default renders no policy at all. It is a text
+assertion over the
+rendered manifest, so it catches a call shape or a branch that drifted; it cannot
+catch an expression a Kyverno API server rejects.
+
+That gap is open for this policy today. The first revision of the expression —
+`http.Post(url, headers, body)` and an integer-valued refusal branch — passed no
+server: a staging server-side dry run of the create rejected it with
+`no matching overload for 'Post' applied to 'http.Context.(string, map(string, string), string)'`
+and `found no matching overload for '_?_:_' applied to '(bool, list(JSONPatch), int)'`,
+so no policy was installed and no claim was ever decided by it. Three probes after
+that (`/tmp/pi-agent-commands/047`, `048`, `049`) found, in turn, the reserved CEL
+binding name `namespace`, one surplus closing parenthesis, and a heterogeneous
+payload map type. A fourth
+(`/tmp/pi-agent-commands/050-probe-pvc-policy-string-payload-typing`) got staging's
+`kubectl create --dry-run=server` to **accept** the object after three corrections:
+the response's namespace binding renamed to `targetNamespace`, the parenthesis
+count fixed, and `storageClassSpecified` sent as the string `"true"`/`"false"` so
+the payload stays one `map(string, string)`.
+
+That acceptance is a type check of that one expression and nothing more, and it was
+temporary in the strict sense: a server-side dry run stores nothing. It is not
+proof that the policy admits or refuses a real claim. No claim create has been sent
+through this policy, no `restore-decision` answer has come back through
+`http.Post`, and neither the branch that patches `spec.dataSource` nor the refusal
+branch was evaluated. The expression rendered here is also not the one 050 accepted:
+the `answer.size()` shape checks under "PVC auto-restore contract" are this
+revision's own addition, so even that dry-run acceptance does not establish that the
+final expression is accepted. Nothing here is a bootstrap or a cluster-replacement
+mechanism, and auto-restore has not been demonstrated: the next steps are a
+server-side dry run of the enabled chart's rendered object, then the live staging
+test.

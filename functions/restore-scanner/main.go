@@ -25,6 +25,9 @@ import (
 
 const scanTimeout = 2 * time.Minute
 
+// envLegacyEnabled turns the legacy scan path off; unset means on.
+const envLegacyEnabled = "RESTORE_LEGACY_ENABLED"
+
 const (
 	envCSIEnabled           = "RESTORE_CSI_ENABLED"
 	envCSIEnvironment       = "RESTORE_CSI_ENVIRONMENT"
@@ -42,12 +45,10 @@ const (
 )
 
 func main() {
-	restoreScanner, err := scanner.NewInCluster(scanner.DefaultConfig())
+	run, err := configuredRun(os.Getenv)
 	if err != nil {
 		log.Fatalf("restore-scanner: %v", err)
 	}
-
-	run := newRestoreRun(legacyPath(restoreScanner), csiPathFromEnv(os.Getenv))
 
 	http.HandleFunc("/", handle(run))
 
@@ -111,6 +112,41 @@ func (run *restoreRun) restore(ctx context.Context) []outcome {
 		outcomes = append(outcomes, outcome{name: restorePath.name, report: report, ran: ran, err: err})
 	}
 	return outcomes
+}
+
+func configuredRun(get func(string) string) (*restoreRun, error) {
+	legacy, err := legacyPathFromEnv(get)
+	if err != nil {
+		return nil, err
+	}
+	return newRestoreRun(legacy, csiPathFromEnv(get)), nil
+}
+
+func legacyPathFromEnv(get func(string) string) (pathFunc, error) {
+	enabled, err := legacyEnabled(get)
+	if err != nil {
+		return nil, err
+	}
+	if !enabled {
+		log.Printf("restore-scanner: the legacy restore path is disabled by %s", envLegacyEnabled)
+		return nil, nil
+	}
+	restoreScanner, err := scanner.NewInCluster(scanner.DefaultConfig())
+	if err != nil {
+		return nil, err
+	}
+	return legacyPath(restoreScanner), nil
+}
+
+func legacyEnabled(get func(string) string) (bool, error) {
+	switch value := strings.TrimSpace(get(envLegacyEnabled)); value {
+	case "", "true":
+		return true, nil
+	case "false":
+		return false, nil
+	default:
+		return false, fmt.Errorf("%s is %q, want \"true\" or \"false\"", envLegacyEnabled, value)
+	}
 }
 
 func legacyPath(restoreScanner *scanner.Scanner) pathFunc {

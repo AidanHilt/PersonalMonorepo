@@ -1,0 +1,56 @@
+{{- if .Values.restoreCSI.enabled }}
+  {{- $decision := .Values.restoreCSI.decision }}
+  {{- $clusterRoleName := printf "%s-restore-decision" .Release.Name }}
+#--------------------------------------------------------------------------------------------------------------------------------------------
+# The identity of the admission-time restore decision function (functions/restore-decision), which answers one
+# question per claim create for the Kyverno `pvc-auto-restore` policy in k8s-resources/kyverno-policies.
+#
+# Least privilege and read-only: the storage class a claim would be provisioned through, and the prepared
+# VolumeSnapshot/VolumeSnapshotContent pair it would be restored from. Nothing here is writable, no Secret is read
+# (the backup-plane key pair reaches the pod as env from the Vault-synced `restore-csi-credentials`, resolved by
+# kubelet, not by this account) and no namespace's Secrets are readable at all.
+#--------------------------------------------------------------------------------------------------------------------------------------------
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $decision.serviceAccountName }}
+  namespace: {{ $decision.namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $clusterRoleName }}
+rules:
+  # Cluster-scoped class objects. `list` is not a convenience: an omitted
+  # `storageClassName` is resolved through the class the cluster marks default, and a
+  # claim under another provisioner is left alone rather than decided about.
+  - apiGroups:
+      - storage.k8s.io
+    resources:
+      - storageclasses
+    verbs:
+      - get
+      - list
+  # The prepared pair, read on every decision from whichever namespace the claim is
+  # in. `get` only: a decision never creates, updates or deletes a snapshot object.
+  - apiGroups:
+      - snapshot.storage.k8s.io
+    resources:
+      - volumesnapshots
+      - volumesnapshotcontents
+    verbs:
+      - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $clusterRoleName }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $clusterRoleName }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $decision.serviceAccountName }}
+    namespace: {{ $decision.namespace }}
+{{- end }}

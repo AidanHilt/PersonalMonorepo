@@ -71,7 +71,8 @@ names the claim and every pod still referencing it and fails, and nothing here
 removes a finalizer or force-deletes storage.
 
 Fixture claim names are fixed (`scratch`, `scratch-restore`, `scratch-optout`,
-`scratch-nobackup`, `scratch-tier3`, `scratch-csi`, `scratch-csi-restore`), so a run
+`scratch-nobackup`, `scratch-tier3`, `scratch-csi`, `scratch-csi-restore`,
+`scratch-auto`), so a run
 refuses rather than adopts. If
 the `--namespace` already holds a claim this run did not create - the
 `--keep` run's, or an interrupted one's - the run fails naming that claim and
@@ -120,12 +121,14 @@ labelled `backup.aidanhilt.com/auto-restore: "false"`.
 | `tier2` | Restore drills: delete the scratch PVC, wait for `restore-scanner` to archive its volume, re-create it, and verify that the re-created Longhorn Volume CR (`pvc-<claim uid>`) carries a restore reference in `spec.fromBackup`, then that the restored data is byte-identical; a PVC labelled `backup.aidanhilt.com/auto-restore=false` and a PVC whose previous volume has no completed backup are both left untouched across two scanner ticks, which for them means their volume's `spec.fromBackup` stays empty; a scratch CNPG cluster bootstraps from the backup store (`bootstrap.recovery`) and comes `Ready` containing this run's marker row; with `--destructive`, the filer's metadata PVC is deleted and rebuilt (`remote.meta.sync`) until an object that lives only in Drive is readable through the filer again. A `--longhorn-only` run applies the recurring-job gate first: a failed gate skips the two drills that need a completed backup and still runs the no-backup one. |
 | `tier3` | Failure drills, all requiring `--destructive`: the backup-plane pod is deleted while a Longhorn backup is in flight and the backup still completes; a data-plane pod is deleted mid-write and a retrying canary still writes every object; the data plane is scaled to zero for `--outage-seconds`, clients fail, and they recover once it returns; and a cross-replica read-your-write loop reports the staleness it observes against the data plane's 1m `dir-cache-time` as a WARN, never a FAIL. |
 | `tier-csi` | CSI restore, on one claim of this run's own and never part of `all` (see "CSI restore" below): the environment's restore index object (`restore-index-<environment>.json` in the backup target) is read through the backup plane with the reconciler's own credential Secret and has to name this run's claim, its observed Longhorn volume generation and its completed `Backup` CR; the managed `VolumeSnapshot`/`VolumeSnapshotContent` pair prepared for that backup has to exist exactly once, name the backup as `bak://<volume>/<backup>`, carry `driver.longhorn.io` and `deletionPolicy: Retain`, name its configured class, be bound to each other, and report `readyToUse`; and a second claim of this run's own, created with that exact snapshot as its `spec.dataSource`, has to serve the marker bytes and blob digest this run wrote before the backup, on a Longhorn volume of its own rather than the source volume. It runs no legacy `spec.fromBackup` drill. |
+| `tier-auto` | Automatic admission restore, on one claim of this run's own and never part of `all` (see "Automatic admission restore" below): the same backed-up claim, index record and ready wrapper pair, and then the drill that needs no data source at all — the claim is deleted, re-created **without** `spec.dataSource`, and the cluster's own `MutatingPolicy/pvc-auto-restore` has to bind it to that snapshot. The admitted object has to carry exactly that CSI source and no `dataSourceRef`, mount a newly provisioned Longhorn volume rather than the source volume, and serve this run's marker bytes and blob digest. It runs no legacy drill either. |
 
 `all` runs tier0 through tier2 (plus tier3 when `--destructive` is given)
 and stops at the first tier that records a failure, because the later tiers
-build on it. `tier-csi` is never part of `all`: an environment that has not
-opted into CSI reconciliation has no index and no wrapper, so folding it in
-would fail every cluster that stays at the chart default.
+build on it. `tier-csi` and `tier-auto` are never part of `all`: an environment
+that has not opted into CSI reconciliation has no index and no wrapper, and one
+without the admission policy admits nothing, so folding either in would fail every
+cluster that has not opted in.
 
 ## Longhorn-only runs
 
@@ -286,6 +289,77 @@ environment when its pod starts, so a `restore-csi-config` that appeared after
 the pod did, or a rotated credential, leaves the reconciler on its old values
 until the pod is replaced - and then the index wait is what times out.
 
+## Automatic admission restore (`tier-auto`)
+
+`tier-auto` verifies the admission half of the restore path on one claim of its own,
+and it is the tier that needs no data source anywhere in its fixtures: the claim is
+backed up, deleted and re-created **without** `spec.dataSource`, and the cluster's
+own `MutatingPolicy/pvc-auto-restore` (chart `k8s-resources/kyverno-policies`) is
+what has to bind it to the snapshot prepared for that backup. A pass is an admitted
+object, not a manifest this script handed over.
+
+What it proves, in order. Every check is a FAIL, never a skip or a pass:
+
+- the environment opted in as `tier-csi` requires it: `miura/restore-csi-config`,
+the `Retain` `VolumeSnapshotClass` those values name, and
+`miura/restore-csi-credentials`;
+- the two Functions are `Ready`: `restore-scanner`, which records the history the
+decision reads, and the cluster-local `restore-decision`, which answers the policy.
+A cluster with no `restore-decision` Function refuses every claim create the policy
+sees, so its absence fails the tier instead of passing it;
+- `MutatingPolicy/pvc-auto-restore` exists. Without it nothing asks the decision, so
+a re-created claim is provisioned empty and there is nothing to verify;
+- one completed Longhorn backup of this run's `scratch-auto` claim exists, via the
+same recurring-job gate, marker data and backup wait the other tiers use;
+- the index record and the ready wrapper pair for that backup are the ones
+`tier-csi` verifies, checked the same way;
+- the fixture claim carries no `miura.io/auto-restore` opt-out, and it is then
+deleted;
+- the same claim name is re-applied with the source claim's own resolved class and
+size and **no** data source, and the API server accepts it — a refusal here is the
+restore decision, and the decision Function's log names why;
+- the stored object reads back `spec.dataSource` = `snapshot.storage.k8s.io` /
+`VolumeSnapshot` / the prepared snapshot's own name, and no `dataSourceRef`;
+- mounting it yields the marker bytes and blob digest this run wrote before the
+backup, on a Longhorn volume that is neither the source volume nor another driver's.
+
+The restore's only side effects are its own fixture: the one claim, and the volume
+admission provisions for it. The source volume's backup, the wrapper pair and the
+index object are only ever read. `--keep` keeps that claim and its volume.
+
+```sh
+# against staging, whose RecurringJob is `frequent` (4-hourly)
+backup-stack-tests tier-auto --namespace backup-test-auto-$(date +%s) --job-group frequent --timeout-multiplier 17
+# or, without a chart-provisioned job for the group: minutes instead of a cron wait
+backup-stack-tests tier-auto --namespace backup-test-auto-$(date +%s) --ephemeral-recurring-job
+```
+
+Give each live run its own `--namespace`, as for `tier-csi`: the fixture claim names
+are fixed, and a namespace this run did not create is refused outright.
+
+What a run of this tier assumes, stated rather than implied:
+
+- **Secret bootstrapping comes first.** The credential Secret is
+  `miura/restore-csi-credentials`, synced out of Vault by
+  `k8s-resources/vault-config`'s `restore-csi` entry, so the `vault` Terraform
+  module has to have been applied against the cluster. A missing Secret fails the
+  tier's own precondition rather than being created here.
+- **The index is the only history there is.** A lost index object (a recreated
+  bucket, a wiped `restore-index-<environment>.json`) is read as "no history", so
+  the claim is admitted untouched and the tier fails at the data check with an empty
+  volume rather than at a parse error. Losing it is not recoverable from the
+  cluster: the reconciler records history forward from what it observes, and a
+  backup taken before the loss is only found again if its volume generation is
+  still listed in a record. Treat this as a warning before reading a failed run as a
+  regression.
+- **Webhook ordering is a cluster property.** The policy preserves a
+  `dataSource`/`dataSourceRef` that is already on the object, and nothing re-verifies
+  it afterwards, so a later mutating webhook that removes or replaces this policy's
+  patch is outside what the tier (and the policy) can promise.
+- **A refusal is not diagnosable from the API error.** A `MutatingPolicy` has no deny
+  verb, so the admission error is a CEL evaluation error; the reason a decision
+  refused lives in the `restore-decision` Function's own log.
+
 ## Prerequisites
 
 - `kubectl` and `jq` (both are flake runtime dependencies, so run the
@@ -413,6 +487,15 @@ its failure, and a claim that never binds fails there instead of judging an empt
 PV; and restored marker bytes or a blob digest that differ from the source's each
 fail the data check, naming both claims.
 
+`tier-auto` has **no harness coverage yet**. Its drill needs a live admission
+policy to answer through a live `restore-decision` Function, which the stub
+`kubectl` does not model, and faking that answer would move the thing under test
+into the harness. What covers that path today is the decision Function's own Go
+tests (`functions/restore-decision`) and the staging probes recorded in
+`k8s-resources/kyverno-policies/README.md`; a run of `tier-auto` against staging is
+the live check. Stating this here rather than implying coverage is the point:
+the tier is not exercised by `test.sh`.
+
 ## What this deliberately does not do
 
 - **No tier 4 / full disaster recovery.** Rebuilding an empty cluster from
@@ -452,3 +535,7 @@ fail the data check, naming both claims.
   that names the prepared snapshot as its data source, and that is all it does:
   no policy reads the wrapper, a claim without a data source is not restored, the
   legacy scanner is not exercised, and replacing a cluster stays a runbook.
+- **`tier-auto` does not test cluster replacement or the legacy path either.** It
+  proves that this cluster's admission binds one re-created claim of this run's own;
+  it says nothing about another cluster, about a claim whose index record was lost,
+  or about the legacy `spec.fromBackup` path (which staging turns off).
