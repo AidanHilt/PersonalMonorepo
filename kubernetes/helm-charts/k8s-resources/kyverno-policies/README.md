@@ -117,9 +117,10 @@ What the four answers mean:
 
 | Answer | What the policy does |
 | --- | --- |
-| `fresh` | no patch: the claim is created untouched. The answer must be that one field and nothing else; a `fresh` carrying any other member is refused |
-| `restore` | patches `spec.dataSource` to `snapshot.storage.k8s.io/VolumeSnapshot` named by the answer, after checking the answer is exactly `action`, `namespace` and `snapshot`, all strings, in the claim's own namespace and with a non-empty, at-most-253-character DNS subdomain snapshot name. An answer with a fourth member is refused |
+| `fresh` | no patch: the claim is created untouched. The response must hold exactly two members — `action` and the `statusCode` Kyverno adds — and nothing else |
+| `restore` | patches `spec.dataSource` to `snapshot.storage.k8s.io/VolumeSnapshot` named by the answer, after checking the response holds exactly four members — `action`, `namespace`, `snapshot` and `statusCode` — with the three strings in the claim's own namespace and a non-empty, at-most-253-character DNS subdomain snapshot name. A fifth member is refused |
 | `deny` | refuses the create |
+| any other status than 200 | refuses the create, whatever the action says |
 | anything else, or no answer at all | refuses the create |
 
 The call is `http.Post(url, payload, headers)`: the payload is the JSON object
@@ -130,10 +131,26 @@ rejected before the policy is stored, so `storageClassSpecified` is sent as the
 string `"true"` or `"false"` and the Function requires exactly that form (the only
 place the bool exists). Every string the policy compares or patches is cast with
 `string(...)`, and every field it reads is type-checked first, so a
-dynamically-typed answer cannot reach a patch by accident. The two actions it
-accepts are exact shapes — one member for `fresh`, three for `restore` — checked with
-`answer.size()`, so an answer carrying anything else is refused rather than read as
-the action it names.
+dynamically-typed answer cannot reach a patch by accident.
+
+The answer is not the response body alone. `http.Post` decodes a JSON body into an
+object and Kyverno's HTTP library adds a `statusCode` member to that object, so what
+a policy reads for a `{"action":"fresh"}` body is
+`{"action":"fresh","statusCode":200}`. That is the `executeRequest` helper in
+[`kyverno/sdk`'s `extensions/cel/libs/http/http.go`](https://github.com/kyverno/sdk/blob/ec436f305bf4/extensions/cel/libs/http/http.go),
+which the `kyverno:v1.20.0` image pinned in `master-stack` runs. Every shape check
+therefore counts that member: `fresh` is exactly two, `restore` exactly four, and
+both accepted branches require `statusCode == 200` before they look at the action.
+An answer with a missing or non-`int` `statusCode`, an answer with one member more or
+fewer than its action allows, and an answer with any other status is refused rather
+than read as the action it names. Counting the Function's own members instead — one
+for `fresh`, three for `restore` — refused both actions on staging: the Function
+answered `HTTP 200 {"action":"fresh"}` and the policy denied the create with
+`type conversion error from 'string' to 'int'`, its refusal branch,
+recorded in host command 057 on 2026-12-28.
+
+The two bypasses short-circuit before the call rather than synthesizing an answer, so
+they are never validated as a response and never reach the status check.
 
 Guarantees that are worth reading the expression for:
 
@@ -249,10 +266,11 @@ Not established by the offline suite:
   the mutation cases accept `PASS` or `SKIP` and decide on the mutated labels,
 - the `string(...)` comparison of a `resource.Quantity` limit used to detect
   `nvidia.com/gpu: 1`,
-- the CEL the `pvc-auto-restore` policy depends on: `type(...) == string`, the
-  `answer.size()` shape checks, and the `snapshot.matches(...)` DNS-subdomain test
-  that a `restore` answer has to pass. All are standard CEL on cel-go, and none has
-  run on a Kyverno 1.20 server beyond the dry-run type check recorded under
+- the CEL the `pvc-auto-restore` policy depends on: `type(...) == string`,
+  `type(...) == int` for the injected `statusCode`, the `statusCode == 200` guards,
+  the `answer.size()` shape checks, and the `snapshot.matches(...)` DNS-subdomain
+  test that a `restore` answer has to pass. All are standard CEL on cel-go, and none
+  has run on a Kyverno 1.20 server beyond the dry-run type check recorded under
   "Rendered policy check".
 - the resulting labels of the `unchanged` namespace fixtures. `kyverno apply`
   has not been observed to echo a resource whose mutation patches nothing, so
@@ -269,7 +287,9 @@ Not established by the offline suite:
   `restore-decision` service to answer, which an offline CLI cannot dial. Its
   decision logic is covered by that function's own Go tests, and its branches
   (existing source, exact opt-out, refusal) by the staging probes behind the
-  contract above. Running the suite against an enabled chart, and the remaining
+  contract above. `tests/policy-render.sh` asserts its rendered text only, so no
+  `fresh`, `restore`, non-200, malformed, extra-member or bypass answer is exercised
+  by either script. Running the suite against an enabled chart, and the remaining
   live checks, are separate steps.
 
 ## Rendered policy check
@@ -279,11 +299,16 @@ cluster: it renders the chart twice (`bash tests/policy-render.sh`, `helm` on
 `PATH`, `HELM` overrides it) and asserts the enabled policy's own text — the
 `CREATE` rule on claims, `failurePolicy: Fail`, the exact opt-out, the
 `http.Post(url, payload, headers)` call with the claim question as its payload and
-no `.body` member, the non-reserved `targetNamespace` binding, the exact
-`fresh`/`restore` answer shapes, the verified-`restore` condition and the refusal
-branch — and that the chart default renders no policy at all. It is a text
-assertion over the
-rendered manifest, so it catches a call shape or a branch that drifted; it cannot
+no `.body` member, the non-reserved `targetNamespace` binding, the bypass
+short-circuit that answers both bypasses before the call, the injected-`statusCode`
+guard, the two-member `fresh` and four-member `restore` shapes, the
+`statusCode == 200` guard on both of them, the verified-`restore` condition and the
+refusal branch — and that the chart default renders no policy at all. It also
+rejects the two shape counts that read the Function's own members only
+(`answer.size() == 1` and `== 3`), which is the regression that refused every
+`fresh` and `restore` create on staging. It is a text assertion over the
+rendered manifest, so it catches a call shape or a branch that drifted; it never
+executes the expression, so no answer, status or bypass is exercised, and it cannot
 catch an expression a Kyverno API server rejects.
 
 That gap is open for this policy today. The first revision of the expression —
@@ -302,14 +327,21 @@ count fixed, and `storageClassSpecified` sent as the string `"true"`/`"false"` s
 the payload stays one `map(string, string)`.
 
 That acceptance is a type check of that one expression and nothing more, and it was
-temporary in the strict sense: a server-side dry run stores nothing. It is not
-proof that the policy admits or refuses a real claim. No claim create has been sent
-through this policy, no `restore-decision` answer has come back through
-`http.Post`, and neither the branch that patches `spec.dataSource` nor the refusal
-branch was evaluated. The expression rendered here is also not the one 050 accepted:
-the `answer.size()` shape checks under "PVC auto-restore contract" are this
-revision's own addition, so even that dry-run acceptance does not establish that the
-final expression is accepted. Nothing here is a bootstrap or a cluster-replacement
-mechanism, and auto-restore has not been demonstrated: the next steps are a
-server-side dry run of the enabled chart's rendered object, then the live staging
-test.
+temporary in the strict sense: a server-side dry run stores nothing. The expression
+rendered here is not the one 050 accepted either: the `answer.size()` shape checks
+and then the injected-`statusCode` guard and two- and four-member shapes under "PVC
+auto-restore contract" were added afterwards, so no server has accepted this
+revision, and the parenthesis count of an expression this deep is exactly the class
+of mistake probe 048 found.
+
+What the staging failure did establish is the refusal branch. The deployed
+expression evaluated, recognised an answer it could not read and denied the create
+with `type conversion error from 'string' to 'int'` (host command 057) —
+`failurePolicy: Fail` plus a CEL runtime error behaving as documented, a refused
+claim instead of an admitted one that would provision an empty volume over data that
+exists. Nothing about the admitting side is established: no create has been admitted
+with this policy's `spec.dataSource` patch, and no `restore` answer has come back
+through `http.Post` and been patched. Nothing here is a bootstrap or a
+cluster-replacement mechanism, and auto-restore has not been demonstrated: the next
+steps are a server-side dry run of this revision's rendered object, then the live
+staging drill over both actions.

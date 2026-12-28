@@ -4,10 +4,11 @@
 # with `pvc-auto-restore.enabled` true, and that it emits no policy without it.
 # Run it as `bash tests/policy-render.sh` from anywhere in the repository.
 #
-# Helm is the only tool it needs. It does NOT prove the CEL compiles or that the
-# call works: only a Kyverno API server checks a MutatingPolicy's expression, and
-# only a cluster with the Function running answers it. See "PVC auto-restore
-# contract" in ../README.md for what is and is not established.
+# Helm is the only tool it needs, and it never executes the expression: no fresh,
+# restore, non-200 or bypass answer is exercised here. Only a Kyverno API server
+# checks a MutatingPolicy's expression, and only a cluster with the Function
+# running answers it. See "PVC auto-restore contract" in ../README.md for what is
+# and is not established.
 
 set -euo pipefail
 
@@ -45,6 +46,14 @@ want() {
   local description="$1" document="$2" fragment="$3"
   if ! grep -Fq -- "${fragment}" <<<"$(normalize "${document}")"; then
     fail "${description} is missing from the rendered chart"
+  fi
+}
+
+# reject asserts the opposite: a fragment the contract must not carry.
+reject() {
+  local description="$1" document="$2" fragment="$3"
+  if grep -Fq -- "${fragment}" <<<"$(normalize "${document}")"; then
+    fail "${description} is present in the rendered chart"
   fi
 }
 
@@ -92,12 +101,25 @@ if grep -Fq 'cel.bind(namespace,' "${enabled}"; then
   fail "the expression binds a local to the reserved CEL name namespace"
 fi
 
+# The two bypasses answer before the call: no request, no answer to read, no patch.
+want "the bypass short-circuit" "${enabled}" \
+  'variables.optedOut || variables.sourced ? [] : cel.bind(answer,'
+
+# An HTTP answer is the decoded JSON object plus the statusCode member Kyverno's
+# http library adds, and only a 200 is usable: a non-200 response satisfies neither
+# accepted branch, and fresh and restore are counted with statusCode included.
+want "the injected-status guard" "${enabled}" \
+  'has(answer.statusCode) && type(answer.statusCode) == int ? int(answer.statusCode) : -1'
+want "the fresh answer shape" "${enabled}" \
+  "statusCode == 200 && action == 'fresh' && answer.size() == 2 ? []"
+want "the restore answer shape" "${enabled}" \
+  "statusCode == 200 && action == 'restore' && answer.size() == 4 && targetNamespace == string(object.metadata.namespace)"
+want "the verified restore condition" "${enabled}" "snapshot.matches('^[a-z0-9]([-a-z0-9.]*[a-z0-9])?\$')"
+reject "a one-member fresh shape" "${enabled}" 'answer.size() == 1'
+reject "a three-member restore shape" "${enabled}" 'answer.size() == 3'
+
 # Every answer that is not fresh or a verified restore has to abort evaluation:
 # a MutatingPolicy has no deny verb, so an unpatched create is the failure mode.
-# Both accepted actions are exact shapes: one field for fresh, three for restore.
-want "the exact fresh shape" "${enabled}" "action == 'fresh' && answer.size() == 1"
-want "the exact restore shape" "${enabled}" 'answer.size() == 3'
-want "the verified restore condition" "${enabled}" "snapshot.matches('^[a-z0-9]([-a-z0-9.]*[a-z0-9])?\$')"
 want "the refusal branch" "${enabled}" "value: {'name': int(string(object.metadata.name) + ' is not a restore decision')}"
 want "the no-history branch" "${enabled}" '? []'
 
