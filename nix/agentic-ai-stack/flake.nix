@@ -772,6 +772,145 @@
           });
         '';
 
+        # Test for picrophone's conversational follow-up window, whose payload is
+        # extra-extensions.nix's picrophoneFollowUpWindow. Every case runs on a
+        # fake clock, so nothing here waits, speaks or talks to pi.
+        picrophoneFollowUpWindowTest = ''
+          import assert from "node:assert/strict";
+          import { test } from "node:test";
+
+          import { FOLLOW_UP_WINDOW_MS, createFollowUpWindow } from "./follow-up-window.mjs";
+
+          function fakeClock() {
+            const timers = [];
+            let time = 0;
+            return {
+              now: () => time,
+              schedule(run, ms) {
+                const timer = { run, ms, due: time + ms, cancelled: false };
+                timers.push(timer);
+                return timer;
+              },
+              clear(timer) {
+                timer.cancelled = true;
+              },
+              get pending() {
+                return timers.filter((timer) => !timer.cancelled);
+              },
+              advance(ms) {
+                time += ms;
+                for (const timer of this.pending) {
+                  if (timer.due > time) continue;
+                  timer.cancelled = true;
+                  timer.run();
+                }
+              },
+            };
+          }
+
+          function harness(options = {}) {
+            const clock = fakeClock();
+            const logs = [];
+            const window = createFollowUpWindow({
+              ...options,
+              now: () => clock.now(),
+              schedule: (run, ms) => clock.schedule(run, ms),
+              clear: (timer) => clock.clear(timer),
+              log: (message) => logs.push(message),
+            });
+            return { window, clock, logs };
+          }
+
+          test("a session starts with no follow-up window", () => {
+            const { window, clock, logs } = harness();
+            assert.equal(FOLLOW_UP_WINDOW_MS, 60000);
+            assert.equal(window.isOpen(), false);
+            assert.deepEqual(clock.pending, []);
+            assert.deepEqual(logs, []);
+          });
+
+          test("a reply opens it for exactly one minute", () => {
+            const { window, clock } = harness();
+            window.arm();
+            assert.equal(clock.pending.length, 1);
+            assert.equal(clock.pending[0].ms, 60000, "the window lasts one minute");
+            assert.equal(window.isOpen(), true);
+            clock.advance(FOLLOW_UP_WINDOW_MS - 1);
+            assert.equal(window.isOpen(), true, "the last millisecond is still inside");
+            clock.advance(1);
+            assert.equal(window.isOpen(), false, "the minute is over");
+            assert.deepEqual(clock.pending, [], "the expiry is not left pending");
+          });
+
+          test("each completed reply restarts the minute", () => {
+            const { window, clock, logs } = harness();
+            window.arm();
+            clock.advance(30000);
+            window.arm();
+            assert.equal(clock.pending.length, 1, "the earlier expiry is dropped, not stacked");
+            clock.advance(30000);
+            assert.equal(window.isOpen(), true, "the second reply restarted the minute");
+            clock.advance(30000);
+            assert.equal(window.isOpen(), false);
+            assert.equal(logs.filter((line) => line.includes("open for")).length, 2);
+          });
+
+          test("a barge-in closes it and takes the pending expiry with it", () => {
+            const { window, clock, logs } = harness();
+            window.arm();
+            window.close("speech was interrupted");
+            assert.equal(window.isOpen(), false);
+            assert.deepEqual(clock.pending, []);
+            clock.advance(FOLLOW_UP_WINDOW_MS);
+            assert.equal(window.isOpen(), false, "it never reopens itself");
+            assert.match(logs[1], /closed \(speech was interrupted\)/);
+          });
+
+          test("leaving voice mode closes it", () => {
+            const { window, clock, logs } = harness();
+            window.arm();
+            window.close("voice mode stopped");
+            assert.equal(window.isOpen(), false);
+            clock.advance(FOLLOW_UP_WINDOW_MS);
+            assert.equal(window.isOpen(), false);
+            assert.equal(logs.filter((line) => line.includes("closed")).length, 1);
+          });
+
+          test("closing a window that was never opened is silent", () => {
+            const { window, clock, logs } = harness();
+            window.close("the next turn started");
+            window.close("the next turn started");
+            assert.deepEqual(logs, []);
+            assert.deepEqual(clock.pending, []);
+          });
+
+          test("a stale expiry never touches the window that replaced it", () => {
+            const { window, clock } = harness();
+            window.arm();
+            const first = clock.pending[0];
+            window.arm();
+            first.run();
+            assert.equal(window.isOpen(), true, "the superseded expiry is ignored");
+            window.close("speech was interrupted");
+            first.run();
+            assert.equal(window.isOpen(), false, "a closed window stays closed");
+            window.arm();
+            assert.equal(window.isOpen(), true, "a later reply opens a fresh window");
+          });
+
+          test("a configured window and an unusable one", () => {
+            const short = harness({ windowMs: 500 });
+            short.window.arm();
+            assert.equal(short.clock.pending[0].ms, 500);
+            short.clock.advance(500);
+            assert.equal(short.window.isOpen(), false);
+
+            const fallback = harness({ windowMs: Number.NaN });
+            fallback.window.arm();
+            assert.equal(fallback.clock.pending[0].ms, FOLLOW_UP_WINDOW_MS);
+          });
+        '';
+
         # Test for picrophone's system voice settings, whose payload is
         # extra-extensions.nix's picrophoneVoiceConfig. The cases are the on-disk
         # shapes a session can meet: a file written before `tts.system` and `wake`
@@ -782,6 +921,7 @@
 
           import {
             DEFAULT_TTS_RATE,
+            DEFAULT_TTS_VOICE,
             TTS_RATE_MAX,
             TTS_RATE_MIN,
             describeVoiceSettings,
@@ -798,7 +938,7 @@
 
           test("a file written before these sections existed keeps working", () => {
             assert.deepEqual(resolveVoiceSettings(OLD_FILE), {
-              voice: undefined,
+              voice: DEFAULT_TTS_VOICE,
               rate: DEFAULT_TTS_RATE,
               wakePhrases: DEFAULT_WAKE_PHRASES,
             });
@@ -807,10 +947,14 @@
           test("nothing at all resolves to the defaults", () => {
             for (const config of [undefined, null, 42, "config", [], {}]) {
               const settings = resolveVoiceSettings(config);
-              assert.equal(settings.voice, undefined);
+              assert.equal(settings.voice, DEFAULT_TTS_VOICE);
               assert.equal(settings.rate, DEFAULT_TTS_RATE);
               assert.deepEqual(settings.wakePhrases, DEFAULT_WAKE_PHRASES);
             }
+          });
+
+          test("the stack's default voice is the installed compact en-GB one", () => {
+            assert.equal(DEFAULT_TTS_VOICE, "com.apple.voice.compact.en-GB.Daniel");
           });
 
           test("the default rate is 1.3 times the engine default and inside the window", () => {
@@ -835,10 +979,17 @@
             assert.equal(normalizeRate(TTS_RATE_MAX), TTS_RATE_MAX);
           });
 
-          test("an unset voice leaves the engine's own default in place", () => {
-            for (const voice of [undefined, "", "   ", 42, null]) {
+          test("an unusable voice falls back to the default instead of the engine's pick", () => {
+            for (const voice of [undefined, "", "   ", 42, null, [], {}]) {
               const settings = resolveVoiceSettings({ tts: { system: { voice } } });
-              assert.equal(settings.voice, undefined, "voice " + String(voice));
+              assert.equal(settings.voice, DEFAULT_TTS_VOICE, "voice " + String(voice));
+            }
+          });
+
+          test("an explicit voice always wins over the default", () => {
+            for (const voice of ["com.apple.voice.compact.en-US.Samantha", " aiden ", DEFAULT_TTS_VOICE]) {
+              const settings = resolveVoiceSettings({ tts: { system: { voice } } });
+              assert.equal(settings.voice, voice.trim());
             }
           });
 
@@ -852,8 +1003,8 @@
 
           test("the settings describe themselves for a notice", () => {
             assert.equal(
-              describeVoiceSettings({ rate: 1.3, wakePhrases: ["jarvis"] }, "av"),
-              "rate 1.3x, engine default voice, wake jarvis",
+              describeVoiceSettings(resolveVoiceSettings(undefined), "av"),
+              "rate 1.3x, voice com.apple.voice.compact.en-GB.Daniel, wake jarvis",
             );
             assert.equal(
               describeVoiceSettings({ voice: "Samantha", rate: 1.5, wakePhrases: ["hey jarvis", "computer"] }, "say"),
@@ -2634,7 +2785,7 @@
                   'const interruption = detectWake(' \
                   'detectWake(text, wakePhrases(), "anywhere")' \
                   'wake.rest' \
-                  'if (!wake.heard) break;' \
+                  'if (!wake.heard) {' \
                   'playChime("blip");' \
                   'wakeOverride = parsed.phrases;' \
                   'pi.registerCommand("wake", {'
@@ -2709,7 +2860,7 @@
                   'stopAcknowledgment("voice mode stopped");' \
                   'stopAcknowledgment("speech was interrupted");' \
                   'ack?.cancel(reason);' \
-                  'acknowledge: (phrase) => enqueueSpeak(phrase, ctx),'
+                  'acknowledge: (phrase) => enqueueSpeak(phrase, ctx, "acknowledgment"),'
                 do
                   grep -Fq "$needle" "$index" ||
                     fail "index.ts is not wired to the acknowledgment ('$needle' absent)"
@@ -2787,15 +2938,27 @@
                   'system: Type.Optional(' \
                   'rate: Type.Optional(Type.Number({ minimum: TTS_RATE_MIN, maximum: TTS_RATE_MAX })),' \
                   'phrases: Type.Optional(' \
-                  'system: { rate: DEFAULT_TTS_RATE }' \
+                  'system: { voice: DEFAULT_TTS_VOICE, rate: DEFAULT_TTS_RATE }' \
                   'wake: { phrases: DEFAULT_WAKE_PHRASES.slice() }' \
                   'const settings = resolveVoiceSettings(cfg);' \
+                  'voiceId: settings.voice, rate: settings.rate' \
                   'resolveVoiceSettings(readConfig().config).wakePhrases' \
                   '...systemSpeak(), warn'
                 do
                   grep -Fq "$needle" "$index" ||
                     fail "index.ts does not carry the voice settings ('$needle' absent)"
                 done
+
+                # The stack's own default voice is a named constant, it is what the
+                # seeded file carries, and the host helper accepts it: its pattern
+                # allows letters, digits, space and . _ : - up to 64 characters.
+                grep -Fq 'DEFAULT_TTS_VOICE = "com.apple.voice.compact.en-GB.Daniel"' "$work/voice-config.mjs" ||
+                  fail "the stack no longer defaults to the installed compact en-GB voice"
+                printf '%s' 'com.apple.voice.compact.en-GB.Daniel' |
+                  grep -Eq '^[A-Za-z0-9 ._:-]{1,64}$' ||
+                  fail "the default voice is not a voice identifier the host helper accepts"
+                grep -Fq 'ttsVoicePattern' "$helper" ||
+                  fail "the host helper no longer validates the voice identifier"
 
                 # The voice and the rate reach the helper's request, and nothing
                 # in the sandbox builds them into a command line.
@@ -2835,6 +2998,99 @@
                 # or auto session is never told it speaks at a rate of its own.
                 grep -Fq 'only av and say have a rate' "$work/voice-config.mjs" ||
                   fail "the voice notice no longer says which engines take a rate"
+
+                touch $out
+              '';
+
+          # picrophone's conversational follow-up window (see extra-extensions.nix's
+          # picrophoneFollowUpWindow): the window's state machine runs under
+          # `node --test` on a fake clock, and index.ts is asserted to open it from
+          # a finished reply only and to close it on every outcome.
+          picrophone-follow-up-window =
+            pkgs.runCommand "picrophone-follow-up-window-check"
+              {
+                nativeBuildInputs = [
+                  pkgs.bash
+                  pkgs.coreutils
+                  pkgs.gnugrep
+                  pkgs.nodejs_24
+                ];
+                followUpWindow = self.packages.${system}.pi-extra-extensions.picrophoneFollowUpWindow;
+                followUpWindowTest = picrophoneFollowUpWindowTest;
+                bundle = self.packages.${system}.pi-extra-extensions;
+              }
+              ''
+                set -eu
+                work="$PWD/work"
+                mkdir -p "$work/home" "$work/tmp"
+                export HOME="$work/home"
+                export TMPDIR="$work/tmp"
+
+                fail() {
+                  echo "picrophone-follow-up-window-check FAIL: $*" >&2
+                  exit 1
+                }
+
+                printf '%s' "$followUpWindow" > "$work/follow-up-window.mjs"
+                printf '%s' "$followUpWindowTest" > "$work/follow-up-window.test.mjs"
+
+                (cd "$work" && node --test follow-up-window.test.mjs) ||
+                  fail "the follow-up window tests failed"
+
+                native="$bundle/node_modules/picrophone/extension/voice/native"
+                index="$bundle/node_modules/picrophone/extension/index.ts"
+                [ -f "$native/follow-up-window.mjs" ] || fail "the built bundle is missing $native/follow-up-window.mjs"
+                [ -f "$index" ] || fail "the built bundle is missing $index"
+                cmp -s "$work/follow-up-window.mjs" "$native/follow-up-window.mjs" ||
+                  fail "the module beside mac.ts is not the payload this check ran"
+
+                for needle in \
+                  'from "./voice/native/follow-up-window.mjs"' \
+                  'createFollowUpWindow({ windowMs: FOLLOW_UP_WINDOW_MS })' \
+                  'if (!replySpoken) return;' \
+                  'followUp.arm();' \
+                  'if (kind === "reply") replySpoken = true;' \
+                  'enqueueSpeak(phrase, ctx, "acknowledgment")' \
+                  'if (!followUp.isOpen()) break;' \
+                  'followUp.close("the next turn started");' \
+                  'followUp.close("speech was interrupted");' \
+                  'followUp.close("voice mode stopped");' \
+                  'replySpoken = false;'
+                do
+                  grep -Fq "$needle" "$index" ||
+                    fail "index.ts is not wired to the follow-up window ('$needle' absent)"
+                done
+
+                # Only a reply opens it, so an acknowledgment never does: the
+                # acknowledgment is queued as itself and the window's own arm
+                # point is guarded by whether a reply spoke this turn.
+                [ "$(grep -Fc 'enqueueSpeak(phrase, ctx, "acknowledgment")' "$index")" = 1 ] ||
+                  fail "the acknowledgment is no longer queued as an acknowledgment"
+                [ "$(grep -Fc 'replySpoken = true;' "$index")" = 1 ] ||
+                  fail "the reply is recorded in more than one place"
+
+                # Exactly two reply outcomes arm it, and nowhere else does.
+                [ "$(grep -Fc 'openFollowUp();' "$index")" = 2 ] ||
+                  fail "index.ts does not arm the follow-up window at both reply outcomes"
+                [ "$(grep -Fc 'followUp.close(' "$index")" = 3 ] ||
+                  fail "index.ts does not close the follow-up window on a new turn, a barge-in and voice off"
+                [ "$(grep -Fc 'if (!followUp.isOpen()) break;' "$index")" = 1 ] ||
+                  fail "the follow-up window is consulted nowhere but the wake gate"
+
+                # Bare stop and mute still come first, and the window only decides
+                # what happens after the wake gate found no phrase.
+                stop_line=$(grep -n 'if (muted ? containsStopWord(text) : isStopWord(text)) {' "$index" | head -1 | cut -d: -f1)
+                mute_line=$(grep -n 'if (isMuteWord(text)) {' "$index" | head -1 | cut -d: -f1)
+                gate_line=$(grep -n 'const wake = detectWake(' "$index" | head -1 | cut -d: -f1)
+                follow_line=$(grep -n 'if (!followUp.isOpen()) break;' "$index" | head -1 | cut -d: -f1)
+                [ -n "$stop_line" ] && [ -n "$mute_line" ] && [ -n "$gate_line" ] && [ -n "$follow_line" ] ||
+                  fail "index.ts no longer decides stop, mute and the wake gate in one place"
+                [ "$stop_line" -lt "$follow_line" ] ||
+                  fail "the follow-up window runs before the stop word"
+                [ "$mute_line" -lt "$follow_line" ] ||
+                  fail "the follow-up window swallowed the bare mute word"
+                [ "$gate_line" -lt "$follow_line" ] ||
+                  fail "the follow-up window runs before the wake gate"
 
                 touch $out
               '';

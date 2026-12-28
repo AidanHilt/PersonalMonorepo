@@ -722,10 +722,10 @@ let
     // acknowledgment can never fire twice.
 
     /** How long a turn may stay silent before it is acknowledged, in ms. */
-    export const ACK_DELAY_MS = 2000;
+    export const ACK_DELAY_MS = 6000;
 
     /** The preprogrammed acknowledgments, one picked at random per turn. */
-    export const ACK_PHRASES = ["Mm-hm.", "On it.", "One moment."];
+    export const ACK_PHRASES = ["Right away sir", "On it.", "Are you sure that's a good idea?", "Engaging thrusters", "One moment please", "Processing request"];
 
     /**
      * @typedef {object} AcknowledgmentOptions
@@ -793,6 +793,94 @@ let
     }
   '';
 
+  # picrophone's conversational follow-up window. Ordinary speech needs no wake
+  # phrase for one minute after a reply's playback finished, because a
+  # conversational follow-up is the common next utterance. The installPhase
+  # below writes this file beside mac.ts, and the
+  # `picrophone-follow-up-window` check runs this exact text under `node --test`.
+  #
+  # The module owns only when the window is open; what opens it (a reply, never
+  # an acknowledgment) and what closes it (a new turn, a barge-in, voice off) is
+  # index.ts's business.
+  # No template literals or `${` anywhere, so nothing here needs Nix escaping.
+  picrophoneFollowUpWindow = ''
+    // The window after a reply in which spoken input needs no wake phrase.
+    //
+    // The mic stays open once a reply has been read aloud, and answering back
+    // is the common next utterance, so one minute of ordinary speech is
+    // accepted without a wake phrase. Only a reply opens the window: an
+    // acknowledgment is not a reply. Every completed reply restarts the
+    // minute, and a new turn, a barge-in or leaving voice mode closes it.
+    // Outside the window the wake gate is unchanged.
+
+    /** How long spoken input needs no wake phrase after a reply, in ms. */
+    export const FOLLOW_UP_WINDOW_MS = 60000;
+
+    /**
+     * @typedef {object} FollowUpWindowOptions
+     * @property {number} [windowMs] How long the window stays open.
+     * @property {() => number} [now] Clock override for tests.
+     * @property {(run: () => void, ms: number) => unknown} [schedule] Clock override for tests.
+     * @property {(timer: unknown) => void} [clear] Clock override for tests.
+     * @property {(message: string) => void} [log] Diagnostic trace sink.
+     */
+
+    /**
+     * @param {FollowUpWindowOptions} [options]
+     */
+    export function createFollowUpWindow(options = {}) {
+      const windowMs = Number.isFinite(options.windowMs) ? options.windowMs : FOLLOW_UP_WINDOW_MS;
+      const now = typeof options.now === "function" ? options.now : () => Date.now();
+      const schedule = options.schedule || ((run, ms) => setTimeout(run, ms));
+      const clear = options.clear || ((timer) => clearTimeout(timer));
+      const log = typeof options.log === "function" ? options.log : () => {};
+
+      let timer = null;
+      let expiresAt = 0;
+      // Every arm and every close invalidates the expiry scheduled before it,
+      // so a timer that outlived its own window can never touch the next one.
+      let generation = 0;
+
+      /**
+       * Close the window. A closed window stays closed: a stale expiry callback
+       * is ignored rather than reported.
+       * @param {string} reason
+       */
+      function close(reason) {
+        const wasOpen = timer !== null;
+        generation += 1;
+        if (timer !== null) {
+          clear(timer);
+          timer = null;
+        }
+        expiresAt = 0;
+        if (wasOpen) log("follow-up window closed (" + (reason || "no reason given") + ")");
+      }
+
+      /** Open the window, restarting the minute if it was already open. */
+      function arm() {
+        if (timer !== null) clear(timer);
+        generation += 1;
+        const token = generation;
+        expiresAt = now() + windowMs;
+        timer = schedule(() => {
+          if (token !== generation) return;
+          timer = null;
+          expiresAt = 0;
+          log("follow-up window expired");
+        }, windowMs);
+        log("follow-up window open for " + windowMs + "ms");
+      }
+
+      /** Whether ordinary speech is a request right now. */
+      function isOpen() {
+        return timer !== null && now() < expiresAt;
+      }
+
+      return { arm, close, isOpen };
+    }
+  '';
+
   # picrophone's system-engine voice settings. `picrophone.json`'s `tts.system`
   # carries the AVSpeech voice identifier and the speaking rate as a factor of the
   # engine's own default; this resolves them (and the wake phrases) so an older or
@@ -819,6 +907,14 @@ let
     export const DEFAULT_TTS_RATE = 1.3;
 
     /**
+     * The AVSpeech voice this stack speaks with when none is configured: the
+     * compact en-GB "Daniel" voice installed on the host. It is this session's
+     * own `--voice`, never a system-wide macOS voice setting, and a configured
+     * `tts.system.voice` always wins over it.
+     */
+    export const DEFAULT_TTS_VOICE = "com.apple.voice.compact.en-GB.Daniel";
+
+    /**
      * The factors a configured rate may name, as a multiple of the engine's own
      * default rate. The host helper accepts the same window, and translates the
      * factor into the units each engine's own `--rate` takes: an absolute
@@ -835,7 +931,7 @@ let
      * The voice and rate the system provider should speak with, plus the wake
      * phrases this session listens for.
      * @param {unknown} config A parsed picrophone.json, or nothing at all.
-     * @returns {{ voice?: string, rate: number, wakePhrases: string[] }}
+     * @returns {{ voice: string, rate: number, wakePhrases: string[] }}
      */
     export function resolveVoiceSettings(config) {
       const root = config && typeof config === "object" ? config : {};
@@ -864,15 +960,17 @@ let
     }
 
     /**
-     * A configured voice identifier, or undefined to leave the engine's own
-     * default voice in place.
+     * A configured voice identifier, or the stack's default voice when none is
+     * configured: an older file that never named a voice, and a hand-edited one
+     * with a blank or non-string value, both speak with the default rather than
+     * with whatever the engine happens to pick.
      * @param {unknown} value
-     * @returns {string | undefined}
+     * @returns {string}
      */
     function normalizeVoice(value) {
-      if (typeof value !== "string") return undefined;
+      if (typeof value !== "string") return DEFAULT_TTS_VOICE;
       const voice = value.trim();
-      return voice ? voice : undefined;
+      return voice ? voice : DEFAULT_TTS_VOICE;
     }
 
     /**
@@ -1467,7 +1565,7 @@ let
 
       substituteInPlace "$indexTs" \
         --replace $'import { registry, isError } from "./voice/registry";' \
-          $'import { registry, isError } from "./voice/registry";\nimport { ACK_DELAY_MS, createAcknowledgment } from "./voice/native/ack-timer.mjs";\nimport { DEFAULT_WAKE_PHRASES, detectWake, parseWakeArgument } from "./voice/native/wake-phrases.mjs";\nimport {\n\tDEFAULT_TTS_RATE,\n\tTTS_RATE_MAX,\n\tTTS_RATE_MIN,\n\tdescribeVoiceSettings,\n\tresolveVoiceSettings,\n} from "./voice/native/voice-config.mjs";'
+          $'import { registry, isError } from "./voice/registry";\nimport { ACK_DELAY_MS, createAcknowledgment } from "./voice/native/ack-timer.mjs";\nimport { DEFAULT_WAKE_PHRASES, detectWake, parseWakeArgument } from "./voice/native/wake-phrases.mjs";\nimport {\n\tDEFAULT_TTS_RATE,\n\tDEFAULT_TTS_VOICE,\n\tTTS_RATE_MAX,\n\tTTS_RATE_MIN,\n\tdescribeVoiceSettings,\n\tresolveVoiceSettings,\n} from "./voice/native/voice-config.mjs";'
 
       # `tts.system` (voice + rate) and `wake` (phrases) join the on-disk shape as
       # optional sections, so a file written before they existed stays valid.
@@ -1478,14 +1576,14 @@ let
       # The documented file a first run seeds carries the new sections.
       substituteInPlace "$indexTs" \
         --replace $'\ttts: { engine: "av", qwen: { voice: DEFAULT_QWEN_VOICE as QwenVoice } },\n};' \
-          $'\ttts: {\n\t\tengine: "av",\n\t\tsystem: { rate: DEFAULT_TTS_RATE },\n\t\tqwen: { voice: DEFAULT_QWEN_VOICE as QwenVoice },\n\t},\n\twake: { phrases: DEFAULT_WAKE_PHRASES.slice() },\n};'
+          $'\ttts: {\n\t\tengine: "av",\n\t\tsystem: { voice: DEFAULT_TTS_VOICE, rate: DEFAULT_TTS_RATE },\n\t\tqwen: { voice: DEFAULT_QWEN_VOICE as QwenVoice },\n\t},\n\twake: { phrases: DEFAULT_WAKE_PHRASES.slice() },\n};'
 
       # Upstream's looping hum gives way to one spoken acknowledgment per turn,
       # and the wake phrases and system voice settings are resolved where the
       # utterance and the playback are decided.
       substituteInPlace "$indexTs" \
         --replace $'\t// Hum (thinking sound).\n\tlet humming: { kill: () => void } | null = null;' \
-          $'\t// One spoken acknowledgment per thinking turn (see ack-timer.mjs): the timer\n\t// fires only when no reply has started speaking within ACK_DELAY_MS, which is\n\t// what upstream\'s looping hum used to cover.\n\tlet ack: { start: () => void; cancel: (reason: string) => void } | null = null;\n\n\t// Spoken wake phrases: `/wake` overrides them for this session, and otherwise\n\t// picrophone.json\'s `wake.phrases` are re-read per utterance so an edit\n\t// applies without restarting voice mode.\n\tlet wakeOverride: string[] | null = null;\n\tfunction wakePhrases(): string[] {\n\t\treturn wakeOverride ?? resolveVoiceSettings(readConfig().config).wakePhrases;\n\t}\n\n\t// The system engine\'s voice and rate, from picrophone.json\'s `tts.system`.\n\tfunction systemSpeak(): { voiceId?: string; rate: number } {\n\t\tconst settings = resolveVoiceSettings(cfg);\n\t\treturn { voiceId: settings.voice, rate: settings.rate };\n\t}'
+          $'\t// One spoken acknowledgment per thinking turn (see ack-timer.mjs): the timer\n\t// fires only when no reply has started speaking within ACK_DELAY_MS, which is\n\t// what upstream\'s looping hum used to cover.\n\tlet ack: { start: () => void; cancel: (reason: string) => void } | null = null;\n\n\t// Spoken wake phrases: `/wake` overrides them for this session, and otherwise\n\t// picrophone.json\'s `wake.phrases` are re-read per utterance so an edit\n\t// applies without restarting voice mode.\n\tlet wakeOverride: string[] | null = null;\n\tfunction wakePhrases(): string[] {\n\t\treturn wakeOverride ?? resolveVoiceSettings(readConfig().config).wakePhrases;\n\t}\n\n\t// The system engine\'s voice and rate, from picrophone.json\'s `tts.system`;\n\t// an unset voice is the stack\'s own default, never the engine\'s pick.\n\tfunction systemSpeak(): { voiceId: string; rate: number } {\n\t\tconst settings = resolveVoiceSettings(cfg);\n\t\treturn { voiceId: settings.voice, rate: settings.rate };\n\t}'
 
       substituteInPlace "$indexTs" \
         --replace $'\tfunction stopHum() {\n\t\thumming?.kill();\n\t\thumming = null;\n\t}' \
@@ -1554,7 +1652,9 @@ let
         'pi.registerCommand("wake", {' \
         '...systemSpeak(), warn' \
         'describeVoiceSettings(resolveVoiceSettings(cfg), cfg.tts.engine)' \
-        'system: { rate: DEFAULT_TTS_RATE }' \
+        'voiceId: settings.voice, rate: settings.rate' \
+        'DEFAULT_TTS_VOICE,' \
+        'system: { voice: DEFAULT_TTS_VOICE, rate: DEFAULT_TTS_RATE }' \
         'wake: { phrases: DEFAULT_WAKE_PHRASES.slice() }'
       do
         grep -Fq "$needle" "$indexTs" || {
@@ -1585,6 +1685,92 @@ let
       }
       grep -Fq 'rate: opts.rate, warn: opts.warn' "$systemTs" || {
         echo "ERROR: extra-extensions.nix: system.ts does not pass the rate to speak()." >&2
+        exit 1
+      }
+
+      # ---- picrophone: the conversational follow-up window ------------------
+      # Ordinary speech needs no wake phrase for one minute after a reply's
+      # playback finished; see picrophoneFollowUpWindow above, and the
+      # `picrophone-follow-up-window` check. The module is written beside mac.ts,
+      # and index.ts only gets the wiring edits below.
+      cp ${pkgs.writeText "follow-up-window.mjs" picrophoneFollowUpWindow} "$macDir/follow-up-window.mjs"
+
+      substituteInPlace "$indexTs" \
+        --replace $'import { ACK_DELAY_MS, createAcknowledgment } from "./voice/native/ack-timer.mjs";' \
+          $'import { ACK_DELAY_MS, createAcknowledgment } from "./voice/native/ack-timer.mjs";\nimport { FOLLOW_UP_WINDOW_MS, createFollowUpWindow } from "./voice/native/follow-up-window.mjs";'
+
+      # One window, plus the per-turn record of whether a reply really spoke:
+      # an acknowledgment is speech but not a reply, so a turn that only
+      # acknowledged never opens the window.
+      substituteInPlace "$indexTs" \
+        --replace $'\tlet ack: { start: () => void; cancel: (reason: string) => void } | null = null;' \
+          $'\tlet ack: { start: () => void; cancel: (reason: string) => void } | null = null;\n\n\t// Ordinary speech needs no wake phrase for one minute after a reply\'s\n\t// playback finished (see follow-up-window.mjs), and every completed reply\n\t// restarts that minute.\n\tconst followUp = createFollowUpWindow({ windowMs: FOLLOW_UP_WINDOW_MS });\n\tlet replySpoken = false;\n\n\tfunction openFollowUp() {\n\t\tif (!replySpoken) return;\n\t\tfollowUp.arm();\n\t}'
+
+      substituteInPlace "$indexTs" \
+        --replace $'\tfunction enqueueSpeak(text: string, ctx: ExtensionContext) {\n\t\tconst spoken = toSpeakable(text);\n\t\tif (!spoken) return;\n\t\tstopAcknowledgment("the reply started speaking");' \
+          $'\tfunction enqueueSpeak(\n\t\ttext: string,\n\t\tctx: ExtensionContext,\n\t\tkind: "reply" | "acknowledgment" = "reply",\n\t) {\n\t\tconst spoken = toSpeakable(text);\n\t\tif (!spoken) return;\n\t\tif (kind === "reply") replySpoken = true;\n\t\tstopAcknowledgment("the reply started speaking");'
+
+      # The acknowledgment is queued as itself, which is what keeps it from
+      # opening the window. It is still spoken through the reply queue.
+      substituteInPlace "$indexTs" \
+        --replace $'\t\t\tacknowledge: (phrase) => enqueueSpeak(phrase, ctx),' \
+          $'\t\t\tacknowledge: (phrase) => enqueueSpeak(phrase, ctx, "acknowledgment"),'
+
+      # The reply's playback finished with the turn handed back to the user: the
+      # queue ran dry and the agent loop is done.
+      substituteInPlace "$indexTs" \
+        --replace $'\t\t\tif (!generating && state === "speaking") setState("listening", ctx);' \
+          $'\t\t\tif (!generating && state === "speaking") {\n\t\t\t\tsetState("listening", ctx);\n\t\t\t\topenFollowUp();\n\t\t\t}'
+
+      substituteInPlace "$indexTs" \
+        --replace $'\t\tif (!speaking && speakQueue.length === 0) {\n\t\t\tstopAcknowledgment("the turn ended");' \
+          $'\t\tif (!speaking && speakQueue.length === 0) {\n\t\t\tstopAcknowledgment("the turn ended");\n\t\t\topenFollowUp();'
+
+      # A new turn, a barge-in and leaving voice mode each close it at once.
+      substituteInPlace "$indexTs" \
+        --replace $'\t\tgenerating = true;\n\t\tstreamedTurn = false;' \
+          $'\t\tgenerating = true;\n\t\tstreamedTurn = false;\n\t\treplySpoken = false;\n\t\tfollowUp.close("the next turn started");'
+
+      substituteInPlace "$indexTs" \
+        --replace $'\t\tstopAcknowledgment("speech was interrupted");\n\t\tif (!ctx.isIdle()) ctx.abort();' \
+          $'\t\tstopAcknowledgment("speech was interrupted");\n\t\tfollowUp.close("speech was interrupted");\n\t\tif (!ctx.isIdle()) ctx.abort();'
+
+      substituteInPlace "$indexTs" \
+        --replace $'\t\tstopAcknowledgment("voice mode stopped");\n\t\tclearSpeakQueue();' \
+          $'\t\tstopAcknowledgment("voice mode stopped");\n\t\tfollowUp.close("voice mode stopped");\n\t\tclearSpeakQueue();'
+
+      # Inside the window an utterance needs no wake phrase; outside it only a
+      # wake phrase is heard, exactly as before.
+      substituteInPlace "$indexTs" \
+        --replace $'\t\t\t\tif (!wake.heard) break;' \
+          $'\t\t\t\tif (!wake.heard) {\n\t\t\t\t\tif (!followUp.isOpen()) break;\n\t\t\t\t\tvoid deliverSpoken(`''${MIC_PREFIX}''${text}`, ctx);\n\t\t\t\t\tbreak;\n\t\t\t\t}'
+
+      for needle in \
+        'from "./voice/native/follow-up-window.mjs"' \
+        'createFollowUpWindow({ windowMs: FOLLOW_UP_WINDOW_MS })' \
+        'if (kind === "reply") replySpoken = true;' \
+        'enqueueSpeak(phrase, ctx, "acknowledgment")' \
+        'if (!followUp.isOpen()) break;' \
+        'followUp.close("the next turn started");' \
+        'followUp.close("speech was interrupted");' \
+        'followUp.close("voice mode stopped");' \
+        'replySpoken = false;'
+      do
+        grep -Fq "$needle" "$indexTs" || {
+          echo "ERROR: extra-extensions.nix: the picrophone follow-up window patch did not apply ('$needle' absent)." >&2
+          echo "       The extension source changed (version bump?); re-verify the substituteInPlace needles against the new index.ts." >&2
+          exit 1
+        }
+      done
+
+      # Both places a reply's playback finishes arm the window, and nowhere else
+      # does: a turn that only acknowledged one leaves it shut.
+      [ "$(grep -Fc 'openFollowUp();' "$indexTs")" = 2 ] || {
+        echo "ERROR: extra-extensions.nix: index.ts does not arm the follow-up window at both reply outcomes." >&2
+        exit 1
+      }
+      [ "$(grep -Fc 'followUp.close(' "$indexTs")" = 3 ] || {
+        echo "ERROR: extra-extensions.nix: index.ts does not close the follow-up window on a new turn, a barge-in and voice off." >&2
         exit 1
       }
 
@@ -1872,6 +2058,7 @@ extraExtensions
     picrophoneTtsPlayback
     picrophoneWakePhrases
     picrophoneAckTimer
+    picrophoneFollowUpWindow
     picrophoneVoiceConfig
     ;
 }

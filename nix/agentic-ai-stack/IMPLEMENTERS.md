@@ -1213,10 +1213,11 @@ before stderr is buffered, so the log file and the notification stay free of
 it. Both modules are pure — mac.ts injects the sinks and the safety bound — which
 is what makes them testable without a process.
 
-**Wake phrases, the system voice, and the thinking acknowledgment.** Three more
-Nix-written payloads beside `mac.ts` (`wake-phrases.mjs`, `voice-config.mjs`,
-`ack-timer.mjs`) hold the decision logic `index.ts` is patched to call, so each
-stays pure and runs under `node --test` in its own check:
+**Wake phrases, the system voice, the thinking acknowledgment, and follow-up
+speech.** Four more Nix-written payloads beside `mac.ts` (`wake-phrases.mjs`,
+`voice-config.mjs`, `ack-timer.mjs`, `follow-up-window.mjs`) hold the decision
+logic `index.ts` is patched to call, so each stays pure and runs under
+`node --test` in its own check:
 
 - `wake-phrases.mjs` gates every final transcript. `detectWake(text, phrases,
   mode)` returns `{heard, phrase, rest}`, where `rest` is the speaker's own words
@@ -1236,7 +1237,12 @@ stays pure and runs under `node --test` in its own check:
   phrase list out of a parsed `picrophone.json`. It never trusts the schema: both
   sections are OPTIONAL, so a file written before they existed keeps working (the
   `version` field is not what gates them), and an unusable value falls back
-  instead of failing a session. The rate is a FACTOR of the engine's own default
+  instead of failing a session. The voice is `DEFAULT_TTS_VOICE`
+  (`com.apple.voice.compact.en-GB.Daniel`, the compact en-GB voice installed on
+  the host) whenever the file names none — a missing field, a blank string and a
+  non-string all resolve to it rather than to whatever the engine would pick —
+  and a configured `tts.system.voice` always wins, which is the only override
+  path (there is deliberately no `/voice` picker). The rate is a FACTOR of the engine's own default
   speaking rate, never a rate in any engine's units: default `1.3`, accepted in
   `0.5`–`2.0`, the same window the host helper enforces, which
   `picrophone-voice-settings` cross-checks in both languages. Only `av` and `say`
@@ -1253,6 +1259,27 @@ stays pure and runs under `node --test` in its own check:
   it against the reply and lets a barge-in kill it like any other playback. No
   `cues.hum()` call is left in `index.ts` (the provider API stays, unused,
   upstream's own).
+- `follow-up-window.mjs` is when the wake gate lets ordinary speech through.
+  Answering a reply back is the common next utterance, so for
+  `FOLLOW_UP_WINDOW_MS` (60s) after a reply's playback finished an utterance
+  needs no wake phrase. `createFollowUpWindow({windowMs, ...})` exposes
+  `arm`/`close`/`isOpen` only — it knows nothing about replies, which is what
+  keeps the policy in one place: `index.ts` arms it from the two points where a
+  reply's playback finishes with the turn handed back (`drainSpeak`'s
+  empty-queue transition off `speaking`, and `agent_end`'s nothing-queued
+  branch), and both arm points are guarded by `replySpoken`, set only when
+  `enqueueSpeak` queues an item as a `"reply"`. The acknowledgment is queued as
+  `"acknowledgment"`, so a turn that only acknowledged never opens the window.
+  Every arm restarts the minute (one timer, never stacked) and a generation
+  counter makes an expiry that outlived its window inert, so a stale timer can
+  neither close nor report the window that replaced it. `agent_start`
+  (a new turn, including the one a follow-up starts), `handleStop` (a barge-in)
+  and `stopVoice` (voice off or session shutdown) close it. The gate itself only
+  changed shape: a transcript with no wake phrase is delivered verbatim when
+  `isOpen()`, and ignored as before otherwise, so `stop`/`mute` (decided above
+  the gate), the muted/echo branch that needs a wake phrase anywhere, and mute
+  as a whole are untouched. The post-playback echo tail still applies, so the
+  first ~0.7s of the minute are echo-suppressed rather than follow-up-ready.
 
 The voice and the rate travel exactly like the text: `SpeakOptions.rate` ->
 `system.ts` -> `speak()` -> `requestTtsPlayback({..., rate})` -> the helper's
@@ -1267,10 +1294,12 @@ has no rate control, and an `auto` or unpinned engine may resolve to one that ha
 none, so those requests carry no `--rate` at all and the helper logs that the rate
 was left at the engine's default — a playback never reads as paced when it is
 not. `--voice` and `--rate` are the binary's own options, so nothing here writes
-a macOS-wide voice setting: a configured voice is one flag
-on this session's own synth. Auditioning is a host-side command in README.md
+a macOS-wide voice setting: the resolved voice (a configured `tts.system.voice`,
+or `DEFAULT_TTS_VOICE` when the file names none) is one flag on this session's
+own synth. Auditioning is a host-side command in README.md
 rather than a hardcoded choice, because which voice is best is not a decision
-this stack should pretend to make.
+this stack should pretend to make; the default is the compact en-GB `Daniel`
+voice installed on the host.
 
 **The one socket grant.** `pi` binds the socket the app connects to
 (`tmpdir()/picrophone/stt-<pid>-<time>.sock`), and Seatbelt treats a pathname
@@ -1750,20 +1779,38 @@ Fixtures:
   `index.ts` starts it in `agent_start`, cancels it from the reply queue, the end
   of the turn, an interruption and `/voice` off, and carries no `cues?.hum()`,
   `stopHum` or `humming` at all.
+- `picrophone-follow-up-window` — the `picrophoneFollowUpWindow` text under
+  `node --test` on a fake clock: a session starts closed, a reply opens it for
+  exactly one minute (the last millisecond inside, the next one outside), each
+  completed reply restarts the minute without stacking timers, a barge-in and
+  voice off close it and drop the pending expiry, closing a window that was
+  never open is silent, a superseded or after-close expiry callback is ignored,
+  and a configured or unusable window length resolves as stated. Then asserts
+  the built `index.ts`: the import and the one `createFollowUpWindow` call, the
+  `replySpoken` guard on both arm points and exactly two `openFollowUp()` call
+  sites, exactly three `followUp.close(` call sites, the acknowledgment queued
+  as `"acknowledgment"` so it never arms the window, and — by line order — that
+  the window is consulted once, after the wake gate and after the bare stop and
+  mute words.
 - `picrophone-voice-settings` — the `picrophoneVoiceConfig` text under
   `node --test`: a file written before `tts.system`/`wake` keeps working, nothing
   at all resolves to the defaults, `1.3` is the default factor and inside the
   window, a
-  configured voice and rate are honored, an unusable rate falls back, a
+  configured voice and rate are honored, an unusable rate falls back, an
+  unusable voice falls back to `DEFAULT_TTS_VOICE` rather than to the engine's
+  own pick, an explicit voice always wins over that default, a
   configured wake list wins over the default, and the notice names the engines a
   rate does not reach. Then asserts the built `index.ts`
-  carries the optional schema sections, the seeded defaults and the
+  carries the optional schema sections, the seeded defaults (including the
+  default voice) and the
   `systemSpeak()` wiring; that `protocol.ts`/`system.ts`/`mac.ts` pass the rate
   out to the helper with no local command line left; and that the extension's
   rate window and the helper's `ttsRateMin`/`ttsRateMax` still agree, that
   `avDefaultRate`/`sayDefaultWPM` are still the engines' own defaults, and that
   `nativeRate` is what the helper's `--rate` goes through — a factor never
-  travels as a rate.
+  travels as a rate. The default voice id is also checked against the helper's
+  own `ttsVoicePattern` (`^[A-Za-z0-9 ._:-]{1,64}$`), so a default the helper would
+  refuse cannot be introduced here.
 - `picrophone-open-diagnostics` — picrophone's launch diagnostics: the
   `picrophoneOpenDiagnostics` text `extra-extensions.nix` writes beside
   `mac.ts`, run under `node --test` against a fake clock and a fake child.

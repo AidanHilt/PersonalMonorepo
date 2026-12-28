@@ -90,6 +90,17 @@ dropping the patch silently; the `picrophone-open-diagnostics`,
 `picrophone-tts-playback` checks run those
 modules.
 
+The same file writes four decision-logic modules beside `mac.ts`
+(`wake-phrases.mjs`, `voice-config.mjs`, `ack-timer.mjs`,
+`follow-up-window.mjs`) and patches `index.ts`, `protocol.ts`,
+`voice/tts/system.ts` and `voice/tts/qwen.ts` to call them: the wake gate every
+spoken utterance passes, the system voice and speaking rate, the one spoken
+acknowledgment per thinking turn, and the one-minute window after a reply in
+which ordinary speech needs no wake phrase. Each has its own check
+(`picrophone-wake-phrases`, `picrophone-voice-settings`,
+`picrophone-ack-timer`, `picrophone-follow-up-window`); see `../IMPLEMENTERS.md`
+"Voice input".
+
 ## Platform-gated extensions
 
 `../extra-extensions.nix` keeps ONE dependency set (one `package-lock.json`,

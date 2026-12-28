@@ -533,7 +533,7 @@ file written before they existed still loads and simply gets the defaults.
   "stt": { "engine": "whisper", "whisper": { "model": "base" } },
   "tts": {
     "engine": "av",
-    "system": { "voice": "com.apple.voice.compact.en-US.Samantha", "rate": 1.3 },
+    "system": { "voice": "com.apple.voice.compact.en-GB.Daniel", "rate": 1.3 },
     "qwen": { "voice": "aiden" }
   },
   "wake": { "phrases": ["jarvis"] }
@@ -557,9 +557,20 @@ file written before they existed still loads and simply gets the defaults.
   sit anywhere in the garbled line: the words after it become the new utterance
   and the playback is cut. See "Unverified" for how reliable that is on
   hardware.
+- **Conversational follow-ups need no wake phrase.** For one minute after a
+  reply finishes playing, ordinary speech goes straight through, so you can just
+  answer back ("and the second one?"). Each finished reply restarts that minute;
+  a new turn, a `stop`, `mute` or `/voice` off ends it immediately. Only a reply
+  opens it — the thinking acknowledgment never does — and the short echo tail
+  right after playback still wants a wake phrase. Outside the window a fresh
+  utterance has to open with a wake phrase as before.
 - **`tts.system.voice`** — the AVSpeech voice identifier used when `tts.engine`
   is `av` or `auto`. It is one `--voice` on this session's own synth, never a
-  system-wide macOS voice setting. Omit it to keep the engine's default voice.
+  system-wide macOS voice setting. The default is the compact en-GB voice
+  `com.apple.voice.compact.en-GB.Daniel`: leave the field out (or blank) and
+  that is what speaks, and put another `voices` id here to override it for this
+  Pi session. A configured voice always wins, and a file written before this
+  section existed keeps working — it simply gets the default.
 - **`tts.system.rate`** — the speaking rate as a multiple of the engine's own
   default, `1.3` unless you say otherwise; the accepted range is `0.5`–`2.0` and
   anything else falls back to `1.3`. It is a factor, never a rate in the synth's
@@ -591,9 +602,10 @@ BIN=/var/lib/pi/.pi/agent/extensions/node_modules/picrophone-darwin/bin/picropho
 The `--rate` here is the engine's own unit, not the `tts.system.rate` factor: a
 configured `1.3` is `0.65` for `av` and `228` for `say`.
 
-Each `voices` line carries `id`, `name`, `language` and `quality`. Put the `id`
-you like into `tts.system.voice`, run `/voice` off and on again, and that voice
-speaks the replies.
+Each `voices` line carries `id`, `name`, `language` and `quality`. The default
+`com.apple.voice.compact.en-GB.Daniel` is one of them; put the `id` you like into
+`tts.system.voice`, run `/voice` off and on again, and that voice speaks the
+replies.
 
 **The thinking acknowledgment.** Upstream played a looping hum while the agent
 worked. This stack plays one short preprogrammed acknowledgment instead
@@ -937,8 +949,11 @@ Run these in order and record the outcome of each:
    not what the extension needs and the transcript will report the error.
 4. Grant microphone and Speech Recognition when prompted, then say
    "Jarvis, what time is it" → the wake phrase is stripped, `what time is it`
-   is sent, and the reply is spoken at 1.3 times the voice's default rate.
-   `/wake` reports `jarvis`; say "what time is it" on its own → nothing is sent.
+   is sent, and the reply is spoken by `com.apple.voice.compact.en-GB.Daniel`
+   (the default voice) at 1.3 times that voice's default rate.
+   `/wake` reports `jarvis`; say "what time is it" on its own from a cold start →
+   nothing is sent, but the same words said within a minute of the reply
+   finishing are sent with no wake phrase.
 5. While the reply is speaking, say "stop" (or "Jarvis, stop") → the playback
    is cut. Say a bare "mute", then "unmute" → dictation pauses and resumes
    without leaving voice mode.
