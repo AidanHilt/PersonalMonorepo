@@ -3496,23 +3496,43 @@ EOF
 }
 
 # auto_assert_admitted_source SNAPSHOT - the stored object carries exactly the CSI
-# snapshot source the policy was expected to inject, and no dataSourceRef: what the
-# API stored is what provisioning reads, not the manifest this script handed over.
+# snapshot source the policy was expected to inject, plus at most the reference the
+# API server mirrors from it: what the API stored is what provisioning reads, not the
+# manifest this script handed over.
 auto_assert_admitted_source() {
   local snapshot="$1"
-  local kind group name ref_kind ref_group ref_name
-  kind="$(kc -n "$NAMESPACE" get pvc "$AUTO_FIXTURE_PVC" -o jsonpath='{.spec.dataSource.kind}' 2>/dev/null || true)"
-  group="$(kc -n "$NAMESPACE" get pvc "$AUTO_FIXTURE_PVC" -o jsonpath='{.spec.dataSource.apiGroup}' 2>/dev/null || true)"
-  name="$(kc -n "$NAMESPACE" get pvc "$AUTO_FIXTURE_PVC" -o jsonpath='{.spec.dataSource.name}' 2>/dev/null || true)"
+  local document kind group name ref_state ref_kind ref_group ref_name ref_namespace
+  if ! document="$(kc -n "$NAMESPACE" get pvc "$AUTO_FIXTURE_PVC" -o json 2>/dev/null)"; then
+    print_error "PVC ${NAMESPACE}/${AUTO_FIXTURE_PVC} could not be read back, so the source admission stored on it is unknown and the snapshot it has to be bound to cannot be verified"
+    return 1
+  fi
+  if ! "$JQ" -e '.spec | type == "object"' >/dev/null 2>&1 <<<"$document"; then
+    print_error "the object read back for PVC ${NAMESPACE}/${AUTO_FIXTURE_PVC} is not a readable claim, so the source admission stored on it is unknown"
+    return 1
+  fi
+  kind="$(pair_field "$document" '.spec.dataSource.kind // ""')"
+  group="$(pair_field "$document" '.spec.dataSource.apiGroup // ""')"
+  name="$(pair_field "$document" '.spec.dataSource.name // ""')"
   if [[ "$kind" != "VolumeSnapshot" || "$group" != "snapshot.storage.k8s.io" || "$name" != "$snapshot" ]]; then
     print_error "the admitted PVC ${NAMESPACE}/${AUTO_FIXTURE_PVC} reads back data source ${group:-no group}/${kind:-no kind} ${name:-no name}, not snapshot.storage.k8s.io/VolumeSnapshot ${snapshot}: admission did not bind it to the prepared snapshot"
     return 1
   fi
-  ref_kind="$(kc -n "$NAMESPACE" get pvc "$AUTO_FIXTURE_PVC" -o jsonpath='{.spec.dataSourceRef.kind}' 2>/dev/null || true)"
-  ref_group="$(kc -n "$NAMESPACE" get pvc "$AUTO_FIXTURE_PVC" -o jsonpath='{.spec.dataSourceRef.apiGroup}' 2>/dev/null || true)"
-  ref_name="$(kc -n "$NAMESPACE" get pvc "$AUTO_FIXTURE_PVC" -o jsonpath='{.spec.dataSourceRef.name}' 2>/dev/null || true)"
-  if [[ -n "$ref_kind$ref_group$ref_name" ]]; then
-    print_error "the admitted PVC ${NAMESPACE}/${AUTO_FIXTURE_PVC} carries dataSourceRef ${ref_group:-no group}/${ref_kind:-no kind} ${ref_name:-no name}: the policy never injects one, so something else set it"
+  # A non-empty dataSource is mirrored into dataSourceRef by the API server itself,
+  # without a namespace, so an identical reference there is the expected read back.
+  ref_state="$(pair_field "$document" 'if .spec.dataSourceRef == null then "absent" else "present" end')"
+  if [[ "$ref_state" == "absent" ]]; then
+    return 0
+  fi
+  ref_kind="$(pair_field "$document" '.spec.dataSourceRef.kind // ""')"
+  ref_group="$(pair_field "$document" '.spec.dataSourceRef.apiGroup // ""')"
+  ref_name="$(pair_field "$document" '.spec.dataSourceRef.name // ""')"
+  ref_namespace="$(pair_field "$document" '.spec.dataSourceRef.namespace // ""')"
+  if [[ -n "$ref_namespace" ]]; then
+    print_error "the admitted PVC ${NAMESPACE}/${AUTO_FIXTURE_PVC} carries dataSourceRef ${ref_group:-no group}/${ref_kind:-no kind} ${ref_name:-no name} in namespace ${ref_namespace}: the API server only mirrors a reference without a namespace, so this one names a source outside this claim's own restore decision"
+    return 1
+  fi
+  if [[ "$ref_group" != "$group" || "$ref_kind" != "$kind" || "$ref_name" != "$name" ]]; then
+    print_error "the admitted PVC ${NAMESPACE}/${AUTO_FIXTURE_PVC} carries dataSourceRef ${ref_group:-no group}/${ref_kind:-no kind} ${ref_name:-no name}, which is not the ${group}/${kind} ${name} its dataSource names: the API server only mirrors an identical reference, so something else set it"
     return 1
   fi
   return 0
@@ -3647,7 +3667,7 @@ tier_auto() {
     check_fail "automatic restore: the re-create did not complete, so admission did not bind it to snapshot ${CSI_SNAPSHOT_NAME}"
     return 1
   fi
-  if ! step "the admitted object carries snapshot.storage.k8s.io/VolumeSnapshot ${CSI_SNAPSHOT_NAME} as its data source and no dataSourceRef" \
+  if ! step "the admitted object carries snapshot.storage.k8s.io/VolumeSnapshot ${CSI_SNAPSHOT_NAME} as its data source, and no reference other than the one Kubernetes mirrors from it" \
     auto_assert_admitted_source "$CSI_SNAPSHOT_NAME"; then
     check_fail "automatic restore: the claim was provisioned without the source the policy decides about, which is an empty volume where data exists"
     return 1
