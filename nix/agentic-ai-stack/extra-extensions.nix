@@ -972,14 +972,13 @@ let
       cp ${pkgs.writeText "tts-playback.mjs" picrophoneTtsPlayback} "$macDir/tts-playback.mjs"
 
       # The local command line goes first: `args` is what the two pushes below
-      # fill in, and the request that replaces it needs neither.
+      # fill in, and the request that replaces it needs neither. They are matched
+      # as one contiguous block because startStt() launches Picrophone.app with
+      # the same `--engine` push, one level deeper, which a single-line needle
+      # would strip from the STT launch as well.
       substituteInPlace "$macTs" \
-        --replace $'\tconst args = ["tts"];' \
+        --replace $'\tconst args = ["tts"];\n\tif (opts.engine) args.push("--engine", opts.engine);\n\tif (opts.voiceId) args.push("--voice", opts.voiceId);' \
           $'\t// The text, the engine and the voice travel to the host helper, never to\n\t// a local child: nothing in the sandbox can run the synth.'
-      substituteInPlace "$macTs" \
-        --replace $'\tif (opts.engine) args.push("--engine", opts.engine);' ""
-      substituteInPlace "$macTs" \
-        --replace $'\tif (opts.voiceId) args.push("--voice", opts.voiceId);' ""
 
       substituteInPlace "$macTs" \
         --replace $'\tconst child = spawn(BIN, args, { stdio: ["pipe", "ignore", "ignore"] });' \
@@ -1083,6 +1082,13 @@ let
       # command line of its own.
       ! grep -Fq 'args.push("--voice", opts.voiceId);' "$macTs" || {
         echo "ERROR: extra-extensions.nix: mac.ts still builds the tts command line inside the sandbox." >&2
+        exit 1
+      }
+
+      # startStt() keeps its own `--engine` push: speak()'s command line is the
+      # only one this patch removes.
+      grep -Fq $'\t\tif (opts.engine) args.push("--engine", opts.engine);' "$macTs" || {
+        echo "ERROR: extra-extensions.nix: mac.ts lost startStt()'s --engine push (the tts patch over-matched)." >&2
         exit 1
       }
 
