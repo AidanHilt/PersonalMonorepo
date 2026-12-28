@@ -34,7 +34,13 @@
     "allow": [
       "/tmp"
     ],
-    "read": []
+    "read": [],
+    "unix_socket_dir_bind": [
+      {
+        "path": "/tmp/picrophone",
+        "when": "macos"
+      }
+    ]
   },
   "network": {
     "block": false,
@@ -70,7 +76,6 @@
     ],
     "allow_localhost": true
   },
-  "allow_launch_services": true,
   "rollback": {
     "exclude_patterns": [
       "node_modules",

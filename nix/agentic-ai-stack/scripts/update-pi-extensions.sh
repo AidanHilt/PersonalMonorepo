@@ -22,6 +22,25 @@ echo "==> Refreshing $LOCK_FILE from package.json..."
 )
 echo "==> package-lock.json refreshed."
 
+# picrophone 0.10.3 declares an optionalDependency on picrophone-win32, which
+# was never published, so lockfile regeneration drops it and the build's
+# `npm ci` then rejects the lockfile as incomplete. Re-add the placeholder
+# `npm ci` accepts -- version + optional, no resolved/integrity, so nothing is
+# ever fetched. picrophone-specific by design, not a general workaround.
+PICROPHONE_WIN32_KEY="node_modules/picrophone/node_modules/picrophone-win32"
+
+picrophone_version="$(jq -r '.packages["node_modules/picrophone"].version // empty' "$LOCK_FILE")"
+if [ -z "$picrophone_version" ]; then
+  echo "==> picrophone is not in the lockfile; no placeholder needed."
+elif jq -e --arg k "$PICROPHONE_WIN32_KEY" '.packages[$k] != null' "$LOCK_FILE" >/dev/null; then
+  echo "==> $PICROPHONE_WIN32_KEY placeholder already present."
+else
+  echo "==> Re-adding $PICROPHONE_WIN32_KEY placeholder (picrophone@$picrophone_version)..."
+  jq --arg k "$PICROPHONE_WIN32_KEY" --arg v "$picrophone_version" \
+    '.packages[$k] = { "version": $v, "optional": true }' \
+    "$LOCK_FILE" >"$LOCK_FILE.tmp" && mv "$LOCK_FILE.tmp" "$LOCK_FILE"
+fi
+
 echo "==> Checking for lock entries missing 'integrity' (registry-fetched)..."
 
 # Every "node_modules/..." entry that has a `resolved` field but no

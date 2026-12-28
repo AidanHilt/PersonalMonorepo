@@ -1,5 +1,5 @@
-import { existsSync, readFileSync } from "node:fs";
 import type { ExtensionAPI, ToolResultEvent } from "@earendil-works/pi-coding-agent";
+import { existsSync, readFileSync } from "node:fs";
 
 const DENIAL_PATTERNS = [
 	/operation not permitted/i,
@@ -14,14 +14,7 @@ const DENIAL_PATTERNS = [
 const SYSTEM_CONTEXT = `
 You are running inside nono, an outer OS-level sandbox. nono filesystem and network limits are enforced by the operating system before Pi starts. Pi approvals, retries, chmod, chown, sudo, or macOS Full Disk Access cannot grant access that nono has not allowed.
 
-If a tool or shell command fails with Operation not permitted, Permission denied, EACCES, EPERM, landlock, sandbox deny, or sandbox denied, treat it as a nono sandbox boundary. You cannot expand nono access from inside this session, and you must not try to: do not run \`nono run --allow\`, do not draft or edit a profile under ~/.config/nono/profile-drafts/ or anywhere else under ~/.config/nono, and do not attempt to read or modify nono state.
-
-Instead, tell the user exactly what path or host was blocked, and ask them to relaunch with it added, then resume this session:
-
-    start-agent.sh --add /path/to/needed --name <same-session-name>
-    (then, once relaunched) pi --resume
-
-Do not suggest sudo, chmod, chown, Full Disk Access, or a Pi approval-system change for this denial -- none of those can grant what nono itself has not allowed.
+If you receive a nono denial, report it back to the user, and follow their instructions on how to proceed. They may retrieve the information themselves, or suggest an alternate path that may be accessible to you you haven't thought of.
 `.trim();
 
 const DENIAL_GUIDANCE = `

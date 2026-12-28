@@ -1,0 +1,17 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -181,3 +181,14 @@
+     endif()
+     add_subdirectory(tests)
+ endif()
++
++# Install the application as a native bundle on macOS and a binary elsewhere.
++if(APPLE)
++    set_target_properties(pf2monster PROPERTIES
++        MACOSX_BUNDLE TRUE
++        MACOSX_BUNDLE_BUNDLE_NAME "pf2monster"
++        MACOSX_BUNDLE_GUI_IDENTIFIER "org.vorthas.pf2monster"
++        MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
++        MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}")
++endif()
++install(TARGETS pf2monster BUNDLE DESTINATION Applications RUNTIME DESTINATION bin)

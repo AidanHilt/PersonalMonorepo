@@ -33,10 +33,21 @@ GEN_PROFILE_SH="$STACK_DIR/scripts/gen-profile.sh"
 CONFIG_WEB_SEARCH="$STACK_DIR/config/web-search.json"
 GO_CACHE_DIR="/var/lib/pi/Library/Caches"
 GO_PATH_DIR="$FIXED_PI_HOME/go"
+# picrophone's voice socket directory: the extension binds
+# <tmpdir>/picrophone/stt-<pid>-<time>.sock and Picrophone.app connects to it
+# from outside the sandbox. Both base profiles grant bind on DIRECT children
+# of this one directory, macOS only (filesystem.unix_socket_dir_bind), which
+# is why the directory itself has to exist, pi-owned, before nono starts.
+PICROPHONE_SOCKET_DIR="/tmp/picrophone"
 
 PROFILE_FLAG="work"
 AUDIT_FLAG=0
 DETACHED_FLAG=0
+# picrophone's voice opt-in: macOS only, foreground only, and DEFAULT OFF.
+# The sandbox cannot launch Picrophone.app at all; this flag starts the
+# host-side voice-launch-helper and grants the generated profile connect
+# access to exactly one per-session socket (see print_help's --voice note).
+VOICE_FLAG=0
 NAME_FLAG=""
 RESUME_FLAG=0
 DRY_RUN=0
@@ -78,6 +89,35 @@ Flags:
                              session at a campaign folder while nix itself
                              still runs from the stack flake.
   --audit                    Pass `--audit-integrity` to `nono run`.
+  --voice                    Enable picrophone's `/voice` for this session
+                             (macOS only, foreground only -- refused
+                             outright on any other OS and with
+                             --detached). DEFAULT OFF. The sandboxed
+                             process cannot start Picrophone.app itself, so
+                             this launch starts a small host-side helper
+                             (`voice-launch-helper`) as YOU, on a private
+                             per-session Unix socket, and the generated
+                             profile is granted connect access to exactly
+                             that socket. `/voice` sends one
+                             token-authenticated request per launch; the
+                             helper runs /usr/bin/open on the pinned
+                             pi-extra-extensions Picrophone.app bundle and
+                             never takes an executable or an app path from
+                             the request.
+                             The sandbox keeps NO LaunchServices access: the
+                             helper, not the sandbox, launches the app, so
+                             `open_urls` brokering is untouched. A voice
+                             launch also grants YOU two PERSISTENT ACL
+                             entries on /tmp/picrophone -- search on the
+                             directory, plus write inherited by (only) the
+                             sockets `pi` binds inside it -- because
+                             Picrophone.app reaches that socket from outside
+                             the sandbox. They survive the session, and a
+                             launch without --voice neither adds nor removes
+                             them; see README.md's "Voice input".
+                             Nothing is recorded per run: `nix run .#shell`
+                             never carries voice, and `/voice` there reports
+                             the actionable warning instead.
   --detached                 Pass `--detached` to `nono run`: the session
                              (and its approval helper) outlive this
                              launcher process -- see "Detached sessions"
@@ -135,10 +175,11 @@ Environment variables:
                                a --secret flag with the same NAME wins).
   PERSONAL_MONOREPO_LOCATION   Path to the monorepo checkout (required).
   PI_STACK_NONO_BIN, PI_STACK_PI_BIN, PI_STACK_JQ_BIN,
-  PI_STACK_APPROVAL_HELPER_BIN
+  PI_STACK_APPROVAL_HELPER_BIN, PI_STACK_VOICE_LAUNCH_HELPER_BIN
                                Absolute store paths for nono/pi/jq/the
-                               approval helper, set automatically by
-                               flake.nix's apps.start-agent wrapper (this
+                               approval helper/the voice launch helper, set
+                               automatically by flake.nix's apps.start-agent
+                               wrapper (this
                                flake provisions nono+pi itself, from
                                nixpkgs-unstable). Only needed manually if
                                running this script directly instead of via
@@ -305,6 +346,10 @@ while [ $# -gt 0 ]; do
     AUDIT_FLAG=1
     shift
     ;;
+  --voice)
+    VOICE_FLAG=1
+    shift
+    ;;
   --detached)
     DETACHED_FLAG=1
     shift
@@ -393,6 +438,17 @@ dm)
   ;;
 esac
 AGENT_DIR="$(agent_dir_for "$PROFILE_FLAG")"
+
+# Voice is a macOS mechanism and its helper must share this launcher's
+# lifetime, so the combination is refused rather than silently narrowed.
+if [ "$VOICE_FLAG" = "1" ] && [ "$(uname -s)" != "Darwin" ]; then
+  echo "error: --voice is macOS-only ($(uname -s) is not Darwin) -- picrophone has no implementation here, so this launcher refuses it rather than starting a session with an unclear grant. Drop the flag for this run." >&2
+  exit 1
+fi
+if [ "$VOICE_FLAG" = "1" ] && [ "$DETACHED_FLAG" = "1" ]; then
+  echo "error: --voice cannot be combined with --detached -- the voice launch helper is tied to this launcher process and is torn down with it, so a detached session would lose voice as soon as this process exits. Run the voice session in the foreground." >&2
+  exit 1
+fi
 if [ "$RESUME_FLAG" = "1" ] && [ -n "$NAME_FLAG" ]; then
   echo "error: --resume and --name are mutually exclusive." >&2
   exit 1
@@ -543,6 +599,13 @@ if [ "$DRY_RUN" = "1" ]; then
   echo "  nono process HOME:   $HOME (inherited untouched -- nono's own environment is never rewritten)" >&2
   echo "  payload HOME:        $PI_USER_HOME (the 'pi' user's own home; assigned to the command nono launches, never to nono itself. The invoking user's HOME=$HOME stays host-side only.)" >&2
   echo "  read roots:          ${READ_ROOTS[*]}" >&2
+  echo "  voice socket dir:    $PICROPHONE_SOCKET_DIR (macOS only: would be created pi-owned, mode 0700, before nono starts -- both profiles grant bind on its direct children)" >&2
+  if [ "$VOICE_FLAG" = "1" ]; then
+    echo "  voice:               ON (macOS) -- would start the host-side voice-launch-helper as you, then grant the generated profile connect access to its one per-session socket; /voice then launches Picrophone.app through it (the sandbox keeps NO LaunchServices access)" >&2
+    echo "  voice socket ACLs:   /bin/chmod +a 'user:$(id -un) allow search' $PICROPHONE_SOCKET_DIR; /bin/chmod +a 'user:$(id -un) allow write,file_inherit,only_inherit' $PICROPHONE_SOCKET_DIR (persistent -- no launch removes them, including one without --voice)" >&2
+  else
+    echo "  voice:               off (no host-side launch helper is started; /voice reports an actionable warning)" >&2
+  fi
   echo "  CA bundle:           $CA_BUNDLE (parent dir $CA_BUNDLE_DIR read-granted)" >&2
   echo "  extra packages:      ${EXTRA_PKGS:-<none>}" >&2
   echo "  helm (HELM_*):       config=$HELM_CONFIG_HOME cache=$HELM_CACHE_HOME data=$HELM_DATA_HOME (from the profile's environment.set_vars); $HELM_REPOSITORY_CONFIG seeded from $HELM_CHARTS_DIR's Chart.lock files if it doesn't exist yet" >&2
@@ -607,6 +670,24 @@ tar_copy_to_pi() {
   fi
 }
 
+# seed_bundle_as_pi: lays a built bundle (pi-extra-extensions,
+# pi-extra-skills) into a pi-owned directory, keeping the source's file modes
+# -- the store's exec bits are what make picrophone's helper and
+# Picrophone.app's binary runnable once seeded (see IMPLEMENTERS.md, "Voice
+# input (picrophone, macOS only)").
+seed_bundle_as_pi() {
+  local src="$1" dest="$2"
+  sudo -u pi mkdir -p "$dest"
+  # A destination left read-only by an interrupted seed blocks the copy.
+  sudo -u pi chmod -R u+w "$dest"
+  # --preserve=mode carries the exec bits onto the copy, and restores them on
+  # a destination file that already exists without them.
+  sudo -u pi cp -R --preserve=mode "$src/." "$dest/"
+  # Store modes are read-only and this directory is reseeded in place on every
+  # launch. File modes are not part of a Mach-O code signature.
+  sudo -u pi chmod -R u+w "$dest"
+}
+
 # write_as_pi: pipes $2's contents into a pi-owned file at $1 (the
 # invoking user never needs write access into /var/lib/pi for this --
 # only `tee`, running as `pi`, does).
@@ -615,6 +696,199 @@ write_as_pi() {
   # opens $2 for reading before exec'ing sudo -- `pi` never needs read
   # access to it, only `tee`'s write to $1 runs as `pi`.
   sudo -u pi tee "$1" <"$2" >/dev/null
+}
+
+# --- picrophone's socket directory (macOS only) -------------------------
+# Picrophone.app runs OUTSIDE the nono profile, in the invoking user's GUI
+# session, and the socket `pi` binds in this directory carries no
+# authentication. So the directory stays pi-owned mode 0700 -- nothing else
+# may create a socket there or reach one -- plus, for a voice launch,
+# EXACTLY two macOS ACL entries for the invoking user: search on the
+# directory, and write inherited by (only) the children created in it, since
+# the app's connect(2) needs write on the socket itself. Mode 0700 alone can
+# never be enough: those bits describe the owner (pi), and the invoking user
+# is somebody else.
+#
+# Both ACL primitives go through `sudo -u pi` (the directory's owner, so the
+# only identity that may change its ACL without root) and use absolute /bin
+# paths: only macOS's own chmod speaks -a/+a/-a#, and only macOS's own ls
+# prints entries in the "<index>: <principal> allow|deny <perms>" form parsed
+# below. GNU variants on PATH differ.
+
+# picrophone_socket_dir_acl_list DIR: DIR's ACL entries, one per line.
+picrophone_socket_dir_acl_list() {
+  sudo -u pi /bin/ls -lde "$1" | awk '/^[[:space:]]*[0-9]+:/'
+}
+
+# picrophone_socket_dir_acl OP SPEC DIR: one ACL operation on DIR.
+picrophone_socket_dir_acl() {
+  sudo -u pi /bin/chmod "$1" "$2" "$3"
+}
+
+# picrophone_socket_dir_acl_normalize PERMS: PERMS' permission tokens, sorted
+# and comma-joined, so an entry's own token order never decides whether it
+# already matches the shape this launcher wants.
+picrophone_socket_dir_acl_normalize() {
+  local perms="${1:-}" token normalized=""
+  while IFS= read -r token; do
+    [ -n "$token" ] || continue
+    normalized="${normalized:+$normalized,}$token"
+  done < <(printf '%s\n' "$perms" | tr ',' '\n' | sort)
+  printf '%s\n' "$normalized"
+}
+
+# picrophone_socket_dir_acl_specs: the two permission lists the app's side of
+# the socket needs, and nothing else. `search` traverses the directory;
+# `write,file_inherit,only_inherit` puts an inherited write ACE on every child
+# `pi` creates in it (the only thing making the unauthenticated socket
+# reachable) while only_inherit keeps that write off the directory itself.
+picrophone_socket_dir_acl_specs() {
+  printf '%s\n' "search"
+  printf '%s\n' "write,file_inherit,only_inherit"
+}
+
+# picrophone_socket_dir_acl_desired: the specs above, normalized and sorted --
+# the exact shape the invoking user's entries on DIR must have.
+picrophone_socket_dir_acl_desired() {
+  local spec
+  while IFS= read -r spec; do
+    [ -n "$spec" ] || continue
+    picrophone_socket_dir_acl_normalize "$spec"
+  done < <(picrophone_socket_dir_acl_specs) | sort
+}
+
+# picrophone_socket_dir_acl_current DIR INVOKER: INVOKER's entries on DIR,
+# normalized and sorted (a duplicated entry therefore shows up twice, which is
+# exactly what makes a repeat run detectable as not-yet-idempotent).
+picrophone_socket_dir_acl_current() {
+  local dir="$1" invoker="$2" entry principal perms
+  while IFS= read -r entry; do
+    principal="$(printf '%s\n' "$entry" | awk '{ print $2 }')"
+    [ "$principal" = "user:$invoker" ] || continue
+    case "$entry" in
+    *" deny "*) continue ;;
+    esac
+    perms="$(printf '%s\n' "$entry" | awk '{ print $4 }')"
+    picrophone_socket_dir_acl_normalize "$perms"
+  done < <(picrophone_socket_dir_acl_list "$dir") | sort
+}
+
+# picrophone_socket_dir_acl_strip DIR INVOKER: deletes every ACL entry DIR
+# carries for INVOKER (there should be none, or exactly the two this launcher
+# adds) and leaves every other principal alone. Descending index order,
+# because deleting an entry renumbers the ones after it.
+picrophone_socket_dir_acl_strip() {
+  local dir="$1" invoker="$2" index
+  while IFS= read -r index; do
+    [ -n "$index" ] || continue
+    picrophone_socket_dir_acl -a# "$index" "$dir" || return 1
+  done < <(picrophone_socket_dir_acl_list "$dir" |
+    awk -v want="user:$invoker" '$2 == want { sub(/:$/, "", $1); print $1 }' |
+    sort -rn)
+}
+
+# picrophone_socket_dir_acl_apply DIR: makes DIR carry exactly the entries
+# picrophone_socket_dir_acl_specs lists for the invoking user. A repeat run is
+# a no-op rather than another pair of entries, so successive and concurrent
+# sessions converge on the same grant instead of accumulating duplicates.
+picrophone_socket_dir_acl_apply() {
+  local dir="$1" invoker current spec
+  invoker="$(id -un)"
+  current="$(picrophone_socket_dir_acl_current "$dir" "$invoker")"
+  if [ "$current" = "$(picrophone_socket_dir_acl_desired)" ]; then
+    return 0
+  fi
+  if [ -n "$current" ]; then
+    picrophone_socket_dir_acl_strip "$dir" "$invoker" || return 1
+  fi
+  while IFS= read -r spec; do
+    [ -n "$spec" ] || continue
+    picrophone_socket_dir_acl +a "user:$invoker allow $spec" "$dir" || return 1
+  done < <(picrophone_socket_dir_acl_specs)
+}
+
+# picrophone_socket_dir_acl_conflict DIR INVOKER: prints every allow entry
+# that would give anyone other than 'pi' or INVOKER reach into DIR --
+# traversal (list/search/execute), a write-ish grant, or inheritance into the
+# children created there. A file_inherit entry applies to future children
+# generally, so such an entry is refused rather than chmod'd: DIR has to stay
+# a dedicated single-user directory for the grant above to mean what this
+# launcher thinks it means.
+picrophone_socket_dir_acl_conflict() {
+  local dir="$1" invoker="$2" entry principal perms token
+  local -a tokens=()
+  while IFS= read -r entry; do
+    principal="$(printf '%s\n' "$entry" | awk '{ print $2 }')"
+    case "$principal" in
+    "user:$invoker" | user:pi | owner) continue ;;
+    esac
+    case "$entry" in
+    *" deny "*) continue ;;
+    esac
+    perms="$(printf '%s\n' "$entry" | awk '{ print $4 }')"
+    tokens=()
+    IFS=, read -r -a tokens <<<"$perms"
+    for token in "${tokens[@]:-}"; do
+      case "$token" in
+      list | search | execute | write | append | add_file | add_subdirectory | \
+        delete | delete_child | writeattr | writeextattr | \
+        file_inherit | directory_inherit | only_inherit | inherit_only)
+        printf '%s\n' "$entry"
+        break
+        ;;
+      esac
+    done
+  done < <(picrophone_socket_dir_acl_list "$dir")
+}
+
+# prepare_picrophone_socket_dir DIR [VOICE]: creates DIR (pi-owned, mode 0700)
+# and, when VOICE is 1 (this launch carries --voice), grants
+# the invoking user the two ACL entries above. Every failure says what to do
+# about it; a VOICE launch then returns non-zero so the caller refuses to
+# start voice input on a socket Picrophone.app could never reach, while a
+# non-voice launch keeps the older warn-and-continue behaviour and never
+# touches DIR's ACLs at all -- so a session that needs no voice can neither
+# add nor remove the entries a concurrent voice session depends on.
+prepare_picrophone_socket_dir() {
+  local dir="$1" voice="${2:-0}" conflict
+  local prefix="warning" consequence=""
+  if [ "$voice" = "1" ]; then
+    prefix="error"
+    consequence=" --voice was requested, so this launch stops here rather than start voice input on a socket Picrophone.app cannot reach."
+  fi
+
+  if [ -L "$dir" ]; then
+    echo "$prefix: $dir is a symlink -- voice input needs a real pi-owned directory there, and following a symlink would put the socket somewhere this launcher never verified.$consequence" >&2
+    [ "$voice" = "1" ] && return 1
+    return 0
+  fi
+  if ! sudo -u pi mkdir -p "$dir"; then
+    echo "$prefix: could not create $dir as 'pi' -- voice input will not work this session.$consequence" >&2
+    [ "$voice" = "1" ] && return 1
+    return 0
+  fi
+  if ! sudo -u pi test -O "$dir"; then
+    echo "$prefix: $dir exists but is not owned by 'pi' -- leaving it alone; voice input will not work until it is removed.$consequence" >&2
+    [ "$voice" = "1" ] && return 1
+    return 0
+  fi
+  sudo -u pi chmod 700 "$dir"
+
+  # Nothing below runs without the opt-in: a non-voice launch must leave the
+  # ACLs exactly as another session left them.
+  [ "$voice" = "1" ] || return 0
+
+  conflict="$(picrophone_socket_dir_acl_conflict "$dir" "$(id -un)")"
+  if [ -n "$conflict" ]; then
+    echo "error: $dir carries ACL entries that reach it or the sockets inside it for someone other than 'pi' and you, so this launcher will not change anything there:" >&2
+    echo "         $conflict" >&2
+    echo "         Remove them (e.g. '/bin/chmod -a# <index> $dir') or delete the directory, then relaunch.$consequence" >&2
+    return 1
+  fi
+  if ! picrophone_socket_dir_acl_apply "$dir"; then
+    echo "error: could not grant you access to the socket $dir will hold (macOS '/bin/chmod +a' failed).$consequence" >&2
+    return 1
+  fi
 }
 
 seed_shared_auth_link() {
@@ -639,6 +913,17 @@ if [ "$PROFILE_FLAG" != "dm" ]; then
   SEED_DIRS+=("$GO_CACHE_DIR" "$GO_PATH_DIR" "$NIX_COMMAND_HOME")
 fi
 sudo -u pi mkdir -p "${SEED_DIRS[@]}"
+# Both personas get the same bundle, so whichever one runs, picrophone needs
+# its socket directory in place before nono starts -- macOS only, where
+# picrophone exists at all and where the profiles grant the bind. This launch's
+# own --voice state decides whether the invoking user's ACL
+# entries are granted too; a voice launch that cannot get them refuses to
+# start rather than open a `/voice` that could never connect.
+if [ "$(uname -s)" = "Darwin" ]; then
+  if ! prepare_picrophone_socket_dir "$PICROPHONE_SOCKET_DIR" "$VOICE_FLAG"; then
+    exit 1
+  fi
+fi
 
 # helm's own config/cache/data dirs (the HELM_* set_vars in BOTH base
 # profiles -- see lib-common.sh's constants) plus, on a first launch, the
@@ -692,8 +977,8 @@ EXTRA_EXT_PATH="$(nix build "$STACK_DIR#pi-extra-extensions" --no-link --print-o
 EXTRA_SKILLS_PATH="$(nix build "$STACK_DIR#pi-extra-skills" --no-link --print-out-paths)"
 # Nix store paths are world-readable, so `pi` can read them directly --
 # only the destination write needs to run as `pi`.
-sudo -u pi cp -r --no-preserve=mode "$EXTRA_EXT_PATH/." "$AGENT_DIR/extensions/"
-sudo -u pi cp -r --no-preserve=mode "$EXTRA_SKILLS_PATH/." "$AGENT_DIR/skills/"
+seed_bundle_as_pi "$EXTRA_EXT_PATH" "$AGENT_DIR/extensions"
+seed_bundle_as_pi "$EXTRA_SKILLS_PATH" "$AGENT_DIR/skills"
 
 echo "    layering $PROFILE_FLAG's config tree ($CONFIG_AGENT_DIR)..." >&2
 tar_copy_to_pi "$CONFIG_AGENT_DIR" "$AGENT_DIR"
@@ -735,12 +1020,21 @@ if [ "$DETACHED_FLAG" != "1" ]; then
   # lifetime. ---------------------------------------------------------
   INFO_FILE="$(mktemp -u)"
   HELPER_PID=""
+  VOICE_HELPER_PID=""
+  VOICE_INFO_FILE=""
+  VOICE_GEN_ARGS=()
   # shellcheck disable=SC2329 # invoked indirectly via `trap ... EXIT` below
   stop_helper() {
     if [ -n "$HELPER_PID" ] && kill -0 "$HELPER_PID" 2>/dev/null; then
       kill "$HELPER_PID" 2>/dev/null || true
     fi
+    if [ -n "$VOICE_HELPER_PID" ] && kill -0 "$VOICE_HELPER_PID" 2>/dev/null; then
+      kill "$VOICE_HELPER_PID" 2>/dev/null || true
+    fi
     rm -f "$INFO_FILE"
+    if [ -n "$VOICE_INFO_FILE" ]; then
+      rm -f "$VOICE_INFO_FILE"
+    fi
     local shared_path
     while IFS= read -r shared_path; do
       [ -n "$shared_path" ] || continue
@@ -748,6 +1042,42 @@ if [ "$DETACHED_FLAG" != "1" ]; then
     done < <(share_read_paths "$RUN_DIR")
   }
   trap stop_helper EXIT
+
+  # --- Voice: the host-side launch helper (macOS, --voice only) ---------
+  # Picrophone.app cannot be started from inside the sandbox, so the helper
+  # runs as the invoking user on a private per-session socket, and the
+  # generated profile gets connect access to exactly that socket. Its token
+  # reaches `pi` through the environment only -- never argv, never a log.
+  if [ "$VOICE_FLAG" = "1" ]; then
+    VOICE_LAUNCH_HELPER_BIN="$(resolve_stack_bin PI_STACK_VOICE_LAUNCH_HELPER_BIN voice-launch-helper)"
+    VOICE_APP_BUNDLE="$EXTRA_EXT_PATH/node_modules/picrophone-darwin/bin/Picrophone.app"
+    VOICE_INFO_FILE="$(mktemp -u)"
+    "$VOICE_LAUNCH_HELPER_BIN" --info-file "$VOICE_INFO_FILE" --parent-pid "$$" \
+      --app "$VOICE_APP_BUNDLE" --stt-dir "$PICROPHONE_SOCKET_DIR" &
+    VOICE_HELPER_PID=$!
+    for _ in $(seq 1 50); do
+      [ -s "$VOICE_INFO_FILE" ] && break
+      if ! kill -0 "$VOICE_HELPER_PID" 2>/dev/null; then
+        echo "error: voice launch helper (pid $VOICE_HELPER_PID) exited before writing its startup info file -- see its stderr output above for why. --voice needs the pinned Picrophone.app in $EXTRA_EXT_PATH and a pi-owned $PICROPHONE_SOCKET_DIR." >&2
+        exit 1
+      fi
+      sleep 0.1
+    done
+    if [ ! -s "$VOICE_INFO_FILE" ]; then
+      echo "error: voice launch helper never wrote its startup info file -- check its stderr output above." >&2
+      exit 1
+    fi
+    PI_VOICE_LAUNCH_SOCKET="$("$JQ_BIN" -r .socket "$VOICE_INFO_FILE")"
+    PI_VOICE_LAUNCH_TOKEN="$("$JQ_BIN" -r .token "$VOICE_INFO_FILE")"
+    if [ -z "$PI_VOICE_LAUNCH_SOCKET" ] || [ -z "$PI_VOICE_LAUNCH_TOKEN" ]; then
+      echo "error: the voice launch helper's info file carries no socket or token." >&2
+      exit 1
+    fi
+    export PI_VOICE_LAUNCH_SOCKET PI_VOICE_LAUNCH_TOKEN
+    PRESERVE_LIST="$PRESERVE_LIST,PI_VOICE_LAUNCH_SOCKET,PI_VOICE_LAUNCH_TOKEN"
+    VOICE_GEN_ARGS=(--unix-socket "$PI_VOICE_LAUNCH_SOCKET")
+    echo "==> Voice: Picrophone.app launches through $PI_VOICE_LAUNCH_SOCKET (helper pid $VOICE_HELPER_PID, app $VOICE_APP_BUNDLE)." >&2
+  fi
 
   "$APPROVAL_HELPER_BIN" --ui auto --info-file "$INFO_FILE" --parent-pid "$$" &
   HELPER_PID=$!
@@ -776,7 +1106,7 @@ if [ "$DETACHED_FLAG" != "1" ]; then
   # further down, nothing hardcoded or foreground-only left here.
   "$GEN_PROFILE_SH" --base "$BASE_PROFILE" --out "$TMP_PROFILE" \
     --webhook-url "$WEBHOOK_URL" --workdir "$WORKDIR" --state-dir "$STATE_DIR" \
-    "${EXTRA_GEN_ARGS[@]}" "${READ_ROOT_ARGS[@]}" "${EXEC_DIR_ARGS[@]}"
+    "${EXTRA_GEN_ARGS[@]}" "${READ_ROOT_ARGS[@]}" "${EXEC_DIR_ARGS[@]}" "${VOICE_GEN_ARGS[@]}"
   write_as_pi "$RUN_DIR/profile.json" "$TMP_PROFILE"
   rm -f "$TMP_PROFILE"
 

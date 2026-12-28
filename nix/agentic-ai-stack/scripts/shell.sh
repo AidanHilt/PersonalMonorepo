@@ -366,7 +366,12 @@ export NIX_SSL_CERT_FILE="$CA_BUNDLE"
 export NODE_EXTRA_CA_CERTS="$CA_BUNDLE"
 
 echo "==> Starting a bash shell inside nono as 'pi' (session: $SESSION_NAME, nono HOME: $HOME, payload HOME: $PI_USER_HOME)..." >&2
+# A shell session never carries voice: the voice launch helper is tied to
+# the launcher process that started it, so `/voice` here reports the
+# actionable "relaunch with --voice" warning instead.
+NONO_ARGS=(run --profile "$SHELL_PROFILE" --allow-cwd)
+NONO_ARGS+=(--name "$SESSION_NAME" --)
 sudo -u pi --preserve-env="$PRESERVE_LIST" -- \
   sh -c "cd \"\$1\"; shift; export PATH=\"${EXTRA_PATH:+$EXTRA_PATH:}\$PATH\"; exec \"\$@\"" sh "$WORKDIR" \
-  "$NONO_BIN" run --profile "$SHELL_PROFILE" --allow-cwd --name "$SESSION_NAME" -- \
+  "$NONO_BIN" "${NONO_ARGS[@]}" \
   sh -c "export HOME=\"$PI_USER_HOME\"; exec \"\$@\"" sh "$BASH_BIN" -i

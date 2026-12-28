@@ -1,0 +1,20 @@
+--- a/src/Model/ScribeExport.cpp
++++ b/src/Model/ScribeExport.cpp
+@@ -1003,7 +1003,7 @@
+                     }
+                     return defense && s->actions == QLatin1String("reaction") ? 2 : 1;
+                 };
+-                std::ranges::stable_sort(section, [&](const Special* a, const Special* b)
++                std::stable_sort(section.begin(), section.end(), [&](const Special* a, const Special* b)
+                                          {
+                                              if (rank(a) != rank(b))
+                                              {
+@@ -1080,7 +1080,7 @@
+                 addSkill(lore.name.trimmed().isEmpty() ? QStringLiteral("lore") : fieldText(lore.name).simplified(),
+                          lore);
+             }
+-            std::ranges::stable_sort(skillEntries, [](const auto& a, const auto& b)
++            std::stable_sort(skillEntries.begin(), skillEntries.end(), [](const auto& a, const auto& b)
+                                      {
+                                          return a.first.compare(b.first, Qt::CaseInsensitive) < 0;
+                                      });

@@ -1,0 +1,111 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -160,5 +160,18 @@
+ add_executable(pf2monster src/main.cpp ${PF2MONSTER_APP_SOURCES})
+ pf2monster_app_setup(pf2monster)
+
++# pf2monster-render <file.json> <file.pdf>: the statblock PDF export
++# without the window (see tools/pf2monster-render.cpp).
++file(GLOB PF2MONSTER_RENDER_SOURCES CONFIGURE_DEPENDS
++    "${CMAKE_SOURCE_DIR}/src/Rendering/*.cpp" "${CMAKE_SOURCE_DIR}/src/Export/*.cpp")
++add_executable(pf2monster_render
++    tools/pf2monster-render.cpp ${PF2MONSTER_MODEL_SOURCES} ${PF2MONSTER_MODEL_HEADERS}
++    ${PF2MONSTER_RENDER_SOURCES})
++# Installed as pf2monster-render; the target stays an identifier for its
++# generated resource code.
++set_target_properties(pf2monster_render PROPERTIES OUTPUT_NAME pf2monster-render)
++pf2monster_app_setup(pf2monster_render)
++install(TARGETS pf2monster_render RUNTIME DESTINATION bin)
++
+ # Tests, off by default so a normal build stays quick. Build and run them:
+ #   ./build.sh -DPF2MONSTER_BUILD_TESTS=ON && ctest --test-dir build
+--- /dev/null
++++ b/tools/pf2monster-render.cpp
+@@ -0,0 +1,87 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Copyright (C) 2026 Vorthas
++
++// pf2monster-render <file.json> <file.pdf>
++//
++// Writes one creature or hazard's statblock to a PDF page of the
++// statblock's own size, as File > Export PDF (Statblock Size) does, without
++// a window: the app's catalogue (homebrew included) and fonts, the generated
++// specials opening the file fills in, and the saved line spacing and
++// Proficiency without Level. Reads the file, the settings and the homebrew
++// folders; writes only the PDF. Without a display, run it with
++// QT_QPA_PLATFORM=offscreen.
++
++#include "Export/StatblockExport.h"
++#include "Model/Catalogue.h"
++#include "Model/Homebrew.h"
++#include "Model/Monster.h"
++#include "Rendering/Fonts.h"
++
++#include <QApplication>
++#include <QSettings>
++
++#include <cstdio>
++#include <optional>
++
++namespace
++{
++    // MainWindow's: the two options every statblock output follows.
++    constexpr const char *kCompactKey = "view/compactSpacing";
++    constexpr const char *kWithoutLevelKey = "view/proficiencyWithoutLevel";
++} // namespace
++
++int main(int argc, char **argv)
++{
++    // As the app starts: Qt reads the installed fonts before the application
++    // exists, and the settings are the app's own, so the exports match.
++    scribe::hideBrokenInstalledFonts();
++    QApplication::setOrganizationName(QStringLiteral("pf2monster"));
++    QApplication::setApplicationName(QStringLiteral("pf2monster"));
++    QApplication::setApplicationVersion(QStringLiteral(PF2MONSTER_VERSION));
++    QApplication app(argc, argv);
++    // The PDF's creator: what the app's own exports are marked with.
++    QApplication::setApplicationDisplayName(QStringLiteral("Monster Builder for Pathfinder 2e"));
++    scribe::loadFonts();
++
++    const QStringList args = QCoreApplication::arguments();
++    if (args.size() != 3)
++    {
++        std::fprintf(stderr, "usage: pf2monster-render <file.json> <file.pdf>\n");
++        return 2;
++    }
++    const QString input = args.at(1);
++    const QString output = args.at(2);
++
++    // Made again for every run: the homebrew folders as the app reads them.
++    const monster::Catalogue catalogue = monster::loadCatalogue();
++    // Not fatal: the statblock is written without the entries that failed.
++    for (const monster::HomebrewProblem &problem : monster::homebrewProblems())
++    {
++        std::fprintf(stderr, "homebrew: %s\n", qPrintable(problem.text()));
++    }
++
++    QString error;
++    const std::optional<monster::Monster> loaded = monster::Monster::load(input, &error);
++    if (!loaded)
++    {
++        std::fprintf(stderr, "can't read %s: %s\n", qPrintable(input), qPrintable(error));
++        return 1;
++    }
++    monster::Monster shown = *loaded;
++    // The abilities an adjustment adds and where they go, as opening the file
++    // in the app fills them in; the file itself is never written.
++    monster::syncGeneratedSpecials(shown, catalogue);
++
++    const QSettings settings;
++    monster::ExportOptions options;
++    options.compactSpacing = settings.value(kCompactKey, false).toBool();
++    options.withoutLevel = settings.value(kWithoutLevelKey, false).toBool();
++
++    const monster::StatblockExport statblock(shown, catalogue, options);
++    if (!statblock.writePdf(output, monster::PdfPage::Statblock, &error))
++    {
++        std::fprintf(stderr, "can't write %s: %s\n", qPrintable(output), qPrintable(error));
++        return 1;
++    }
++    return 0;
++}

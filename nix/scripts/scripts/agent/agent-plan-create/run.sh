@@ -14,6 +14,13 @@ set -euo pipefail
 # another user's plan file there. Nothing but the tests should set it.
 readonly PLAN_DIR="${AGENT_PLAN_DIR:-/tmp/pi-agent-plans}"
 
+# Dispatch slots IMPLEMENT-1..IMPLEMENT-$MAX_DISPATCH_SLOTS: one per-dispatch
+# agent definition (and one isolated worktree) each. Must stay in sync with
+# the worktreeAgents list in
+# nix/agentic-ai-stack/config/agent/subagents-worktrees.json -- that's what
+# actually gives each slot its own worktree.
+MAX_DISPATCH_SLOTS=10
+
 show_help() {
   # The help text names the plan directory, so it is templated on the value this
   # run actually uses (PLAN_DIR above) instead of restating the default.
@@ -40,7 +47,7 @@ doing anything else, e.g.:
   contains your complete implementation plan and validation command.
 
 It also allocates a per-dispatch agent definition: it picks the first free
-slot n in 1..MAX_SLOTS for which ${agents_dir}/IMPLEMENT-n.md does not
+slot n in 1..MAX_DISPATCH_SLOTS for which ${agents_dir}/IMPLEMENT-n.md does not
 already exist (agents_dir resolves to
 ${PI_CODING_AGENT_DIR:-/var/lib/pi/.pi/agent}/agents -- the persistent
 agent tree this deployment keeps under the pi sandbox user's home, not
@@ -389,13 +396,8 @@ run_create() {
     exit 1
   fi
 
-  # MAX_SLOTS must stay in sync with the worktreeAgents list in
-  # nix/agentic-ai-stack/config/agent/subagents-worktrees.json (updated in
-  # a separate, parallel dispatch) -- that's what actually gives each of
-  # IMPLEMENT-1..IMPLEMENT-MAX_SLOTS its own isolated worktree.
-  local MAX_SLOTS=10
   local slot="" n per_dispatch_file
-  for ((n = 1; n <= MAX_SLOTS; n++)); do
+  for ((n = 1; n <= MAX_DISPATCH_SLOTS; n++)); do
     if [[ ! -e "$agents_dir/IMPLEMENT-$n.md" ]]; then
       slot="$n"
       break
@@ -403,7 +405,7 @@ run_create() {
   done
 
   if [[ -z "$slot" ]]; then
-    print_error "All dispatch slots (IMPLEMENT-1..IMPLEMENT-$MAX_SLOTS) are taken. Wait for one to finish (its agent file and plan file are removed on completion by 'agent-stage --slot <n>'), or clean up a stale ${agents_dir}/IMPLEMENT-<n>.md yourself, then retry."
+    print_error "All dispatch slots (IMPLEMENT-1..IMPLEMENT-$MAX_DISPATCH_SLOTS) are taken. Wait for one to finish (its agent file and plan file are removed on completion by 'agent-stage --slot <n>'), or clean up a stale ${agents_dir}/IMPLEMENT-<n>.md yourself, then retry."
     exit 1
   fi
 

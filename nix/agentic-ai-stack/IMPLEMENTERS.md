@@ -73,13 +73,18 @@ build, one `pi-extra-extensions`/`pi-extra-skills` bundle, one
   `user_caches_{macos,linux}`, `linux_sysfs_read`, `git_config`,
   `unlink_protection`; `security.signal_mode = isolated`;
   `capability_elevation = false`; `open_urls` (`auth.openai.com`,
-  `github.com`, plus `allow_localhost`); `allow_launch_services`.
+  `github.com`, plus `allow_localhost`). There is deliberately NO
+  `allow_launch_services`: nothing in the sandbox may reach macOS
+  LaunchServices (see "Voice input (`picrophone`, macOS only)" below).
   Linux is allow-list only: `filesystem.deny` is never used, since
   Landlock refuses to start with deny-inside-allow — macOS (Seatbelt)
   doesn't have this restriction but the profile stays allow-list-shaped
   on both for consistency. The Nix daemon socket
   (`/nix/var/nix/daemon-socket/socket`) is granted via
-  `filesystem.unix_socket`. `network.allow_domain` is a static host
+  `filesystem.unix_socket`. The only socket BIND grant is
+  `filesystem.unix_socket_dir_bind` on `/tmp/picrophone`, macOS only:
+  picrophone's voice socket, see "Voice input (`picrophone`, macOS only)"
+  below. `network.allow_domain` is a static host
   whitelist (Ollama Cloud (`ollama.com`), GitHub, exa.ai, `auth.openai.com`);
   `network.approval_backends`/`approval_defaults` configure a `webhook`
   backend whose URL is the literal placeholder token
@@ -91,7 +96,14 @@ build, one `pi-extra-extensions`/`pi-extra-skills` bundle, one
   "Checks" below):
   - **no `filesystem.unix_socket` at all** (no Nix daemon socket) and
     **no mediated `nix` command policy** — there is nothing for one to
-    talk to, and that persona has no business evaluating flakes;
+    talk to, and that persona has no business evaluating flakes. The one
+    socket grant it does carry is the same macOS-only
+    `filesystem.unix_socket_dir_bind` on `/tmp/picrophone` the work
+    profile has, because both personas share one extension bundle and so
+    both need picrophone's voice socket to be bindable (see "Voice input
+    (`picrophone`, macOS only)" below); it is direct-children-only and
+    adds no reach beyond `/tmp`, which both profiles already grant
+    read-write;
   - `command_policies.commands` is exactly the six deny-only system
     commands (`update`, `nixos-rebuild`, `darwin-rebuild`,
     `home-manager`, `nix-env`, `nix-channel`), all
@@ -123,7 +135,9 @@ build, one `pi-extra-extensions`/`pi-extra-skills` bundle, one
   profile plus per-launch filesystem grants, per-launch environment
   variable NAMES to allow-list (`--allow-var`, see "Environment variable
   filtering" below) and per-launch exec directories for multi-call tools
-  (`--exec-dir`, see "Exec gate under command mediation" below). Never
+  (`--exec-dir`, see "Exec gate under command mediation" below) and
+  per-launch Unix socket paths to grant connect access to (`--unix-socket`,
+  see "Voice input (`picrophone`, macOS only)" below). Never
   calls `nono` itself —
   it only produces the JSON `nono run --profile <out>` is later given.
   `--self-test` exercises its dedupe/substitution logic against fixture
@@ -182,7 +196,13 @@ build, one `pi-extra-extensions`/`pi-extra-skills` bundle, one
    multi-call tools' libexec directories (`git`'s `libexec/git-core`),
    which nono's tool sandbox denies for exec unless they are listed there
    — see "Exec gate under command mediation" below.
-8. Validates the result with `jq empty` and writes it atomically (a temp
+8. Appends every `--unix-socket` path to the top-level
+   `filesystem.unix_socket` array (the CONNECT grant) after any entries the
+   base profile already lists, through the same order-preserving dedupe, so
+   a per-launch socket (the voice launch helper's) can be granted as exactly
+   one path instead of a directory range. Nothing is written when no
+   `--unix-socket` is given.
+9. Validates the result with `jq empty` and writes it atomically (a temp
    file in `--out`'s own directory, then `mv -f` over the final path).
 
 **Exec ceiling (Linux)**: the nono read-grant list *is* the exec ceiling
@@ -371,7 +391,11 @@ above; default `work`), `--workdir PATH` (replaces the invoking shell's
 `start-dm-agent` run nix from the stack flake's own directory while `pi`
 opens in a campaign folder), `--audit` (-> `nono --audit-integrity`),
 `--detached`
-(-> `nono run --detached`), `--add`/`--clone` (real host paths, live-
+(-> `nono run --detached`), `--voice` (macOS only, foreground only ->
+starts the host-side `voice-launch-helper` and grants the generated
+profile connect access to exactly its socket; default OFF, refused
+outright on any other OS and together with `--detached` — see "Voice
+input (`picrophone`, macOS only)" for what it does), `--add`/`--clone` (real host paths, live-
 shared — see "Live file sharing" below), `--secret`/
 `PI_SANDBOX__SECRET__<NAME>`, `--name` (nono's own session name),
 `--resume` (pi's own flag, forwarded after `--`), `--dry-run` (prints the
@@ -390,13 +414,19 @@ hardcoded persona paths in the launcher:
 - the seeding destinations (`$AGENT_DIR`) and the DM-only steps below;
   the seeding invariants are unchanged — never delete the agent dir,
   only add/overwrite specific paths, `sudo -u pi` for every write under
-  `/var/lib/pi`, tar-pipe copies;
+  `/var/lib/pi`, tar-pipe copies for the config trees — the
+  extension/skills bundles go through the launcher's own `seed_bundle_as_pi`
+  instead, which keeps the store's file modes; see "Voice input
+  (`picrophone`, macOS only)" below);
 - **DM skips**: no `NIX_COMMAND_HOME` (`/tmp/pi-nix-home`) creation, no
   `GOCACHE`/`GOPATH` export/creation, no `--add` grant or
   `PRESERVE_LIST` entry for them, no Go env lines in the `--detached`
   supervisor heredoc (the two modes stay consistent: the Go exports are
   written into the heredoc from a precomputed string that is empty for
-  DM, the same trick `NONO_RUN_EXTRA_FLAGS` uses);
+  DM, the same trick `NONO_RUN_EXTRA_FLAGS` uses). NOT skipped, deliberately:
+  picrophone's socket directory (see "Voice input (`picrophone`, macOS
+  only)" below) is prepared on macOS for BOTH personas, because both share
+  one extension bundle;
 - **git identity demotion**: `git_author_identity_env` still runs for DM
   but with `--optional`, so a campaign folder with no `user.name`/
   `user.email` warns instead of aborting the launch (commits are not
@@ -499,7 +529,8 @@ supervisor.sh, supervisor.log, approval-helper-info.json
 ```
 
 **Idempotent seeding / `--resume`**: every launch re-syncs
-`agent/{extensions,skills}/` (under that profile's own agent dir) and
+`agent/{extensions,skills}/` (under that profile's own agent dir; through
+`seed_bundle_as_pi`, which also restores the store's file modes) and
 layers `config/agent/` (work) or `config/agent-dm/` (DM), plus
 `config/web-search.json`, on top again, but NEVER
 deletes that directory first — it only adds/overwrites those specific
@@ -899,7 +930,11 @@ would use it), and it runs `git_author_identity_env` with `--optional`
 there, so a campaign-folder shell only warns about a missing git
 identity instead of refusing to start. A run with no `profile-flag` file
 falls back to `work` and behaves exactly as it did before the DM profile
-existed. `stop.sh` needs no profile knowledge at all: nothing in its code
+existed. A shell session never carries voice: the voice launch helper is
+tied to the launcher process that started it, so `/voice` inside a shell
+reports the same "relaunch with `--voice`" warning a non-voice session
+does. `stop.sh` needs no profile knowledge
+at all: nothing in its code
 path (stop, release shares, wipe the shared nono state dir) touches an
 agent dir.
 
@@ -1161,6 +1196,402 @@ pass. The patch force-adds `.agent/validated.json` right after `stageAll()`,
 tolerating its absence (a no-changes worktree is removed without
 committing, so it has no branch at all).
 
+Further patches cover `picrophone`'s launch and its playback, see "Voice input
+(`picrophone`, macOS only)" below. Their payloads are the
+`picrophoneOpenDiagnostics`, `picrophoneVoiceLaunch`,
+`picrophoneTtsDiagnostics` and `picrophoneTtsPlayback`
+strings in `extra-extensions.nix` rather than `substituteInPlace` blocks: a
+Nix string in a tracked file is what a flake's git source carries, so the same
+phase writes them beside `mac.ts` as `open-diagnostics.mjs`,
+`voice-launch.mjs`, `tts-diagnostics.mjs` and `tts-playback.mjs`. `mac.ts`
+itself only
+gets one-line `substituteInPlace` edits, asserted the same way.
+
+`picrophone`'s dependency tree also has one lockfile-level special case, but it
+belongs to `package-lock.json`, not `installPhase`: 0.10.3 declares an
+optional dependency on `picrophone-win32`, which was never published, so
+regeneration cannot resolve it and drops it while `npm ci` refuses a lockfile
+without it. The lockfile therefore carries a `{ version, optional: true }`
+placeholder at `node_modules/picrophone/node_modules/picrophone-win32` (no
+`resolved`/`integrity`, so the npm cache — and `npmDepsHash` — never include
+it), and `scripts/update-pi-extensions.sh` re-adds it after every
+regeneration. `picrophone-darwin` needs no such treatment: it is a normal
+os-gated optional dependency, so it installs on Darwin and is skipped
+elsewhere. This is deliberately picrophone-specific rather than a general
+optional-dependency workaround; see
+[extensions/README.md](extensions/README.md) "`picrophone` (voice) and its
+win32 placeholder".
+
+### Voice input (`picrophone`, macOS only)
+
+`picrophone` is pinned like any other npm extension
+(`extensions/package.json`, 0.10.3). Upstream resolves its helper app through
+the `picrophone-darwin` optional dependency, which npm installs only on
+macOS. Two packaging rules exist for it in `extra-extensions.nix`, both
+name-keyed so a version bump needs no other change:
+
+- `linuxOmittedExtensions` skips the flat `$out/<dir>/` copy on Linux, so
+  `pi` never discovers `/voice` there (there is no Linux implementation). The
+  dependency stays declared on every platform, which keeps ONE lockfile and
+  ONE `npmDepsHash`: Linux builds resolve it into the shared `node_modules`
+  and never surface it. Add a name here rather than making `package.json`
+  platform-dependent.
+- `trimImmuneDirs` excludes `picrophone-darwin` from the `.d.ts`/`.map` trim,
+  because it ships a code-signed `Picrophone.app` and removing files from a
+  signed bundle invalidates the signature — which is also what the macOS
+  microphone/speech TCC grants are tied to.
+
+Both lists are exported from `extra-extensions.nix` and pinned by the
+`picrophone-platform-gating` check, since a Linux bundle cannot be built on
+Darwin to prove the gating works.
+
+**Executable modes** (`picrophone-darwin/bin/picrophone` and
+`Picrophone.app/Contents/MacOS/Picrophone`): the build output is correct —
+Nix normalizes both to `0555`, and `$out/node_modules` is deliberately
+`chmod -R u+w`'d before the patchelf/trim steps, which never touches exec
+bits. The mode is lost at DEPLOYMENT instead: the launcher's seeding copy
+used `cp -r --no-preserve=mode`, and `--no-preserve=mode` creates each
+destination file with the default `0666`/`0777` masked by the umask, so
+`pi`'s `022` produced `0644` files (and `0755` directories) from `0555`
+sources. A plain copy over an EXISTING destination also keeps whatever mode
+that file already had, so once a bad seed happened, every later reseed left
+the flattened mode in place. The extension then starts, sees both paths via
+`binariesExist()` (`existsSync`), and fails at `execFile(BIN, ["version"])`
+with `EACCES` → `picrophone: failed to read version; rebuild the binary.`
+Seeding now goes through `start-agent.sh`'s `seed_bundle_as_pi`, which copies
+with `cp -R --preserve=mode` (carrying the exec bits onto both new and
+already-existing destination files) and then `chmod -R u+w` to restore owner
+write on the read-only store copy, so the next launch can reseed it in place.
+It `chmod -R u+w`'s the destination once BEFORE the copy as well, so a
+destination left read-only by an interrupted earlier seed cannot block it.
+Modes are not covered by a Mach-O code signature, so `Picrophone.app` stays
+signed and its TCC grants stand. `extension-bundle-modes` pins the artifact
+modes (Darwin only — `picrophone-darwin` is os-gated) and runs that same
+function, extracted from the launcher, hermetically over a store-like source
+over a destination that already lost the exec bit.
+
+**Startup diagnostics.** A launch hands the app to the host helper, which runs
+`/usr/bin/open` and answers with its outcome, and Picrophone.app calls back over
+the socket afterwards, so a refusal or an app that never dials back left voice
+mode on "starting…" with nothing said. `extra-extensions.nix`'s
+`picrophoneOpenDiagnostics` — written beside `mac.ts` as `open-diagnostics.mjs`
+— turns exactly one of those signals into a single `warn` notification: a failed
+launch request (with its bounded reason), or nothing connecting within
+`OPEN_CONNECT_TIMEOUT_MS` (30s).
+That path also closes the socket server and unlinks the `.sock`, so a failed
+launch leaves nothing behind to talk to. `connected()` and `stopped()` cancel
+the timeout and silence every later event, so a normal `open` exit, a
+`/voice` off, or a session shutdown never reads as a failure. The diagnostics
+module is pure — mac.ts injects the clock — which is what makes it testable
+without a process or a socket. The extension's own log
+(`/tmp/picrophone-ext.log`) records STT message TYPES plus each tts child's
+exit code and signal: transcripts and audio never reach it.
+
+**Playback diagnostics and the host-helper playback.** A reply is spoken by `picrophone tts`, whose process runs on the HOST: the sandbox cannot reach macOS audio (`tts say`/`tts av` are silent as `pi` while audible as the invoking user), so `speak()` no longer spawns it. `extra-extensions.nix`'s
+`picrophoneTtsPlayback` — written beside `mac.ts` as `tts-playback.mjs` — sends
+one authenticated `{token, tts: {text, engine, voice}}` request to the same
+helper socket the launch uses and keeps that connection open until the audio has
+finished, so the helper's answer IS the playback's outcome. `mac.ts` drives the
+returned handle exactly like the child it replaced (`stdin.end(text)`,
+`close`/`error`, `kill`), which is what keeps `SpeakHandle.done` and barge-in
+sequential: `done` resolves only when the host answered, and `kill()` closes the
+socket, which the helper treats as a hang-up and answers by killing the
+process group it started. There is deliberately no direct-spawn fallback; a
+session without `--voice` reports the actionable warning instead. The text is
+never in argv, never in the helper's environment, never in a log line and never
+in an error.
+
+A playback that produced no audio used to say nothing, because the old
+in-sandbox child had its stderr discarded and every ending counted as a reply
+that had played. `extra-extensions.nix`'s `picrophoneTtsDiagnostics` — written
+beside `mac.ts` as `tts-diagnostics.mjs` — still turns exactly one such signal
+into a single `warn`: the host's nonzero exit status, an unexpected signal, a
+helper refusal or timeout, or the safety timer's own timeout, each quoting the
+engine plus a bounded, scrubbed stderr tail (the helper hands back no synth
+output at all, so in practice the tail is empty).
+The sink travels through `SpeakOptions.warn` — `protocol.ts`
+declares it, `tts/system.ts` and `tts/qwen.ts` pass it on, and `index.ts` is the
+one place that owns a UI, so it answers with `ctx.ui.notify(…, "error")`.
+`exited(0, …)` and `stopped()` (barge-in, `/voice` off, session shutdown) settle
+the run without a word, and every later event on a settled run is inert, so one
+playback can never produce two warnings. The text handed to the synth is never
+logged: `redactSpokenText()` is built from it up front and replaces the whole
+text, its whitespace-collapsed form and each of its lines with `[spoken text]`
+before stderr is buffered, so the log file and the notification stay free of
+it. Both modules are pure — mac.ts injects the sinks and the safety bound — which
+is what makes them testable without a process.
+
+**Wake phrases, the system voice, the thinking acknowledgment, and follow-up
+speech.** Four more Nix-written payloads beside `mac.ts` (`wake-phrases.mjs`,
+`voice-config.mjs`, `ack-timer.mjs`, `follow-up-window.mjs`) hold the decision
+logic `index.ts` is patched to call, so each stays pure and runs under
+`node --test` in its own check:
+
+- `wake-phrases.mjs` gates every final transcript. `detectWake(text, phrases,
+  mode)` returns `{heard, phrase, rest}`, where `rest` is the speaker's own words
+  after the phrase: `mode: "start"` is a fresh utterance (`^`-anchored, whole
+  words only, punctuation-insensitive, so an ordinary sentence that merely
+  mentions the phrase is not an utterance), while `mode: "anywhere"` is a
+  transcript captured over our own playback, where the echo garbles whatever
+  precedes the phrase. Phrases are normalized (lowercase, single spaces, no
+  surrounding punctuation), de-duplicated, capped at four of 40 characters, and
+  default to `["jarvis"]`. The bare control words deliberately sit BEFORE the
+  gate in `index.ts`, so `stop`/`cancel`/`wait` and `mute`/`unmute` keep working
+  without a wake phrase, and the gate only ever decides spoken input. `/wake`
+  sets the phrases for the session (`wakeOverride`); otherwise `picrophone.json`'s
+  `wake.phrases` are re-read per utterance, which is what makes a config edit
+  apply without restarting voice mode.
+- `voice-config.mjs` resolves `tts.system.voice`, `tts.system.rate` and the wake
+  phrase list out of a parsed `picrophone.json`. It never trusts the schema: both
+  sections are OPTIONAL, so a file written before they existed keeps working (the
+  `version` field is not what gates them), and an unusable value falls back
+  instead of failing a session. The voice is `DEFAULT_TTS_VOICE`
+  (`com.apple.voice.compact.en-GB.Daniel`, the compact en-GB voice installed on
+  the host) whenever the file names none — a missing field, a blank string and a
+  non-string all resolve to it rather than to whatever the engine would pick —
+  and a configured `tts.system.voice` always wins, which is the only override
+  path (there is deliberately no `/voice` picker). The rate is a FACTOR of the engine's own default
+  speaking rate, never a rate in any engine's units: default `1.3`, accepted in
+  `0.5`–`2.0`, the same window the host helper enforces, which
+  `picrophone-voice-settings` cross-checks in both languages. Only `av` and `say`
+  have a rate at all, so `describeVoiceSettings(settings, engine)` names the
+  engines a rate does not reach instead of letting a `qwen` or `auto` session read
+  as paced.
+- `ack-timer.mjs` replaces upstream's looping hum with ONE spoken acknowledgment
+  per thinking turn: `createAcknowledgment({delayMs, random, acknowledge})`
+  schedules at 2s, fires only if nothing has spoken yet, and settles once, so a
+  reply that speaks first, a turn that ends, a barge-in and `/voice` off all
+  cancel it silently. `index.ts` starts it from `agent_start`, cancels it from
+  `enqueueSpeak`/`drainSpeak`, `handleStop`, `stopVoice` and `agent_end`, and
+  speaks the phrase through the ordinary reply queue — which is what serializes
+  it against the reply and lets a barge-in kill it like any other playback. No
+  `cues.hum()` call is left in `index.ts` (the provider API stays, unused,
+  upstream's own).
+- `follow-up-window.mjs` is when the wake gate lets ordinary speech through.
+  Answering a reply back is the common next utterance, so for
+  `FOLLOW_UP_WINDOW_MS` (60s) after a reply's playback finished an utterance
+  needs no wake phrase. `createFollowUpWindow({windowMs, ...})` exposes
+  `arm`/`close`/`isOpen` only — it knows nothing about replies, which is what
+  keeps the policy in one place: `index.ts` arms it from the two points where a
+  reply's playback finishes with the turn handed back (`drainSpeak`'s
+  empty-queue transition off `speaking`, and `agent_end`'s nothing-queued
+  branch), and both arm points are guarded by `replySpoken`, set only when
+  `enqueueSpeak` queues an item as a `"reply"`. The acknowledgment is queued as
+  `"acknowledgment"`, so a turn that only acknowledged never opens the window.
+  Every arm restarts the minute (one timer, never stacked) and a generation
+  counter makes an expiry that outlived its window inert, so a stale timer can
+  neither close nor report the window that replaced it. `agent_start`
+  (a new turn, including the one a follow-up starts), `handleStop` (a barge-in)
+  and `stopVoice` (voice off or session shutdown) close it. The gate itself only
+  changed shape: a transcript with no wake phrase is delivered verbatim when
+  `isOpen()`, and ignored as before otherwise, so `stop`/`mute` (decided above
+  the gate), the muted/echo branch that needs a wake phrase anywhere, and mute
+  as a whole are untouched. The post-playback echo tail still applies, so the
+  first ~0.7s of the minute are echo-suppressed rather than follow-up-ready.
+
+The voice and the rate travel exactly like the text: `SpeakOptions.rate` ->
+`system.ts` -> `speak()` -> `requestTtsPlayback({..., rate})` -> the helper's
+`tts` request, which validates the factor against `ttsRateMin`/`ttsRateMax`
+(`0.5`–`2.0`) and hands it to `nativeRate(engine, factor)` — the one place the
+factor becomes the units an engine actually takes. `av` takes an absolute
+`AVSpeechUtterance` rate: the factor times `avDefaultRate` (`0.5`), rounded to
+three decimals and clamped to the `0`–`1` macOS accepts, so the default `1.3`
+reaches the binary as `--rate 0.65`. `say` takes whole words per minute: the
+factor times `sayDefaultWPM` (`175`), so `1.3` arrives as `--rate 228`. `qwen`
+has no rate control, and an `auto` or unpinned engine may resolve to one that has
+none, so those requests carry no `--rate` at all and the helper logs that the rate
+was left at the engine's default — a playback never reads as paced when it is
+not. `--voice` and `--rate` are the binary's own options, so nothing here writes
+a macOS-wide voice setting: the resolved voice (a configured `tts.system.voice`,
+or `DEFAULT_TTS_VOICE` when the file names none) is one flag on this session's
+own synth. Auditioning is a host-side command in README.md
+rather than a hardcoded choice, because which voice is best is not a decision
+this stack should pretend to make; the default is the compact en-GB `Daniel`
+voice installed on the host.
+
+**The one socket grant.** `pi` binds the socket the app connects to
+(`tmpdir()/picrophone/stt-<pid>-<time>.sock`), and Seatbelt treats a pathname
+AF_UNIX `bind(2)` as a NETWORK operation: `/tmp` being read-write says nothing
+about it, and the extension logged `listen EPERM` binding that path while the
+same bind succeeded as `pi` outside nono. So both base profiles carry
+
+```json
+"filesystem": {
+  "unix_socket_dir_bind": [
+    { "path": "/tmp/picrophone", "when": "macos" }
+  ]
+}
+```
+
+Four properties make that the narrowest form that can work, and the
+`work-profile`/`dm-profile`/`picrophone-socket-dir` checks pin them:
+
+- `unix_socket_dir_bind`, not `unix_socket` — the filename is generated at
+  runtime (`stt-<pid>-<time>.sock`), so no exact path can be named in advance.
+- `_dir_bind`, not `_subtree_bind` — sockets live DIRECTLY in the directory;
+  the recursive variant would also grant anything an attacker could create in
+  a subdirectory.
+- `when: macos` — picrophone has no Linux implementation, and the Linux
+  profile stays exactly as it was.
+- both personas — the extension bundle is shared, so whichever persona runs
+  can reach `/voice`.
+
+It implies read-write on that one directory, which both profiles already had
+for all of `/tmp`; it grants no new path reach, and it is not a
+TCC/LaunchServices grant.
+
+**Directory preparation.** Because `/tmp` is world-writable, `start-agent.sh`
+creates `/tmp/picrophone` (macOS only, both personas) as `pi`-owned mode
+`0700` before nono starts — a directory another user created first would let
+them connect to the socket the extension binds. A foreign-owned directory is
+reported and left alone rather than chmod'd: `pi` then cannot bind in it,
+which fails closed, and removing it is a human decision. The launcher's
+`PICROPHONE_SOCKET_DIR` and the profiles' grant path must stay equal, which
+`picrophone-socket-dir` cross-checks.
+
+**The invoking user's two ACL entries.** `0700` excludes the one client that
+has to connect: Picrophone.app runs outside the sandbox in the invoking user's
+GUI session, so `connect(2)` on a `pi`-owned `0700` directory fails `EACCES`
+for a non-owner. When (and only when) the launch carries
+`--voice`, `prepare_picrophone_socket_dir` therefore makes the
+directory carry exactly two ACL entries for the invoking user:
+
+- `user:<invoker> allow search` — traversal.
+- `user:<invoker> allow write,file_inherit,only_inherit` — an inherited `write`
+  ACE on the children `pi` creates there, and nothing on the directory itself.
+  The app needs `write` on the socket to connect; a `search` entry alone was
+  measured to still fail `EACCES` on the host.
+
+Both go through `sudo -u pi /bin/chmod` — `pi` owns the directory, so it is the
+only identity that can rewrite its ACL without root — and inspection uses
+`sudo -u pi /bin/ls -lde`, whose ` N: <principal> allow|deny <perms>` lines are
+the format the launcher parses. Absolute `/bin` paths deliberately: the GNU
+variants on PATH have no `-a`/`+a` and no ACL view.
+
+Properties the launcher enforces, and `picrophone-socket-acl` pins:
+
+- **Idempotent, never cumulative.** If the invoking user's entries already
+  normalize to exactly those two, nothing is run at all. Otherwise every
+  entry for that user is deleted (by descending index) and the two are
+  re-added, so a repeat launch cannot duplicate entries and a stale, wider
+  grant of that user's cannot survive. Other principals' entries are never
+  touched.
+- **Fails closed on anything else.** An `allow` entry for any principal other
+  than `pi` and the invoking user that grants traversal (`list`/`search`/
+  `execute`), a write-ish permission, or inheritance into children makes the
+  launcher refuse to modify the directory. A file-inherit entry applies to
+  future children generally, which is only acceptable because the directory is
+  dedicated to this one socket. A directory that is not `pi`-owned, or a
+  symlink at that path, is refused too (checked before anything is touched).
+  Deny entries grant nothing and are preserved.
+- **Persistence beats tidiness.** A voice launch that cannot prepare the
+  directory exits non-zero instead of starting `/voice` on an unreachable
+  socket; a launch *without* `--voice` only warns and continues, and never
+  touches the ACLs — so neither a non-voice session nor any shutdown path
+  (the launcher's `trap`, the detached wrapper, `nix run .#stop`) removes
+  entries a concurrent voice session depends on. Nothing at shutdown knows
+  `PICROPHONE_SOCKET_DIR` at all: only `prepare_picrophone_socket_dir` applies
+  the grant, and `lib-common.sh`/`stop.sh`/`shell.sh` never mention the path.
+- **One trusted host user.** The socket is unauthenticated, so the invoking
+  user is as trusted as `pi` for it. That is why the directory stays
+  dedicated, `pi`-owned and `0700` rather than being widened, and why the
+  entries are exactly two.
+
+**The host helper launches the app; the sandbox cannot.** A sandboxed `pi`
+has no GUI session and no LaunchServices access at all — both profiles
+carry no `allow_launch_services`, and the launcher passes nono no
+`--allow-launch-services`, so `open_urls` brokering stays the only way an
+open or URL leaves the sandbox. Picrophone's app is started by
+`voice-launch-helper` instead (a sibling of `approval-helper`: stdlib-only
+Go, `buildGoModule`, `vendorHash = null`, `go test ./...` in its package
+build). `start-agent.sh`'s `--voice` (macOS only, foreground only — refused
+on any other OS and together with `--detached`, since the helper dies with
+the launcher) is the only way it starts:
+
+- **Socket, token, grant.** The helper binds a Unix socket in a fresh
+  `0700` directory under `/tmp` and keeps both owner-only (`0600` socket),
+  then adds exactly two macOS ACL entries — `user:pi allow search` on the
+  directory and `user:pi allow write` (what `connect(2)` checks) on the
+  socket — with `/bin/chmod`, and re-reads them with `/bin/ls -lde` before
+  it announces anything. Both commands are absolute-path, never a PATH
+  lookup. The ACL step runs after `bind(2)` and *before* the info file is
+  written, so the launcher's "info file exists" gate also means "access is
+  in place", and any chmod failure or entry that did not take aborts
+  startup. It then writes `{socket, token}` to a `0600` info file
+  (`O_EXCL`, so a file already at that path is never written into), and
+  never prints the token. The launcher reads that file, exports
+  `PI_VOICE_LAUNCH_SOCKET`/`PI_VOICE_LAUNCH_TOKEN` (environment only — the
+  `PI_*` `allow_vars` pattern carries them, and they never reach argv or a
+  log), and passes `gen-profile.sh --unix-socket <path>` so the generated
+  profile adds that one path to `filesystem.unix_socket`. This is why the
+  helper starts BEFORE the profile is generated, and why `gen-profile.sh`
+  grew `--unix-socket` rather than the base profiles growing a range.
+- **Teardown.** The launcher's `EXIT` trap kills the helper and removes its
+  info file, the same trap that covers every startup failure between the
+  helper's start and the `nono run`; the helper itself removes its socket
+  and directory on every exit path, including a startup failure.
+- **Request.** One newline-terminated JSON object per connection, carrying
+  exactly one of `argv` (a launch) or `tts` (a playback). The helper compares
+  the token in constant time, refuses a request that carries both or neither,
+  and refuses any other field. A launch is bounded to 4096 bytes and accepts
+  only picrophone's own `stt` option list — `--socket`, `--silence-ms`
+  (1..60000), `--locale`, `--on-device`, `--engine apple|whisper`, `--model`
+  — each value validated and every other token refused; it then requires the
+  `--socket` value to be a direct child of `/tmp/picrophone` named
+  `stt-<pid>-<time>.sock`, a real socket (not a symlink, not reached through
+  one) owned by the `pi` account, and runs the fixed `/usr/bin/open` with an
+  argv it builds itself. The app is
+  `--app` from the launcher — the read-only `pi-extra-extensions`
+  `Picrophone.app` bundle, refused unless it is inside `/nix/store`, named
+  `Picrophone.app` and not group/other-writable — never anything from a
+  request. No shell is involved anywhere.
+- **The playback request.** `{"token": ..., "tts": {"text", "engine", "voice", "rate"}}`,
+  whose line is bounded to 32 KiB of text. The engine is `auto`, `av`, `say`,
+  `qwen` or absent; the voice is a bounded voice-identifier pattern or absent;
+  the rate is a JSON number in `0.5`–`2.0` or absent (`ttsRateMin`/`ttsRateMax`,
+  the same factor window the extension normalizes into, which `nativeRate` then
+  turns into the engine's own units); the text must be non-blank, valid UTF-8,
+  NUL-free and inside the bound. The
+  child is the `picrophone` CLI in the same validated `--app` directory (never
+  a request-supplied path), run with the fixed argv `tts [--engine <e>]
+  [--voice <v>] [--rate <r>]` — the last in that engine's own units, and absent
+  for an engine that has no rate — and the text on its **stdin** — never in argv,
+  the environment, a file or a log. Its stdout and stderr are discarded rather
+  than quoted, because an engine may echo the text; a failure is reported as
+  the status or signal alone. The connection stays open until the audio has
+  finished, so `{"ok":true}` means played. The child runs in its own process
+  group, and a client hang-up, an explicit stop, the request's own bound
+  (40s..3min, scaled by the text) or a helper shutdown each cancel it: SIGTERM
+  to the group, SIGKILL after `ttsStopGrace`, so a synth the binary forked
+  cannot outlive its playback. A shutdown also waits for the requests it
+  cancelled before the helper exits.
+- **What it does not authenticate.** The token authenticates a request, not
+  a process: anything else running as `pi` reads the same environment and
+  could speak for the session. The trust boundary is `pi`-as-session, the
+  same one picrophone's own unauthenticated callback socket rests on.
+- **No fallback.** `mac.ts`'s `open` child is replaced by
+  `requestVoiceLaunch` (`voice-launch.mjs`, also shipped from
+  `extra-extensions.nix`), which reports the actionable
+  "relaunch with `--voice`" warning when the socket or token is absent. A
+  `nix run .#shell` session never carries voice, so that is what `/voice`
+  reports there.
+
+The helper app therefore runs OUTSIDE the nono profile, started by the
+helper as the invoking user: its microphone access, its WhisperKit model
+cache (`~/Library/Caches/picrophone`) and its side of the socket sit outside
+this stack's grants — which is also what makes TCC prompts reachable at all.
+Whether the sandbox can reach the helper's socket (the two per-user ACL
+entries plus nono's exact `filesystem.unix_socket` connect grant for a `/tmp`
+path) is UNVERIFIED on hardware, and so is whether this bind grant is what
+the original EPERM needed (`nono why --unix-socket <path> --socket-op bind`
+reports macOS socket binds as unrestricted under nono 0.82.0's default
+policy, so the grant may be intent-encoding plus implied filesystem access
+rather than the operative fix) — see README.md's "Voice input" section for
+the failure points and the manual validation checklist. Do not add TCC/
+LaunchServices/socket grants on speculation: if the trial needs one, add the
+narrowest grant to `profiles/work.base.json` (or `gen-profile.sh` for a
+per-launch path) and record the evidence there.
+
 ## Making changes
 
 - **Changing the work profile**: edit `profiles/work.base.json`
@@ -1169,7 +1600,7 @@ committing, so it has no branch at all).
 - **Changing the DM profile**: edit `profiles/dm.base.json` (static
   content) and/or `scripts/start-agent.sh`'s per-profile `case` block /
   DM skips. The `dm-profile` check pins the reductions that must survive
-  (no socket, no mediated `nix`, six deny-only commands, PF2 egress, no
+  (no daemon socket, no mediated `nix`, six deny-only commands, PF2 egress, no
   `open_port`, no `GO*` env) — extend it, don't relax it, if a real
   requirement changes. Note what is deliberately NOT a DM/work
   difference: the `HELM_*` `set_vars` block (see "Helm config/cache and
@@ -1203,11 +1634,23 @@ committing, so it has no branch at all).
 - **Updating pinned extensions**: `nix run .#update-pi-extensions`
   (`scripts/update-pi-extensions.sh`) regenerates
   `extensions/package-lock.json`/`git-extensions.nix`; see
-  [extensions/README.md](extensions/README.md).
+  [extensions/README.md](extensions/README.md). It also re-adds the
+  picrophone-win32 placeholder the regeneration drops (see "Voice input
+  (`picrophone`, macOS only)" above).
+- **Voice input**: bump `picrophone` in `extensions/package.json` and run the
+  same update tooling. macOS-only; Linux discovery is gated by
+  `linuxOmittedExtensions` and the signed app bundle is protected by
+  `trimImmuneDirs`, both in `extra-extensions.nix` (see "Voice input
+  (`picrophone`, macOS only)" above). Its two binaries' exec bits are carried
+  into the agent dir by `start-agent.sh`'s `seed_bundle_as_pi`.
 - **Patching an extension's source**: add the `substituteInPlace` +
   `grep -Fq` assertion pair to `extra-extensions.nix`'s `npmExtensions`
   `installPhase` (see "Extensions build" above). No `npmDepsHash` or
-  lockfile regeneration is involved.
+  lockfile regeneration is involved. A multi-line payload belongs in a Nix
+  string exported from that file (like `picrophoneOpenDiagnostics`,
+  `picrophoneVoiceLaunch` and `picrophoneTtsDiagnostics`), not in a
+  separate repo file: a flake's git source only carries tracked paths, so a
+  new payload file would have to be committed before any build could see it.
 - **Updating pinned skills**: edit `extra-skills.nix` (sources/`enable`
   list) — see README.md's "Agent skills" section.
 - **The `IMPLEMENT` agent definition and worktrees**: `config/agent/
@@ -1358,13 +1801,23 @@ Fixtures:
   - the `update`, `nixos-rebuild`, `darwin-rebuild`, `home-manager`,
     `nix-env` and `nix-channel` command policies are still session `deny`;
   - the `nix` invocation allow list still has the exact prefix
-    `["--version"]` (see "Nix daemon access" above).
+    `["--version"]` (see "Nix daemon access" above);
+  - `filesystem.unix_socket_dir_bind` is exactly the one macOS-gated
+    `/tmp/picrophone` direct-child entry, `filesystem.unix_socket` is still
+    exactly the daemon socket, and no `unix_socket_dir`/`unix_socket_subtree*`
+    range is granted (see "Voice input (`picrophone`, macOS only)" above).
 
   It never invokes `nono`, `sudo`, `agent-validate`, or any host launcher.
 - `dm-profile` — the same treatment for `profiles/dm.base.json` (real
   profile, `--os darwin`, `jq` assertions). This is the profile whose
   whole point is having LESS access, so its assertions pin the
-  reductions: `filesystem.unix_socket` is absent/empty; the mediated
+  reductions: no `filesystem.unix_socket` (connect) grant, and
+  `filesystem.unix_socket_dir_bind` is exactly the one macOS-gated
+  `/tmp/picrophone` direct-child entry with no wider socket range — the
+  security property is "no Nix daemon access, no socket reach beyond
+  `/tmp/picrophone`'s direct children", not "no socket grants at all",
+  because the shared extension bundle needs picrophone's voice socket;
+  the mediated
   `nix` command policy is absent entirely; `command_policies.commands`
   is exactly the six deny-only system commands, each `from.session ==
   "deny"`; `network.allow_domain` includes `aonprd.com`,
@@ -1388,6 +1841,265 @@ Fixtures:
   empty document for a tree with no `Chart.lock`. `helm_seed_repositories`
   (the half that writes, as `pi`) is deliberately NOT exercised — nothing
   here touches `sudo`, a network, host state, or the helm binary.
+
+- `picrophone-socket-dir` — the launcher half of the voice-socket grant. It
+  reads `PICROPHONE_SOCKET_DIR` out of `scripts/start-agent.sh` and asserts
+  both base profiles grant `filesystem.unix_socket_dir_bind` on exactly that
+  path, macOS-gated (the launcher's directory and the sandbox's grant drifting
+  apart would silently leave the bind undone). It then runs the launcher's own
+  `prepare_picrophone_socket_dir` (extracted from `start-agent.sh`, `sudo -u
+  pi` reduced to the command itself) and asserts: an absent directory is
+  created mode `0700`; a pre-existing `0755` directory is tightened to `0700`;
+  a live socket's stand-in inside it survives; and that the function still
+  checks `pi` ownership before chmod'ing (a foreign-owned `/tmp` directory
+  would let its owner reach the socket). It also requires the call site to
+  still be gated on `Darwin`, since picrophone has no Linux implementation.
+  No `sudo`, `nono`, npm, network or host launcher.
+- `picrophone-socket-acl` — the invoking-user half of the same preparation
+  (see "Voice input (`picrophone`, macOS only)" above). macOS's ACL engine is
+  unavailable to the build, so the launcher's two ACL primitives are replaced
+  with a simulated entry list (`/bin/ls -lde` output) and a recorder that
+  replays `+a`/`-a#` against it; every function of the preparation path is
+  EXTRACTED from `start-agent.sh` by name and the real decision logic runs.
+  Covered: a voice launch grants exactly the two entries and leaves other
+  principals' entries alone; a repeat launch issues no chmod at all; a stale,
+  wider entry for the invoking user is replaced rather than kept; a launch
+  without `--voice` adds, removes and chmods nothing (on a
+  granted and on a fresh directory); an `everyone`/group entry that grants
+  traversal, write or inheritance is refused untouched (hard failure for a
+  voice launch, warning-and-continue otherwise); a deny entry is not a
+  conflict and survives; a foreign-owned directory and a symlink are refused;
+  and persistence — the grant has exactly one call site, and
+  `lib-common.sh`/`stop.sh`/`shell.sh` never mention `PICROPHONE_SOCKET_DIR`,
+  so no shutdown path can drop the entries. Source-level assertions keep
+  `/bin/ls -lde`, `/bin/chmod` and the `sudo -u pi` owner requirement. No
+  `sudo`, `nono`, `chmod`, `ls` or host launcher is ever executed.
+- `voice-flag` — pins the launcher's `--voice` opt-in and the removal of
+  nono's LaunchServices opt-in (see "Voice input (`picrophone`, macOS only)"
+  above). It invokes the REAL `scripts/start-agent.sh` with `--dry-run` (no
+  sudo, no nono, no helper) against a stub monorepo root, stub `PI_STACK_*_BIN`
+  paths and a throwaway git repo, and shims `uname` so BOTH platform branches
+  are covered on either build host: the default launch reports voice off and
+  puts no `--allow-launch-services` on the resolved nono command line, `--voice`
+  reports the host-side helper and still puts nothing on that line, a
+  non-Darwin host refuses `--voice` with a macOS-only error before any grant
+  work, and `--voice --detached` is refused. It also greps the launcher, the
+  shell and the shared library for any trace of `--allow-launch-services`/
+  `launch_services_flag`, greps both base profiles for
+  `allow_launch_services`, and pins the launch wiring at the source level:
+  the helper block sits inside the foreground branch, starts with
+  `--info-file`/`--parent-pid`, is handed the
+  `pi-extra-extensions` `Picrophone.app`, exports
+  `PI_VOICE_LAUNCH_SOCKET`/`PI_VOICE_LAUNCH_TOKEN` rather than putting a
+  token on a command line, passes `--unix-socket <that socket>` to
+  `gen-profile.sh`, and runs before the profile is generated. No sudo, `nono`,
+  network or host launcher.
+- `voice-launch-helper-tests` — `packages.<system>.voice-launch-helper`
+  itself, whose package build runs `go test ./...`. Covered: picrophone's
+  `stt` argv is the only accepted one (unknown tokens, a client-supplied
+  executable or app, duplicates, out-of-range `--silence-ms`, non-locale
+  `--locale`, path-shaped `--model` all refused); the app bundle must be the
+  named bundle inside the store root, symlink-free and not group/other-
+  writable; the requested stt socket must be a direct child of the stt
+  directory, named `stt-<pid>-<time>.sock`, a real socket owned by the pi
+  account and not reached through a symlink (a plain file, a directory, an
+  absent path, a subdirectory, a traversal and another directory are all
+  refused); and through `handle()`, a bad token, an unknown JSON field, a
+  missing newline and an oversized request are each refused without
+  launching, while a good one launches the configured app with `open`'s
+  `-n <app> --args` prefix. Two concurrent sessions are shown to share
+  neither token nor socket directory. `open` is pinned to `/usr/bin/open`
+  and never runs in the tests (the launch is a seam).
+
+  The IPC access is covered the same way: the two rules are exactly
+  `/bin/chmod +a 'user:<account> allow search' <dir>` and
+  `/bin/chmod +a 'user:<account> allow write' <socket>` (never a PATH
+  lookup), the directory is `0700` and the socket `0600`, `applyIPCAccess`
+  runs both chmods, then re-reads both entries with `/bin/ls -lde` and stops
+  on a chmod failure, a failed listing or an entry that did not take, and a
+  real-filesystem test (Darwin only) applies the entries and reads them back.
+  End to end, `run` publishes an owner-only socket and `0600` info file and
+  puts the token in neither stdout nor stderr, removes its socket directory
+  on shutdown, writes no info file at all when the ACL step fails, and
+  refuses an info-file path that already exists.
+
+  The playback half is covered the same way, with the process itself a seam:
+  a request's text, engine, voice and rate are validated against the allow lists (a
+  blank, NUL-carrying, non-UTF-8 or oversized text, an engine outside
+  `auto|av|say|qwen`, a path-shaped voice, a rate factor outside `0.5`–`2.0` and a
+  request carrying both a launch
+  and a playback all refused, and a refused request runs nothing); the argv the
+  helper builds is the fixed `tts` line, carries `--rate` only when the request
+  named a factor and the named engine has a scale for it, in that engine's own
+  units (`0.65` for `av` and `228` for `say` at the default factor, `1` at the top
+  of the `av` window), and never carries the text; the
+  `picrophone` binary beside `--app` must be a regular, executable,
+  symlink-free, not-group/other-writable file inside the store root (absent,
+  relative, outside the store, a directory, non-executable and group-writable
+  all refused, and `run` refuses to start without it); the playback's bound is
+  floored at 40s, scaled by the text and capped at 3min; and over a real socket
+  pair the answer arrives only after the playback finished, with the text in
+  neither it nor the log. A client hang-up, the timeout and a helper shutdown
+  each cancel the playback's context (with the cause the refusal names), and a
+  nonzero status is reported as the fixed binary's own status. `runTTS` itself
+  is not executed: the pinned binary never runs in a check.
+- `picrophone-voice-launch` — picrophone's launch request: the
+  `picrophoneVoiceLaunch` text `extra-extensions.nix` writes beside `mac.ts`
+  as `voice-launch.mjs`, run under `node --test` against a fake clock and a
+  fake socket. Covered: no helper configured reports the actionable
+  `--voice` warning and connects nowhere; exactly one newline-terminated
+  `{token, argv}` request travels, naming no executable and no app; an
+  accepted answer reports status 0 and leaves the caller waiting for the app
+  to dial back; a refusal quotes its bounded reason; a socket error, a bare
+  close and the timeout each warn once; an oversized or unparseable answer is
+  refused; a transport that cannot be created is reported rather than thrown;
+  and nothing after the first outcome reports a second one. It then asserts
+  the built bundle carries that exact text and that `mac.ts` imports it, calls
+  `requestVoiceLaunch({ argv: args.slice(3), log })`, keeps
+  `launch.track(child)`, no longer spawns `open` itself, and never sends the
+  app bundle. No process, socket, npm or host launcher.
+- `picrophone-tts-playback` — picrophone's spoken reply, which the HOST helper
+  produces: the `picrophoneTtsPlayback` text `extra-extensions.nix` writes
+  beside `mac.ts` as `tts-playback.mjs`, run under `node --test` against a fake
+  clock and a fake socket. Covered: no helper configured reports the actionable
+  `--voice` warning and connects nowhere; exactly one newline-terminated
+  `{token, tts}` request travels, carrying the text, the engine, the voice and
+  the rate and naming no executable and no app; an unset engine, voice and rate
+  are left out;
+  a partial answer settles nothing and an accepted one reports status 0 only
+  once the playback finished; a refusal quotes its bounded reason; an oversized
+  or unparseable answer is refused; a socket error, a bare close and a transport
+  that cannot be created are each reported; `kill()` releases the socket, settles
+  once and is not a failure; and nothing after the first outcome reports a
+  second one. Every case also asserts the spoken text reaches neither a log nor
+  an error. It then asserts the built bundle carries that exact text, that
+  `mac.ts` imports it and builds its playback handle with
+  `requestTtsPlayback(`, that `speak()` no longer builds a `tts` command line or
+  spawns the synth in the sandbox, and that neither `mac.ts` nor the module logs
+  the text.
+  No process, socket, npm or host launcher.
+- `picrophone-wake-phrases` — picrophone's wake-phrase gate: the
+  `picrophoneWakePhrases` text run under `node --test` (the default phrase, a
+  fresh utterance that opens with it and keeps what follows, a sentence that
+  merely mentions it, the echo mode's anywhere match, every configured phrase
+  tried earliest-first, normalization/caps, `/wake` parsing, and unusable
+  transcripts). It then asserts the built `index.ts` gates finals through
+  `detectWake(…, "start")` and `detectWake(…, "anywhere")`, delivers `wake.rest`,
+  plays the bare-phrase earcon, registers `/wake`, and — by line order — still
+  decides the bare stop and mute words BEFORE the gate.
+- `picrophone-ack-timer` — the `picrophoneAckTimer` text under `node --test` on a
+  fake clock: two seconds, exactly one acknowledgment, the fired-once rule, the
+  bounded random pick, and cancellation before and after firing. Then asserts
+  `index.ts` starts it in `agent_start`, cancels it from the reply queue, the end
+  of the turn, an interruption and `/voice` off, and carries no `cues?.hum()`,
+  `stopHum` or `humming` at all.
+- `picrophone-follow-up-window` — the `picrophoneFollowUpWindow` text under
+  `node --test` on a fake clock: a session starts closed, a reply opens it for
+  exactly one minute (the last millisecond inside, the next one outside), each
+  completed reply restarts the minute without stacking timers, a barge-in and
+  voice off close it and drop the pending expiry, closing a window that was
+  never open is silent, a superseded or after-close expiry callback is ignored,
+  and a configured or unusable window length resolves as stated. Then asserts
+  the built `index.ts`: the import and the one `createFollowUpWindow` call, the
+  `replySpoken` guard on both arm points and exactly two `openFollowUp()` call
+  sites, exactly three `followUp.close(` call sites, the acknowledgment queued
+  as `"acknowledgment"` so it never arms the window, and — by line order — that
+  the window is consulted once, after the wake gate and after the bare stop and
+  mute words.
+- `picrophone-voice-settings` — the `picrophoneVoiceConfig` text under
+  `node --test`: a file written before `tts.system`/`wake` keeps working, nothing
+  at all resolves to the defaults, `1.3` is the default factor and inside the
+  window, a
+  configured voice and rate are honored, an unusable rate falls back, an
+  unusable voice falls back to `DEFAULT_TTS_VOICE` rather than to the engine's
+  own pick, an explicit voice always wins over that default, a
+  configured wake list wins over the default, and the notice names the engines a
+  rate does not reach. Then asserts the built `index.ts`
+  carries the optional schema sections, the seeded defaults (including the
+  default voice) and the
+  `systemSpeak()` wiring; that `protocol.ts`/`system.ts`/`mac.ts` pass the rate
+  out to the helper with no local command line left; and that the extension's
+  rate window and the helper's `ttsRateMin`/`ttsRateMax` still agree, that
+  `avDefaultRate`/`sayDefaultWPM` are still the engines' own defaults, and that
+  `nativeRate` is what the helper's `--rate` goes through — a factor never
+  travels as a rate. The default voice id is also checked against the helper's
+  own `ttsVoicePattern` (`^[A-Za-z0-9 ._:-]{1,64}$`), so a default the helper would
+  refuse cannot be introduced here.
+- `picrophone-open-diagnostics` — picrophone's launch diagnostics: the
+  `picrophoneOpenDiagnostics` text `extra-extensions.nix` writes beside
+  `mac.ts`, run under `node --test` against a fake clock and a fake child.
+  Covered: a spawn error, a non-zero exit quoting its bounded stderr tail, a
+  kill signal, a socket that cannot be created, the 30s connect timeout, a
+  normal `open` exit, a connection, and a stop before/after launch — with
+  exactly one warning and exactly one cleanup in the failure cases and none
+  in the success/stop ones. Also the stderr buffer (tail kept, bounded,
+  flattened) and the type-only message naming. It then asserts the built
+  bundle carries that exact text and that `mac.ts` wires it: the import, one
+  `createOpenLaunch` call handed the warn sink and `cleanup`, every
+  `track`/`connected`/`stopped`/`spawnFailed`/`exited`/`listenFailed` call
+  site, and no whole-message logging. No process, socket, npm or host
+  launcher.
+- `picrophone-tts-diagnostics` — picrophone's playback diagnostics: the
+  `picrophoneTtsDiagnostics` text `extra-extensions.nix` writes beside `mac.ts`
+  as `tts-diagnostics.mjs`, run under `node --test` against a fake child.
+  Covered: a normal exit reporting nothing (with or without stderr), a nonzero
+  exit quoting the engine, the status and the redacted stderr tail, a nonzero
+  exit without stderr, an unspecified engine reported as `auto`, a spawn
+  failure carrying its reason, a signal nobody sent, a close without a status,
+  an intentional stop staying silent, the timeout reporting once with the
+  SIGKILL it triggers silent, a custom bound quoted as such, one playback never
+  reporting twice, and the stderr buffer (tail kept, bounded, flattened). Also
+  the scrubber: the spoken text and each of its lines become `[spoken text]`,
+  unrelated text survives, and a two-letter text — a common word rather than a
+  needle — is left alone. It then asserts the built bundle carries that exact
+  text and that `mac.ts` wires it: one `createTtsRun` call is
+  handed the warn sink, the timeout and the scrubber, every
+  `track`/`exited`/`spawnFailed`/`timedOut`/`stopped` call site, the timeout
+  reporting before its SIGKILL, `kill()` marking the run stopped, no logging of
+  the spoken text, no file writes from the module, and no in-sandbox tts spawn
+  left in `speak()`. Finally it follows the
+  sink out to the UI: `SpeakOptions.warn` in `protocol.ts`, both TTS providers
+  passing `opts.warn` on, and both `speak()` calls in `index.ts` handed
+  `ctx.ui.notify`. No process, socket, npm or host launcher.
+- `picrophone-lockfile` — pins the `picrophone` lockfile special case (see
+  [extensions/README.md](extensions/README.md)). Against the REAL
+  `extensions/package.json` and `extensions/package-lock.json` it asserts:
+  the manifest declares `picrophone`, the root lock dependency and the
+  resolved package entry agree with it, the
+  `node_modules/picrophone/node_modules/picrophone-win32` placeholder exists
+  with that same version and `optional: true` and carries no
+  `resolved`/`integrity` (nothing to fetch, and the npm cache — hence
+  `npmDepsHash` — never sees it), and `picrophone-darwin` is an os-gated
+  (`darwin`) optional dependency. It also greps
+  `scripts/update-pi-extensions.sh` for that placeholder key, because
+  regeneration drops the entry and only that script puts it back — the only
+  way to pin the regeneration path without npm and the registry in the build
+  sandbox. Pure shell/`jq`/`grep`: no npm, `nix`, `nono`, network or host
+  launcher.
+- `picrophone-platform-gating` — `assert`s at EVAL time that
+  `extra-extensions.nix` still lists `picrophone` in `linuxOmittedExtensions`
+  and `picrophone-darwin` in `trimImmuneDirs` (both lists are exported from
+  that file for this), so either gate cannot be dropped without failing the
+  aggregate. A Linux bundle cannot be built on Darwin, so this asserts the
+  inputs rather than the assembled output. The derivation itself is an empty
+  marker.
+- `extension-bundle-modes` — pins the exec bits on `picrophone-darwin`'s
+  helper and `Picrophone.app/Contents/MacOS/Picrophone` (see "Voice input
+  (`picrophone`, macOS only)" above). Two halves: (a) on Darwin only, both
+  paths exist in the built `pi-extra-extensions` bundle and are executable
+  (`picrophone-darwin` is an os-gated optional dependency, so a Linux bundle
+  has neither path); (b) on every platform, the launcher's own
+  `seed_bundle_as_pi` is EXTRACTED from `start-agent.sh` (`awk` over the
+  function, plus a `sudo` shim that drops `-u pi`) and run hermetically
+  against a store-like source (`0555` binaries, `0444` data, read-only
+  directories) over a destination that already carries a `0644` binary from
+  an earlier `--no-preserve=mode` seed. It asserts the contents are replaced,
+  both files come back executable OWNER-WRITABLE (so the next launch can
+  reseed in place), a second run is idempotent, and the source's modes are
+  never rewritten. It also requires the two
+  `seed_bundle_as_pi "..."` call sites in `start-agent.sh`, and that neither
+  the launcher nor the extracted function reintroduces `--no-preserve=mode`.
+  No `sudo`, `nono`, npm or network.
 
 Keep new fixtures in `fixtureChecks`, not in `packages`/`apps`: packages
 and apps must stay lazy and must never depend on `checks`, while
