@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"os"
 	"os/exec"
@@ -769,6 +770,9 @@ func TestHandleReportsAFailedLaunch(t *testing.T) {
 	}
 }
 
+// ttsRate returns a pointer to v, the shape ttsRequest.Rate takes.
+func ttsRate(v float64) *float64 { return &v }
+
 func TestParseTTSRequestAcceptsAllowListedOptions(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -789,6 +793,21 @@ func TestParseTTSRequestAcceptsAllowListedOptions(t *testing.T) {
 			name: "auto as the engine",
 			req:  ttsRequest{Text: "hello", Engine: "auto"},
 			want: []string{"tts", "--engine", "auto"},
+		},
+		{
+			name: "a configured voice and rate",
+			req:  ttsRequest{Text: "hello", Engine: "av", Voice: "Samantha", Rate: ttsRate(1.3)},
+			want: []string{"tts", "--engine", "av", "--voice", "Samantha", "--rate", "0.65"},
+		},
+		{
+			name: "a factor at each end of the window",
+			req:  ttsRequest{Text: "hello", Engine: "av", Rate: ttsRate(ttsRateMin)},
+			want: []string{"tts", "--engine", "av", "--rate", "0.25"},
+		},
+		{
+			name: "the engine's own baseline",
+			req:  ttsRequest{Text: "hello", Engine: "av", Rate: ttsRate(1)},
+			want: []string{"tts", "--engine", "av", "--rate", "0.5"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -823,6 +842,12 @@ func TestParseTTSRequestRejectsEverythingElse(t *testing.T) {
 		{"a voice that is a path", &ttsRequest{Text: "hi", Voice: "../../bin/sh"}},
 		{"a voice with punctuation", &ttsRequest{Text: "hi", Voice: "Samantha; rm -rf /"}},
 		{"a voice past the bound", &ttsRequest{Text: "hi", Voice: strings.Repeat("v", 65)}},
+		{"a rate below the window", &ttsRequest{Text: "hi", Rate: ttsRate(ttsRateMin - 0.01)}},
+		{"a rate past the window", &ttsRequest{Text: "hi", Rate: ttsRate(ttsRateMax + 0.01)}},
+		{"a negative rate", &ttsRequest{Text: "hi", Rate: ttsRate(-1)}},
+		{"a zero rate", &ttsRequest{Text: "hi", Rate: ttsRate(0)}},
+		{"a rate that is not a number", &ttsRequest{Text: "hi", Rate: ttsRate(math.NaN())}},
+		{"an infinite rate", &ttsRequest{Text: "hi", Rate: ttsRate(math.Inf(1))}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := parseTTSRequest(tc.req); err == nil {
@@ -839,10 +864,13 @@ func TestTTSArgvPinsTheSubcommandAndKeepsTheTextOffIt(t *testing.T) {
 		t.Fatalf("ttsBinaryName = %q, want the fixed picrophone CLI", ttsBinaryName)
 	}
 	const spoken = "a spoken secret"
-	opts := ttsOptions{text: spoken, engine: "qwen", voice: "Vivian"}
+	opts := ttsOptions{text: spoken, engine: "av", voice: "Vivian", rate: 1.3}
 	argv := opts.argv()
 	if len(argv) == 0 || argv[0] != "tts" {
 		t.Fatalf("argv = %q, want the fixed tts subcommand first", argv)
+	}
+	if !strings.Contains(strings.Join(argv, " "), "--rate 0.65") {
+		t.Fatalf("argv = %q, want the validated rate in the engine's own units on it", argv)
 	}
 	for _, arg := range argv {
 		if strings.Contains(arg, spoken) {
@@ -852,6 +880,67 @@ func TestTTSArgvPinsTheSubcommandAndKeepsTheTextOffIt(t *testing.T) {
 			t.Fatalf("argv = %q carries a path or a control byte", argv)
 		}
 	}
+}
+
+// The one rate a request names is a multiple of each engine's own default, and
+// the engines do not share a scale: av takes an absolute AVSpeechUtterance rate
+// (clamped to 0..1), say takes whole words per minute, and qwen takes neither.
+func TestTTSArgvSpeaksEachEngineAtItsOwnRate(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		engine string
+		factor float64
+		want   string
+	}{
+		{"the av default is an absolute 0.5", "av", 1, "0.5"},
+		{"1.3x the av default is 0.65", "av", 1.3, "0.65"},
+		{"half the av default is 0.25", "av", ttsRateMin, "0.25"},
+		{"double the av default is the 1.0 ceiling macOS clamps to", "av", ttsRateMax, "1"},
+		{"the say default is 175 words per minute", "say", 1, "175"},
+		{"1.3x the say default rounds to a whole 228", "say", 1.3, "228"},
+		{"half the say default rounds to a whole 88", "say", ttsRateMin, "88"},
+		{"double the say default is 350 words per minute", "say", ttsRateMax, "350"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := nativeRate(tc.engine, tc.factor)
+			if !ok || got != tc.want {
+				t.Fatalf("nativeRate(%q, %g) = %q, %v; want %q, true", tc.engine, tc.factor, got, ok, tc.want)
+			}
+			argv := ttsOptions{text: "hello", engine: tc.engine, rate: tc.factor}.argv()
+			if got := strings.Join(argv, " "); got != "tts --engine "+tc.engine+" --rate "+tc.want {
+				t.Fatalf("argv = %q, want the translated rate on it", got)
+			}
+		})
+	}
+
+	// No engine scale to translate into means no --rate at all, rather than a
+	// number in units the engine never defined.
+	for _, tc := range []struct {
+		name   string
+		engine string
+	}{
+		{"qwen has no rate control", "qwen"},
+		{"auto may resolve to an engine with none", "auto"},
+		{"an unpinned engine may resolve to one", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, ok := nativeRate(tc.engine, 1.3); ok {
+				t.Fatalf("nativeRate(%q, 1.3) = %q, true; want no rate", tc.engine, got)
+			}
+			argv := ttsOptions{text: "hello", engine: tc.engine, rate: 1.3}.argv()
+			for _, arg := range argv {
+				if arg == "--rate" {
+					t.Fatalf("argv = %q carries a rate the engine has no scale for", argv)
+				}
+			}
+		})
+	}
+
+	t.Run("no rate at all builds none", func(t *testing.T) {
+		if got := strings.Join(ttsOptions{text: "hello", engine: "av"}.argv(), " "); got != "tts --engine av" {
+			t.Fatalf("argv = %q, want no rate", got)
+		}
+	})
 }
 
 func TestTTSTimeoutScalesWithTheTextAndStaysBounded(t *testing.T) {
@@ -981,13 +1070,13 @@ func TestHandleTTSPlaysThroughThePinnedBinary(t *testing.T) {
 		}
 	}
 
-	p := h.servePipe(t, ttsLine(t, "session-token", ttsRequest{Text: spoken, Engine: "av", Voice: "Samantha"}))
+	p := h.servePipe(t, ttsLine(t, "session-token", ttsRequest{Text: spoken, Engine: "av", Voice: "Samantha", Rate: ttsRate(1.3)}))
 	inv := waitFor(t, started, "the playback to start")
 	if inv.binary != h.srv.ttsBin {
 		t.Fatalf("playback binary = %q, want the pinned %q", inv.binary, h.srv.ttsBin)
 	}
-	if got := strings.Join(inv.argv, " "); got != "tts --engine av --voice Samantha" {
-		t.Fatalf("playback argv = %q, want the fixed tts command line", got)
+	if got := strings.Join(inv.argv, " "); got != "tts --engine av --voice Samantha --rate 0.65" {
+		t.Fatalf("playback argv = %q, want the fixed tts command line with the factor translated", got)
 	}
 	if inv.text != spoken {
 		t.Fatalf("playback text = %q, want the request's text on stdin", inv.text)
@@ -1013,6 +1102,40 @@ func TestHandleTTSPlaysThroughThePinnedBinary(t *testing.T) {
 		t.Fatalf("the log carries the spoken text: %q", logs)
 	}
 	waitFor(t, p.done, "the request to finish")
+}
+
+// A rate the named engine cannot take is dropped, and the log says so: a
+// playback must never read as having used a rate it could not.
+func TestHandleTTSDropsARateTheEngineHasNoScaleFor(t *testing.T) {
+	for _, engine := range []string{"qwen", "auto", ""} {
+		t.Run(engineName(engine), func(t *testing.T) {
+			h := newHarness(t, "session-token")
+			started := make(chan ttsInvocation, 1)
+			h.srv.play = func(_ context.Context, inv ttsInvocation) error {
+				started <- inv
+				return nil
+			}
+
+			p := h.servePipe(t, ttsLine(t, "session-token", ttsRequest{Text: "hi", Engine: engine, Rate: ttsRate(1.3)}))
+			inv := waitFor(t, started, "the playback to start")
+			for _, arg := range inv.argv {
+				if arg == "--rate" {
+					t.Fatalf("playback argv = %q carries a rate the engine has no scale for", inv.argv)
+				}
+			}
+
+			resp, _ := readResponse(t, p.client)
+			if !resp.OK {
+				t.Fatalf("response = %+v, want the playback to have been accepted", resp)
+			}
+			waitFor(t, p.done, "the request to finish")
+
+			logs := h.logs.String()
+			if !strings.Contains(logs, "the "+engineName(engine)+" engine has no speaking rate") {
+				t.Fatalf("log = %q, want the dropped rate named", logs)
+			}
+		})
+	}
 }
 
 func TestHandleTTSRefusesBadRequests(t *testing.T) {
@@ -1067,6 +1190,13 @@ func TestHandleTTSRefusesBadRequests(t *testing.T) {
 			name:    "a voice that is a path",
 			request: func(*harness) string { return ttsLine(t, "session-token", ttsRequest{Text: "hi", Voice: "/bin/sh"}) },
 			want:    "voice",
+		},
+		{
+			name: "a rate outside the window",
+			request: func(*harness) string {
+				return ttsLine(t, "session-token", ttsRequest{Text: "hi", Rate: ttsRate(ttsRateMax + 0.5)})
+			},
+			want: "rate",
 		},
 		{
 			name: "text past the bound",

@@ -5,7 +5,9 @@
 // entries. It authenticates each request with one per-session bearer token and
 // serves two of them: a picrophone stt launch, run through /usr/bin/open on the
 // pinned pi-extra-extensions Picrophone.app bundle, and a bounded tts playback,
-// run through the picrophone CLI in that same bundle with the text on its stdin.
+// run through the picrophone CLI in that same bundle with the text on its stdin
+// and a validated voice and speaking rate, the rate translated from the one
+// factor a request names into the units the engine behind it takes.
 // It never runs a shell and never takes an executable, an app path, an argument
 // or an input file from a request.
 package main
@@ -23,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"os"
 	"os/exec"
@@ -99,6 +102,21 @@ const (
 	// ttsStopGrace is how long a cancelled playback gets between the group
 	// SIGTERM and the group SIGKILL.
 	ttsStopGrace = 2 * time.Second
+
+	// ttsRateMin/ttsRateMax bound the rate a request may name, as a multiple of
+	// the engine's own default speaking rate (1.0). A request never carries a
+	// backend's own units: nativeRate translates this one factor below. The
+	// stack's own default factor lives with the extension, not here.
+	ttsRateMin = 0.5
+	ttsRateMax = 2.0
+
+	// avDefaultRate is AVSpeechUtterance's default speaking rate. The av engine's
+	// --rate is an absolute rate on that scale, which macOS clamps to 0..1.
+	avDefaultRate = 0.5
+
+	// sayDefaultWPM is `say`'s default speaking rate, in whole words per minute.
+	// The say engine's --rate takes that same integer scale.
+	sayDefaultWPM = 175
 )
 
 // storeRootPrefix constrains --app to the read-only Nix store, so the app can
@@ -131,11 +149,15 @@ type launchRequest struct {
 }
 
 // ttsRequest is one bounded playback request. The text is spoken; it never
-// reaches this helper's argv, its environment, a file or a log.
+// reaches this helper's argv, its environment, a file or a log. Rate is a
+// multiple of the engine's own default speaking rate, and a pointer so an
+// absent rate stays distinguishable from 0 and absent from the argv the helper
+// builds.
 type ttsRequest struct {
-	Text   string `json:"text"`
-	Engine string `json:"engine,omitempty"`
-	Voice  string `json:"voice,omitempty"`
+	Text   string   `json:"text"`
+	Engine string   `json:"engine,omitempty"`
+	Voice  string   `json:"voice,omitempty"`
+	Rate   *float64 `json:"rate,omitempty"`
 }
 
 // launchResponse is this helper's reply; Error is only ever set on
@@ -157,6 +179,9 @@ type ttsOptions struct {
 	text   string
 	engine string
 	voice  string
+	// rate is the request's multiple of the engine's own default speaking rate,
+	// or 0 when the request named none, which leaves that default in place.
+	rate float64
 }
 
 // sttOptions is the validated subset of picrophone's `stt` command line.
@@ -723,7 +748,8 @@ func parseSttArgv(argv []string) (sttOptions, error) {
 }
 
 // argv builds the argv handed to the pinned picrophone binary: the fixed
-// `tts` subcommand, then the allow-listed options. The text is never here --
+// `tts` subcommand, then the allow-listed options, with any rate already
+// translated into the units the named engine takes. The text is never here --
 // it travels on the child's stdin.
 func (o ttsOptions) argv() []string {
 	argv := []string{"tts"}
@@ -733,7 +759,43 @@ func (o ttsOptions) argv() []string {
 	if o.voice != "" {
 		argv = append(argv, "--voice", o.voice)
 	}
+	if native, ok := nativeRate(o.engine, o.rate); ok {
+		argv = append(argv, "--rate", native)
+	}
 	return argv
+}
+
+// nativeRate translates one request's rate factor into the value the named
+// engine's own --rate takes, and reports whether that engine takes one at all.
+//
+// The factor is the only scale a request names, because the engines behind
+// picrophone's --rate do not share one: av takes an absolute AVSpeechUtterance
+// rate, where the default is 0.5 and macOS clamps to 0..1, and say takes whole
+// words per minute, where the default is 175. qwen has no rate control, and an
+// unpinned (or auto) engine may resolve to any of them, so neither is handed a
+// number in units nothing there defined -- the engine keeps its own default.
+func nativeRate(engine string, factor float64) (string, bool) {
+	if factor <= 0 {
+		return "", false
+	}
+	switch engine {
+	case "av":
+		rate := math.Min(factor*avDefaultRate, 1)
+		return strconv.FormatFloat(math.Round(rate*1000)/1000, 'f', -1, 64), true
+	case "say":
+		return strconv.Itoa(int(math.Round(factor * sayDefaultWPM))), true
+	default:
+		return "", false
+	}
+}
+
+// engineName is the engine as a message names it: picrophone's own `auto` when
+// the request pinned none.
+func engineName(engine string) string {
+	if engine == "" {
+		return "auto"
+	}
+	return engine
 }
 
 // parseTTSRequest accepts one bounded playback request and refuses everything
@@ -767,6 +829,15 @@ func parseTTSRequest(req *ttsRequest) (ttsOptions, error) {
 			return opts, fmt.Errorf("tts voice %q is not a voice identifier", truncate(req.Voice))
 		}
 		opts.voice = req.Voice
+	}
+	if req.Rate != nil {
+		// The factor window is the one the extension normalizes into, whatever
+		// engine the request names: the units a backend takes are nativeRate's.
+		rate := *req.Rate
+		if math.IsNaN(rate) || math.IsInf(rate, 0) || rate < ttsRateMin || rate > ttsRateMax {
+			return opts, fmt.Errorf("tts rate %g is not between %g and %g", rate, ttsRateMin, ttsRateMax)
+		}
+		opts.rate = rate
 	}
 	opts.text = req.Text
 	return opts, nil
@@ -949,6 +1020,13 @@ func (s *server) handleTTS(conn net.Conn, req *ttsRequest) {
 	}()
 
 	s.logf("playing %d bytes of speech through the pinned %s binary", len(opts.text), ttsBinaryName)
+	if opts.rate > 0 {
+		if _, ok := nativeRate(opts.engine, opts.rate); !ok {
+			// The rate has nowhere to go, and saying so is what keeps this from
+			// reading as a rate the playback actually used.
+			s.logf("the %s engine has no speaking rate; leaving it at its own default", engineName(opts.engine))
+		}
+	}
 	if err := s.startPlayback(ctx, opts); err != nil {
 		reason := ttsFailureReason(context.Cause(ctx), err)
 		s.logf("playback failed: %s", truncate(reason))

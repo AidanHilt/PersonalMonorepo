@@ -556,6 +556,353 @@ let
     }
   '';
 
+  # picrophone's wake phrases. Each spoken utterance has to carry one of them
+  # before it reaches the agent; the words after it are the utterance. The
+  # installPhase below writes this file beside mac.ts, and the
+  # `picrophone-wake-phrases` check runs this exact text under `node --test`.
+  #
+  # Nothing here knows about pi, the socket or the audio: it is the decision
+  # logic alone, which is what makes it testable without a process.
+  # No template literals or `${` anywhere, so nothing here needs Nix escaping.
+  picrophoneWakePhrases = ''
+    // Wake-phrase detection for spoken utterances.
+    //
+    // Two match modes exist because the mic also hears our own speech while a
+    // reply plays: a fresh utterance has to OPEN with the phrase, while a
+    // transcript captured during playback may carry it anywhere (the echo
+    // garbles whatever precedes it). Whatever the speaker said after the phrase
+    // is the utterance, word for word.
+
+    /** Longest wake phrase, in characters. */
+    export const WAKE_PHRASE_MAX_CHARS = 40;
+
+    /** Most wake phrases one session may listen for. */
+    export const MAX_WAKE_PHRASES = 4;
+
+    /** The wake phrase a session listens for until one is configured. */
+    export const DEFAULT_WAKE_PHRASES = ["jarvis"];
+
+    /** The two match modes: a fresh utterance, or a garbled one. */
+    export const WAKE_MODES = ["start", "anywhere"];
+
+    /**
+     * Normalize one wake phrase: lowercase, single spaces, no surrounding
+     * punctuation. Anything that is not a usable phrase normalizes to "".
+     * @param {unknown} value
+     * @returns {string}
+     */
+    export function normalizeWakePhrase(value) {
+      if (typeof value !== "string") return "";
+      return value
+        .toLowerCase()
+        .replace(/[\s\u00a0]+/g, " ")
+        .replace(/^[\s.,;:!?'-]+/, "")
+        .replace(/[\s.,;:!?'-]+$/, "")
+        .trim();
+    }
+
+    /**
+     * Resolve a configured phrase list into what a session listens for:
+     * normalized, de-duplicated, bounded, and never empty.
+     * @param {unknown} value
+     * @returns {string[]}
+     */
+    export function resolveWakePhrases(value) {
+      const raw = Array.isArray(value) ? value : [];
+      const phrases = [];
+      for (const entry of raw) {
+        const phrase = normalizeWakePhrase(entry);
+        if (!phrase || phrase.length > WAKE_PHRASE_MAX_CHARS) continue;
+        if (phrases.includes(phrase)) continue;
+        phrases.push(phrase);
+        if (phrases.length === MAX_WAKE_PHRASES) break;
+      }
+      return phrases.length ? phrases : DEFAULT_WAKE_PHRASES.slice();
+    }
+
+    /**
+     * Parse one `/wake` argument into the phrases the session should listen
+     * for, separated by commas or semicolons.
+     * @param {unknown} value
+     * @returns {{ ok: true, phrases: string[] } | { ok: false, error: string }}
+     */
+    export function parseWakeArgument(value) {
+      const text = typeof value === "string" ? value : "";
+      const phrases = [];
+      for (const part of text.split(/[,;]+/)) {
+        const phrase = normalizeWakePhrase(part);
+        if (!phrase) {
+          return { ok: false, error: "a wake phrase may not be blank" };
+        }
+        if (phrase.length > WAKE_PHRASE_MAX_CHARS) {
+          return {
+            ok: false,
+            error: "a wake phrase is at most " + WAKE_PHRASE_MAX_CHARS + " characters",
+          };
+        }
+        if (!phrases.includes(phrase)) phrases.push(phrase);
+      }
+      if (!phrases.length || phrases.length > MAX_WAKE_PHRASES) {
+        return { ok: false, error: "a session listens for at most " + MAX_WAKE_PHRASES + " wake phrases" };
+      }
+      return { ok: true, phrases };
+    }
+
+    /**
+     * @typedef {object} WakeMatch
+     * @property {boolean} heard Whether one of the phrases occurred.
+     * @property {string} phrase The phrase that matched, normalized; "" if none.
+     * @property {string} rest Everything said after it, in the speaker's words.
+     */
+
+    /**
+     * @param {unknown} text A transcript, partial or final.
+     * @param {string[]} phrases The session's wake phrases.
+     * @param {"start" | "anywhere"} [mode]
+     * @returns {WakeMatch}
+     */
+    export function detectWake(text, phrases, mode = "start") {
+      const spoken = typeof text === "string" ? text : "";
+      const list = Array.isArray(phrases) ? phrases : [];
+      let best = null;
+      for (const phrase of list) {
+        const pattern = phrasePattern(phrase, mode === "anywhere" ? "anywhere" : "start");
+        if (!pattern) continue;
+        const match = pattern.exec(spoken);
+        if (!match) continue;
+        if (!best || match.index < best.index) {
+          best = { index: match.index, end: match.index + match[0].length, phrase: normalizeWakePhrase(phrase) };
+        }
+      }
+      if (!best) return { heard: false, phrase: "", rest: "" };
+      const rest = spoken
+        .slice(best.end)
+        .replace(/^[\s.,;:!?'-]+/, "")
+        .trim();
+      return { heard: true, phrase: best.phrase, rest };
+    }
+
+    /**
+     * One phrase as a matcher. Words may be separated by any whitespace, which
+     * is what a transcript's own spacing looks like, and the phrase has to end
+     * on a word boundary so `jarvis` never matches inside `jarvisonic`.
+     * @param {unknown} phrase
+     * @param {"start" | "anywhere"} mode
+     * @returns {RegExp | null}
+     */
+    function phrasePattern(phrase, mode) {
+      const words = normalizeWakePhrase(phrase).split(" ").filter(Boolean);
+      if (!words.length) return null;
+      // Escape everything a phrase could mean to a regex; the character class
+      // is spelled so that no interpolation opener appears in this file.
+      const escaped = words.map((word) => word.replace(/[.*+?^$()|[\]{}\\]/g, "\\$&"));
+      const body = escaped.join("[\\s,]+");
+      const end = "(?![\\p{L}\\p{N}])";
+      return mode === "anywhere"
+        ? new RegExp("(?:^|[^\\p{L}\\p{N}]+)" + body + end, "iu")
+        : new RegExp("^\\s*" + body + end, "iu");
+    }
+  '';
+
+  # picrophone's one spoken acknowledgment per thinking turn. Upstream looped a
+  # hum for the whole wait; a single short word does the same job without an
+  # endless sound. The installPhase below writes this file beside mac.ts, and
+  # the `picrophone-ack-timer` check runs this exact text under `node --test`.
+  #
+  # The phrase itself is spoken by the caller through the same queue as the
+  # reply, which is what keeps two sounds from overlapping; this module owns only
+  # the race between the timer and the reply.
+  # No template literals or `${` anywhere, so nothing here needs Nix escaping.
+  picrophoneAckTimer = ''
+    // One spoken acknowledgment per thinking turn.
+    //
+    // The timer starts with the turn and fires only if nothing has started
+    // speaking by then. A reply that speaks first, a turn that ends, an
+    // interruption and leaving voice mode all cancel it, and a fired
+    // acknowledgment can never fire twice.
+
+    /** How long a turn may stay silent before it is acknowledged, in ms. */
+    export const ACK_DELAY_MS = 2000;
+
+    /** The preprogrammed acknowledgments, one picked at random per turn. */
+    export const ACK_PHRASES = ["Mm-hm.", "On it.", "One moment."];
+
+    /**
+     * @typedef {object} AcknowledgmentOptions
+     * @property {string[]} [phrases] The preprogrammed acknowledgments.
+     * @property {number} [delayMs] How long the turn may stay silent.
+     * @property {() => number} [random] Randomness for the pick.
+     * @property {(phrase: string) => void} [acknowledge] Speaks the picked one.
+     * @property {(message: string) => void} [log] Diagnostic trace sink.
+     * @property {(run: () => void, ms: number) => unknown} [schedule] Clock override.
+     * @property {(timer: unknown) => void} [clear] Clock override.
+     */
+
+    /**
+     * @param {AcknowledgmentOptions} [options]
+     */
+    export function createAcknowledgment(options = {}) {
+      const phrases = Array.isArray(options.phrases)
+        ? options.phrases.filter((phrase) => typeof phrase === "string" && phrase.trim())
+        : ACK_PHRASES;
+      const delayMs = Number.isFinite(options.delayMs) ? options.delayMs : ACK_DELAY_MS;
+      const random = typeof options.random === "function" ? options.random : Math.random;
+      const schedule = options.schedule || ((run, ms) => setTimeout(run, ms));
+      const clear = options.clear || ((timer) => clearTimeout(timer));
+      const acknowledge =
+        typeof options.acknowledge === "function" ? options.acknowledge : () => {};
+      const log = typeof options.log === "function" ? options.log : () => {};
+
+      let timer = null;
+      let settled = false;
+
+      /**
+       * Drop a pending acknowledgment. A settled one is left alone, so a turn
+       * that acknowledged itself and then hears the reply start is silent.
+       * @param {string} reason
+       */
+      function cancel(reason) {
+        if (settled) return;
+        settled = true;
+        if (timer === null) return;
+        clear(timer);
+        timer = null;
+        log("acknowledgment cancelled (" + (reason || "no reason given") + ")");
+      }
+
+      /** Start this turn's timer; a second call is inert. */
+      function start() {
+        if (settled || timer !== null) return;
+        if (!phrases.length) {
+          settled = true;
+          return;
+        }
+        timer = schedule(() => {
+          timer = null;
+          if (settled) return;
+          settled = true;
+          const drawn = Number(random());
+          const at = Number.isFinite(drawn) ? Math.floor(drawn * phrases.length) : 0;
+          const index = Math.max(0, Math.min(phrases.length - 1, at));
+          log("acknowledging the wait");
+          acknowledge(phrases[index]);
+        }, delayMs);
+      }
+
+      return { start, cancel };
+    }
+  '';
+
+  # picrophone's system-engine voice settings. `picrophone.json`'s `tts.system`
+  # carries the AVSpeech voice identifier and the speaking rate as a factor of the
+  # engine's own default; this resolves them (and the wake phrases) so an older or
+  # hand-edited file keeps working, and nothing here ever trusts a value the
+  # schema would have rejected. The
+  # installPhase below writes this file beside mac.ts, and the
+  # `picrophone-voice-settings` check runs this exact text under `node --test`.
+  # No template literals or `${` anywhere, so nothing here needs Nix escaping.
+  picrophoneVoiceConfig = ''
+    // Voice settings resolved from picrophone.json.
+    //
+    // The config file is validated all-or-nothing by the extension's schema, but
+    // this module never trusts that: an older file (written before `tts.system`
+    // and `wake` existed), a hand-edited one, and a file the agent rewrote all
+    // reach it. Every field is resolved independently, and anything unusable
+    // falls back to the default rather than failing the session.
+
+    import { resolveWakePhrases, DEFAULT_WAKE_PHRASES } from "./wake-phrases.mjs";
+
+    /**
+     * The rate this stack asks for when none is configured: 1.3 times the
+     * engine's own default speaking rate.
+     */
+    export const DEFAULT_TTS_RATE = 1.3;
+
+    /**
+     * The factors a configured rate may name, as a multiple of the engine's own
+     * default rate. The host helper accepts the same window, and translates the
+     * factor into the units each engine's own `--rate` takes: an absolute
+     * AVSpeechUtterance rate for `av` (0.5 by default, clamped to 0..1) and whole
+     * words per minute for `say` (175 by default).
+     */
+    export const TTS_RATE_MIN = 0.5;
+    export const TTS_RATE_MAX = 2.0;
+
+    /** The engines whose speaking rate `tts.system.rate` reaches. */
+    const RATE_ENGINES = ["av", "say"];
+
+    /**
+     * The voice and rate the system provider should speak with, plus the wake
+     * phrases this session listens for.
+     * @param {unknown} config A parsed picrophone.json, or nothing at all.
+     * @returns {{ voice?: string, rate: number, wakePhrases: string[] }}
+     */
+    export function resolveVoiceSettings(config) {
+      const root = config && typeof config === "object" ? config : {};
+      const tts = root.tts && typeof root.tts === "object" ? root.tts : {};
+      const system = tts.system && typeof tts.system === "object" ? tts.system : {};
+      const wake = root.wake && typeof root.wake === "object" ? root.wake : {};
+      return {
+        voice: normalizeVoice(system.voice),
+        rate: normalizeRate(system.rate),
+        wakePhrases: resolveWakePhrases(wake.phrases),
+      };
+    }
+
+    /**
+     * A speaking rate as the provider should pass it on: the configured factor
+     * inside the supported window, the stack's default otherwise.
+     * @param {unknown} value
+     * @returns {number}
+     */
+    export function normalizeRate(value) {
+      const rate = typeof value === "number" ? value : Number.NaN;
+      if (!Number.isFinite(rate) || rate < TTS_RATE_MIN || rate > TTS_RATE_MAX) {
+        return DEFAULT_TTS_RATE;
+      }
+      return rate;
+    }
+
+    /**
+     * A configured voice identifier, or undefined to leave the engine's own
+     * default voice in place.
+     * @param {unknown} value
+     * @returns {string | undefined}
+     */
+    function normalizeVoice(value) {
+      if (typeof value !== "string") return undefined;
+      const voice = value.trim();
+      return voice ? voice : undefined;
+    }
+
+    /**
+     * One line describing what the session speaks with, for notices.
+     * @param {{ voice?: string, rate: number, wakePhrases: string[] }} settings
+     * @param {unknown} [engine] The configured `tts.engine`, if any.
+     * @returns {string}
+     */
+    export function describeVoiceSettings(settings, engine) {
+      return [
+        describeRate(settings.rate, engine),
+        settings.voice ? "voice " + settings.voice : "engine default voice",
+        "wake " + (settings.wakePhrases.length ? settings.wakePhrases.join(", ") : DEFAULT_WAKE_PHRASES.join(", ")),
+      ].join(", ");
+    }
+
+    /**
+     * The rate as a notice states it. Only a pinned `av` or `say` engine is
+     * claimed to use it: qwen has no rate control, and an auto or unpinned engine
+     * may resolve to one that has none.
+     * @param {number} rate
+     * @param {unknown} engine
+     * @returns {string}
+     */
+    function describeRate(rate, engine) {
+      if (RATE_ENGINES.includes(engine)) return "rate " + rate + "x";
+      return "rate " + rate + "x (only av and say have a rate)";
+    }
+  '';
+
   # picrophone's speech output. A sandboxed `pi` cannot run the synth, so
   # speak() asks the launcher's host helper to run `picrophone tts` as the
   # invoking user with the text on the child's stdin. The installPhase below
@@ -605,6 +952,8 @@ let
      * @property {string} text The text to speak: it travels on stdin only.
      * @property {string} [engine] Engine hint (av, say, qwen); omitted for auto.
      * @property {string} [voiceId] AVSpeech voice or a Qwen3 speaker id.
+     * @property {number} [rate] Speaking rate, as a multiple of the engine's own
+     * default (1.0); the host helper translates it into that engine's own units.
      * @property {Record<string, string | undefined>} [env] Environment source.
      * @property {(message: string) => void} [log] Diagnostic trace sink.
      * @property {(path: string) => any} [connect] Transport override for tests.
@@ -676,10 +1025,11 @@ let
 
         socket.setEncoding("utf8");
         socket.on("connect", () => {
-          /** @type {{ token: string, tts: Record<string, string> }} */
+          /** @type {{ token: string, tts: Record<string, string | number> }} */
           const request = { token, tts: { text: spoken } };
           if (options.engine) request.tts.engine = String(options.engine);
           if (options.voiceId) request.tts.voice = String(options.voiceId);
+          if (Number.isFinite(options.rate)) request.tts.rate = Number(options.rate);
           const size = spoken.length;
           log("tts playback requested (" + size + " characters)");
           socket.write(JSON.stringify(request) + "\n");
@@ -959,10 +1309,11 @@ let
         --replace $'from "../protocol";' \
           $'from "../protocol";\nimport { createTtsRun, redactSpokenText } from "./tts-diagnostics.mjs";\nimport { requestTtsPlayback } from "./tts-playback.mjs";'
 
-      # SpeakOptions carries the warn sink, so speak() can report.
+      # SpeakOptions carries the warn sink and the speaking rate, so speak() can
+      # report and the system engine can be paced.
       substituteInPlace "$macTs" \
         --replace $'export function speak(text: string, opts: { engine?: string; voiceId?: string } = {}): SpeakHandle {' \
-          $'export function speak(text: string, opts: { engine?: string; voiceId?: string; warn?: (message: string) => void } = {}): SpeakHandle {'
+          $'export function speak(text: string, opts: { engine?: string; voiceId?: string; rate?: number; warn?: (message: string) => void } = {}): SpeakHandle {'
 
       # ---- picrophone: speak() goes through the host helper ----------------
       # The sandbox cannot run the synth, so the argv build-up and the local
@@ -982,7 +1333,7 @@ let
 
       substituteInPlace "$macTs" \
         --replace $'\tconst child = spawn(BIN, args, { stdio: ["pipe", "ignore", "ignore"] });' \
-          $'\tconst child = requestTtsPlayback({\n\t\ttext,\n\t\tengine: opts.engine,\n\t\tvoiceId: opts.voiceId,\n\t\tlog,\n\t});'
+          $'\tconst child = requestTtsPlayback({\n\t\ttext,\n\t\tengine: opts.engine,\n\t\tvoiceId: opts.voiceId,\n\t\trate: opts.rate,\n\t\tlog,\n\t});'
 
       # One diagnostics run per utterance, bounded by the existing safety timer.
       substituteInPlace "$macTs" \
@@ -1015,12 +1366,12 @@ let
       protocolTs="$out/node_modules/picrophone/extension/voice/protocol.ts"
       substituteInPlace "$protocolTs" \
         --replace $'\tengine?: string;' \
-          $'\tengine?: string;\n\t/**\n\t * Sink for the single warning a failed playback produces: a nonzero exit,\n\t * an unexpected signal, a spawn failure or a timeout. Omitted by callers\n\t * that cannot report one.\n\t */\n\twarn?: (message: string) => void;'
+          $'\tengine?: string;\n\t/**\n\t * Speaking rate as a multiple of the engine\'s own default (1.0).\n\t * The macOS system provider passes it to the host helper, which translates it\n\t * into the units picrophone\'s --rate takes for that engine: an absolute\n\t * AVSpeechUtterance rate for av (0.5 by default, clamped to 0..1), whole words\n\t * per minute for say (175 by default). qwen has no rate control, so a rate is\n\t * never claimed for it.\n\t */\n\trate?: number;\n\t/**\n\t * Sink for the single warning a failed playback produces: a nonzero exit,\n\t * an unexpected signal, a spawn failure or a timeout. Omitted by callers\n\t * that cannot report one.\n\t */\n\twarn?: (message: string) => void;'
 
       systemTs="$out/node_modules/picrophone/extension/voice/tts/system.ts"
       substituteInPlace "$systemTs" \
         --replace $'\t\treturn speak(text, { engine, voiceId: opts.voiceId });' \
-          $'\t\treturn speak(text, { engine, voiceId: opts.voiceId, warn: opts.warn });'
+          $'\t\treturn speak(text, { engine, voiceId: opts.voiceId, rate: opts.rate, warn: opts.warn });'
 
       qwenTs="$out/node_modules/picrophone/extension/voice/tts/qwen.ts"
       substituteInPlace "$qwenTs" \
@@ -1103,6 +1454,137 @@ let
       }
       ! grep -Fq 'appendFileSync' "$macDir/tts-diagnostics.mjs" || {
         echo "ERROR: extra-extensions.nix: tts-diagnostics.mjs persists to disk." >&2
+        exit 1
+      }
+
+      # ---- picrophone: voice/rate config, wake phrases, acknowledgment -----
+      # The three modules come from picrophoneVoiceConfig, picrophoneWakePhrases
+      # and picrophoneAckTimer above (each run by its own check); index.ts gets
+      # the wiring edits below, and nothing here changes what is logged.
+      cp ${pkgs.writeText "wake-phrases.mjs" picrophoneWakePhrases} "$macDir/wake-phrases.mjs"
+      cp ${pkgs.writeText "voice-config.mjs" picrophoneVoiceConfig} "$macDir/voice-config.mjs"
+      cp ${pkgs.writeText "ack-timer.mjs" picrophoneAckTimer} "$macDir/ack-timer.mjs"
+
+      substituteInPlace "$indexTs" \
+        --replace $'import { registry, isError } from "./voice/registry";' \
+          $'import { registry, isError } from "./voice/registry";\nimport { ACK_DELAY_MS, createAcknowledgment } from "./voice/native/ack-timer.mjs";\nimport { DEFAULT_WAKE_PHRASES, detectWake, parseWakeArgument } from "./voice/native/wake-phrases.mjs";\nimport {\n\tDEFAULT_TTS_RATE,\n\tTTS_RATE_MAX,\n\tTTS_RATE_MIN,\n\tdescribeVoiceSettings,\n\tresolveVoiceSettings,\n} from "./voice/native/voice-config.mjs";'
+
+      # `tts.system` (voice + rate) and `wake` (phrases) join the on-disk shape as
+      # optional sections, so a file written before they existed stays valid.
+      substituteInPlace "$indexTs" \
+        --replace $'\t\tqwen: Type.Object({ voice: StringEnum(QWEN_SPEAKERS) }),\n\t}),\n});' \
+          $'\t\tqwen: Type.Object({ voice: StringEnum(QWEN_SPEAKERS) }),\n\t\tsystem: Type.Optional(\n\t\t\tType.Object({\n\t\t\t\tvoice: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),\n\t\t\t\trate: Type.Optional(Type.Number({ minimum: TTS_RATE_MIN, maximum: TTS_RATE_MAX })),\n\t\t\t}),\n\t\t),\n\t}),\n\twake: Type.Optional(\n\t\tType.Object({\n\t\t\tphrases: Type.Optional(\n\t\t\t\tType.Array(Type.String({ minLength: 1, maxLength: 40 }), { minItems: 1, maxItems: 4 }),\n\t\t\t),\n\t\t}),\n\t),\n});'
+
+      # The documented file a first run seeds carries the new sections.
+      substituteInPlace "$indexTs" \
+        --replace $'\ttts: { engine: "av", qwen: { voice: DEFAULT_QWEN_VOICE as QwenVoice } },\n};' \
+          $'\ttts: {\n\t\tengine: "av",\n\t\tsystem: { rate: DEFAULT_TTS_RATE },\n\t\tqwen: { voice: DEFAULT_QWEN_VOICE as QwenVoice },\n\t},\n\twake: { phrases: DEFAULT_WAKE_PHRASES.slice() },\n};'
+
+      # Upstream's looping hum gives way to one spoken acknowledgment per turn,
+      # and the wake phrases and system voice settings are resolved where the
+      # utterance and the playback are decided.
+      substituteInPlace "$indexTs" \
+        --replace $'\t// Hum (thinking sound).\n\tlet humming: { kill: () => void } | null = null;' \
+          $'\t// One spoken acknowledgment per thinking turn (see ack-timer.mjs): the timer\n\t// fires only when no reply has started speaking within ACK_DELAY_MS, which is\n\t// what upstream\'s looping hum used to cover.\n\tlet ack: { start: () => void; cancel: (reason: string) => void } | null = null;\n\n\t// Spoken wake phrases: `/wake` overrides them for this session, and otherwise\n\t// picrophone.json\'s `wake.phrases` are re-read per utterance so an edit\n\t// applies without restarting voice mode.\n\tlet wakeOverride: string[] | null = null;\n\tfunction wakePhrases(): string[] {\n\t\treturn wakeOverride ?? resolveVoiceSettings(readConfig().config).wakePhrases;\n\t}\n\n\t// The system engine\'s voice and rate, from picrophone.json\'s `tts.system`.\n\tfunction systemSpeak(): { voiceId?: string; rate: number } {\n\t\tconst settings = resolveVoiceSettings(cfg);\n\t\treturn { voiceId: settings.voice, rate: settings.rate };\n\t}'
+
+      substituteInPlace "$indexTs" \
+        --replace $'\tfunction stopHum() {\n\t\thumming?.kill();\n\t\thumming = null;\n\t}' \
+          $'\tfunction stopAcknowledgment(reason: string) {\n\t\tack?.cancel(reason);\n\t\tack = null;\n\t}\n\n\t// Start this turn\'s acknowledgment timer, dropping a previous turn\'s pending\n\t// one. The phrase is spoken through the reply queue, so two sounds never\n\t// overlap and a barge-in cancels it like any other playback.\n\tfunction startAcknowledgment(ctx: ExtensionContext) {\n\t\tstopAcknowledgment("the turn restarted");\n\t\tconst next = createAcknowledgment({\n\t\t\tdelayMs: ACK_DELAY_MS,\n\t\t\trandom: Math.random,\n\t\t\tacknowledge: (phrase) => enqueueSpeak(phrase, ctx),\n\t\t});\n\t\tack = next;\n\t\tnext.start();\n\t}'
+
+      # A reply that speaks first is its own acknowledgment.
+      substituteInPlace "$indexTs" \
+        --replace $'\t\tif (!spoken) return;\n\t\tspeakQueue.push(spoken);' \
+          $'\t\tif (!spoken) return;\n\t\tstopAcknowledgment("the reply started speaking");\n\t\tspeakQueue.push(spoken);'
+
+      substituteInPlace "$indexTs" \
+        --replace $'\t\tstopHum(); // reading aloud takes over from the thinking sound' \
+          $'\t\tstopAcknowledgment("the reply started speaking");'
+      substituteInPlace "$indexTs" \
+        --replace $'\t\tclearSpeakQueue();\n\t\tstopHum();' \
+          $'\t\tclearSpeakQueue();\n\t\tstopAcknowledgment("speech was interrupted");'
+      substituteInPlace "$indexTs" \
+        --replace $'\t\tstopHum();\n\t\tclearSpeakQueue();' \
+          $'\t\tstopAcknowledgment("voice mode stopped");\n\t\tclearSpeakQueue();'
+      substituteInPlace "$indexTs" \
+        --replace $'\t\tif (!humming) humming = cues?.hum() ?? null;' \
+          $'\t\tstartAcknowledgment(ctx);'
+      substituteInPlace "$indexTs" \
+        --replace $'\t\t\tstopHum();' \
+          $'\t\t\tstopAcknowledgment("the turn ended");'
+
+      # Silence while our own audio plays is our echo, so only a wake phrase
+      # interrupts it; the words after the phrase become the new utterance.
+      substituteInPlace "$indexTs" \
+        --replace $'\t\t\t\tif (muted) break; // our own TTS echo — never mute or send from it' \
+          $'\t\t\t\tif (muted) {\n\t\t\t\t\tconst interruption = detectWake(text, wakePhrases(), "anywhere");\n\t\t\t\t\tif (!interruption.heard || !interruption.rest) break;\n\t\t\t\t\thandleStop(ctx);\n\t\t\t\t\tvoid deliverSpoken(`''${MIC_PREFIX}''${interruption.rest}`, ctx);\n\t\t\t\t\tbreak;\n\t\t\t\t}'
+
+      # A fresh utterance has to open with a wake phrase; what follows it is the
+      # request, word for word.
+      substituteInPlace "$indexTs" \
+        --replace $'\t\t\t\tvoid deliverSpoken(`''${MIC_PREFIX}''${text}`, ctx);' \
+          $'\t\t\t\tconst wake = detectWake(text, wakePhrases(), "start");\n\t\t\t\tif (!wake.heard) break;\n\t\t\t\tif (!wake.rest) {\n\t\t\t\t\t// The phrase alone is not a request: acknowledge it and keep listening.\n\t\t\t\t\tplayChime("blip");\n\t\t\t\t\tbreak;\n\t\t\t\t}\n\t\t\t\tvoid deliverSpoken(`''${MIC_PREFIX}''${wake.rest}`, ctx);'
+
+      # Session-changeable wake phrases, without leaving voice mode.
+      substituteInPlace "$indexTs" \
+        --replace $'\t// Toggle mic mute without leaving voice mode (same effect as saying\n\t// "mute"/"unmute"). No-op unless voice mode is on.\n\tpi.registerCommand("mute", {' \
+          $'\t// Show or set the spoken wake phrases. `/wake reset` drops the session\n\t// override and goes back to picrophone.json.\n\tpi.registerCommand("wake", {\n\t\tdescription: "Show or set the spoken wake phrases (default: jarvis).",\n\t\thandler: async (args, ctx) => {\n\t\t\tconst arg = (args || "").trim();\n\t\t\tif (!arg) {\n\t\t\t\tctx.ui.notify("Wake phrases: " + wakePhrases().join(", ") + ".", "info");\n\t\t\t\treturn;\n\t\t\t}\n\t\t\tif (arg === "reset") {\n\t\t\t\twakeOverride = null;\n\t\t\t\tctx.ui.notify("Wake phrases: " + wakePhrases().join(", ") + ".", "info");\n\t\t\t\treturn;\n\t\t\t}\n\t\t\tconst parsed = parseWakeArgument(arg);\n\t\t\tif (!parsed.ok) {\n\t\t\t\tctx.ui.notify("picrophone: " + parsed.error, "error");\n\t\t\t\treturn;\n\t\t\t}\n\t\t\twakeOverride = parsed.phrases;\n\t\t\tctx.ui.notify("Wake phrases: " + parsed.phrases.join(", ") + ".", "info");\n\t\t},\n\t});\n\n\t// Toggle mic mute without leaving voice mode (same effect as saying\n\t// "mute"/"unmute"). No-op unless voice mode is on.\n\tpi.registerCommand("mute", {'
+
+      # The system engine speaks with the configured voice and rate.
+      substituteInPlace "$indexTs" \
+        --replace $'\t\t\t: prov.speak(text, { engine: cfg.tts.engine, warn });' \
+          $'\t\t\t: prov.speak(text, { engine: cfg.tts.engine, ...systemSpeak(), warn });'
+
+      # Turning voice on states what it will listen for and speak with, so the
+      # wake phrase and the voice are discoverable without the config file.
+      substituteInPlace "$indexTs" \
+        --replace $'\t\t\tctx.ui.notify("Voice on — speak, sends on pause.", "info");' \
+          $'\t\t\tctx.ui.notify(\n\t\t\t\t\t"Voice on — say the wake phrase, then your request. " +\n\t\t\t\t\t\tdescribeVoiceSettings(resolveVoiceSettings(cfg), cfg.tts.engine),\n\t\t\t\t\t"info",\n\t\t\t\t);'
+
+      for needle in \
+        'from "./voice/native/ack-timer.mjs"' \
+        'from "./voice/native/wake-phrases.mjs"' \
+        'from "./voice/native/voice-config.mjs"' \
+        'startAcknowledgment(ctx);' \
+        'stopAcknowledgment("speech was interrupted");' \
+        'stopAcknowledgment("the reply started speaking");' \
+        'stopAcknowledgment("the turn ended");' \
+        'stopAcknowledgment("voice mode stopped");' \
+        'detectWake(text, wakePhrases(), "start")' \
+        'detectWake(text, wakePhrases(), "anywhere")' \
+        'pi.registerCommand("wake", {' \
+        '...systemSpeak(), warn' \
+        'describeVoiceSettings(resolveVoiceSettings(cfg), cfg.tts.engine)' \
+        'system: { rate: DEFAULT_TTS_RATE }' \
+        'wake: { phrases: DEFAULT_WAKE_PHRASES.slice() }'
+      do
+        grep -Fq "$needle" "$indexTs" || {
+          echo "ERROR: extra-extensions.nix: the picrophone voice-settings patch did not apply ('$needle' absent)." >&2
+          echo "       The extension source changed (version bump?); re-verify the substituteInPlace needles against the new index.ts." >&2
+          exit 1
+        }
+      done
+
+      # The hum is gone, not merely unused: nothing starts or stops one any more.
+      ! grep -Fq 'cues?.hum()' "$indexTs" || {
+        echo "ERROR: extra-extensions.nix: index.ts still starts the hum." >&2
+        exit 1
+      }
+      ! grep -Fq 'humming' "$indexTs" || {
+        echo "ERROR: extra-extensions.nix: index.ts still tracks the hum." >&2
+        exit 1
+      }
+
+      # The rate and the voice reach the helper, and never a local process.
+      grep -Fq 'rate: opts.rate,' "$macTs" || {
+        echo "ERROR: extra-extensions.nix: mac.ts does not hand the rate to the helper." >&2
+        exit 1
+      }
+      grep -Fq 'rate?: number;' "$protocolTs" || {
+        echo "ERROR: extra-extensions.nix: SpeakOptions still has no rate." >&2
+        exit 1
+      }
+      grep -Fq 'rate: opts.rate, warn: opts.warn' "$systemTs" || {
+        echo "ERROR: extra-extensions.nix: system.ts does not pass the rate to speak()." >&2
         exit 1
       }
 
@@ -1388,5 +1870,8 @@ extraExtensions
     picrophoneVoiceLaunch
     picrophoneTtsDiagnostics
     picrophoneTtsPlayback
+    picrophoneWakePhrases
+    picrophoneAckTimer
+    picrophoneVoiceConfig
     ;
 }

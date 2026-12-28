@@ -538,6 +538,340 @@
           });
         '';
 
+        # Test for picrophone's wake phrases, whose payload is
+        # extra-extensions.nix's picrophoneWakePhrases. Every case goes through
+        # the payload's own decision logic; nothing here talks to pi, a socket or
+        # an audio device.
+        picrophoneWakePhrasesTest = ''
+          import assert from "node:assert/strict";
+          import { test } from "node:test";
+
+          import {
+            DEFAULT_WAKE_PHRASES,
+            MAX_WAKE_PHRASES,
+            WAKE_PHRASE_MAX_CHARS,
+            detectWake,
+            normalizeWakePhrase,
+            parseWakeArgument,
+            resolveWakePhrases,
+          } from "./wake-phrases.mjs";
+
+          test("a session listens for jarvis until one is configured", () => {
+            assert.deepEqual(DEFAULT_WAKE_PHRASES, ["jarvis"]);
+            assert.deepEqual(resolveWakePhrases(undefined), ["jarvis"]);
+            assert.deepEqual(resolveWakePhrases([]), ["jarvis"]);
+            assert.deepEqual(resolveWakePhrases(["", "   "]), ["jarvis"]);
+            assert.deepEqual(resolveWakePhrases("jarvis"), ["jarvis"], "a bare string is not a list");
+            assert.deepEqual(resolveWakePhrases([42, null]), ["jarvis"]);
+          });
+
+          test("a phrase normalizes to lowercase single-spaced words", () => {
+            assert.equal(normalizeWakePhrase("  Hey,   Jarvis!  "), "hey, jarvis");
+            assert.equal(normalizeWakePhrase("...jarvis..."), "jarvis");
+            assert.equal(normalizeWakePhrase(7), "");
+          });
+
+          test("a fresh utterance must open with the phrase, which is then dropped", () => {
+            assert.deepEqual(detectWake("Jarvis, what's the weather", ["jarvis"], "start"), {
+              heard: true,
+              phrase: "jarvis",
+              rest: "what's the weather",
+            });
+            assert.equal(detectWake("JARVIS open the pod bay doors", ["jarvis"]).rest, "open the pod bay doors");
+            assert.equal(detectWake("jarvis!!!   turn on the lights", ["jarvis"]).rest, "turn on the lights");
+            assert.equal(detectWake("jarvis", ["jarvis"]).rest, "", "the phrase alone is no request");
+          });
+
+          test("a sentence that merely mentions the phrase is not an utterance", () => {
+            assert.equal(detectWake("hey jarvis turn on the lights", ["jarvis"], "start").heard, false);
+            assert.equal(detectWake("could you ask jarvis about it", ["jarvis"], "start").heard, false);
+            assert.equal(detectWake("jarvisonic sound", ["jarvis"], "start").heard, false);
+            assert.equal(detectWake("nothing to hear here", ["jarvis"], "start").heard, false);
+          });
+
+          test("a transcript captured over our own audio may carry the phrase anywhere", () => {
+            assert.deepEqual(detectWake("pop jarvis stop the music", ["jarvis"], "anywhere"), {
+              heard: true,
+              phrase: "jarvis",
+              rest: "stop the music",
+            });
+            assert.equal(detectWake("jarvis what time is it", ["jarvis"], "anywhere").rest, "what time is it");
+            assert.equal(detectWake("jarvisonic", ["jarvis"], "anywhere").heard, false);
+            assert.equal(detectWake("nothing here", ["jarvis"], "anywhere").heard, false);
+            // The echo limitation, stated as behaviour: a phrase buried in our own
+            // speech leaves the words after it as the utterance.
+            assert.equal(detectWake("the jarvis log is long", ["jarvis"], "anywhere").rest, "log is long");
+          });
+
+          test("every phrase the session listens for is tried, earliest match first", () => {
+            assert.equal(detectWake("Computer, dim the lights", ["hey jarvis", "computer"]).rest, "dim the lights");
+            assert.equal(detectWake("hey jarvis dim the lights", ["hey jarvis", "computer"]).rest, "dim the lights");
+            assert.deepEqual(
+              detectWake("jarvis dim the lights", ["lights", "jarvis"], "anywhere"),
+              { heard: true, phrase: "jarvis", rest: "dim the lights" },
+            );
+          });
+
+          test("a phrase list is de-duplicated, bounded and never empty", () => {
+            assert.deepEqual(resolveWakePhrases(["jarvis", "Jarvis", "JARVIS"]), ["jarvis"]);
+            assert.equal(resolveWakePhrases(["a", "b", "c", "d", "e"]).length, MAX_WAKE_PHRASES);
+            assert.deepEqual(resolveWakePhrases(["x".repeat(WAKE_PHRASE_MAX_CHARS + 1)]), ["jarvis"]);
+            assert.deepEqual(resolveWakePhrases(["x".repeat(WAKE_PHRASE_MAX_CHARS)]), ["x".repeat(WAKE_PHRASE_MAX_CHARS)]);
+          });
+
+          test("/wake parses one or more phrases", () => {
+            assert.deepEqual(parseWakeArgument("hey jarvis"), { ok: true, phrases: ["hey jarvis"] });
+            assert.deepEqual(parseWakeArgument("Hey Jarvis, computer"), {
+              ok: true,
+              phrases: ["hey jarvis", "computer"],
+            });
+            assert.deepEqual(parseWakeArgument("jarvis; jarvis"), { ok: true, phrases: ["jarvis"] });
+            assert.equal(parseWakeArgument("").ok, false);
+            assert.equal(parseWakeArgument(undefined).ok, false);
+            assert.match(parseWakeArgument("jarvis, ").error, /may not be blank/);
+            assert.match(parseWakeArgument("a,b,c,d,e").error, /at most/);
+            assert.match(parseWakeArgument("x".repeat(WAKE_PHRASE_MAX_CHARS + 1)).error, /characters/);
+          });
+
+          test("an unusable transcript is never a request", () => {
+            assert.deepEqual(detectWake(undefined, ["jarvis"]), { heard: false, phrase: "", rest: "" });
+            assert.deepEqual(detectWake("jarvis go", []), { heard: false, phrase: "", rest: "" });
+            assert.deepEqual(detectWake(42, ["jarvis"]), { heard: false, phrase: "", rest: "" });
+          });
+        '';
+
+        # Test for picrophone's one spoken acknowledgment per thinking turn, whose
+        # payload is extra-extensions.nix's picrophoneAckTimer. Every case runs on a
+        # fake clock with an injected pick, so nothing here waits or speaks.
+        picrophoneAckTimerTest = ''
+          import assert from "node:assert/strict";
+          import { test } from "node:test";
+
+          import { ACK_DELAY_MS, ACK_PHRASES, createAcknowledgment } from "./ack-timer.mjs";
+
+          function fakeClock() {
+            const timers = [];
+            return {
+              schedule(run, ms) {
+                const timer = { run, ms, cancelled: false };
+                timers.push(timer);
+                return timer;
+              },
+              clear(timer) {
+                timer.cancelled = true;
+              },
+              get pending() {
+                return timers.filter((timer) => !timer.cancelled);
+              },
+              fire() {
+                for (const timer of this.pending) {
+                  timer.cancelled = true;
+                  timer.run();
+                }
+              },
+            };
+          }
+
+          function harness(options = {}) {
+            const clock = fakeClock();
+            const spoken = [];
+            const logs = [];
+            const ack = createAcknowledgment({
+              phrases: options.phrases,
+              delayMs: options.delayMs,
+              random: options.random,
+              acknowledge: (phrase) => spoken.push(phrase),
+              log: (message) => logs.push(message),
+              schedule: (run, ms) => clock.schedule(run, ms),
+              clear: (timer) => clock.clear(timer),
+            });
+            return { ack, clock, spoken, logs };
+          }
+
+          test("a silent turn is acknowledged once, after two seconds", () => {
+            const { ack, clock, spoken } = harness();
+            assert.equal(ACK_DELAY_MS, 2000);
+            ack.start();
+            assert.equal(clock.pending.length, 1);
+            assert.equal(clock.pending[0].ms, 2000, "the acknowledgment waits two seconds");
+            assert.deepEqual(spoken, [], "nothing is said before the delay");
+            clock.fire();
+            assert.equal(spoken.length, 1);
+            assert.ok(ACK_PHRASES.includes(spoken[0]), "a preprogrammed acknowledgment is spoken");
+          });
+
+          test("a reply that speaks first is its own acknowledgment", () => {
+            const { ack, clock, spoken, logs } = harness();
+            ack.start();
+            ack.cancel("the reply started speaking");
+            assert.deepEqual(clock.pending, [], "the timer is cleared, not left to fire");
+            clock.fire();
+            assert.deepEqual(spoken, []);
+            assert.equal(logs.length, 1);
+            assert.match(logs[0], /cancelled \(the reply started speaking\)/);
+          });
+
+          test("the turn ending before the delay cancels the acknowledgment", () => {
+            const { ack, clock, spoken } = harness();
+            ack.start();
+            ack.cancel("the turn ended");
+            clock.fire();
+            assert.deepEqual(spoken, []);
+            assert.deepEqual(clock.pending, []);
+          });
+
+          test("cancelling a fired acknowledgment is silent and changes nothing", () => {
+            const { ack, clock, spoken, logs } = harness();
+            ack.start();
+            clock.fire();
+            ack.cancel("late");
+            assert.equal(spoken.length, 1);
+            assert.equal(logs.filter((line) => line.includes("cancelled")).length, 0);
+          });
+
+          test("a fired acknowledgment never fires twice", () => {
+            const { ack, clock, spoken } = harness();
+            ack.start();
+            clock.fire();
+            ack.start();
+            clock.fire();
+            assert.equal(spoken.length, 1);
+            assert.deepEqual(clock.pending, []);
+          });
+
+          test("starting twice schedules one acknowledgment", () => {
+            const { ack, clock, spoken } = harness();
+            ack.start();
+            ack.start();
+            assert.equal(clock.pending.length, 1);
+            clock.fire();
+            assert.equal(spoken.length, 1);
+          });
+
+          test("the pick is random, bounded and never undefined", () => {
+            for (const [draw, want] of [
+              [() => 0, ACK_PHRASES[0]],
+              [() => 0.999, ACK_PHRASES[ACK_PHRASES.length - 1]],
+              [() => 1, ACK_PHRASES[ACK_PHRASES.length - 1]],
+              [() => Number.NaN, ACK_PHRASES[0]],
+              [() => -1, ACK_PHRASES[0]],
+            ]) {
+              const { ack, clock, spoken } = harness({ random: draw });
+              ack.start();
+              clock.fire();
+              assert.deepEqual(spoken, [want]);
+            }
+          });
+
+          test("a session with no acknowledgment text says nothing", () => {
+            const { ack, clock, spoken } = harness({ phrases: [] });
+            ack.start();
+            assert.deepEqual(clock.pending, []);
+            clock.fire();
+            assert.deepEqual(spoken, []);
+          });
+        '';
+
+        # Test for picrophone's system voice settings, whose payload is
+        # extra-extensions.nix's picrophoneVoiceConfig. The cases are the on-disk
+        # shapes a session can meet: a file written before `tts.system` and `wake`
+        # existed, one the agent edited, and one the schema would have rejected.
+        picrophoneVoiceConfigTest = ''
+          import assert from "node:assert/strict";
+          import { test } from "node:test";
+
+          import {
+            DEFAULT_TTS_RATE,
+            TTS_RATE_MAX,
+            TTS_RATE_MIN,
+            describeVoiceSettings,
+            normalizeRate,
+            resolveVoiceSettings,
+          } from "./voice-config.mjs";
+          import { DEFAULT_WAKE_PHRASES } from "./wake-phrases.mjs";
+
+          const OLD_FILE = {
+            version: 2,
+            stt: { engine: "whisper", whisper: { model: "base" } },
+            tts: { engine: "av", qwen: { voice: "aiden" } },
+          };
+
+          test("a file written before these sections existed keeps working", () => {
+            assert.deepEqual(resolveVoiceSettings(OLD_FILE), {
+              voice: undefined,
+              rate: DEFAULT_TTS_RATE,
+              wakePhrases: DEFAULT_WAKE_PHRASES,
+            });
+          });
+
+          test("nothing at all resolves to the defaults", () => {
+            for (const config of [undefined, null, 42, "config", [], {}]) {
+              const settings = resolveVoiceSettings(config);
+              assert.equal(settings.voice, undefined);
+              assert.equal(settings.rate, DEFAULT_TTS_RATE);
+              assert.deepEqual(settings.wakePhrases, DEFAULT_WAKE_PHRASES);
+            }
+          });
+
+          test("the default rate is 1.3 times the engine default and inside the window", () => {
+            assert.equal(DEFAULT_TTS_RATE, 1.3);
+            assert.ok(TTS_RATE_MIN < DEFAULT_TTS_RATE && DEFAULT_TTS_RATE <= TTS_RATE_MAX);
+          });
+
+          test("a configured voice and rate are honored", () => {
+            const settings = resolveVoiceSettings({
+              ...OLD_FILE,
+              tts: { ...OLD_FILE.tts, system: { voice: " com.apple.voice.compact.en-US.Samantha ", rate: 1.15 } },
+            });
+            assert.equal(settings.voice, "com.apple.voice.compact.en-US.Samantha");
+            assert.equal(settings.rate, 1.15);
+          });
+
+          test("an unusable rate falls back to the default instead of a session", () => {
+            for (const rate of [0.1, 2.5, -1, 0, Number.NaN, Number.POSITIVE_INFINITY, "1.3", null, true]) {
+              assert.equal(normalizeRate(rate), DEFAULT_TTS_RATE, "rate " + String(rate));
+            }
+            assert.equal(normalizeRate(TTS_RATE_MIN), TTS_RATE_MIN);
+            assert.equal(normalizeRate(TTS_RATE_MAX), TTS_RATE_MAX);
+          });
+
+          test("an unset voice leaves the engine's own default in place", () => {
+            for (const voice of [undefined, "", "   ", 42, null]) {
+              const settings = resolveVoiceSettings({ tts: { system: { voice } } });
+              assert.equal(settings.voice, undefined, "voice " + String(voice));
+            }
+          });
+
+          test("a configured wake phrase list wins over the default", () => {
+            assert.deepEqual(resolveVoiceSettings({ wake: { phrases: ["Hey Jarvis"] } }).wakePhrases, [
+              "hey jarvis",
+            ]);
+            assert.deepEqual(resolveVoiceSettings({ wake: {} }).wakePhrases, DEFAULT_WAKE_PHRASES);
+            assert.deepEqual(resolveVoiceSettings({ wake: { phrases: [] } }).wakePhrases, DEFAULT_WAKE_PHRASES);
+          });
+
+          test("the settings describe themselves for a notice", () => {
+            assert.equal(
+              describeVoiceSettings({ rate: 1.3, wakePhrases: ["jarvis"] }, "av"),
+              "rate 1.3x, engine default voice, wake jarvis",
+            );
+            assert.equal(
+              describeVoiceSettings({ voice: "Samantha", rate: 1.5, wakePhrases: ["hey jarvis", "computer"] }, "say"),
+              "rate 1.5x, voice Samantha, wake hey jarvis, computer",
+            );
+          });
+
+          test("the notice never claims a rate the engine cannot take", () => {
+            for (const engine of ["qwen", "auto", undefined, "", "open"]) {
+              assert.equal(
+                describeVoiceSettings({ rate: 1.3, wakePhrases: ["jarvis"] }, engine),
+                "rate 1.3x (only av and say have a rate), engine default voice, wake jarvis",
+                "engine " + String(engine),
+              );
+            }
+          });
+        '';
+
         # Test for picrophone's `picrophone tts` playback diagnostics, whose
         # payload is extra-extensions.nix's picrophoneTtsDiagnostics. Every path is
         # driven by a fake child and an explicit timeout, so nothing here spawns a
@@ -784,6 +1118,7 @@
               text: options.text === undefined ? SPOKEN : options.text,
               engine: options.engine,
               voiceId: options.voiceId,
+              rate: options.rate,
               env: options.env || {},
               log: (message) => logs.push(message),
               connect: (path) => {
@@ -826,10 +1161,14 @@
           });
 
           test("one authenticated request carries the text and names no executable", () => {
+            // The rate on the request is the configured factor of the engine's
+            // own default: the host helper, not this sandbox, translates it into
+            // the units picrophone's --rate takes.
             const { handle, socket, clock, errors, closes, logs } = harness({
               env: enabled,
               engine: "av",
               voiceId: "com.apple.voice.compact.en-US.Samantha",
+              rate: 1.3,
             });
 
             assert.equal(socket.written.length, 0, "the request waits for the text");
@@ -845,6 +1184,7 @@
               text: SPOKEN,
               engine: "av",
               voice: "com.apple.voice.compact.en-US.Samantha",
+              rate: 1.3,
             });
             assert.equal(socket.written[0].includes("picrophone"), false, "the request names no executable");
             assert.equal(socket.written[0].includes("Picrophone.app"), false, "the request names no app");
@@ -858,11 +1198,24 @@
             assert.equal(socket.destroyed, true, "the request socket is released");
           });
 
-          test("an unset engine and voice are left out of the request", () => {
+          test("an unset engine, voice and rate are left out of the request", () => {
             const { handle, socket } = harness({ env: enabled });
             handle.stdin.end(SPOKEN);
             socket.emit("connect");
             assert.deepEqual(Object.keys(JSON.parse(socket.written[0]).tts), ["text"]);
+          });
+
+          test("a rate the configuration did not resolve is not sent as a number", () => {
+            for (const rate of [undefined, Number.NaN, Infinity]) {
+              const { handle, socket } = harness({ env: enabled, rate });
+              handle.stdin.end(SPOKEN);
+              socket.emit("connect");
+              assert.deepEqual(
+                Object.keys(JSON.parse(socket.written[0]).tts),
+                ["text"],
+                "rate " + String(rate) + " must not travel",
+              );
+            }
           });
 
           test("the close reports a finished playback, not an accepted request", () => {
@@ -2225,6 +2578,263 @@
                 if grep -Fq 'args.slice(0)' "$mac"; then
                   fail "mac.ts sends the app bundle to the host helper"
                 fi
+
+                touch $out
+              '';
+
+          # picrophone's wake phrases (see extra-extensions.nix's
+          # picrophoneWakePhrases and IMPLEMENTERS.md "Voice input"). The payload's
+          # decision logic runs under `node --test`, and the index.ts the build
+          # actually ships is asserted to gate every utterance through it -- for a
+          # fresh utterance, for an interruption over our own audio, and without
+          # swallowing the bare stop and mute words.
+          picrophone-wake-phrases =
+            pkgs.runCommand "picrophone-wake-phrases-check"
+              {
+                nativeBuildInputs = [
+                  pkgs.bash
+                  pkgs.coreutils
+                  pkgs.gnugrep
+                  pkgs.nodejs_24
+                ];
+                wakePhrases = self.packages.${system}.pi-extra-extensions.picrophoneWakePhrases;
+                wakePhrasesTest = picrophoneWakePhrasesTest;
+                bundle = self.packages.${system}.pi-extra-extensions;
+              }
+              ''
+                set -eu
+                work="$PWD/work"
+                mkdir -p "$work/home" "$work/tmp"
+                export HOME="$work/home"
+                export TMPDIR="$work/tmp"
+
+                fail() {
+                  echo "picrophone-wake-phrases-check FAIL: $*" >&2
+                  exit 1
+                }
+
+                # Byte-identical to what installPhase writes beside mac.ts.
+                printf '%s' "$wakePhrases" > "$work/wake-phrases.mjs"
+                printf '%s' "$wakePhrasesTest" > "$work/wake-phrases.test.mjs"
+
+                (cd "$work" && node --test wake-phrases.test.mjs) ||
+                  fail "the wake-phrase tests failed"
+
+                native="$bundle/node_modules/picrophone/extension/voice/native"
+                index="$bundle/node_modules/picrophone/extension/index.ts"
+                [ -f "$native/wake-phrases.mjs" ] || fail "the built bundle is missing $native/wake-phrases.mjs"
+                [ -f "$index" ] || fail "the built bundle is missing $index"
+                cmp -s "$work/wake-phrases.mjs" "$native/wake-phrases.mjs" ||
+                  fail "the module beside mac.ts is not the payload this check ran"
+
+                for needle in \
+                  'from "./voice/native/wake-phrases.mjs"' \
+                  'const wake = detectWake(' \
+                  'detectWake(text, wakePhrases(), "start")' \
+                  'const interruption = detectWake(' \
+                  'detectWake(text, wakePhrases(), "anywhere")' \
+                  'wake.rest' \
+                  'if (!wake.heard) break;' \
+                  'playChime("blip");' \
+                  'wakeOverride = parsed.phrases;' \
+                  'pi.registerCommand("wake", {'
+                do
+                  grep -Fq "$needle" "$index" ||
+                    fail "index.ts is not wired to the wake phrases ('$needle' absent)"
+                done
+
+                # A bare stop or mute word is still heard without a wake phrase:
+                # the wake gate sits after both, so "stop" and "mute" keep working
+                # as they always did.
+                stop_line=$(grep -n 'if (muted ? containsStopWord(text) : isStopWord(text)) {' "$index" | head -1 | cut -d: -f1)
+                mute_line=$(grep -n 'if (isMuteWord(text)) {' "$index" | head -1 | cut -d: -f1)
+                gate_line=$(grep -n 'const wake = detectWake(' "$index" | head -1 | cut -d: -f1)
+                [ -n "$stop_line" ] && [ -n "$mute_line" ] && [ -n "$gate_line" ] ||
+                  fail "index.ts no longer decides stop, mute and wake in one place"
+                [ "$stop_line" -lt "$gate_line" ] ||
+                  fail "the wake gate runs before the stop word, so a bare stop would be ignored"
+                [ "$mute_line" -lt "$gate_line" ] ||
+                  fail "the wake gate swallowed the bare mute word"
+
+                touch $out
+              '';
+
+          # picrophone's one spoken acknowledgment per thinking turn (see
+          # extra-extensions.nix's picrophoneAckTimer): the timer's state machine
+          # runs under `node --test` on a fake clock, and index.ts is asserted to
+          # replace upstream's hum with it and to cancel it on every outcome.
+          picrophone-ack-timer =
+            pkgs.runCommand "picrophone-ack-timer-check"
+              {
+                nativeBuildInputs = [
+                  pkgs.bash
+                  pkgs.coreutils
+                  pkgs.gnugrep
+                  pkgs.nodejs_24
+                ];
+                ackTimer = self.packages.${system}.pi-extra-extensions.picrophoneAckTimer;
+                ackTimerTest = picrophoneAckTimerTest;
+                bundle = self.packages.${system}.pi-extra-extensions;
+              }
+              ''
+                set -eu
+                work="$PWD/work"
+                mkdir -p "$work/home" "$work/tmp"
+                export HOME="$work/home"
+                export TMPDIR="$work/tmp"
+
+                fail() {
+                  echo "picrophone-ack-timer-check FAIL: $*" >&2
+                  exit 1
+                }
+
+                printf '%s' "$ackTimer" > "$work/ack-timer.mjs"
+                printf '%s' "$ackTimerTest" > "$work/ack-timer.test.mjs"
+
+                (cd "$work" && node --test ack-timer.test.mjs) ||
+                  fail "the acknowledgment timer tests failed"
+
+                native="$bundle/node_modules/picrophone/extension/voice/native"
+                index="$bundle/node_modules/picrophone/extension/index.ts"
+                [ -f "$native/ack-timer.mjs" ] || fail "the built bundle is missing $native/ack-timer.mjs"
+                [ -f "$index" ] || fail "the built bundle is missing $index"
+                cmp -s "$work/ack-timer.mjs" "$native/ack-timer.mjs" ||
+                  fail "the module beside mac.ts is not the payload this check ran"
+
+                for needle in \
+                  'from "./voice/native/ack-timer.mjs"' \
+                  'startAcknowledgment(ctx);' \
+                  'stopAcknowledgment("the reply started speaking");' \
+                  'stopAcknowledgment("the turn ended");' \
+                  'stopAcknowledgment("voice mode stopped");' \
+                  'stopAcknowledgment("speech was interrupted");' \
+                  'ack?.cancel(reason);' \
+                  'acknowledge: (phrase) => enqueueSpeak(phrase, ctx),'
+                do
+                  grep -Fq "$needle" "$index" ||
+                    fail "index.ts is not wired to the acknowledgment ('$needle' absent)"
+                done
+
+                # The phrase is spoken through the reply queue, which is what keeps
+                # one sound from starting on top of another.
+                [ "$(grep -Fc 'stopAcknowledgment("the reply started speaking");' "$index")" -ge 2 ] ||
+                  fail "a reply no longer cancels the pending acknowledgment"
+
+                # The hum is gone, not merely unused.
+                for gone in 'cues?.hum()' 'stopHum' 'humming';
+                do
+                  if grep -Fq "$gone" "$index"; then
+                    fail "index.ts still carries the hum ('$gone' present)"
+                  fi
+                done
+
+                touch $out
+              '';
+
+          # picrophone's system voice settings (see extra-extensions.nix's
+          # picrophoneVoiceConfig): the config-compatibility rules run under
+          # `node --test`, and the built index.ts, mac.ts and system.ts are asserted
+          # to carry the voice and the rate out to the host helper -- never to a
+          # local process.
+          picrophone-voice-settings =
+            pkgs.runCommand "picrophone-voice-settings-check"
+              {
+                nativeBuildInputs = [
+                  pkgs.bash
+                  pkgs.coreutils
+                  pkgs.gnugrep
+                  pkgs.nodejs_24
+                ];
+                voiceConfig = self.packages.${system}.pi-extra-extensions.picrophoneVoiceConfig;
+                voiceConfigTest = picrophoneVoiceConfigTest;
+                wakePhrases = self.packages.${system}.pi-extra-extensions.picrophoneWakePhrases;
+                helper = ./voice-launch-helper/main.go;
+                bundle = self.packages.${system}.pi-extra-extensions;
+              }
+              ''
+                set -eu
+                work="$PWD/work"
+                mkdir -p "$work/home" "$work/tmp"
+                export HOME="$work/home"
+                export TMPDIR="$work/tmp"
+
+                fail() {
+                  echo "picrophone-voice-settings-check FAIL: $*" >&2
+                  exit 1
+                }
+
+                printf '%s' "$voiceConfig" > "$work/voice-config.mjs"
+                printf '%s' "$wakePhrases" > "$work/wake-phrases.mjs"
+                printf '%s' "$voiceConfigTest" > "$work/voice-config.test.mjs"
+
+                (cd "$work" && node --test voice-config.test.mjs) ||
+                  fail "the voice settings tests failed"
+
+                native="$bundle/node_modules/picrophone/extension/voice/native"
+                index="$bundle/node_modules/picrophone/extension/index.ts"
+                mac="$native/mac.ts"
+                system="$bundle/node_modules/picrophone/extension/voice/tts/system.ts"
+                protocol="$bundle/node_modules/picrophone/extension/voice/protocol.ts"
+                for f in "$native/voice-config.mjs" "$index" "$mac" "$system" "$protocol";
+                do
+                  [ -f "$f" ] || fail "the built bundle is missing $f"
+                done
+                cmp -s "$work/voice-config.mjs" "$native/voice-config.mjs" ||
+                  fail "the module beside mac.ts is not the payload this check ran"
+
+                for needle in \
+                  'from "./voice/native/voice-config.mjs"' \
+                  'system: Type.Optional(' \
+                  'rate: Type.Optional(Type.Number({ minimum: TTS_RATE_MIN, maximum: TTS_RATE_MAX })),' \
+                  'phrases: Type.Optional(' \
+                  'system: { rate: DEFAULT_TTS_RATE }' \
+                  'wake: { phrases: DEFAULT_WAKE_PHRASES.slice() }' \
+                  'const settings = resolveVoiceSettings(cfg);' \
+                  'resolveVoiceSettings(readConfig().config).wakePhrases' \
+                  '...systemSpeak(), warn'
+                do
+                  grep -Fq "$needle" "$index" ||
+                    fail "index.ts does not carry the voice settings ('$needle' absent)"
+                done
+
+                # The voice and the rate reach the helper's request, and nothing
+                # in the sandbox builds them into a command line.
+                grep -Fq 'rate?: number;' "$protocol" || fail "SpeakOptions has no rate"
+                grep -Fq 'voiceId: opts.voiceId, rate: opts.rate, warn: opts.warn' "$system" ||
+                  fail "the system provider does not pass the voice and rate on"
+                grep -Fq 'rate: opts.rate,' "$mac" || fail "mac.ts does not hand the rate to the helper"
+                if grep -Fq 'args.push("--rate"' "$mac"; then
+                  fail "mac.ts still builds a tts command line inside the sandbox"
+                fi
+
+                # The window the extension normalizes a rate into is the window the
+                # host helper accepts: the two are written in different languages,
+                # and a rate the extension allows must never be refused on the way
+                # through the helper.
+                grep -Fq 'TTS_RATE_MIN = 0.5' "$work/voice-config.mjs" ||
+                  fail "the extension's rate window no longer starts at 0.5"
+                grep -Fq 'TTS_RATE_MAX = 2.0' "$work/voice-config.mjs" ||
+                  fail "the extension's rate window no longer ends at 2.0"
+                grep -Fq 'ttsRateMin = 0.5' "$helper" ||
+                  fail "the host helper's rate window no longer starts at 0.5"
+                grep -Fq 'ttsRateMax = 2.0' "$helper" ||
+                  fail "the host helper's rate window no longer ends at 2.0"
+
+                # The rate a request names is a factor of each engine's own
+                # default, and the helper owns the translation: a native AV rate
+                # and a words-per-minute integer are what reach picrophone's argv,
+                # never the factor itself.
+                grep -Fq 'avDefaultRate = 0.5' "$helper" ||
+                  fail "the host helper's AV default rate is no longer 0.5"
+                grep -Fq 'sayDefaultWPM = 175' "$helper" ||
+                  fail "the host helper's say default rate is no longer 175 words per minute"
+                grep -Fq 'nativeRate(o.engine, o.rate)' "$helper" ||
+                  fail "the host helper no longer translates the rate factor before its argv"
+
+                # The notice names the engines the rate does not reach, so a qwen
+                # or auto session is never told it speaks at a rate of its own.
+                grep -Fq 'only av and say have a rate' "$work/voice-config.mjs" ||
+                  fail "the voice notice no longer says which engines take a rate"
 
                 touch $out
               '';

@@ -520,6 +520,88 @@ Transcription defaults to upstream's WhisperKit `base` model; replies use
 `AVSpeechSynthesizer`. Upstream's `docs/engines.md` is the reference for
 swapping engines. macOS 13 or newer is required.
 
+### Wake phrase, voice and speaking rate
+
+Three session settings live in `PI_CODING_AGENT_DIR/picrophone.json` (inside
+the sandbox that is `/var/lib/pi/.pi/agent/picrophone.json`), the file
+picrophone seeds on its first `/voice`. Both new sections are optional, so a
+file written before they existed still loads and simply gets the defaults.
+
+```json
+{
+  "version": 2,
+  "stt": { "engine": "whisper", "whisper": { "model": "base" } },
+  "tts": {
+    "engine": "av",
+    "system": { "voice": "com.apple.voice.compact.en-US.Samantha", "rate": 1.3 },
+    "qwen": { "voice": "aiden" }
+  },
+  "wake": { "phrases": ["jarvis"] }
+}
+```
+
+- **`wake.phrases`** — the spoken wake phrases, default `jarvis`. A fresh
+  utterance has to *open* with one of them (case, spacing and surrounding
+  punctuation do not matter, and whole words only, so `jarvisonic` is not
+  `jarvis`); everything after the phrase is the request, word for word. A phrase
+  on its own is not a request: it plays a short earcon and nothing is sent. Set
+  it to what you actually say — `["hey jarvis"]` is a different phrase from
+  `["jarvis"]`. `/wake` shows them, `/wake hey jarvis, computer` sets them for
+  this session (at most four, 40 characters each) and `/wake reset` goes back
+  to the file. The file itself is re-read per utterance, so editing it applies
+  without restarting voice mode.
+- **The bare control words are unaffected.** `stop`/`cancel`/`wait` still
+  interrupt with no wake phrase (strict when nothing is playing, loose while we
+  speak), and `mute`/`unmute` still work bare. While our own reply is playing
+  the transcript is our echo, so only a wake phrase is heard there — and it may
+  sit anywhere in the garbled line: the words after it become the new utterance
+  and the playback is cut. See "Unverified" for how reliable that is on
+  hardware.
+- **`tts.system.voice`** — the AVSpeech voice identifier used when `tts.engine`
+  is `av` or `auto`. It is one `--voice` on this session's own synth, never a
+  system-wide macOS voice setting. Omit it to keep the engine's default voice.
+- **`tts.system.rate`** — the speaking rate as a multiple of the engine's own
+  default, `1.3` unless you say otherwise; the accepted range is `0.5`–`2.0` and
+  anything else falls back to `1.3`. It is a factor, never a rate in the synth's
+  own units, because the engines behind picrophone do not share one. The host
+  helper translates it per engine: `av` takes an absolute `AVSpeechUtterance`
+  rate, where the voice's default is `0.5` and macOS clamps to `0`–`1`, so `1.3`
+  arrives as `--rate 0.65`; `say` takes whole words per minute, where the default
+  is `175`, so `1.3` arrives as `--rate 228`. `qwen` has no rate control at all,
+  and an `auto` (or unpinned) engine may resolve to one that has none, so neither
+  is handed a rate: they speak at their own default and the `/voice` notice says
+  so. The extension normalizes into the same window the helper validates, so a
+  rate the extension allows is never refused on the way to the synth.
+
+Settings are read when voice mode starts (`/voice` off, then on) — except the
+wake phrases, which are read per utterance.
+
+**Auditioning voices.** Do not take anyone's word for which voice is best:
+listen to them. From the host, as yourself (the pinned binary is readable):
+
+```sh
+BIN=/var/lib/pi/.pi/agent/extensions/node_modules/picrophone-darwin/bin/picrophone
+"$BIN" voices                                   # one JSON line per installed voice
+# av: an absolute AVSpeechUtterance rate, 0..1, where 0.5 is the default
+"$BIN" tts --voice 'com.apple.voice.compact.en-US.Samantha' --rate 0.65 <<< "This is the reply you would hear."
+# say: whole words per minute, where 175 is the default
+"$BIN" tts --engine say --voice Samantha --rate 228 <<< "This is the reply you would hear."
+```
+
+The `--rate` here is the engine's own unit, not the `tts.system.rate` factor: a
+configured `1.3` is `0.65` for `av` and `228` for `say`.
+
+Each `voices` line carries `id`, `name`, `language` and `quality`. Put the `id`
+you like into `tts.system.voice`, run `/voice` off and on again, and that voice
+speaks the replies.
+
+**The thinking acknowledgment.** Upstream played a looping hum while the agent
+worked. This stack plays one short preprogrammed acknowledgment instead
+("Mm-hm.", "On it.", "One moment.", picked at random) once the turn has been
+silent for two seconds, and not at all if a reply starts speaking first. It
+travels through the same playback queue as the reply, so the two never overlap,
+and a barge-in, a stop, `/voice` off or the end of the turn cancels it.
+
 ### First use: app, permissions, model
 
 The extension is a thin client: recording and transcription happen in a
@@ -655,7 +737,7 @@ One narrow sandbox grant exists for voice input, and nothing else:
 - **The request, and what the helper refuses.** One newline-terminated JSON
   object per connection, carrying exactly one of a launch
   (`{"token": ..., "argv": [...]}`) or a playback
-  (`{"token": ..., "tts": {"text": ..., "engine": ..., "voice": ...}}`). The
+  (`{"token": ..., "tts": {"text": ..., "engine": ..., "voice": ..., "rate": ...}}`). The
   helper refuses a request that carries both or neither. For a launch it
   (a) compares the token in constant time, (b) accepts only picrophone's own
   `stt` option list — `--socket`, `--silence-ms`, `--locale`, `--on-device`,
@@ -668,11 +750,12 @@ One narrow sandbox grant exists for voice input, and nothing else:
   choice: the read-only `pi-extra-extensions` store output, refused unless it
   is inside `/nix/store`, named `Picrophone.app` and not group/other-writable.
   Launch failures come back as one bounded message quoting `open`'s stderr.
-  A playback is bounded to 32 KiB of text, an engine from `auto|av|say|qwen`
-  and a voice identifier, and runs the `picrophone` binary from that same
-  bundle with the text on stdin; it answers after the audio finished, reports
-  only a status or signal, and is killed as a process group if the connection
-  closes, the bound expires or the helper shuts down.
+  A playback is bounded to 32 KiB of text, an engine from `auto|av|say|qwen`,
+  a voice identifier and a rate factor between `0.5` and `2.0` that the helper
+  translates into the named engine's own units, and runs the `picrophone` binary
+  from that same bundle with the text on stdin; it answers after the audio
+  finished, reports only a status or signal, and is killed as a process group if
+  the connection closes, the bound expires or the helper shuts down.
   Without `--voice` there is no helper and no fallback: `/voice` reports that
   voice input is not enabled for this session and that it should be relaunched
   with `start-agent.sh --voice`, which is also what a `nix run .#shell`
@@ -821,7 +904,15 @@ decision:
    the helper runs it, streams the text on stdin and reports the real status is
    pinned by its own tests and the extension's, but whether audio actually
    reaches the speakers this way has not been exercised on hardware.
-6. **Resource cleanup.** The microphone is held by the app, not by `pi`. If a
+6. **Wake detection while we speak.** The transcript captured over our own
+   playback is our echo mixed with the user, so the wake phrase is accepted
+   anywhere in it and the words after it are taken as the new utterance. Nobody
+   has measured how often that fires on a false positive (our own reply saying
+   the phrase) or loses the start of the user's sentence. Nothing here depends
+   on it for safety: a bare `stop`/`cancel`, `/voice` off and `/mute` all work
+   without it, and the wake gate applies only to spoken utterances — never to a
+   typed message or a slash command.
+7. **Resource cleanup.** The microphone is held by the app, not by `pi`. If a
    session dies mid-recording, or you change `--name` with a recording open,
    quit the helper (`osascript -e 'quit app "Picrophone"'`) and remove any
    stale socket left under the payload's `tmpdir()/picrophone` before
@@ -844,16 +935,21 @@ Run these in order and record the outcome of each:
    (`pgrep -fl Picrophone`). While a recording is open, `ls -l /tmp/picrophone`
    should show the live `stt-*.sock` — if it never appears, the bind grant is
    not what the extension needs and the transcript will report the error.
-4. Grant microphone and Speech Recognition when prompted, then `/voice` and
-   speak, pausing at the end → the transcript is sent and the reply is
-   spoken.
-5. `/voice` once more → push-to-talk: hold, release → the transcript lands in
-   the editor unsent and nothing is spoken.
-6. `ls ~/Library/Caches/picrophone` → the WhisperKit model is cached there
+4. Grant microphone and Speech Recognition when prompted, then say
+   "Jarvis, what time is it" → the wake phrase is stripped, `what time is it`
+   is sent, and the reply is spoken at 1.3 times the voice's default rate.
+   `/wake` reports `jarvis`; say "what time is it" on its own → nothing is sent.
+5. While the reply is speaking, say "stop" (or "Jarvis, stop") → the playback
+   is cut. Say a bare "mute", then "unmute" → dictation pauses and resumes
+   without leaving voice mode.
+6. Start a turn that takes more than two seconds ("Jarvis, read the file and
+   summarise it") → one short acknowledgment is spoken, once, and the reply
+   takes over from it.
+7. `ls ~/Library/Caches/picrophone` → the WhisperKit model is cached there
    after the first successful transcription.
-7. End the session, then confirm no `Picrophone` process survives and no
+8. End the session, then confirm no `Picrophone` process survives and no
    socket is left behind.
-8. Relaunch and repeat step 3 → the app starts without re-prompting for
+9. Relaunch and repeat step 3 → the app starts without re-prompting for
    permissions and without re-downloading the model.
 
 ## Agent skills (build-time, pinned)

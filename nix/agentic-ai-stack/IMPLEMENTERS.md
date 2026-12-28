@@ -1213,6 +1213,65 @@ before stderr is buffered, so the log file and the notification stay free of
 it. Both modules are pure — mac.ts injects the sinks and the safety bound — which
 is what makes them testable without a process.
 
+**Wake phrases, the system voice, and the thinking acknowledgment.** Three more
+Nix-written payloads beside `mac.ts` (`wake-phrases.mjs`, `voice-config.mjs`,
+`ack-timer.mjs`) hold the decision logic `index.ts` is patched to call, so each
+stays pure and runs under `node --test` in its own check:
+
+- `wake-phrases.mjs` gates every final transcript. `detectWake(text, phrases,
+  mode)` returns `{heard, phrase, rest}`, where `rest` is the speaker's own words
+  after the phrase: `mode: "start"` is a fresh utterance (`^`-anchored, whole
+  words only, punctuation-insensitive, so an ordinary sentence that merely
+  mentions the phrase is not an utterance), while `mode: "anywhere"` is a
+  transcript captured over our own playback, where the echo garbles whatever
+  precedes the phrase. Phrases are normalized (lowercase, single spaces, no
+  surrounding punctuation), de-duplicated, capped at four of 40 characters, and
+  default to `["jarvis"]`. The bare control words deliberately sit BEFORE the
+  gate in `index.ts`, so `stop`/`cancel`/`wait` and `mute`/`unmute` keep working
+  without a wake phrase, and the gate only ever decides spoken input. `/wake`
+  sets the phrases for the session (`wakeOverride`); otherwise `picrophone.json`'s
+  `wake.phrases` are re-read per utterance, which is what makes a config edit
+  apply without restarting voice mode.
+- `voice-config.mjs` resolves `tts.system.voice`, `tts.system.rate` and the wake
+  phrase list out of a parsed `picrophone.json`. It never trusts the schema: both
+  sections are OPTIONAL, so a file written before they existed keeps working (the
+  `version` field is not what gates them), and an unusable value falls back
+  instead of failing a session. The rate is a FACTOR of the engine's own default
+  speaking rate, never a rate in any engine's units: default `1.3`, accepted in
+  `0.5`–`2.0`, the same window the host helper enforces, which
+  `picrophone-voice-settings` cross-checks in both languages. Only `av` and `say`
+  have a rate at all, so `describeVoiceSettings(settings, engine)` names the
+  engines a rate does not reach instead of letting a `qwen` or `auto` session read
+  as paced.
+- `ack-timer.mjs` replaces upstream's looping hum with ONE spoken acknowledgment
+  per thinking turn: `createAcknowledgment({delayMs, random, acknowledge})`
+  schedules at 2s, fires only if nothing has spoken yet, and settles once, so a
+  reply that speaks first, a turn that ends, a barge-in and `/voice` off all
+  cancel it silently. `index.ts` starts it from `agent_start`, cancels it from
+  `enqueueSpeak`/`drainSpeak`, `handleStop`, `stopVoice` and `agent_end`, and
+  speaks the phrase through the ordinary reply queue — which is what serializes
+  it against the reply and lets a barge-in kill it like any other playback. No
+  `cues.hum()` call is left in `index.ts` (the provider API stays, unused,
+  upstream's own).
+
+The voice and the rate travel exactly like the text: `SpeakOptions.rate` ->
+`system.ts` -> `speak()` -> `requestTtsPlayback({..., rate})` -> the helper's
+`tts` request, which validates the factor against `ttsRateMin`/`ttsRateMax`
+(`0.5`–`2.0`) and hands it to `nativeRate(engine, factor)` — the one place the
+factor becomes the units an engine actually takes. `av` takes an absolute
+`AVSpeechUtterance` rate: the factor times `avDefaultRate` (`0.5`), rounded to
+three decimals and clamped to the `0`–`1` macOS accepts, so the default `1.3`
+reaches the binary as `--rate 0.65`. `say` takes whole words per minute: the
+factor times `sayDefaultWPM` (`175`), so `1.3` arrives as `--rate 228`. `qwen`
+has no rate control, and an `auto` or unpinned engine may resolve to one that has
+none, so those requests carry no `--rate` at all and the helper logs that the rate
+was left at the engine's default — a playback never reads as paced when it is
+not. `--voice` and `--rate` are the binary's own options, so nothing here writes
+a macOS-wide voice setting: a configured voice is one flag
+on this session's own synth. Auditioning is a host-side command in README.md
+rather than a hardcoded choice, because which voice is best is not a decision
+this stack should pretend to make.
+
 **The one socket grant.** `pi` binds the socket the app connects to
 (`tmpdir()/picrophone/stt-<pid>-<time>.sock`), and Seatbelt treats a pathname
 AF_UNIX `bind(2)` as a NETWORK operation: `/tmp` being read-write says nothing
@@ -1349,14 +1408,18 @@ the launcher) is the only way it starts:
   `Picrophone.app` bundle, refused unless it is inside `/nix/store`, named
   `Picrophone.app` and not group/other-writable — never anything from a
   request. No shell is involved anywhere.
-- **The playback request.** `{"token": ..., "tts": {"text", "engine", "voice"}}`,
+- **The playback request.** `{"token": ..., "tts": {"text", "engine", "voice", "rate"}}`,
   whose line is bounded to 32 KiB of text. The engine is `auto`, `av`, `say`,
   `qwen` or absent; the voice is a bounded voice-identifier pattern or absent;
-  the text must be non-blank, valid UTF-8, NUL-free and inside the bound. The
+  the rate is a JSON number in `0.5`–`2.0` or absent (`ttsRateMin`/`ttsRateMax`,
+  the same factor window the extension normalizes into, which `nativeRate` then
+  turns into the engine's own units); the text must be non-blank, valid UTF-8,
+  NUL-free and inside the bound. The
   child is the `picrophone` CLI in the same validated `--app` directory (never
   a request-supplied path), run with the fixed argv `tts [--engine <e>]
-  [--voice <v>]` and the text on its **stdin** — never in argv, the
-  environment, a file or a log. Its stdout and stderr are discarded rather
+  [--voice <v>] [--rate <r>]` — the last in that engine's own units, and absent
+  for an engine that has no rate — and the text on its **stdin** — never in argv,
+  the environment, a file or a log. Its stdout and stderr are discarded rather
   than quoted, because an engine may echo the text; a failure is reported as
   the status or signal alone. The connection stays open until the audio has
   finished, so `{"ok":true}` means played. The child runs in its own process
@@ -1618,11 +1681,15 @@ Fixtures:
   refuses an info-file path that already exists.
 
   The playback half is covered the same way, with the process itself a seam:
-  a request's text, engine and voice are validated against the allow lists (a
+  a request's text, engine, voice and rate are validated against the allow lists (a
   blank, NUL-carrying, non-UTF-8 or oversized text, an engine outside
-  `auto|av|say|qwen`, a path-shaped voice and a request carrying both a launch
+  `auto|av|say|qwen`, a path-shaped voice, a rate factor outside `0.5`–`2.0` and a
+  request carrying both a launch
   and a playback all refused, and a refused request runs nothing); the argv the
-  helper builds is the fixed `tts` line and never carries the text; the
+  helper builds is the fixed `tts` line, carries `--rate` only when the request
+  named a factor and the named engine has a scale for it, in that engine's own
+  units (`0.65` for `av` and `228` for `say` at the default factor, `1` at the top
+  of the `av` window), and never carries the text; the
   `picrophone` binary beside `--app` must be a regular, executable,
   symlink-free, not-group/other-writable file inside the store root (absent,
   relative, outside the store, a directory, non-executable and group-writable
@@ -1653,8 +1720,9 @@ Fixtures:
   beside `mac.ts` as `tts-playback.mjs`, run under `node --test` against a fake
   clock and a fake socket. Covered: no helper configured reports the actionable
   `--voice` warning and connects nowhere; exactly one newline-terminated
-  `{token, tts}` request travels, carrying the text, the engine and the voice
-  and naming no executable and no app; an unset engine and voice are left out;
+  `{token, tts}` request travels, carrying the text, the engine, the voice and
+  the rate and naming no executable and no app; an unset engine, voice and rate
+  are left out;
   a partial answer settles nothing and an accepted one reports status 0 only
   once the playback finished; a refusal quotes its bounded reason; an oversized
   or unparseable answer is refused; a socket error, a bare close and a transport
@@ -1667,6 +1735,35 @@ Fixtures:
   spawns the synth in the sandbox, and that neither `mac.ts` nor the module logs
   the text.
   No process, socket, npm or host launcher.
+- `picrophone-wake-phrases` — picrophone's wake-phrase gate: the
+  `picrophoneWakePhrases` text run under `node --test` (the default phrase, a
+  fresh utterance that opens with it and keeps what follows, a sentence that
+  merely mentions it, the echo mode's anywhere match, every configured phrase
+  tried earliest-first, normalization/caps, `/wake` parsing, and unusable
+  transcripts). It then asserts the built `index.ts` gates finals through
+  `detectWake(…, "start")` and `detectWake(…, "anywhere")`, delivers `wake.rest`,
+  plays the bare-phrase earcon, registers `/wake`, and — by line order — still
+  decides the bare stop and mute words BEFORE the gate.
+- `picrophone-ack-timer` — the `picrophoneAckTimer` text under `node --test` on a
+  fake clock: two seconds, exactly one acknowledgment, the fired-once rule, the
+  bounded random pick, and cancellation before and after firing. Then asserts
+  `index.ts` starts it in `agent_start`, cancels it from the reply queue, the end
+  of the turn, an interruption and `/voice` off, and carries no `cues?.hum()`,
+  `stopHum` or `humming` at all.
+- `picrophone-voice-settings` — the `picrophoneVoiceConfig` text under
+  `node --test`: a file written before `tts.system`/`wake` keeps working, nothing
+  at all resolves to the defaults, `1.3` is the default factor and inside the
+  window, a
+  configured voice and rate are honored, an unusable rate falls back, a
+  configured wake list wins over the default, and the notice names the engines a
+  rate does not reach. Then asserts the built `index.ts`
+  carries the optional schema sections, the seeded defaults and the
+  `systemSpeak()` wiring; that `protocol.ts`/`system.ts`/`mac.ts` pass the rate
+  out to the helper with no local command line left; and that the extension's
+  rate window and the helper's `ttsRateMin`/`ttsRateMax` still agree, that
+  `avDefaultRate`/`sayDefaultWPM` are still the engines' own defaults, and that
+  `nativeRate` is what the helper's `--rate` goes through — a factor never
+  travels as a rate.
 - `picrophone-open-diagnostics` — picrophone's launch diagnostics: the
   `picrophoneOpenDiagnostics` text `extra-extensions.nix` writes beside
   `mac.ts`, run under `node --test` against a fake clock and a fake child.
