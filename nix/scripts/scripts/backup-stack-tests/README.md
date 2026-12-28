@@ -71,7 +71,8 @@ names the claim and every pod still referencing it and fails, and nothing here
 removes a finalizer or force-deletes storage.
 
 Fixture claim names are fixed (`scratch`, `scratch-restore`, `scratch-optout`,
-`scratch-nobackup`, `scratch-tier3`, `scratch-csi`), so a run refuses rather than adopts. If
+`scratch-nobackup`, `scratch-tier3`, `scratch-csi`, `scratch-csi-restore`), so a run
+refuses rather than adopts. If
 the `--namespace` already holds a claim this run did not create - the
 `--keep` run's, or an interrupted one's - the run fails naming that claim and
 its run id, and changes nothing: it never relabels or deletes another run's
@@ -118,7 +119,7 @@ labelled `backup.aidanhilt.com/auto-restore: "false"`.
 | `tier1` | Per-consumer happy paths: an enabled Longhorn `RecurringJob` in the `--job-group` group (the chart ships `standard` and `frequent`) backs up a scratch PVC (Longhorn-backed, asserted) whose volume tier1 labels into that group after writing byte-identical marker data; the SeaweedFS filer's `/buckets/gdrive` mount answers a live probe from its own sidecar and the data plane round-trips an object; a CNPG on-demand `Backup` reaches `completed` after a marker row is inserted into the primary. |
 | `tier2` | Restore drills: delete the scratch PVC, wait for `restore-scanner` to archive its volume, re-create it, and verify that the re-created Longhorn Volume CR (`pvc-<claim uid>`) carries a restore reference in `spec.fromBackup`, then that the restored data is byte-identical; a PVC labelled `backup.aidanhilt.com/auto-restore=false` and a PVC whose previous volume has no completed backup are both left untouched across two scanner ticks, which for them means their volume's `spec.fromBackup` stays empty; a scratch CNPG cluster bootstraps from the backup store (`bootstrap.recovery`) and comes `Ready` containing this run's marker row; with `--destructive`, the filer's metadata PVC is deleted and rebuilt (`remote.meta.sync`) until an object that lives only in Drive is readable through the filer again. A `--longhorn-only` run applies the recurring-job gate first: a failed gate skips the two drills that need a completed backup and still runs the no-backup one. |
 | `tier3` | Failure drills, all requiring `--destructive`: the backup-plane pod is deleted while a Longhorn backup is in flight and the backup still completes; a data-plane pod is deleted mid-write and a retrying canary still writes every object; the data plane is scaled to zero for `--outage-seconds`, clients fail, and they recover once it returns; and a cross-replica read-your-write loop reports the staleness it observes against the data plane's 1m `dir-cache-time` as a WARN, never a FAIL. |
-| `tier-csi` | CSI restore preparation, on one claim of this run's own and never part of `all` (see "CSI preparation" below): the environment's restore index object (`restore-index-<environment>.json` in the backup target) is read through the backup plane with the reconciler's own credential Secret and has to name this run's claim, its observed Longhorn volume generation and its completed `Backup` CR; and the managed `VolumeSnapshot`/`VolumeSnapshotContent` pair prepared for that backup has to exist exactly once, name the backup as `bak://<volume>/<backup>`, carry `driver.longhorn.io` and `deletionPolicy: Retain`, name its configured class, be bound to each other, and report `readyToUse`. It runs no legacy `spec.fromBackup` drill. |
+| `tier-csi` | CSI restore, on one claim of this run's own and never part of `all` (see "CSI restore" below): the environment's restore index object (`restore-index-<environment>.json` in the backup target) is read through the backup plane with the reconciler's own credential Secret and has to name this run's claim, its observed Longhorn volume generation and its completed `Backup` CR; the managed `VolumeSnapshot`/`VolumeSnapshotContent` pair prepared for that backup has to exist exactly once, name the backup as `bak://<volume>/<backup>`, carry `driver.longhorn.io` and `deletionPolicy: Retain`, name its configured class, be bound to each other, and report `readyToUse`; and a second claim of this run's own, created with that exact snapshot as its `spec.dataSource`, has to serve the marker bytes and blob digest this run wrote before the backup, on a Longhorn volume of its own rather than the source volume. It runs no legacy `spec.fromBackup` drill. |
 
 `all` runs tier0 through tier2 (plus tier3 when `--destructive` is given)
 and stops at the first tier that records a failure, because the later tiers
@@ -173,19 +174,20 @@ backup-stack-tests tier3 --longhorn-only --destructive
 
 Without the flag nothing changes: every consumer, every drill, and cleanup
 across all of them. `tier-csi` needs no flag to stay on the Longhorn consumer: it
-only ever reads Longhorn's objects, its own fixture claim and the reconciler's
+only ever reads Longhorn's objects, its own fixture claims and the reconciler's
 objects, so it is Longhorn-scoped by construction.
 
-## CSI preparation (`tier-csi`)
+## CSI restore (`tier-csi`)
 
-`tier-csi` is the CSI half of the restore path, verified on one claim of its own
-and nothing else. The rclone-bridge chart's `restoreCSI` values (off by default,
-on in `staging-cluster`) make the `restore-scanner` function keep an
-environment's restore index object in the Longhorn backup target and prepare a
-pre-provisioned `VolumeSnapshot`/`VolumeSnapshotContent` pair for each retained
-backup of each bound claim. It **admits nothing**: no PVC and no policy reads
-those objects, there is no admission implementation yet, and the legacy
-`spec.fromBackup` scanner keeps running beside it.
+`tier-csi` is the CSI half of the restore path, verified on claims of its own and
+nothing else. The rclone-bridge chart's `restoreCSI` values (off by default, on in
+`staging-cluster`) make the `restore-scanner` function keep an environment's
+restore index object in the Longhorn backup target and prepare a pre-provisioned
+`VolumeSnapshot`/`VolumeSnapshotContent` pair for each retained backup of each
+bound claim. The tier then restores from that wrapper, which is a data restore, not
+just a prepared object. It **admits nothing**: no PVC and no policy reads those
+objects on the cluster's behalf, there is no admission implementation yet, and the
+legacy `spec.fromBackup` scanner keeps running beside it.
 
 What the tier proves, in order. Every check is a FAIL, never a skip or a pass:
 
@@ -209,7 +211,24 @@ What the tier proves, in order. Every check is a FAIL, never a skip or a pass:
   `VolumeSnapshotContent` carrying this environment's managed labels for the
   claim and backup, the content naming `bak://<volume>/<backup>` under
   `driver.longhorn.io` with `deletionPolicy: Retain` and the configured class,
-  the snapshot bound to exactly that content, and both reporting `readyToUse`.
+  the snapshot bound to exactly that content, and both reporting `readyToUse`;
+- the restore itself, and only once that pair has positively been verified: a second
+  claim of this run's own, `scratch-csi-restore` in the same namespace, is created
+  with that exact `VolumeSnapshot` as its `spec.dataSource` (asserted on the stored
+  object, not on the manifest this script handed over), at the source claim's own
+  requested size and storage class. Reading it back has to yield the marker file and
+  the blob digest this run wrote to `scratch-csi` before its backup, byte for byte,
+  and the claim has to be bound to a Longhorn volume provisioned for it: the source
+  claim's volume handle or PV, or any other driver, fails the tier.
+
+The restore's only side effects are its own fixtures: the second claim and the
+Longhorn volume provisioned for it, both labelled with this run's run id, so cleanup
+removes the claim and Longhorn deletes the volume behind it unless `--keep` is given.
+The source claim, its volume, the prepared wrapper, the backup and the index object
+are only ever read. Longhorn's `WaitForFirstConsumer` class means the claim is
+provisioned when the reader pod attaches it, so the read's bounded wait (scaled by
+`--timeout-multiplier`) is what covers provisioning, and a claim that never binds is
+reported with its own events rather than only as a timed-out pod.
 
 A document that is present but malformed, for another environment or schema,
 ambiguous, or a wrapper that names another backup fails on the spot instead of
@@ -238,21 +257,29 @@ or deleted here.
 
 ```sh
 # against staging, whose RecurringJob is `frequent` (4-hourly)
-backup-stack-tests tier-csi --job-group frequent --timeout-multiplier 17
+backup-stack-tests tier-csi --namespace backup-test-csi-$(date +%s) --job-group frequent --timeout-multiplier 17
 # or, without a chart-provisioned job for the group: minutes instead of a cron wait
-backup-stack-tests tier-csi --ephemeral-recurring-job
+backup-stack-tests tier-csi --namespace backup-test-csi-$(date +%s) --ephemeral-recurring-job
 ```
+
+Give each live run its own `--namespace`. The fixture claim names are fixed, and the
+legacy scanner remembers what it has seen per namespace: a `scratch-csi` re-created
+under a name it has already archived makes it attempt a `spec.fromBackup` restore of
+the recycled claim, which is a different (and unsupported) path than the explicit
+snapshot restore this tier verifies. A namespace this run did not create is refused
+outright, so a fresh one per run is both the recommendation and the cheap option.
 
 Limitations, stated rather than implied:
 
-- **It is not a restore test.** No claim is deleted or re-created, nothing reads
-  or sets `spec.fromBackup`, and a `readyToUse` pair is not evidence that data
-  can be restored: only the wrapper is prepared, and admission is not
-  implemented.
+- **It restores, but it admits nothing.** Data restoration is proven for an
+explicitly named source: the claim this tier creates names the prepared snapshot
+itself. Admission, a PVC appearing without a data source, and any automatic
+restore are not implemented, so nothing here exercises them.
 - **It cannot show that a cluster can be replaced.** Rebuilding from the backup
-  store is the documented runbook, not this script.
+store is the documented runbook, not this script.
 - **It says nothing about the legacy path**: a failing legacy scanner does not
-  fail this tier, and a passing one does not pass it.
+fail this tier, and a passing one does not pass it. No claim is deleted or
+re-created, and nothing reads or writes `spec.fromBackup`.
 
 The tier cannot see around one operational fact: the function reads its
 environment when its pod starts, so a `restore-csi-config` that appeared after
@@ -374,6 +401,18 @@ malformed or ambiguous document is still refused on the first read, and the harn
 shortens the poll cadence through `BACKUP_STACK_TESTS_POLL_INTERVAL` so a state that
 only converges on a later read costs no real poll interval.
 
+The restore half is driven through the same stub. A run whose restored claim reads
+back this run's marker and digest on a Longhorn volume of its own passes, and that
+scenario also carries the guards: the source claim is applied once and never
+deleted in place, nothing is patched, and no `spec.fromBackup` reference is read or
+written. A restore claim whose stored data source names another snapshot is refused
+before anything is mounted; a claim bound to the source claim's own volume handle,
+and one bound to another CSI driver, each fail the volume check; a reader pod the
+volume never reaches reports the claim's own `ProvisioningFailed` event alongside
+its failure, and a claim that never binds fails there instead of judging an empty
+PV; and restored marker bytes or a blob digest that differ from the source's each
+fail the data check, naming both claims.
+
 ## What this deliberately does not do
 
 - **No tier 4 / full disaster recovery.** Rebuilding an empty cluster from
@@ -399,16 +438,17 @@ only converges on a later read costs no real poll interval.
   `--keep` it removes all of it except the `backup_stack_tests` marker
   table, which holds the row a CNPG recovery drill verifies. A
   `--longhorn-only` run leaves and reports only the Longhorn side of that
-  list.
+  list. A `tier-csi` run's `--keep` also keeps its two claims and the Longhorn
+  volumes behind them, the restored copy included.
 - **Nothing here deletes a restore object.** `tier-csi` creates no backup of
   its own beyond the scratch claim's, and it never deletes a prepared
   `VolumeSnapshot`/`VolumeSnapshotContent`, the restore index object, or a
   Longhorn backup behind either. The reconciler's objects accumulate by design
   (a retained backup keeps its pair for good), so a test that cleaned them up
-  would be deleting state a later restore depends on. Cleanup removes the
-  fixture claim and the namespace, which takes the namespaced snapshot with it;
-  the cluster-scoped content stays.
-- **`tier-csi` does not test a restore.** It verifies that the index and the
-  wrapper pair for one backup exist and are reported ready. Admission, data
-  restoration and cluster replacement are outside it, and a `readyToUse`
-  snapshot is not a restored claim.
+  would be deleting state a later restore depends on. Cleanup removes this run's
+  own claims and the namespace, which takes the namespaced snapshot with it; the
+  cluster-scoped content stays.
+- **`tier-csi` does not test admission.** It restores this run's data into a claim
+  that names the prepared snapshot as its data source, and that is all it does:
+  no policy reads the wrapper, a claim without a data source is not restored, the
+  legacy scanner is not exercised, and replacing a cluster stays a runbook.

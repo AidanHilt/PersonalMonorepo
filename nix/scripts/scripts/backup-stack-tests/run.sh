@@ -31,14 +31,18 @@
 #          backup, data-plane pod killed mid write, data plane scaled to zero and
 #          resumed, and a cross-replica read-your-write staleness measurement.
 #   tier-csi
-#          CSI restore preparation on one claim of this run's own: the
-#          environment's restore index object records that claim's Longhorn
-#          volume generation and completed backup, and the reconciler prepared
-#          the VolumeSnapshot/VolumeSnapshotContent pair that backup is admitted
-#          from. It touches the Longhorn consumer only, runs no legacy
-#          `spec.fromBackup` restore drill and never deletes a wrapper, and it is
-#          never part of `all`: an environment that has not opted into CSI
-#          reconciliation has nothing for it to verify.
+#          CSI restore on one claim of this run's own: the environment's restore
+#          index object records that claim's Longhorn volume generation and
+#          completed backup, the reconciler prepared the
+#          VolumeSnapshot/VolumeSnapshotContent pair for that backup, and a second
+#          claim created with that exact snapshot as its data source has to serve
+#          the marker bytes and blob digest this run wrote before the backup, on a
+#          Longhorn volume of its own. It touches the Longhorn consumer only, runs
+#          no legacy `spec.fromBackup` restore drill, deletes no claim it did not
+#          create and never deletes a wrapper. Admission, auto-restore and cluster
+#          replacement stay untested, and it is never part of `all`: an
+#          environment that has not opted into CSI reconciliation has nothing for
+#          it to verify.
 #
 # --longhorn-only narrows every tier to the Longhorn consumer: the bridge backup
 # plane, Longhorn's own credentials, backup and PVC restore drills, and (with
@@ -84,7 +88,7 @@ TIMEOUT_MULTIPLIER="1"
 OUTAGE_SECONDS="30"
 FILER_METADATA_PVC=""
 
-args_description "Verify the Google Drive backup stack (rclone-bridge planes, Longhorn, CNPG, SeaweedFS, restore-scanner) end to end, tier by tier. Consume-only: it asserts the stack's resources, never deploys them. tier-csi verifies the CSI restore index and prepared snapshot wrappers for one claim of its own."
+args_description "Verify the Google Drive backup stack (rclone-bridge planes, Longhorn, CNPG, SeaweedFS, restore-scanner) end to end, tier by tier. Consume-only: it asserts the stack's resources, never deploys them. tier-csi verifies the CSI restore index and prepared snapshot wrapper for one claim of its own, then restores that snapshot into a second claim and compares its data."
 args_example "$(basename "$0") tier0"
 args_example "$(basename "$0") all --timeout-multiplier 3"
 args_example "$(basename "$0") tier3 --destructive --outage-seconds 60"
@@ -158,6 +162,9 @@ readonly CSI_HANDLE_SCHEME="bak://"
 # The index document's schema version (restoreindex.Version).
 readonly CSI_INDEX_VERSION="1"
 readonly CSI_FIXTURE_PVC="scratch-csi"
+# The second claim tier-csi provisions: its data source is the prepared wrapper of
+# the backup the index records, never the source claim or the source volume.
+readonly CSI_RESTORE_PVC="scratch-csi-restore"
 # How the restore is actually initiated (see functions/restore-scanner): Longhorn
 # 1.8 has no PVC-annotation restore mechanism, so the scanner sets spec.fromBackup
 # on the Longhorn Volume CR named `pvc-<claim uid>` (CSI's external-provisioner
@@ -1546,30 +1553,39 @@ write_marker() {
   return 0
 }
 
-# verify_marker NAME - read the PVC back and compare the marker byte for byte.
+# verify_marker SOURCE [DEST] - read claim DEST back and compare its marker file and
+# blob digest with the data this run wrote to claim SOURCE, which is what it recorded
+# when it wrote that data. SOURCE only ever supplies the expectation, so a restored
+# claim is compared without writing anything to the source's record; DEST defaults
+# to SOURCE, which is the in-place check of a re-created claim.
 verify_marker() {
-  local name="$1"
+  local source="$1"
+  local dest="${2:-$1}"
+  local label="$dest"
+  if [[ "$source" != "$dest" ]]; then
+    label="${dest} (restored from ${source})"
+  fi
   local expect_blob expect_marker want_marker
-  if [[ ! -f "${MARKER_DIR}/${RUN_ID}-${name}.marker" ]]; then
-    print_error "no recorded marker for ${name}; it was never written in this run"
+  if [[ ! -f "${MARKER_DIR}/${RUN_ID}-${source}.marker" ]]; then
+    print_error "no recorded marker for ${source}; it was never written in this run"
     return 1
   fi
-  expect_blob="$(grep -o '^BLOB-SHA256=[0-9a-f]*' "${MARKER_DIR}/${RUN_ID}-${name}.marker")"
-  expect_marker="$(grep -o '^MARKER=.*' "${MARKER_DIR}/${RUN_ID}-${name}.marker")"
+  expect_blob="$(grep -o '^BLOB-SHA256=[0-9a-f]*' "${MARKER_DIR}/${RUN_ID}-${source}.marker")"
+  expect_marker="$(grep -o '^MARKER=.*' "${MARKER_DIR}/${RUN_ID}-${source}.marker")"
   want_marker="${expect_marker#MARKER=}"
 
-  if ! run_pvc_pod "$NAMESPACE" "$name" "reader-${name}" "$READER_SCRIPT" "$want_marker"; then
+  if ! run_pvc_pod "$NAMESPACE" "$dest" "reader-${dest}" "$READER_SCRIPT" "$want_marker"; then
     return 1
   fi
   local got_blob got_marker
   got_blob="$(grep -o '^BLOB-SHA256=[0-9a-f]*' <<<"$PVC_POD_LOGS" | head -n 1)"
   got_marker="$(grep -o '^MARKER=.*' <<<"$PVC_POD_LOGS" | head -n 1)"
   if [[ "$got_blob" != "$expect_blob" ]]; then
-    print_error "restored data of ${name} is not byte-identical: expected ${expect_blob}, got ${got_blob:-nothing}"
+    print_error "restored data of ${label} is not byte-identical: expected ${expect_blob}, got ${got_blob:-nothing}"
     return 1
   fi
   if [[ "$got_marker" != "$expect_marker" ]]; then
-    print_error "restored marker of ${name} differs: expected '${expect_marker}', got '${got_marker:-nothing}'"
+    print_error "restored marker of ${label} differs: expected '${expect_marker}', got '${got_marker:-nothing}'"
     return 1
   fi
   return 0
@@ -2499,24 +2515,27 @@ tier3_read_your_write() {
   return 0
 }
 
-#--- CSI restore preparation (tier-csi) -------------------------------------
+#--- CSI restore (tier-csi) --------------------------------------------------
 #
 # tier-csi verifies the CSI half of the restore path on one claim of its own: the
 # environment's restore index object records that claim's Longhorn volume
 # generation and its completed backup, and the reconciler prepared the
-# pre-provisioned VolumeSnapshot/VolumeSnapshotContent pair that backup would be
-# admitted from. It is the Longhorn consumer only, and it runs no legacy
-# `spec.fromBackup` drill: no claim is deleted or re-created, and nothing here
-# reads or writes a restore reference. A pass means the index and the wrapper pair
-# agree with each other and the snapshot controller reports them ready; it does not
-# mean a claim can be restored, because no admission reads them yet.
+# pre-provisioned VolumeSnapshot/VolumeSnapshotContent pair that backup is restored
+# from. The tier then restores: a second claim of this run's own is created with
+# that exact snapshot as its data source, and it has to serve the marker bytes and
+# blob digest this run wrote to the source claim before its backup, on a Longhorn
+# volume of its own. It is the Longhorn consumer only, and it runs no legacy
+# `spec.fromBackup` drill: no claim is deleted or re-created, and nothing here reads
+# or writes a restore reference. A pass means an explicit-source restore of this
+# run's data worked; it says nothing about admission, auto-restore or replacing a
+# cluster, none of which read these objects yet.
 #
 # Nothing here deletes a wrapper. Objects the reconciler prepared stay for good (the
 # pair is named after the claim and the backup, so it is reused rather than
 # duplicated), and the cluster-scoped VolumeSnapshotContent of this run's own claim
 # outlives the fixture namespace cleanup removes its VolumeSnapshot with.
 
-# csi_tier - true when this invocation is the CSI preparation tier, which is
+# csi_tier - true when this invocation is the CSI restore tier, which is
 # Longhorn-scoped by construction.
 csi_tier() {
   [[ "$TIER" == "tier-csi" ]]
@@ -3122,8 +3141,134 @@ assert_csi_pair_identity() {
   return 0
 }
 
+# csi_snapshot_name - the name of the managed VolumeSnapshot the verified pair is
+# bound from, read out of the pair this tier just refreshed.
+csi_snapshot_name() {
+  pair_field "$CSI_SNAPSHOT_JSON" '.metadata.name // ""'
+}
+
+# csi_source_storage_class - the storage class the source claim was provisioned
+# with: its own spec.storageClassName, or its PV's when the class was defaulted.
+csi_source_storage_class() {
+  local class pv
+  class="$(kc -n "$NAMESPACE" get pvc "$CSI_FIXTURE_PVC" -o jsonpath='{.spec.storageClassName}' 2>/dev/null || true)"
+  if [[ -n "$class" ]]; then
+    printf '%s' "$class"
+    return 0
+  fi
+  pv="$(kc -n "$NAMESPACE" get pvc "$CSI_FIXTURE_PVC" -o jsonpath='{.spec.volumeName}' 2>/dev/null || true)"
+  if [[ -z "$pv" ]]; then
+    return 1
+  fi
+  kc get pv "$pv" -o jsonpath='{.spec.storageClassName}' 2>/dev/null
+}
+
+# csi_restore_pvc_apply SNAPSHOT - create this run's restore claim in the source
+# claim's own namespace and storage class, with SNAPSHOT as its data source. The
+# claim is read back after the apply: what the API stored is what provisioning reads,
+# so the data source is asserted on the object rather than on the manifest handed
+# over. Nothing is deleted or re-created, and the source claim is only ever read.
+csi_restore_pvc_apply() {
+  local snapshot="$1"
+  local class size kind group name
+
+  # A claim this run did not create is never restored into, relabelled or deleted:
+  # the fixture names are fixed, so an apply would otherwise adopt a --keep or
+  # interrupted run's claim.
+  if kc -n "$NAMESPACE" get pvc "$CSI_RESTORE_PVC" >/dev/null 2>&1; then
+    print_error "PVC ${NAMESPACE}/${CSI_RESTORE_PVC} already exists: a claim this run did not create is never used as a restore target"
+    return 1
+  fi
+  if ! class="$(csi_source_storage_class)" || [[ -z "$class" ]]; then
+    print_error "PVC ${NAMESPACE}/${CSI_FIXTURE_PVC} carries no storage class, so a claim restored from its snapshot cannot be held to the driver that provisioned it"
+    return 1
+  fi
+  size="$(kc -n "$NAMESPACE" get pvc "$CSI_FIXTURE_PVC" -o jsonpath='{.spec.resources.requests.storage}' 2>/dev/null || true)"
+  if [[ -z "$size" ]]; then
+    print_error "PVC ${NAMESPACE}/${CSI_FIXTURE_PVC} requests no storage size, so the restored claim has no compatible size to request"
+    return 1
+  fi
+
+  if ! kc apply -f - >/dev/null <<EOF; then
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ${CSI_RESTORE_PVC}
+  namespace: ${NAMESPACE}
+  labels:
+    app.kubernetes.io/managed-by: backup-stack-tests
+    ${RUN_ID_LABEL}: ${RUN_ID}
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: $(yaml_str "$class")
+  dataSource:
+    apiGroup: snapshot.storage.k8s.io
+    kind: VolumeSnapshot
+    name: $(yaml_str "$snapshot")
+  resources:
+    requests:
+      storage: $(yaml_str "$size")
+EOF
+    print_error "the API server rejected the restore PVC ${NAMESPACE}/${CSI_RESTORE_PVC} for snapshot ${snapshot} (its error is above)"
+    return 1
+  fi
+
+  kind="$(kc -n "$NAMESPACE" get pvc "$CSI_RESTORE_PVC" -o jsonpath='{.spec.dataSource.kind}' 2>/dev/null || true)"
+  group="$(kc -n "$NAMESPACE" get pvc "$CSI_RESTORE_PVC" -o jsonpath='{.spec.dataSource.apiGroup}' 2>/dev/null || true)"
+  name="$(kc -n "$NAMESPACE" get pvc "$CSI_RESTORE_PVC" -o jsonpath='{.spec.dataSource.name}' 2>/dev/null || true)"
+  if [[ "$kind" != "VolumeSnapshot" || "$group" != "snapshot.storage.k8s.io" || "$name" != "$snapshot" ]]; then
+    print_error "the restore PVC ${NAMESPACE}/${CSI_RESTORE_PVC} reads back data source ${group:-no group}/${kind:-no kind} ${name:-no name}, not snapshot.storage.k8s.io/VolumeSnapshot ${snapshot}"
+    return 1
+  fi
+  return 0
+}
+
+# csi_restore_data_matches - read the restored claim and compare it with the marker
+# bytes and blob digest this run wrote to the source claim before its backup. The
+# read is also what provisions the volume: a WaitForFirstConsumer class binds the
+# claim when a consumer attaches, so a provisioning failure surfaces as a failed pod
+# plus the claim's own events, which are dumped here rather than waited out.
+csi_restore_data_matches() {
+  if verify_marker "$CSI_FIXTURE_PVC" "$CSI_RESTORE_PVC"; then
+    return 0
+  fi
+  dump_diagnostics "$NAMESPACE" "pvc/${CSI_RESTORE_PVC}"
+  return 1
+}
+
+# csi_assert_restored_volume - the restored claim carries a Longhorn volume of its
+# own. A claim bound to the source's PV instead of provisioned from the snapshot
+# reads back the source's volume handle, which is what this refuses.
+csi_assert_restored_volume() {
+  local pv handle source_pv
+  if ! pvc_bound "$NAMESPACE" "$CSI_RESTORE_PVC"; then
+    print_error "PVC ${NAMESPACE}/${CSI_RESTORE_PVC} is not bound, so nothing was provisioned from snapshot ${CSI_SNAPSHOT_NAME}"
+    return 1
+  fi
+  if ! pvc_is_longhorn_backed "$NAMESPACE" "$CSI_RESTORE_PVC"; then
+    return 1
+  fi
+  pv="$(kc -n "$NAMESPACE" get pvc "$CSI_RESTORE_PVC" -o jsonpath='{.spec.volumeName}' 2>/dev/null || true)"
+  if [[ -z "$pv" ]]; then
+    print_error "PVC ${NAMESPACE}/${CSI_RESTORE_PVC} is bound but names no PV, so its volume cannot be shown to be its own"
+    return 1
+  fi
+  if ! handle="$(pvc_volume_handle "$NAMESPACE" "$CSI_RESTORE_PVC")" || [[ -z "$handle" ]]; then
+    print_error "PV ${pv} of ${NAMESPACE}/${CSI_RESTORE_PVC} carries no CSI volume handle"
+    return 1
+  fi
+  source_pv="$(kc -n "$NAMESPACE" get pvc "$CSI_FIXTURE_PVC" -o jsonpath='{.spec.volumeName}' 2>/dev/null || true)"
+  if [[ "$handle" == "$CSI_VOLUME" || "$pv" == "$source_pv" ]]; then
+    print_error "the restored claim ${NAMESPACE}/${CSI_RESTORE_PVC} is bound to PV ${pv} and volume ${handle}, which is the source claim's own volume: it was provisioned from ${CSI_VOLUME} rather than from snapshot ${CSI_SNAPSHOT_NAME}"
+    return 1
+  fi
+  print_status "restored ${NAMESPACE}/${CSI_RESTORE_PVC} from snapshot ${CSI_SNAPSHOT_NAME} into the new volume ${handle}; the source volume ${CSI_VOLUME} is untouched"
+  return 0
+}
+
 tier_csi() {
-  section "Tier CSI: restore index and snapshot wrapper preparation"
+  section "Tier CSI: restore index, snapshot wrapper and explicit-source restore"
 
   if ! create_namespace; then
     check_fail "could not create the test namespace ${NAMESPACE}"
@@ -3179,14 +3324,42 @@ tier_csi() {
     wait_for_csi_index; then
     return 1
   fi
-  step "a managed VolumeSnapshot and VolumeSnapshotContent exist once for backup ${CSI_EXPECTED_BACKUP} and both report readyToUse" \
-    wait_for_csi_pair
-  step "the content names ${CSI_HANDLE_SCHEME}${CSI_VOLUME}/${CSI_EXPECTED_BACKUP} under ${CSI_DRIVER} with deletionPolicy ${CSI_RETAIN_POLICY}" \
-    assert_csi_content_source
-  step "the snapshot is bound to exactly that content and the pair carries this environment's managed labels and class" \
-    assert_csi_pair_identity
+  if ! step "a managed VolumeSnapshot and VolumeSnapshotContent exist once for backup ${CSI_EXPECTED_BACKUP} and both report readyToUse" \
+    wait_for_csi_pair; then
+    check_fail "CSI restore: without a verified ready wrapper pair there is no snapshot to restore from"
+    return 1
+  fi
+  if ! step "the content names ${CSI_HANDLE_SCHEME}${CSI_VOLUME}/${CSI_EXPECTED_BACKUP} under ${CSI_DRIVER} with deletionPolicy ${CSI_RETAIN_POLICY}" \
+    assert_csi_content_source; then
+    check_fail "CSI restore: a wrapper that does not name the indexed backup is no source to restore from"
+    return 1
+  fi
+  if ! step "the snapshot is bound to exactly that content and the pair carries this environment's managed labels and class" \
+    assert_csi_pair_identity; then
+    check_fail "CSI restore: a wrapper that is not this claim's own prepared pair is no source to restore from"
+    return 1
+  fi
 
-  print_status "the index entry, the wrapper pair and the backup behind it stay: nothing here deletes a wrapper, and a ready pair is neither an admission nor a restore"
+  # The restore runs only after the pair has positively been verified as this claim's
+  # ready wrapper: an unverified snapshot is not a source to restore data from.
+  if ! CSI_SNAPSHOT_NAME="$(csi_snapshot_name)" || [[ -z "$CSI_SNAPSHOT_NAME" ]]; then
+    check_fail "CSI restore: the verified wrapper pair carries no VolumeSnapshot name, so there is no source to restore from"
+    return 1
+  fi
+  if ! step "PVC ${NAMESPACE}/${CSI_RESTORE_PVC} is created with VolumeSnapshot ${CSI_SNAPSHOT_NAME} as its data source" \
+    csi_restore_pvc_apply "$CSI_SNAPSHOT_NAME"; then
+    check_fail "CSI restore: without a claim provisioned from the prepared snapshot there is no restored data to compare"
+    return 1
+  fi
+  if ! step "mounting ${NAMESPACE}/${CSI_RESTORE_PVC} yields the marker bytes and blob digest this run wrote to ${CSI_FIXTURE_PVC} before its backup" \
+    csi_restore_data_matches; then
+    check_fail "CSI restore: the claim provisioned from snapshot ${CSI_SNAPSHOT_NAME} did not serve this run's data"
+    return 1
+  fi
+  step "PVC ${NAMESPACE}/${CSI_RESTORE_PVC} is bound to a newly provisioned ${CSI_DRIVER} volume, not the source volume ${CSI_VOLUME}" \
+    csi_assert_restored_volume
+
+  print_status "the index entry, the wrapper pair and the backup behind it stay: nothing here deletes a wrapper, and ${NAMESPACE}/${CSI_RESTORE_PVC} is this run's own restored copy. Admission, auto-restore and cluster replacement stay untested"
   return 0
 }
 
@@ -3250,6 +3423,7 @@ cleanup() {
       print_warning "  Longhorn RecurringJob ${LONGHORN_NS}/${EPHEMERAL_JOB_NAME} (the --ephemeral-recurring-job fixture, if this run created it)"
     fi
     if csi_tier; then
+      print_warning "  the claims ${NAMESPACE}/${CSI_FIXTURE_PVC} and ${NAMESPACE}/${CSI_RESTORE_PVC} with the Longhorn volumes behind them"
       print_warning "  the wrapper pair prepared for ${NAMESPACE}/${CSI_FIXTURE_PVC} and the Longhorn backup it names: nothing here deletes a wrapper or a backup, and the index entry the reconciler wrote stays"
     fi
     if longhorn_scope; then
@@ -3392,7 +3566,7 @@ main() {
     print_status "longhorn-only mode: CNPG and SeaweedFS resources are never read, created or cleaned up"
   fi
   if csi_tier; then
-    print_status "CSI preparation mode: only the restore index and the wrapper pair of this run's own claim are verified - no legacy restore drill, no other consumer, and no deletion of a wrapper"
+    print_status "CSI restore mode: the restore index and the wrapper pair of this run's own claim are verified, then that snapshot is provisioned into a second claim whose data is compared with this run's source claim - no legacy restore drill, no other consumer, no deletion of a wrapper, and admission and cluster replacement stay untested"
   fi
   if [[ "$DESTRUCTIVE" != true ]]; then
     print_status "non-destructive mode: no live stack object is deleted or scaled"

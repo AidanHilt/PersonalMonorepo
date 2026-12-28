@@ -35,6 +35,13 @@
 #     cluster accepts but never completes (pvc-protection holding it): the run has
 #     to bound that wait, name what still references the claim, and fail the drill
 #     instead of waiting forever.
+#   - the restore the CSI tier performs: a second claim whose data source has to be
+#     the prepared wrapper, provisioned onto a longhorn volume of its own, and read
+#     back to the marker data this run wrote. STUB_RESTORE_DS_NAME/_KIND/_GROUP model
+#     a claim naming another snapshot, STUB_RESTORE_VOLUME_HANDLE/_DRIVER a claim bound
+#     to the source volume or to another driver, STUB_RESTORE_PHASE a claim that never
+#     binds, STUB_RESTORE_POD_PHASE a reader pod that never mounts, and
+#     STUB_RESTORE_LOG_BLOB/_MARKER restored data that differs from the source's.
 #
 # The selection scenarios then drive the same stub in both modes: a default run
 # exercises every consumer, and a --longhorn-only run has to reach Longhorn's
@@ -80,7 +87,8 @@ cat >"$STUB" <<'STUB_BODY'
 # STUB_NAMESPACE_EXISTS whether the fixture namespace already exists,
 # STUB_POD_PHASE the phase a pod reads back as, STUB_PODS_JSON/STUB_PVC_LIST_JSON
 # the pod and claim list reads, and STUB_PVC_STUCK whether a claim deletion is
-# accepted but never completes (kubernetes.io/pvc-protection).
+# accepted but never completes (kubernetes.io/pvc-protection). The STUB_RESTORE_*
+# variables describe the restore claim and the volume a restore provisions into.
 set -uo pipefail
 
 args=()
@@ -360,6 +368,13 @@ get)
   serviceaccount)
     echo '{"metadata":{}}'
     ;;
+  events)
+    # A provisioning failure is reported as a claim event; this is what the run has
+    # to surface after a restore claim never binds.
+    if [[ -n "${STUB_RESTORE_PROVISION_ERROR:-}" ]]; then
+      printf 'Warning ProvisioningFailed %s\n' "$STUB_RESTORE_PROVISION_ERROR"
+    fi
+    ;;
   configmap)
     # The restore reconciler's non-secret configuration, rendered by the
     # rclone-bridge chart when restoreCSI.enabled is true. STUB_NO_CSI_CONFIG models
@@ -427,11 +442,38 @@ get)
       echo "Error from server (NotFound): persistentvolumeclaims \"$name\" not found" >&2
       exit 1
     fi
+    # tier-csi creates its restore claim itself and probes it first, and a claim it
+    # did not create is never restored into. Every other claim read is answered as
+    # before, so this only narrows the probe.
+    if [[ "$name" == *restore && "$*" != *jsonpath* ]] &&
+      ! grep -qxF "PersistentVolumeClaim/$ns/$name" "$STUB_OBJECTS" 2>/dev/null; then
+      echo "Error from server (NotFound): persistentvolumeclaims \"$name\" not found" >&2
+      exit 1
+    fi
     case "$*" in
     # The volume CR of a claim is named after the CLAIM's uid, so the stand-in
     # derives a distinct uid per claim: two fixtures must never share a volume.
     *metadata.uid*) echo "uid-${name}" ;;
-    *volumeName*) echo "pvc-claim-uid" ;;
+    # The restore claim's data source is the wrapper the reconciler prepared. A
+    # restored claim also ends up on a volume of its own, so its PV name never
+    # matches the source claim's.
+    *dataSource.kind*) echo "${STUB_RESTORE_DS_KIND:-VolumeSnapshot}" ;;
+    *dataSource.apiGroup*) echo "${STUB_RESTORE_DS_GROUP:-snapshot.storage.k8s.io}" ;;
+    *dataSource.name*) echo "${STUB_RESTORE_DS_NAME:-$(csi_snapshot_name)}" ;;
+    *storageClassName*) echo "${STUB_STORAGE_CLASS:-longhorn}" ;;
+    *requests.storage*) echo "1Gi" ;;
+    *status.phase*)
+      case "$name" in
+      *restore*) echo "${STUB_RESTORE_PHASE:-Bound}" ;;
+      *) echo "Bound" ;;
+      esac
+      ;;
+    *volumeName*)
+      case "$name" in
+      *restore*) echo "pv-restore-uid" ;;
+      *) echo "pvc-claim-uid" ;;
+      esac
+      ;;
     *) echo "Bound" ;;
     esac
     ;;
@@ -452,8 +494,21 @@ get)
     ;;
   pv)
     case "$*" in
-    *volumeHandle*) echo "vol-1" ;;
-    *) echo "driver.longhorn.io" ;;
+    *volumeHandle*)
+      # A restored claim is provisioned from the snapshot, so it gets a volume the
+      # source claim never had; STUB_RESTORE_VOLUME_HANDLE=vol-1 models a claim bound
+      # to the source volume instead.
+      case "$name" in
+      *restore*) echo "${STUB_RESTORE_VOLUME_HANDLE:-vol-restored}" ;;
+      *) echo "vol-1" ;;
+      esac
+      ;;
+    *)
+      case "$name" in
+      *restore*) echo "${STUB_RESTORE_DRIVER:-driver.longhorn.io}" ;;
+      *) echo "driver.longhorn.io" ;;
+      esac
+      ;;
     esac
     ;;
   backups.longhorn.io)
@@ -499,6 +554,12 @@ get)
       echo "Failed"
       exit 0
     fi
+    # The reader pod of the restored claim is what mounts the volume provisioned from
+    # the snapshot, so a phase here is a mount that never happened.
+    if [[ -n "${STUB_RESTORE_POD_PHASE:-}" && "$name" == *reader-*restore ]]; then
+      echo "$STUB_RESTORE_POD_PHASE"
+      exit 0
+    fi
     echo "${STUB_POD_PHASE:-Succeeded}"
     ;;
   cluster.postgresql.cnpg.io)
@@ -542,7 +603,16 @@ logs)
     fi
     ;;
   *)
-    printf 'BLOB-SHA256=deadbeef\nMARKER=backup-stack-tests stub marker\nWRITER-OK\nCANARY-OK\nPURGED\n'
+    # The default fixture log: what the writer reported, and read back by the reader.
+    # STUB_RESTORE_LOG_BLOB/_MARKER make the restored claim's own read differ from the
+    # source's, which is a digest or marker mismatch the run has to fail.
+    blob=deadbeef
+    marker="backup-stack-tests stub marker"
+    if [[ "$resource" == *reader-*restore ]]; then
+      blob="${STUB_RESTORE_LOG_BLOB:-$blob}"
+      marker="${STUB_RESTORE_LOG_MARKER:-$marker}"
+    fi
+    printf 'BLOB-SHA256=%s\nMARKER=%s\nWRITER-OK\nCANARY-OK\nPURGED\n' "$blob" "$marker"
     ;;
   esac
   ;;
@@ -656,6 +726,16 @@ stub_reset() {
   sc_csi_pair=ready
   sc_csi_index_wait=""
   sc_csi_pair_wait=""
+  sc_restore_ds_name=""
+  sc_restore_ds_kind=""
+  sc_restore_ds_group=""
+  sc_restore_phase=""
+  sc_restore_pod_phase=""
+  sc_restore_log_blob=""
+  sc_restore_log_marker=""
+  sc_restore_volume_handle=""
+  sc_restore_driver=""
+  sc_restore_provision_error=""
   sc_poll_interval=""
   : >"$sc_log"
   : >"$sc_objects"
@@ -696,6 +776,16 @@ invoke() {
     STUB_CSI_NAMESPACE="$sc_csi_namespace" \
     STUB_CSI_INDEX="$sc_csi_index" \
     STUB_CSI_PAIR="$sc_csi_pair" \
+    STUB_RESTORE_DS_NAME="$sc_restore_ds_name" \
+    STUB_RESTORE_DS_KIND="$sc_restore_ds_kind" \
+    STUB_RESTORE_DS_GROUP="$sc_restore_ds_group" \
+    STUB_RESTORE_PHASE="$sc_restore_phase" \
+    STUB_RESTORE_POD_PHASE="$sc_restore_pod_phase" \
+    STUB_RESTORE_LOG_BLOB="$sc_restore_log_blob" \
+    STUB_RESTORE_LOG_MARKER="$sc_restore_log_marker" \
+    STUB_RESTORE_VOLUME_HANDLE="$sc_restore_volume_handle" \
+    STUB_RESTORE_DRIVER="$sc_restore_driver" \
+    STUB_RESTORE_PROVISION_ERROR="$sc_restore_provision_error" \
     BACKUP_STACK_TESTS_SCANNER_WAIT="$sc_scanner_wait" \
     BACKUP_STACK_TESTS_PVC_DELETE_WAIT="$sc_pvc_delete_wait" \
     BACKUP_STACK_TESTS_CSI_INDEX_WAIT="$sc_csi_index_wait" \
@@ -1311,10 +1401,10 @@ scenario_longhorn_only_destructive_gate() {
 
 # --- tier-csi --------------------------------------------------------------
 
-# A run whose index and wrapper pair read back consistent passes every check of
-# the CSI preparation tier. The tier is a preparation check only: it deletes and
-# re-creates no claim and never reads or writes a restore reference, which is the
-# guard that it runs no legacy `spec.fromBackup` drill.
+# A run whose index, wrapper pair and restored claim all read back consistent passes
+# every check of the CSI tier. Nothing in it deletes or re-creates a claim, and no
+# restore reference is read or written, which is the guard that it runs no legacy
+# `spec.fromBackup` drill.
 scenario_csi_preparation_passes() {
   stub_reset csi-preparation
   local ns="backup-test-csi-preparation"
@@ -1646,6 +1736,231 @@ scenario_csi_pair_ambiguous() {
     "csi pair ambiguous: an ambiguous pair is not polled for"
 }
 
+# --- tier-csi: the restore --------------------------------------------------
+
+# A verified wrapper pair is a source, not a restore. The tier has to create a
+# second claim of its own with exactly that snapshot as its data source and read
+# this run's own marker data back out of it, on a Longhorn volume of its own. This
+# scenario also carries the guard that the tier performs neither of the two things
+# a restore must not be: it sets no legacy `spec.fromBackup` reference, and it never
+# deletes or re-creates the source claim in place.
+scenario_csi_restore_passes() {
+  stub_reset csi-restore
+  local ns="backup-test-csi-restore"
+  sc_csi_namespace="$ns"
+  sc_poll_interval=0
+
+  if ! invoke tier-csi --namespace "$ns" --ephemeral-recurring-job; then
+    fail "csi restore: tier-csi should pass when the snapshot is restored into a claim that serves the source's data"
+    show "$sc_plain"
+  fi
+
+  expect_in_output "PASS PVC $ns/scratch-csi-restore is created with VolumeSnapshot rs-scratch-csi-stub as its data source" \
+    "csi restore: the restore claim is created from the verified snapshot"
+  expect_in_output "PASS mounting $ns/scratch-csi-restore yields the marker bytes and blob digest this run wrote to $ns/scratch-csi before its backup" \
+    "csi restore: the restored claim serves this run's own data"
+  expect_in_output "PASS PVC $ns/scratch-csi-restore is bound to a newly provisioned driver.longhorn.io volume, not the source volume vol-1" \
+    "csi restore: the restored claim owns its volume"
+  expect_in_output "restored $ns/scratch-csi-restore from snapshot rs-scratch-csi-stub into the new volume vol-restored; the source volume vol-1 is untouched" \
+    "csi restore: the restored volume and the untouched source volume are reported"
+
+  local manifest
+  manifest="$(applied_manifest PersistentVolumeClaim scratch-csi-restore)"
+  if [[ -z "$manifest" ]]; then
+    fail "csi restore: the restore claim was never applied"
+    show "$sc_log"
+  else
+    expect_in_file "$manifest" "    apiGroup: snapshot.storage.k8s.io" \
+      "csi restore: the data source carries the snapshot API group"
+    expect_in_file "$manifest" "    kind: VolumeSnapshot" \
+      "csi restore: the data source is a VolumeSnapshot"
+    expect_in_file "$manifest" '    name: "rs-scratch-csi-stub"' \
+      "csi restore: the data source names the verified snapshot exactly"
+    expect_in_file "$manifest" '  storageClassName: "longhorn"' \
+      "csi restore: the restore claim keeps the source claim's storage class"
+    expect_in_file "$manifest" '      storage: "1Gi"' \
+      "csi restore: the restore claim requests a size compatible with the source"
+  fi
+
+  local run_id
+  run_id="$(run_id_of "$sc_plain")"
+  if [[ -z "$run_id" ]]; then
+    fail "csi restore: could not read the run id from the script's own status line"
+    show "$sc_plain"
+    return 0
+  fi
+  expect_in_log "applied Pod $ns backup-stack-tests-$run_id-reader-scratch-csi-restore " \
+    "csi restore: the restored claim is read back by a pod of this run"
+
+  reject_in_output "restore-scanner set spec.fromBackup" \
+    "csi restore: no legacy restore drill verdict is reported"
+  reject_in_log "fromBackup" \
+    "csi restore: no restore reference is read or written"
+  reject_in_log "verb=patch" \
+    "csi restore: nothing is patched to make the restore happen"
+  local applies
+  applies="$(grep -cF "applied PersistentVolumeClaim $ns scratch-csi " "$sc_log" || true)"
+  if [[ "${applies:-0}" -ne 1 ]]; then
+    fail "csi restore: the source claim was applied ${applies:-0} time(s); it is created once and never re-created"
+    show "$sc_log"
+  fi
+  reject_in_log "verb=delete resource=pvc name=scratch-csi " \
+    "csi restore: the source claim is never deleted in place"
+  reject_in_log "verb=delete resource=pvc name=scratch-csi-restore " \
+    "csi restore: the restored claim is never deleted by name either"
+  expect_in_log "ns=$ns verb=delete resource=pvc name= " \
+    "csi restore: cleanup still removes this run's own claims by label"
+}
+
+# The data source has to be the snapshot that was verified, and the object the API
+# stored is what provisioning reads. A claim naming another snapshot is refused
+# rather than read, and nothing is mounted against it.
+scenario_csi_restore_wrong_data_source() {
+  stub_reset csi-restore-wrong-data-source
+  local ns="backup-test-csi-restore-wrong-data-source"
+  sc_csi_namespace="$ns"
+  sc_restore_ds_name="rs-scratch-csi-other"
+  sc_poll_interval=0
+
+  if invoke tier-csi --namespace "$ns" --ephemeral-recurring-job; then
+    fail "csi restore wrong data source: a restore claim naming another snapshot must fail the tier"
+  fi
+
+  expect_in_output "the restore PVC $ns/scratch-csi-restore reads back data source snapshot.storage.k8s.io/VolumeSnapshot rs-scratch-csi-other, not snapshot.storage.k8s.io/VolumeSnapshot rs-scratch-csi-stub" \
+    "csi restore wrong data source: the stored data source is compared with the verified snapshot"
+  expect_in_output "FAIL PVC $ns/scratch-csi-restore is created with VolumeSnapshot rs-scratch-csi-stub as its data source" \
+    "csi restore wrong data source: the create check records the failure"
+  reject_in_output "mounting $ns/scratch-csi-restore" \
+    "csi restore wrong data source: nothing is mounted from a claim naming another snapshot"
+}
+
+# A claim bound onto the source's own volume is not a restore: the source volume
+# handle is what tells the two apart, and the tier fails naming it.
+scenario_csi_restore_source_volume() {
+  stub_reset csi-restore-source-volume
+  local ns="backup-test-csi-restore-source-volume"
+  sc_csi_namespace="$ns"
+  sc_restore_volume_handle="vol-1"
+  sc_poll_interval=0
+
+  if invoke tier-csi --namespace "$ns" --ephemeral-recurring-job; then
+    fail "csi restore source volume: a restored claim on the source's volume must fail the tier"
+  fi
+
+  expect_in_output "the restored claim $ns/scratch-csi-restore is bound to PV pv-restore-uid and volume vol-1, which is the source claim's own volume: it was provisioned from vol-1 rather than from snapshot rs-scratch-csi-stub" \
+    "csi restore source volume: the reused source volume is named as such"
+  expect_in_output "FAIL PVC $ns/scratch-csi-restore is bound to a newly provisioned driver.longhorn.io volume, not the source volume vol-1" \
+    "csi restore source volume: the volume check records the failure"
+}
+
+# The restored volume has to be a Longhorn one: the same data on another driver is
+# not evidence that Longhorn's snapshot restore worked.
+scenario_csi_restore_non_longhorn() {
+  stub_reset csi-restore-non-longhorn
+  local ns="backup-test-csi-restore-non-longhorn"
+  sc_csi_namespace="$ns"
+  sc_restore_driver="driver.example.com"
+  sc_poll_interval=0
+
+  if invoke tier-csi --namespace "$ns" --ephemeral-recurring-job; then
+    fail "csi restore non longhorn: a restored claim on another driver must fail the tier"
+  fi
+
+  expect_in_output "PVC $ns/scratch-csi-restore is backed by 'driver.example.com', not driver.longhorn.io" \
+    "csi restore non longhorn: the driver is named"
+  expect_in_output "FAIL PVC $ns/scratch-csi-restore is bound to a newly provisioned driver.longhorn.io volume" \
+    "csi restore non longhorn: the volume check records the failure"
+}
+
+# A claim that never binds is a provisioning failure, and the operator gets the
+# claim's own event rather than only a failed pod: WaitForFirstConsumer means the
+# mount is what provisions the volume, so the two failures arrive together.
+scenario_csi_restore_mount_failure() {
+  stub_reset csi-restore-mount-failure
+  local ns="backup-test-csi-restore-mount-failure"
+  sc_csi_namespace="$ns"
+  sc_restore_pod_phase=Failed
+  sc_restore_provision_error='failed to provision volume with StorageClass "longhorn": rpc error: code = NotFound desc = snapshot bak://vol-1/backup-1 not found'
+  sc_poll_interval=0
+
+  if invoke tier-csi --namespace "$ns" --ephemeral-recurring-job; then
+    fail "csi restore mount failure: a restored claim that never mounts must fail the tier"
+  fi
+
+  expect_in_output "failed while using PVC scratch-csi-restore" \
+    "csi restore mount failure: the reader pod's failure is reported"
+  expect_in_output "diagnostics for $ns/pvc/scratch-csi-restore" \
+    "csi restore mount failure: the claim's own diagnostics are dumped"
+  expect_in_output "ProvisioningFailed failed to provision volume with StorageClass" \
+    "csi restore mount failure: the actual provisioning error reaches the operator"
+  expect_in_output "FAIL mounting $ns/scratch-csi-restore yields the marker bytes" \
+    "csi restore mount failure: the data check records the failure"
+  expect_in_output "CSI restore: the claim provisioned from snapshot rs-scratch-csi-stub did not serve this run's data" \
+    "csi restore mount failure: the tier says the restore did not happen"
+  reject_in_output "is bound to a newly provisioned" \
+    "csi restore mount failure: no volume verdict is reported for a claim that never bound"
+}
+
+# The other half of that failure: a claim that never binds has no volume to judge,
+# so the volume check fails instead of passing on an empty PV name.
+scenario_csi_restore_never_bound() {
+  stub_reset csi-restore-never-bound
+  local ns="backup-test-csi-restore-never-bound"
+  sc_csi_namespace="$ns"
+  sc_restore_phase=Pending
+  sc_poll_interval=0
+
+  if invoke tier-csi --namespace "$ns" --ephemeral-recurring-job; then
+    fail "csi restore never bound: a restore claim that is not bound must fail the tier"
+  fi
+
+  expect_in_output "PVC $ns/scratch-csi-restore is not bound, so nothing was provisioned from snapshot rs-scratch-csi-stub" \
+    "csi restore never bound: the unbound claim is named"
+  expect_in_output "FAIL PVC $ns/scratch-csi-restore is bound to a newly provisioned driver.longhorn.io volume" \
+    "csi restore never bound: the volume check records the failure"
+}
+
+# Restored marker bytes that differ from what this run wrote before the backup are
+# the whole point of comparing them: a claim that restores something is not a claim
+# that restored this run's data.
+scenario_csi_restore_marker_mismatch() {
+  stub_reset csi-restore-marker-mismatch
+  local ns="backup-test-csi-restore-marker-mismatch"
+  sc_csi_namespace="$ns"
+  sc_restore_log_marker="backup-stack-tests stub marker tampered"
+  sc_poll_interval=0
+
+  if invoke tier-csi --namespace "$ns" --ephemeral-recurring-job; then
+    fail "csi restore marker mismatch: restored marker bytes that differ must fail the tier"
+  fi
+
+  expect_in_output "restored marker of scratch-csi-restore (restored from scratch-csi) differs: expected 'MARKER=backup-stack-tests stub marker', got 'MARKER=backup-stack-tests stub marker tampered'" \
+    "csi restore marker mismatch: the difference is named with both claims"
+  expect_in_output "FAIL mounting $ns/scratch-csi-restore yields the marker bytes" \
+    "csi restore marker mismatch: the data check records the failure"
+  reject_in_output "is bound to a newly provisioned" \
+    "csi restore marker mismatch: no volume verdict is reported for data that did not match"
+}
+
+# The blob digest is compared as well as the marker: the marker file is 30 bytes and
+# says nothing about the rest of the volume.
+scenario_csi_restore_digest_mismatch() {
+  stub_reset csi-restore-digest-mismatch
+  local ns="backup-test-csi-restore-digest-mismatch"
+  sc_csi_namespace="$ns"
+  sc_restore_log_blob="deadbeee"
+  sc_poll_interval=0
+
+  if invoke tier-csi --namespace "$ns" --ephemeral-recurring-job; then
+    fail "csi restore digest mismatch: a restored blob digest that differs must fail the tier"
+  fi
+
+  expect_in_output "restored data of scratch-csi-restore (restored from scratch-csi) is not byte-identical: expected BLOB-SHA256=deadbeef, got BLOB-SHA256=deadbeee" \
+    "csi restore digest mismatch: the digest difference is named with both claims"
+  expect_in_output "FAIL mounting $ns/scratch-csi-restore yields the marker bytes" \
+    "csi restore digest mismatch: the data check records the failure"
+}
+
 scenario_manifest_names
 scenario_volume_label_association
 scenario_rejected_job
@@ -1678,6 +1993,14 @@ scenario_csi_index_unreadable
 scenario_csi_pair_mismatched
 scenario_csi_pair_unready
 scenario_csi_pair_ambiguous
+scenario_csi_restore_passes
+scenario_csi_restore_wrong_data_source
+scenario_csi_restore_source_volume
+scenario_csi_restore_non_longhorn
+scenario_csi_restore_mount_failure
+scenario_csi_restore_never_bound
+scenario_csi_restore_marker_mismatch
+scenario_csi_restore_digest_mismatch
 
 if [[ "$failures" -ne 0 ]]; then
   printf '%s assertion(s) failed\n' "$failures" >&2
