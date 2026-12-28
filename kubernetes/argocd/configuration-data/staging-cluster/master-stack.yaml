@@ -76,10 +76,6 @@ miura:
     enabled: true
 rclone-bridge:
   enabled: true
-  # CSI restore reconciliation (chart values `restoreCSI`), on for this cluster. It renders the Retain `VolumeSnapshotClass`
-  # and the `restore-csi-config` ConfigMap the function reads through `runtime.envFrom`, and the environment name below is
-  # what the restore index object is named after, so it is per cluster and never shared. The reconciler's credential pair is
-  # not here: the Vault-synced `miura/restore-csi-credentials` Secret holds it, so the `vault` module has to be applied first.
   defaultValues: |
     restoreCSI:
       enabled: true
