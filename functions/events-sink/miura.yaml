@@ -1,8 +1,0 @@
-triggers:
-  events:
-    - broker: default
-      filter:
-        type: io.miura.fixture.event
-  schedules:
-    - cron: "*/15 * * * *"
-      data: '{"fixture":"events-sink"}'

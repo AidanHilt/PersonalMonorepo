@@ -13,13 +13,10 @@ import (
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 )
 
-// envLookup answers a configuration read from a fixed environment.
 func envLookup(env map[string]string) func(string) string {
 	return func(name string) string { return env[name] }
 }
 
-// completeCSIEnv is the environment an opted-in deployment supplies, which a test
-// then spoils one key at a time.
 func completeCSIEnv() map[string]string {
 	env := make(map[string]string, 13)
 	env[envCSIEnabled] = "true"
@@ -38,7 +35,6 @@ func completeCSIEnv() map[string]string {
 	return env
 }
 
-// testCSIConfig is the configuration the reconciler tests build from.
 func testCSIConfig() csiConfig {
 	cfg := csiConfig{}
 	cfg.Environment = "staging-cluster"
@@ -55,7 +51,6 @@ func testCSIConfig() csiConfig {
 	return cfg
 }
 
-// fakePath is one scripted restore path.
 type fakePath struct {
 	calls  int
 	report string
@@ -63,7 +58,6 @@ type fakePath struct {
 	err    error
 }
 
-// run records the call and answers the script.
 func (f *fakePath) run(context.Context) (string, bool, error) {
 	f.calls++
 	return f.report, f.ran, f.err

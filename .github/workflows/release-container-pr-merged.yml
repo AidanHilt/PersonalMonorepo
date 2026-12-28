@@ -1,19 +1,4 @@
 name: release-container-pr-merged
-# Only relevant when RELEASE_MODE = "pr". prepare-release.yml pushes
-# the bump commit (and cog-computed tags, held locally on the runner —
-# not pushed) to release/auto and opens a PR without pushing tags. This
-# workflow fires once that PR actually merges into main, and pushes
-# the tags at that point — so release.yml (tag-triggered) can't fire
-# before the bump commit is actually on main.
-#
-# Since tags aren't retained between workflow runs, this recomputes
-# them from cog.toml + the packages' version files (values.nix `tag` for
-# container images, VERSION for operators) on the merged commit rather
-# than trying to pass state between workflows.
-#
-# Both package roots are passed to sync-cog-packages: without
-# -operators-dir the listing covers only container images, and an
-# operator bumped in PR mode would never get its tag pushed.
 on:
   pull_request:
     types: [closed]
@@ -38,19 +23,6 @@ jobs:
         uses: cachix/install-nix-action@v27
       - name: Tag each package at its current version
         run: |
-          # NOTE: this re-derives tags directly from the already-bumped
-          # version source of truth per our design — values.nix `tag` for
-          # container images, the VERSION file for operators — rather than
-          # re-running `cog bump`, since cocogitto doesn't have a clean
-          # "re-tag an already-bumped commit without bumping again" mode.
-          # This keeps the two workflows honest: prepare-release computes and
-          # writes versions; this one only tags a commit that's now confirmed
-          # to be on main.
-          #
-          # tagPrefix is the computed cocogitto 7 package tag prefix
-          # (<name>-v: package name + monorepo version separator + the global
-          # tag_prefix from cog.toml), so tagPrefix+tag is the real git tag,
-          # e.g. miura-v0.1.0.
           nix run "path:nix/scripts#sync-cog-packages" -- \
             -images-dir "$IMAGES_DIR" \
             -operators-dir "$OPERATORS_DIR" \
