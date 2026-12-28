@@ -73,7 +73,8 @@ cat >"$STUB" <<'STUB_BODY'
 #!/bin/bash
 # A kubectl stand-in for the harness. STUB_LOG, STUB_OBJECTS, STUB_STATE,
 # STUB_COUNTER, STUB_APPLIES, STUB_LABELS and STUB_DELETED are set by the
-# harness; STUB_REJECT_RECURRING_JOB decides whether a RecurringJob apply comes
+# harness, as is STUB_CSI_READS (how many times the run has read the restore index).
+# STUB_REJECT_RECURRING_JOB decides whether a RecurringJob apply comes
 # back rejected, STUB_REJECT_LABEL whether a volume label patch is rejected,
 # STUB_DROP_LABEL whether an accepted patch fails to show up in the readback,
 # STUB_NAMESPACE_EXISTS whether the fixture namespace already exists,
@@ -176,18 +177,27 @@ csi_content_item() {
     "${STUB_CSI_SNAPSHOT_CLASS:-restore-csi-longhorn}" "$ready"
 }
 
-# csi_index_item VOLUME BACKUP - one claim record of the restore index, for the
-# fixture claim of the namespace the scenario is running in.
-csi_index_item() {
-  printf '{"namespace":"%s","claim":"%s","claimUID":"uid-%s","sourceVolume":"%s","sourceVolumes":["%s"],"backups":[{"volumeName":"%s","backupName":"%s","createdAt":"%s"}]}' \
-    "$(csi_namespace)" "$(csi_claim)" "$(csi_claim)" "$1" "$1" "$1" "$2" "$3"
+# csi_index_record UID VOLUME BACKUP CREATED_AT - one claim record of the restore
+# index, for the fixture claim of the namespace the scenario is running in.
+csi_index_record() {
+  printf '{"namespace":"%s","claim":"%s","claimUID":"%s","sourceVolume":"%s","sourceVolumes":["%s"],"backups":[{"volumeName":"%s","backupName":"%s","createdAt":"%s"}]}' \
+    "$(csi_namespace)" "$(csi_claim)" "$1" "$2" "$2" "$2" "$3" "$4"
 }
 
-# csi_index_document - the document the index canary pod prints, selected by
+# csi_index_item VOLUME BACKUP CREATED_AT - that record as the reconciler leaves it
+# after observing this run's claim.
+csi_index_item() {
+  csi_index_record "uid-$(csi_claim)" "$@"
+}
+
+# csi_index_document READS - the document the index canary pod prints, selected by
 # STUB_CSI_INDEX: ok (default), missing-record, malformed, unreadable,
-# wrong-environment, wrong-volume, wrong-backup or ambiguous-record.
+# wrong-environment, wrong-volume, ambiguous-record, stale-generation, stale-backup or
+# stale-backup-forever. READS is how many times the run has read the index, which is
+# what lets a stale state converge on a later tick.
 csi_index_document() {
   local mode="${STUB_CSI_INDEX:-ok}"
+  local reads="${1:-1}"
   local environment claims
   environment="$(csi_environment)"
   case "$mode" in
@@ -209,11 +219,26 @@ csi_index_document() {
   wrong-volume)
     claims="$(csi_index_item vol-other "$(csi_newest_backup)" "$(csi_newest_backup_created_at)")"
     ;;
-  wrong-backup)
-    claims="$(csi_index_item vol-1 backup-other "$(csi_newest_backup_created_at)")"
-    ;;
   ambiguous-record)
     claims="$(csi_index_item vol-1 "$(csi_newest_backup)" "$(csi_newest_backup_created_at)"),$(csi_index_item vol-1 "$(csi_newest_backup)" "$(csi_newest_backup_created_at)")"
+    ;;
+  stale-generation)
+    # An earlier claim of the same name, whose uid and volume generation the retained
+    # index still names until a tick has seen this run's own claim.
+    if [[ "$reads" -le 1 ]]; then
+      claims="$(csi_index_record "uid-$(csi_claim)-earlier" vol-earlier "$(csi_newest_backup)" "$(csi_newest_backup_created_at)")"
+    else
+      claims="$(csi_index_item vol-1 "$(csi_newest_backup)" "$(csi_newest_backup_created_at)")"
+    fi
+    ;;
+  stale-backup | stale-backup-forever)
+    # The claim as the index already held it, without the backup this run has just
+    # completed: the reconciler records it on a later tick.
+    if [[ "$mode" == stale-backup-forever || "$reads" -le 1 ]]; then
+      claims="$(csi_index_record "uid-$(csi_claim)" vol-1 backup-earlier "$(csi_backup_created_at 0)")"
+    else
+      claims="$(csi_index_item vol-1 "$(csi_newest_backup)" "$(csi_newest_backup_created_at)")"
+    fi
     ;;
   *)
     claims="$(csi_index_item vol-1 "$(csi_newest_backup)" "$(csi_newest_backup_created_at)")"
@@ -488,8 +513,11 @@ logs)
   case "$resource" in
   backup-stack-tests-index-*)
     # The index-read canary's log: the document itself between the markers the
-    # embedded canary prints.
-    csi_index_document
+    # embedded canary prints. Each read is one reconciler tick's view of the object,
+    # so a document a later tick rewrites is only visible across reads.
+    reads=$(($(cat "$STUB_CSI_READS") + 1))
+    printf '%s\n' "$reads" >"$STUB_CSI_READS"
+    csi_index_document "$reads"
     ;;
   deploy/pingsource-mt-adapter)
     # The adapter that POSTs each tick: a rejected delivery only ever shows up
@@ -607,6 +635,7 @@ stub_reset() {
   sc_applies="$WORK/$tag.applies"
   sc_labels="$WORK/$tag.labels"
   sc_deleted="$WORK/$tag.deleted"
+  sc_csi_reads="$WORK/$tag.csi-reads"
   sc_reject_recurring_job=false
   sc_reject_label=false
   sc_drop_label=false
@@ -627,12 +656,14 @@ stub_reset() {
   sc_csi_pair=ready
   sc_csi_index_wait=""
   sc_csi_pair_wait=""
+  sc_poll_interval=""
   : >"$sc_log"
   : >"$sc_objects"
   : >"$sc_state"
   : >"$sc_plain"
   : >"$sc_labels"
   : >"$sc_deleted"
+  printf '0\n' >"$sc_csi_reads"
   printf '0\n' >"$sc_counter"
   mkdir -p "$sc_applies"
 }
@@ -648,6 +679,7 @@ invoke() {
     STUB_APPLIES="$sc_applies" \
     STUB_LABELS="$sc_labels" \
     STUB_DELETED="$sc_deleted" \
+    STUB_CSI_READS="$sc_csi_reads" \
     STUB_REJECT_RECURRING_JOB="$sc_reject_recurring_job" \
     STUB_REJECT_LABEL="$sc_reject_label" \
     STUB_DROP_LABEL="$sc_drop_label" \
@@ -668,6 +700,7 @@ invoke() {
     BACKUP_STACK_TESTS_PVC_DELETE_WAIT="$sc_pvc_delete_wait" \
     BACKUP_STACK_TESTS_CSI_INDEX_WAIT="$sc_csi_index_wait" \
     BACKUP_STACK_TESTS_CSI_PAIR_WAIT="$sc_csi_pair_wait" \
+    BACKUP_STACK_TESTS_POLL_INTERVAL="$sc_poll_interval" \
     BACKUP_STACK_TESTS_KUBECTL="$STUB" \
     "$SCRIPT" "$@" >"$sc_out" 2>&1 || status=$?
   sed -e "s/${ESC}\\[[0-9;]*m//g" "$sc_out" >"$sc_plain"
@@ -1424,40 +1457,90 @@ scenario_csi_index_missing_record() {
     "csi index missing record: the index check records the failure"
 }
 
-# The index's volume generation is what a restore source is addressed by, so a
-# record naming another volume is a mismatch, not a missing record.
+# The index's volume generation is what a restore source is addressed by. A record
+# naming another volume is what an earlier claim of the same name leaves behind, so
+# it is waited out rather than refused - and waiting never turns it into a pass: the
+# bounded wait expires naming the generation the record stayed on.
 scenario_csi_index_wrong_volume() {
   stub_reset csi-index-wrong-volume
   local ns="backup-test-csi-index-wrong-volume"
   sc_csi_namespace="$ns"
   sc_csi_index=wrong-volume
+  sc_csi_index_wait=0
 
   if invoke tier-csi --namespace "$ns" --ephemeral-recurring-job; then
     fail "csi index wrong volume: a record naming another volume must fail the tier"
   fi
 
-  expect_in_output "the record source volume is \"vol-other\", want \"vol-1\"" \
-    "csi index wrong volume: the generation difference is named"
-  reject_in_output "timed out after" \
-    "csi index wrong volume: a mismatched generation is not polled for"
+  expect_in_output "timed out after 0s waiting for longhorn-backups/restore-index-staging-cluster.json to record $ns/scratch-csi: the record source volume is \"vol-other\", want \"vol-1\"" \
+    "csi index wrong volume: the bounded wait expires naming the generation difference"
+  expect_in_output "FAIL the restore index longhorn-backups/restore-index-staging-cluster.json records $ns/scratch-csi" \
+    "csi index wrong volume: the index check records the failure"
 }
 
-# The backup identity is the other half: a record naming another backup of the
-# right volume cannot be the source of this run's claim.
-scenario_csi_index_wrong_backup() {
-  stub_reset csi-index-wrong-backup
-  local ns="backup-test-csi-index-wrong-backup"
+# A claim's uid and volume generation change when its fixture is re-created, and the
+# retained index keeps the earlier ones until a tick has seen the new claim. That is
+# a lag, not corruption, so the tier reads again instead of failing on the first
+# document.
+scenario_csi_index_converges_generation() {
+  stub_reset csi-index-converges-generation
+  local ns="backup-test-csi-index-converges-generation"
   sc_csi_namespace="$ns"
-  sc_csi_index=wrong-backup
+  sc_csi_index=stale-generation
+  sc_poll_interval=0
 
-  if invoke tier-csi --namespace "$ns" --ephemeral-recurring-job; then
-    fail "csi index wrong backup: a record naming another backup must fail the tier"
+  if ! invoke tier-csi --namespace "$ns" --ephemeral-recurring-job; then
+    fail "csi index converges generation: an earlier uid and volume generation that a later read replaces must pass the tier"
+    show "$sc_plain"
   fi
 
-  expect_in_output "the record holds no backup backup-" \
-    "csi index wrong backup: the missing backup reference is named"
-  reject_in_output "timed out after" \
-    "csi index wrong backup: a mismatched backup is not polled for"
+  expect_in_output "PASS the restore index longhorn-backups/restore-index-staging-cluster.json records $ns/scratch-csi at volume vol-1 with completed backup backup-" \
+    "csi index converges generation: the tier passes on the record the later read reports"
+  if [[ "$(cat "$sc_csi_reads")" -lt 2 ]]; then
+    fail "csi index converges generation: the tier did not read the index a second time"
+    show "$sc_log"
+  fi
+}
+
+# A backup that completed before the reconciler's next tick is not in the index yet:
+# the record holds the claim's earlier backups only. That too has to converge.
+scenario_csi_index_converges_backup() {
+  stub_reset csi-index-converges-backup
+  local ns="backup-test-csi-index-converges-backup"
+  sc_csi_namespace="$ns"
+  sc_csi_index=stale-backup
+  sc_poll_interval=0
+
+  if ! invoke tier-csi --namespace "$ns" --ephemeral-recurring-job; then
+    fail "csi index converges backup: a record without the just-completed backup must pass the tier once a later read holds it"
+    show "$sc_plain"
+  fi
+
+  expect_in_output "PASS the restore index longhorn-backups/restore-index-staging-cluster.json records $ns/scratch-csi at volume vol-1 with completed backup backup-" \
+    "csi index converges backup: the tier passes on the record the later read reports"
+  if [[ "$(cat "$sc_csi_reads")" -lt 2 ]]; then
+    fail "csi index converges backup: the tier did not read the index a second time"
+    show "$sc_log"
+  fi
+}
+
+# The other half of that lag: an index that never records the completed backup is a
+# failure, reported at the end of the bounded wait with the state it stayed in.
+scenario_csi_index_stale_backup() {
+  stub_reset csi-index-stale-backup
+  local ns="backup-test-csi-index-stale-backup"
+  sc_csi_namespace="$ns"
+  sc_csi_index=stale-backup-forever
+  sc_csi_index_wait=0
+
+  if invoke tier-csi --namespace "$ns" --ephemeral-recurring-job; then
+    fail "csi index stale backup: an index that never records the completed backup must fail the tier"
+  fi
+
+  expect_in_output "timed out after 0s waiting for longhorn-backups/restore-index-staging-cluster.json to record $ns/scratch-csi: the record holds no backup backup-" \
+    "csi index stale backup: the bounding wait names the backup the record never held"
+  expect_in_output "FAIL the restore index longhorn-backups/restore-index-staging-cluster.json records $ns/scratch-csi" \
+    "csi index stale backup: the index check records the failure"
 }
 
 # Two records for one claim are ambiguous: neither can be said to be the claim's
@@ -1587,7 +1670,9 @@ scenario_csi_index_malformed
 scenario_csi_index_wrong_environment
 scenario_csi_index_missing_record
 scenario_csi_index_wrong_volume
-scenario_csi_index_wrong_backup
+scenario_csi_index_converges_generation
+scenario_csi_index_converges_backup
+scenario_csi_index_stale_backup
 scenario_csi_index_ambiguous
 scenario_csi_index_unreadable
 scenario_csi_pair_mismatched

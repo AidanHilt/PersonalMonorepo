@@ -187,7 +187,10 @@ readonly KNATIVE_SERVICE_LABEL="serving.knative.dev/service"
 readonly CANARY_IMAGE="${BACKUP_STACK_TESTS_CANARY_IMAGE:-rclone/rclone:1.75.1}"
 readonly FIXTURE_IMAGE="${BACKUP_STACK_TESTS_FIXTURE_IMAGE:-busybox:1.36}"
 readonly OBJECT_PREFIX="backup-stack-tests"
-readonly POLL_INTERVAL=5
+# The cadence every bounded wait shares. The sibling test.sh harness shortens it
+# through BACKUP_STACK_TESTS_POLL_INTERVAL, so a state that only converges on a
+# later tick costs no real poll interval.
+readonly POLL_INTERVAL="${BACKUP_STACK_TESTS_POLL_INTERVAL:-5}"
 # How much of a diagnostic source a failed wait shows: one log tail per source,
 # and a cap on how many lines of any single collected result are printed.
 readonly DIAG_TAIL_LINES=40
@@ -2724,10 +2727,15 @@ csi_index_document() {
 
 # csi_index_ready - one poll of the index: read it, and check it is this
 # environment's document carrying this run's claim record at the observed volume
-# generation with the observed completed backup. A document that is present but
-# unparseable, for another environment or schema, or ambiguous is fatal (nothing
-# about it corrects itself by waiting); an absent record is not, because the
-# reconciler has not necessarily ticked yet.
+# generation with the observed completed backup. The reconciler rewrites the index
+# on every tick, so a state a later tick can still correct is only ever a reason to
+# keep polling: an absent record, a document the backup plane does not serve yet,
+# and a structurally valid record of an earlier observation of the same claim (an
+# older claim uid or volume generation, or the claim's earlier backups without the
+# one this run completed). Nothing about a malformed, foreign, ambiguous or
+# self-contradicting document corrects itself by waiting, so those are fatal and
+# reported at once. A record that stays stale for the whole wait fails it, naming
+# the difference; staleness is never a pass, because every check has to hold at once.
 csi_index_ready() {
   CSI_REJECT_REASON=""
   CSI_REJECT_FATAL=false
@@ -2768,37 +2776,42 @@ csi_index_ready() {
 
   # shellcheck disable=SC2016 # single-quoted on purpose: this is jq syntax, not shell
   local record_query='
-      def want(what; got; expected):
-        if got == expected then empty else "\(what) is \(got | tojson), want \(expected | tojson)" end;
       def known: ["namespace", "claim", "claimUID", "sourceVolume", "sourceVolumes", "backups"];
       def seconds(t): (t | tostring) | sub("\\.[0-9]+"; "");
       ([ .claims[] | select(.namespace == $namespace and .claim == $claim) ]) as $records
       | if ($records | length) == 0 then
-          "the index holds no record for \($namespace)/\($claim) yet"
+          "wait\tthe index holds no record for \($namespace)/\($claim) yet"
         elif ($records | length) > 1 then
-          "the index holds \($records | length) records for \($namespace)/\($claim)"
+          "fatal\tthe index holds \($records | length) records for \($namespace)/\($claim)"
         else
           $records[0] as $record
           | ([ $record.backups[]? | select(.volumeName == $volume and .backupName == $backup) ]) as $matches
           | [ (if (($record | keys) - known) != [] then
-                 "the record names fields this test does not know: \(($record | keys) - known | join(", "))"
+                 "fatal\tthe record names fields this test does not know: \(($record | keys) - known | join(", "))"
                else empty end),
-              want("the record claim uid"; ($record.claimUID // null); $uid),
-              want("the record source volume"; ($record.sourceVolume // null); $volume),
+              (if ($record.claimUID // null) == null then
+                 "fatal\tthe record carries no claim uid"
+               elif $record.claimUID != $uid then
+                 "wait\tthe record claim uid is \($record.claimUID | tojson), want \($uid | tojson)"
+               else empty end),
+              (if ($record.sourceVolume // null) == null then
+                 "fatal\tthe record carries no source volume"
+               elif $record.sourceVolume != $volume then
+                 "wait\tthe record source volume is \($record.sourceVolume | tojson), want \($volume | tojson)"
+               else empty end),
               (if ($record.sourceVolumes | type) != "array" then
-                 "the record has no source volumes list"
-               elif ($record.sourceVolumes | index($volume)) == null then
-                 "the record does not list volume \($volume) among its generations"
+                 "fatal\tthe record has no source volumes list"
+               elif ($record.sourceVolumes | index($record.sourceVolume)) == null then
+                 "fatal\tthe record does not list its own source volume \($record.sourceVolume) among its generations"
                else empty end),
               (if ($record.backups | type) != "array" then
-                 "the record has no backups list"
-               elif ($matches | length) == 0 then
-                 "the record holds no backup \($backup) of volume \($volume)"
+                 "fatal\tthe record has no backups list"
                elif ($matches | length) > 1 then
-                 "the record holds backup \($backup) of volume \($volume) \($matches | length) times"
-               else empty end),
-              (if ($matches | length) == 1 and seconds($matches[0].createdAt) != seconds($createdAt) then
-                 "the record dates backup \($backup) at \($matches[0].createdAt), the Backup CR at \($createdAt)"
+                 "fatal\tthe record holds backup \($backup) of volume \($volume) \($matches | length) times"
+               elif ($matches | length) == 0 then
+                 "wait\tthe record holds no backup \($backup) of volume \($volume)"
+               elif seconds($matches[0].createdAt) != seconds($createdAt) then
+                 "fatal\tthe record dates backup \($backup) at \($matches[0].createdAt), the Backup CR at \($createdAt)"
                else empty end)
             ] | first // ""
         end'
@@ -2811,15 +2824,18 @@ csi_index_ready() {
     CSI_REJECT_FATAL=true
     return 1
   fi
-  if [[ -n "$problem" ]]; then
-    CSI_REJECT_REASON="$problem"
-    case "$problem" in
-    "the index holds no record"*) ;;
-    *) CSI_REJECT_FATAL=true ;;
-    esac
-    return 1
+  if [[ -z "$problem" ]]; then
+    return 0
   fi
-  return 0
+  # The first field classifies the problem: "wait" is a state the reconciler's next
+  # tick can rewrite, anything else never corrects itself. Neither is a pass, since
+  # an index that never reaches the expected record fails the wait below.
+  local category
+  IFS=$'\t' read -r category CSI_REJECT_REASON <<<"$problem"
+  if [[ "$category" != "wait" ]]; then
+    CSI_REJECT_FATAL=true
+  fi
+  return 1
 }
 
 # expected_csi_backup VOLUME - the completed Longhorn backup of VOLUME this run
@@ -2847,7 +2863,10 @@ expected_csi_backup() {
 }
 
 # wait_for_csi_index - poll the restore index until csi_index_ready holds, failing at
-# once on a fatal state and on the timeout with the last attempt's own reason.
+# once on a fatal state, and at the bounded timeout with the last attempt's own
+# reason. A retryable state is only ever waited out for CSI_INDEX_WAIT: the tick that
+# rewrites the record is the reconciler's, so an index that never converges fails here
+# naming the state it stayed in.
 wait_for_csi_index() {
   local timeout reason
   timeout="$(scaled "$CSI_INDEX_WAIT")"

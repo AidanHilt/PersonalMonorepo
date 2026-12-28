@@ -1,9 +1,4 @@
 name: check-cog-sync
-# Guards cog.toml's generated section against drift, for BOTH package roots
-# sync-cog-packages manages: the container images under
-# nix/custom-images/images and the operators under
-# kubernetes/operators/operators. Both roots are passed explicitly so the
-# check covers exactly what the release flow would regenerate.
 on:
   pull_request:
     paths:

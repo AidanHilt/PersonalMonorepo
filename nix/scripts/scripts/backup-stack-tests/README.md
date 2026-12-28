@@ -213,9 +213,22 @@ What the tier proves, in order. Every check is a FAIL, never a skip or a pass:
 
 A document that is present but malformed, for another environment or schema,
 ambiguous, or a wrapper that names another backup fails on the spot instead of
-being polled for: waiting cannot correct any of those. A missing record, a
-missing pair and a pair that is not ready yet are polled, with bounded waits
-(`BACKUP_STACK_TESTS_CSI_INDEX_WAIT`, `BACKUP_STACK_TESTS_CSI_PAIR_WAIT`).
+being polled for: waiting cannot correct any of those. What a later reconciler tick
+can still rewrite is polled instead, with bounded waits
+(`BACKUP_STACK_TESTS_CSI_INDEX_WAIT`, `BACKUP_STACK_TESTS_CSI_PAIR_WAIT`, polled
+every 5 seconds): a missing record, a missing pair, a pair that is not ready
+yet, and a record that is structurally valid and unambiguous but still describes an
+earlier observation of this claim - another claim uid, another volume generation, or
+the claim's earlier backups without the one this run just completed.
+
+That last case is a lag rather than corruption, and it is the common one: a fixture
+claim re-created under a name an earlier run used keeps its earlier uid and volume
+generation in the retained index, and a backup that completed after the reconciler's
+last tick is not recorded yet, so both wait for the next tick. Waiting never makes
+it a pass, though. Every fact the record has to carry has to hold at once, so a
+record that is still stale when the wait expires fails it, naming the stale value
+and the one the run expects. That is what distinguishes a slow reconcile from a
+broken one, and this tier cannot tell the two apart before the wait ends.
 
 The index is read the way the reconciler writes it: a short canary pod in
 `miura`, next to the credential Secret, so the pair reaches it only as
@@ -352,7 +365,14 @@ index that is missing, unreadable, malformed, for another environment, or naming
 another claim, volume or backup, and a pair that is ambiguous, mismatched or
 never ready each fail the tier instead of passing it; and a passing run deletes
 and re-creates no claim and never reads or writes `spec.fromBackup`, which is the
-guard that it runs no legacy restore drill.
+guard that it runs no legacy restore drill. The stub reports one document per index
+read, so the bounded eventual consistency is exercised directly: a record still
+naming an earlier claim uid and volume generation, or the claim's earlier backups
+without the one just completed, passes once a later read holds the expected one,
+and one that stays stale fails at the bounded wait naming the difference. A
+malformed or ambiguous document is still refused on the first read, and the harness
+shortens the poll cadence through `BACKUP_STACK_TESTS_POLL_INTERVAL` so a state that
+only converges on a later read costs no real poll interval.
 
 ## What this deliberately does not do
 
