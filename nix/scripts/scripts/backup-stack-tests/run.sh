@@ -30,6 +30,15 @@
 #   tier3  failure drills (requires --destructive): backup-plane pod killed mid
 #          backup, data-plane pod killed mid write, data plane scaled to zero and
 #          resumed, and a cross-replica read-your-write staleness measurement.
+#   tier-csi
+#          CSI restore preparation on one claim of this run's own: the
+#          environment's restore index object records that claim's Longhorn
+#          volume generation and completed backup, and the reconciler prepared
+#          the VolumeSnapshot/VolumeSnapshotContent pair that backup is admitted
+#          from. It touches the Longhorn consumer only, runs no legacy
+#          `spec.fromBackup` restore drill and never deletes a wrapper, and it is
+#          never part of `all`: an environment that has not opted into CSI
+#          reconciliation has nothing for it to verify.
 #
 # --longhorn-only narrows every tier to the Longhorn consumer: the bridge backup
 # plane, Longhorn's own credentials, backup and PVC restore drills, and (with
@@ -75,12 +84,12 @@ TIMEOUT_MULTIPLIER="1"
 OUTAGE_SECONDS="30"
 FILER_METADATA_PVC=""
 
-args_description "Verify the Google Drive backup stack (rclone-bridge planes, Longhorn, CNPG, SeaweedFS, restore-scanner) end to end, tier by tier. Consume-only: it asserts the stack's resources, never deploys them."
+args_description "Verify the Google Drive backup stack (rclone-bridge planes, Longhorn, CNPG, SeaweedFS, restore-scanner) end to end, tier by tier. Consume-only: it asserts the stack's resources, never deploys them. tier-csi verifies the CSI restore index and prepared snapshot wrappers for one claim of its own."
 args_example "$(basename "$0") tier0"
 args_example "$(basename "$0") all --timeout-multiplier 3"
 args_example "$(basename "$0") tier3 --destructive --outage-seconds 60"
 args_example "$(basename "$0") all --longhorn-only --ephemeral-recurring-job"
-args_positional "TIER" TIER "tier0 | tier1 | tier2 | tier3 | all" required
+args_positional "TIER" TIER "tier0 | tier1 | tier2 | tier3 | tier-csi | all" required
 args_value "-n" "--namespace" NAMESPACE "NAMESPACE" "Namespace for this script's own test fixtures (default: backup-test). A second, concurrent run needs its own: a namespace that already holds another run's fixture claims is refused rather than adopted"
 args_value "" "--job-group" JOB_GROUP "GROUP" "Longhorn recurring-job group the scratch PVC's Longhorn volume is labelled with. The rclone-bridge chart provisions 'standard' (daily, 14 kept) and 'frequent' (4-hourly, 7 kept); a PVC in a group with no enabled RecurringJob is never backed up, so with no chart-provisioned job for the group the recurring-job gate fails, unless --ephemeral-recurring-job is given, which applies a minutes-cadence fixture job for the group instead (default: standard)"
 args_flag "" "--ephemeral-recurring-job" EPHEMERAL_JOB "Let the recurring-job gate apply its own short-lived backup RecurringJob when no chart-provisioned one groups --job-group, so a drill's first backup waits a few minutes instead of a cron interval; cleanup deletes it again"
@@ -128,6 +137,27 @@ readonly RESTORE_SCANNER_SA="restore-scanner"
 readonly SCANNER_CONFIGMAP="restore-mappings"
 readonly AUTO_RESTORE_LABEL="backup.aidanhilt.com/auto-restore"
 readonly JOB_GROUP_LABEL_PREFIX="recurring-job-group.longhorn.io"
+
+# The CSI restore path (tier-csi), all of it a hard contract with the chart, the
+# Vault entry and functions/restore-scanner's own configuration.
+readonly CSI_CONFIGMAP="restore-csi-config"
+readonly SECRET_RESTORE_CSI="restore-csi-credentials"
+readonly CSI_ACCESS_KEY_ID="RESTORE_CSI_ACCESS_KEY_ID"
+readonly CSI_SECRET_ACCESS_KEY="RESTORE_CSI_SECRET_ACCESS_KEY"
+readonly CSI_MANAGED_LABEL="restore-csi.miura.io/managed"
+readonly CSI_ENVIRONMENT_LABEL="restore-csi.miura.io/environment"
+readonly CSI_CLAIM_LABEL="restore-csi.miura.io/claim"
+readonly CSI_BACKUP_LABEL="restore-csi.miura.io/backup"
+readonly CSI_SOURCE_VOLUME_ANNOTATION="restore-csi.miura.io/source-volume"
+readonly CSI_MANAGED_BY="restore-scanner"
+readonly CSI_DRIVER="driver.longhorn.io"
+readonly CSI_RETAIN_POLICY="Retain"
+# Longhorn's backup URL scheme, which is exactly what a pre-provisioned content's
+# snapshotHandle carries.
+readonly CSI_HANDLE_SCHEME="bak://"
+# The index document's schema version (restoreindex.Version).
+readonly CSI_INDEX_VERSION="1"
+readonly CSI_FIXTURE_PVC="scratch-csi"
 # How the restore is actually initiated (see functions/restore-scanner): Longhorn
 # 1.8 has no PVC-annotation restore mechanism, so the scanner sets spec.fromBackup
 # on the Longhorn Volume CR named `pvc-<claim uid>` (CSI's external-provisioner
@@ -182,6 +212,11 @@ readonly CNPG_RECOVERY_WAIT=1500
 readonly RESTORE_WAIT=900
 readonly CROSS_PLANE_VISIBILITY_SECONDS=120
 readonly DIR_CACHE_BOUND=60
+# The CSI waits poll the reconciler's own one-minute tick: the index object appears
+# only after a tick that saw the claim, so the harness has to be able to expire
+# them the way it expires SCANNER_WAIT.
+readonly CSI_INDEX_WAIT="${BACKUP_STACK_TESTS_CSI_INDEX_WAIT:-900}"
+readonly CSI_PAIR_WAIT="${BACKUP_STACK_TESTS_CSI_PAIR_WAIT:-600}"
 
 # The run id is embedded in every object name and label this script creates, so
 # cleanup can find exactly its own fixtures.
@@ -401,6 +436,18 @@ stress)
   ;;
 stale)
   stale_measure
+  ;;
+index)
+  # The restore index object, emitted between markers so the reader can extract the
+  # document from this pod's log. The object is never written to disk, and a read
+  # the plane refuses says so rather than printing an empty document.
+  say "INDEX-BEGIN"
+  if ! document="$(rclone cat --retries 2 "$TARGET")"; then
+    say "INDEX-READ-FAILED"
+    exit 1
+  fi
+  printf 'INDEX-DOCUMENT %s\n' "$document"
+  say "INDEX-END"
   ;;
 *)
   say "UNKNOWN-MODE ${MODE}"
@@ -2449,6 +2496,681 @@ tier3_read_your_write() {
   return 0
 }
 
+#--- CSI restore preparation (tier-csi) -------------------------------------
+#
+# tier-csi verifies the CSI half of the restore path on one claim of its own: the
+# environment's restore index object records that claim's Longhorn volume
+# generation and its completed backup, and the reconciler prepared the
+# pre-provisioned VolumeSnapshot/VolumeSnapshotContent pair that backup would be
+# admitted from. It is the Longhorn consumer only, and it runs no legacy
+# `spec.fromBackup` drill: no claim is deleted or re-created, and nothing here
+# reads or writes a restore reference. A pass means the index and the wrapper pair
+# agree with each other and the snapshot controller reports them ready; it does not
+# mean a claim can be restored, because no admission reads them yet.
+#
+# Nothing here deletes a wrapper. Objects the reconciler prepared stay for good (the
+# pair is named after the claim and the backup, so it is reused rather than
+# duplicated), and the cluster-scoped VolumeSnapshotContent of this run's own claim
+# outlives the fixture namespace cleanup removes its VolumeSnapshot with.
+
+# csi_tier - true when this invocation is the CSI preparation tier, which is
+# Longhorn-scoped by construction.
+csi_tier() {
+  [[ "$TIER" == "tier-csi" ]]
+}
+
+# longhorn_scope - true when this run must not touch another consumer: an explicit
+# --longhorn-only, or a tier that only ever looks at Longhorn's own objects.
+longhorn_scope() {
+  longhorn_only || csi_tier
+}
+
+# pair_field DOCUMENT JQ-FILTER - one value out of a JSON document this script
+# already read, empty when it holds none.
+pair_field() {
+  "$JQ" -r "$2" <<<"$1" 2>/dev/null || true
+}
+
+# claim_uid NAMESPACE PVC - the claim object's uid, which is the identity the index
+# records for it.
+claim_uid() {
+  kc -n "$1" get pvc "$2" -o jsonpath='{.metadata.uid}' 2>/dev/null
+}
+
+# csi_config_key KEY - one key of the reconciler's configuration ConfigMap, or "".
+csi_config_key() {
+  # shellcheck disable=SC2016 # single-quoted on purpose: this is jq syntax, not shell
+  kc -n "$MIURA_NS" get configmap "$CSI_CONFIGMAP" -o json 2>/dev/null |
+    "$JQ" -r --arg key "$1" '.data[$key] // ""'
+}
+
+# load_csi_config - read this environment's CSI configuration into the CSI_
+# variables. The ConfigMap is rendered by the rclone-bridge chart only when that
+# chart's `restoreCSI.enabled` is true, so a missing object means this environment
+# never opted in; the credential pair is not part of it.
+load_csi_config() {
+  local key
+  local -a missing=()
+  if ! kc -n "$MIURA_NS" get configmap "$CSI_CONFIGMAP" >/dev/null 2>&1; then
+    print_error "ConfigMap ${MIURA_NS}/${CSI_CONFIGMAP} does not exist: this environment has not opted into CSI restore reconciliation (applications/rclone-bridge values restoreCSI.enabled), so it has no restore index and no prepared wrapper"
+    return 1
+  fi
+  if [[ "$(csi_config_key RESTORE_CSI_ENABLED)" != "true" ]]; then
+    print_error "ConfigMap ${MIURA_NS}/${CSI_CONFIGMAP} does not set RESTORE_CSI_ENABLED=true, so the function runs its legacy scanner alone and prepares nothing"
+    return 1
+  fi
+  CSI_ENVIRONMENT="$(csi_config_key RESTORE_CSI_ENVIRONMENT)"
+  CSI_SNAPSHOT_CLASS="$(csi_config_key RESTORE_CSI_SNAPSHOT_CLASS)"
+  CSI_ENDPOINT="$(csi_config_key RESTORE_CSI_BACKUP_ENDPOINT)"
+  CSI_BUCKET="$(csi_config_key RESTORE_CSI_BACKUP_BUCKET)"
+  CSI_PREFIX="$(csi_config_key RESTORE_CSI_BACKUP_PREFIX)"
+  for key in CSI_ENVIRONMENT CSI_SNAPSHOT_CLASS CSI_ENDPOINT CSI_BUCKET; do
+    if [[ -z "${!key}" ]]; then
+      missing+=("$key")
+    fi
+  done
+  if [[ "${#missing[@]}" -gt 0 ]]; then
+    print_error "ConfigMap ${MIURA_NS}/${CSI_CONFIGMAP} leaves ${missing[*]} unset, so the reconciler cannot address a restore index"
+    return 1
+  fi
+  CSI_INDEX_KEY="restore-index-${CSI_ENVIRONMENT}.json"
+  if [[ -n "$CSI_PREFIX" ]]; then
+    CSI_INDEX_KEY="${CSI_PREFIX%/}/${CSI_INDEX_KEY}"
+  fi
+  return 0
+}
+
+# assert_csi_snapshot_class - the class the chart renders exists and is the
+# Retain Longhorn class every prepared wrapper names.
+assert_csi_snapshot_class() {
+  local class driver policy
+  if ! class="$(kc get volumesnapshotclass "$CSI_SNAPSHOT_CLASS" -o json 2>/dev/null)"; then
+    print_error "VolumeSnapshotClass ${CSI_SNAPSHOT_CLASS} does not exist: the rclone-bridge chart renders it when restoreCSI.enabled is true, and every prepared wrapper names it"
+    return 1
+  fi
+  driver="$(pair_field "$class" '.driver // ""')"
+  policy="$(pair_field "$class" '.deletionPolicy // ""')"
+  if [[ "$driver" != "$CSI_DRIVER" ]]; then
+    print_error "VolumeSnapshotClass ${CSI_SNAPSHOT_CLASS} has driver '${driver}', not ${CSI_DRIVER}"
+    return 1
+  fi
+  if [[ "$policy" != "$CSI_RETAIN_POLICY" ]]; then
+    print_error "VolumeSnapshotClass ${CSI_SNAPSHOT_CLASS} has deletionPolicy '${policy}', not ${CSI_RETAIN_POLICY}: a wrapper under another policy is not a backup-retaining one"
+    return 1
+  fi
+  return 0
+}
+
+# csi_index_canary - start the pod that reads the restore index object with the
+# reconciler's own credential Secret, which lives in miura. Prints the pod name.
+# The credentials reach the pod only as secretKeyRef variables; the endpoint is the
+# ConfigMap's own non-secret value. The pod opts out of the mesh sidecar, because a
+# canary has to run to completion.
+csi_index_canary() {
+  local pod="backup-stack-tests-index-${RANDOM}${RANDOM}"
+
+  if ! kc apply -f - >/dev/null <<EOF; then
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ${pod}
+  namespace: ${MIURA_NS}
+  labels:
+    app.kubernetes.io/managed-by: backup-stack-tests
+    ${RUN_ID_LABEL}: ${RUN_ID}
+    sidecar.istio.io/inject: "false"
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65534
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: canary
+      image: ${CANARY_IMAGE}
+      command:
+        - /bin/sh
+        - -c
+        - $(yaml_str "$CANARY_SCRIPT")
+      env:
+        - name: MODE
+          value: index
+        - name: BUCKET
+          value: $(yaml_str "$CSI_BUCKET")
+        - name: KEY
+          value: $(yaml_str "$CSI_INDEX_KEY")
+        - name: PAYLOAD
+          value: backup-stack-tests-index
+        - name: AWS_ENDPOINTS
+          value: $(yaml_str "$CSI_ENDPOINT")
+        - name: TMPDIR
+          value: /tmp
+        - name: HOME
+          value: /tmp
+        - name: AWS_ACCESS_KEY_ID
+          valueFrom:
+            secretKeyRef:
+              name: ${SECRET_RESTORE_CSI}
+              key: ${CSI_ACCESS_KEY_ID}
+        - name: AWS_SECRET_ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: ${SECRET_RESTORE_CSI}
+              key: ${CSI_SECRET_ACCESS_KEY}
+      resources:
+        requests:
+          cpu: 10m
+          memory: 32Mi
+        limits:
+          memory: 192Mi
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+      volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+  volumes:
+    - name: tmp
+      emptyDir: {}
+EOF
+    return 1
+  fi
+  if ! kc -n "$MIURA_NS" get pod "$pod" >/dev/null 2>&1; then
+    return 1
+  fi
+  printf '%s' "$pod"
+}
+
+# csi_delete_index_canary POD - remove one finished index-read pod, bounded and
+# best effort: the read has already happened, and miura is not in this run's own
+# pod cleanup scope.
+csi_delete_index_canary() {
+  kc -n "$MIURA_NS" delete pod "$1" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+}
+
+# csi_index_document - read the environment's restore index object through the
+# backup plane and print the document. Never writes the object, and sets
+# CSI_INDEX_READ_ERROR to what went wrong so a poll can report the last attempt.
+csi_index_document() {
+  CSI_INDEX_READ_ERROR=""
+  local pod document
+  if ! pod="$(csi_index_canary)"; then
+    CSI_INDEX_READ_ERROR="the canary pod that reads ${CSI_BUCKET}/${CSI_INDEX_KEY} could not be created"
+    return 1
+  fi
+  if ! canary_wait "$MIURA_NS" "$pod" "reading ${CSI_BUCKET}/${CSI_INDEX_KEY} with the CSI credential Secret"; then
+    CSI_INDEX_READ_ERROR="the canary pod ${MIURA_NS}/${pod} did not read ${CSI_BUCKET}/${CSI_INDEX_KEY}: the backup plane or the CSI credential Secret is unavailable"
+    csi_delete_index_canary "$pod"
+    return 1
+  fi
+  document="$(grep -m 1 '^INDEX-DOCUMENT ' <<<"$PVC_POD_LOGS" || true)"
+  if [[ -z "$document" ]]; then
+    if grep -qx 'INDEX-READ-FAILED' <<<"$PVC_POD_LOGS"; then
+      CSI_INDEX_READ_ERROR="the backup plane refused to serve ${CSI_BUCKET}/${CSI_INDEX_KEY}: the object is absent or the object store is unavailable"
+    else
+      CSI_INDEX_READ_ERROR="the read of ${CSI_BUCKET}/${CSI_INDEX_KEY} produced no document"
+    fi
+    csi_delete_index_canary "$pod"
+    return 1
+  fi
+  csi_delete_index_canary "$pod"
+  printf '%s' "${document#INDEX-DOCUMENT }"
+}
+
+# csi_index_ready - one poll of the index: read it, and check it is this
+# environment's document carrying this run's claim record at the observed volume
+# generation with the observed completed backup. A document that is present but
+# unparseable, for another environment or schema, or ambiguous is fatal (nothing
+# about it corrects itself by waiting); an absent record is not, because the
+# reconciler has not necessarily ticked yet.
+csi_index_ready() {
+  CSI_REJECT_REASON=""
+  CSI_REJECT_FATAL=false
+
+  local document problem
+  if ! document="$(csi_index_document)"; then
+    CSI_REJECT_REASON="$CSI_INDEX_READ_ERROR"
+    return 1
+  fi
+  if [[ -z "$document" ]]; then
+    CSI_REJECT_REASON="the restore index object ${CSI_INDEX_KEY} is empty"
+    CSI_REJECT_FATAL=true
+    return 1
+  fi
+
+  # shellcheck disable=SC2016 # single-quoted on purpose: this is jq syntax, not shell
+  local header_query='
+      def want(what; got; expected):
+        if got == expected then empty else "\(what) is \(got | tojson), want \(expected | tojson)" end;
+      if type != "object" then "the document is not a JSON object"
+      else
+        [ want("the schema version"; (.version // null); ($version | tonumber)),
+          want("the environment"; (.environment // null); $environment),
+          (if (.claims | type) != "array" then "the document has no claims array" else empty end) ]
+        | first // ""
+      end'
+  if ! problem="$("$JQ" -r --arg version "$CSI_INDEX_VERSION" --arg environment "$CSI_ENVIRONMENT" \
+    "$header_query" <<<"$document" 2>/dev/null)"; then
+    CSI_REJECT_REASON="the restore index object ${CSI_INDEX_KEY} is not parseable JSON"
+    CSI_REJECT_FATAL=true
+    return 1
+  fi
+  if [[ -n "$problem" ]]; then
+    CSI_REJECT_REASON="the restore index object ${CSI_INDEX_KEY} is unusable: ${problem}"
+    CSI_REJECT_FATAL=true
+    return 1
+  fi
+
+  # shellcheck disable=SC2016 # single-quoted on purpose: this is jq syntax, not shell
+  local record_query='
+      def want(what; got; expected):
+        if got == expected then empty else "\(what) is \(got | tojson), want \(expected | tojson)" end;
+      def known: ["namespace", "claim", "claimUID", "sourceVolume", "sourceVolumes", "backups"];
+      def seconds(t): (t | tostring) | sub("\\.[0-9]+"; "");
+      ([ .claims[] | select(.namespace == $namespace and .claim == $claim) ]) as $records
+      | if ($records | length) == 0 then
+          "the index holds no record for \($namespace)/\($claim) yet"
+        elif ($records | length) > 1 then
+          "the index holds \($records | length) records for \($namespace)/\($claim)"
+        else
+          $records[0] as $record
+          | ([ $record.backups[]? | select(.volumeName == $volume and .backupName == $backup) ]) as $matches
+          | [ (if (($record | keys) - known) != [] then
+                 "the record names fields this test does not know: \(($record | keys) - known | join(", "))"
+               else empty end),
+              want("the record claim uid"; ($record.claimUID // null); $uid),
+              want("the record source volume"; ($record.sourceVolume // null); $volume),
+              (if ($record.sourceVolumes | type) != "array" then
+                 "the record has no source volumes list"
+               elif ($record.sourceVolumes | index($volume)) == null then
+                 "the record does not list volume \($volume) among its generations"
+               else empty end),
+              (if ($record.backups | type) != "array" then
+                 "the record has no backups list"
+               elif ($matches | length) == 0 then
+                 "the record holds no backup \($backup) of volume \($volume)"
+               elif ($matches | length) > 1 then
+                 "the record holds backup \($backup) of volume \($volume) \($matches | length) times"
+               else empty end),
+              (if ($matches | length) == 1 and seconds($matches[0].createdAt) != seconds($createdAt) then
+                 "the record dates backup \($backup) at \($matches[0].createdAt), the Backup CR at \($createdAt)"
+               else empty end)
+            ] | first // ""
+        end'
+  if ! problem="$("$JQ" -r \
+    --arg namespace "$NAMESPACE" --arg claim "$CSI_FIXTURE_PVC" --arg uid "$CSI_CLAIM_UID" \
+    --arg volume "$CSI_VOLUME" --arg backup "$CSI_EXPECTED_BACKUP" \
+    --arg createdAt "$CSI_EXPECTED_CREATED_AT" \
+    "$record_query" <<<"$document" 2>/dev/null)"; then
+    CSI_REJECT_REASON="the record of ${NAMESPACE}/${CSI_FIXTURE_PVC} in ${CSI_INDEX_KEY} could not be read"
+    CSI_REJECT_FATAL=true
+    return 1
+  fi
+  if [[ -n "$problem" ]]; then
+    CSI_REJECT_REASON="$problem"
+    case "$problem" in
+    "the index holds no record"*) ;;
+    *) CSI_REJECT_FATAL=true ;;
+    esac
+    return 1
+  fi
+  return 0
+}
+
+# expected_csi_backup VOLUME - the completed Longhorn backup of VOLUME this run
+# requires the index to record, as `<backupstore name>\t<createdAt>`: the newest by
+# backupstore creation time. The name is the `backup-name` label, falling back to
+# the CR's own name, which is the same resolution the reconciler does. Empty when
+# no readable completed backup of the volume exists.
+expected_csi_backup() {
+  # shellcheck disable=SC2016 # single-quoted on purpose: this is jq syntax, not shell
+  local query='
+      [ .items[]
+        | select(.status.state == "Completed")
+        | select(.status.volumeName == $volume)
+        | select(((.metadata.labels["backup-volume"] // "") == "") or .metadata.labels["backup-volume"] == $volume)
+        | select((.status.backupCreatedAt // "") != "") ]
+      | sort_by(.status.backupCreatedAt)
+      | last
+      | if . == null then ""
+        else [ (if ((.metadata.labels["backup-name"] // "") == "") then .metadata.name
+                else .metadata.labels["backup-name"] end),
+               .status.backupCreatedAt ] | @tsv
+        end'
+  kc -n "$LONGHORN_NS" get backups.longhorn.io -o json 2>/dev/null |
+    "$JQ" -r --arg volume "$1" "$query"
+}
+
+# wait_for_csi_index - poll the restore index until csi_index_ready holds, failing at
+# once on a fatal state and on the timeout with the last attempt's own reason.
+wait_for_csi_index() {
+  local timeout reason
+  timeout="$(scaled "$CSI_INDEX_WAIT")"
+  local deadline=$((SECONDS + timeout))
+  while :; do
+    if csi_index_ready; then
+      return 0
+    fi
+    reason="$CSI_REJECT_REASON"
+    if [[ "$CSI_REJECT_FATAL" == true ]]; then
+      print_error "the restore index is present but unusable: ${reason}"
+      return 1
+    fi
+    if [[ "$SECONDS" -ge "$deadline" ]]; then
+      print_error "timed out after ${timeout}s waiting for ${CSI_BUCKET}/${CSI_INDEX_KEY} to record ${NAMESPACE}/${CSI_FIXTURE_PVC}: ${reason:-no reason recorded}"
+      return 1
+    fi
+    sleep "$POLL_INTERVAL"
+  done
+}
+
+# csi_managed_selector - the label selector naming one claim's one prepared backup.
+csi_managed_selector() {
+  printf '%s=true,%s=%s,%s=%s,%s=%s' \
+    "$CSI_MANAGED_LABEL" "$CSI_ENVIRONMENT_LABEL" "$CSI_ENVIRONMENT" \
+    "$CSI_CLAIM_LABEL" "$CSI_FIXTURE_PVC" "$CSI_BACKUP_LABEL" "$CSI_EXPECTED_BACKUP"
+}
+
+# csi_pair_read - read the managed wrapper of this run's claim and backup into
+# CSI_SNAPSHOT_JSON and CSI_CONTENT_JSON. Sets CSI_PAIR_REASON and CSI_PAIR_FATAL
+# (an ambiguous answer is never resolved by waiting) and returns non-zero unless
+# exactly one VolumeSnapshot and one VolumeSnapshotContent carry the labels.
+csi_pair_read() {
+  CSI_PAIR_REASON=""
+  CSI_PAIR_FATAL=false
+
+  local selector snapshots contents count
+  selector="$(csi_managed_selector)"
+  if ! snapshots="$(kc -n "$NAMESPACE" get volumesnapshots -l "$selector" -o json 2>/dev/null)"; then
+    CSI_PAIR_REASON="the managed VolumeSnapshot list in ${NAMESPACE} is unreadable"
+    return 1
+  fi
+  if ! contents="$(kc get volumesnapshotcontents -l "$selector" -o json 2>/dev/null)"; then
+    CSI_PAIR_REASON="the managed VolumeSnapshotContent list is unreadable"
+    return 1
+  fi
+  count="$(pair_field "$snapshots" '(.items // []) | length')"
+  if [[ -z "$count" ]]; then
+    CSI_PAIR_REASON="the managed VolumeSnapshot list is not a readable object list"
+    return 1
+  fi
+  if [[ "$count" -eq 0 ]]; then
+    CSI_PAIR_REASON="no managed VolumeSnapshot carries the claim and backup labels yet"
+    return 1
+  fi
+  if [[ "$count" -gt 1 ]]; then
+    CSI_PAIR_FATAL=true
+    CSI_PAIR_REASON="${count} managed VolumeSnapshots carry the claim and backup labels, so the pair is ambiguous"
+    return 1
+  fi
+  count="$(pair_field "$contents" '(.items // []) | length')"
+  if [[ -z "$count" ]]; then
+    CSI_PAIR_REASON="the managed VolumeSnapshotContent list is not a readable object list"
+    return 1
+  fi
+  if [[ "$count" -eq 0 ]]; then
+    CSI_PAIR_REASON="no managed VolumeSnapshotContent carries the claim and backup labels yet"
+    return 1
+  fi
+  if [[ "$count" -gt 1 ]]; then
+    CSI_PAIR_FATAL=true
+    CSI_PAIR_REASON="${count} managed VolumeSnapshotContents carry the claim and backup labels, so the pair is ambiguous"
+    return 1
+  fi
+  CSI_SNAPSHOT_JSON="$(pair_field "$snapshots" '.items[0] | tojson')"
+  CSI_CONTENT_JSON="$(pair_field "$contents" '.items[0] | tojson')"
+  return 0
+}
+
+# csi_pair_facts - the identity, source and class the pair has to carry, as
+# `what<TAB>got<TAB>expected` lines. Everything here is a fact the reconciler writes
+# when it prepares a pair, so a difference means the wrapper is not this claim's.
+csi_pair_facts() {
+  local snapshot="$CSI_SNAPSHOT_JSON"
+  local content="$CSI_CONTENT_JSON"
+  local snapshot_name content_name
+  snapshot_name="$(pair_field "$snapshot" '.metadata.name // ""')"
+  content_name="$(pair_field "$content" '.metadata.name // ""')"
+
+  printf '%s\t%s\t%s\n' \
+    "the snapshot's namespace" "$(pair_field "$snapshot" '.metadata.namespace // ""')" "$NAMESPACE" \
+    "the snapshot's managed label" "$(pair_field "$snapshot" ".metadata.labels[\"$CSI_MANAGED_LABEL\"] // \"\"")" "true" \
+    "the snapshot's managed-by label" "$(pair_field "$snapshot" ".metadata.labels[\"app.kubernetes.io/managed-by\"] // \"\"")" "$CSI_MANAGED_BY" \
+    "the snapshot's environment label" "$(pair_field "$snapshot" ".metadata.labels[\"$CSI_ENVIRONMENT_LABEL\"] // \"\"")" "$CSI_ENVIRONMENT" \
+    "the snapshot's claim label" "$(pair_field "$snapshot" ".metadata.labels[\"$CSI_CLAIM_LABEL\"] // \"\"")" "$CSI_FIXTURE_PVC" \
+    "the snapshot's backup label" "$(pair_field "$snapshot" ".metadata.labels[\"$CSI_BACKUP_LABEL\"] // \"\"")" "$CSI_EXPECTED_BACKUP" \
+    "the snapshot's source-volume annotation" "$(pair_field "$snapshot" ".metadata.annotations[\"$CSI_SOURCE_VOLUME_ANNOTATION\"] // \"\"")" "$CSI_VOLUME" \
+    "the snapshot's class" "$(pair_field "$snapshot" '.spec.volumeSnapshotClassName // ""')" "$CSI_SNAPSHOT_CLASS" \
+    "the snapshot's source content" "$(pair_field "$snapshot" '.spec.source.volumeSnapshotContentName // ""')" "$content_name" \
+    "the content's name" "$content_name" "${snapshot_name}-content" \
+    "the content's managed label" "$(pair_field "$content" ".metadata.labels[\"$CSI_MANAGED_LABEL\"] // \"\"")" "true" \
+    "the content's managed-by label" "$(pair_field "$content" ".metadata.labels[\"app.kubernetes.io/managed-by\"] // \"\"")" "$CSI_MANAGED_BY" \
+    "the content's environment label" "$(pair_field "$content" ".metadata.labels[\"$CSI_ENVIRONMENT_LABEL\"] // \"\"")" "$CSI_ENVIRONMENT" \
+    "the content's claim label" "$(pair_field "$content" ".metadata.labels[\"$CSI_CLAIM_LABEL\"] // \"\"")" "$CSI_FIXTURE_PVC" \
+    "the content's backup label" "$(pair_field "$content" ".metadata.labels[\"$CSI_BACKUP_LABEL\"] // \"\"")" "$CSI_EXPECTED_BACKUP" \
+    "the content's source-volume annotation" "$(pair_field "$content" ".metadata.annotations[\"$CSI_SOURCE_VOLUME_ANNOTATION\"] // \"\"")" "$CSI_VOLUME" \
+    "the content's backup creation time" "$(pair_field "$content" ".metadata.annotations[\"restore-csi.miura.io/backup-created-at\"] // \"\"" | cut -c 1-19)" "$(cut -c 1-19 <<<"$CSI_EXPECTED_CREATED_AT")" \
+    "the content's driver" "$(pair_field "$content" '.spec.driver // ""')" "$CSI_DRIVER" \
+    "the content's deletion policy" "$(pair_field "$content" '.spec.deletionPolicy // ""')" "$CSI_RETAIN_POLICY" \
+    "the content's class" "$(pair_field "$content" '.spec.volumeSnapshotClassName // ""')" "$CSI_SNAPSHOT_CLASS" \
+    "the content's snapshot handle" "$(pair_field "$content" '.spec.source.snapshotHandle // ""')" "${CSI_HANDLE_SCHEME}${CSI_VOLUME}/${CSI_EXPECTED_BACKUP}" \
+    "the content's snapshot reference namespace" "$(pair_field "$content" '.spec.volumeSnapshotRef.namespace // ""')" "$NAMESPACE" \
+    "the content's snapshot reference name" "$(pair_field "$content" '.spec.volumeSnapshotRef.name // ""')" "$snapshot_name"
+}
+
+# csi_pair_mismatch - the first fact the pair contradicts, or "" when it carries
+# every one of them.
+csi_pair_mismatch() {
+  local what got expected
+  while IFS=$'\t' read -r what got expected; do
+    if [[ "$got" != "$expected" ]]; then
+      printf '%s is %q, want %q' "$what" "$got" "$expected"
+      return 0
+    fi
+  done <<<"$(csi_pair_facts)"
+  return 0
+}
+
+# csi_pair_unready - why the pair is not usable yet, or "" when the snapshot
+# controller reports both objects ready and the snapshot bound to its content.
+# Only these are allowed to resolve themselves by waiting: an empty or absent
+# binding is "not decided yet", a binding to another content is a mismatch.
+csi_pair_unready() {
+  local bound content_ready snapshot_ready
+  bound="$(pair_field "$CSI_SNAPSHOT_JSON" '.status.boundVolumeSnapshotContentName // ""')"
+  content_ready="$(pair_field "$CSI_CONTENT_JSON" '(.status.readyToUse // false) | tostring')"
+  snapshot_ready="$(pair_field "$CSI_SNAPSHOT_JSON" '(.status.readyToUse // false) | tostring')"
+  if [[ "$content_ready" != "true" ]]; then
+    printf 'the snapshot content is not readyToUse'
+    return 0
+  fi
+  if [[ -z "$bound" ]]; then
+    printf 'the snapshot is bound to no content yet'
+    return 0
+  fi
+  if [[ "$snapshot_ready" != "true" ]]; then
+    printf 'the snapshot is not readyToUse'
+    return 0
+  fi
+  return 0
+}
+
+# wait_for_csi_pair - poll for the wrapper pair of the indexed backup until it is
+# consistent and ready. A pair that contradicts its own identity is reported at
+# once (nothing updates a wrapper, so waiting cannot fix it), and so is an
+# ambiguous one.
+wait_for_csi_pair() {
+  local timeout reason
+  timeout="$(scaled "$CSI_PAIR_WAIT")"
+  local deadline=$((SECONDS + timeout))
+  while :; do
+    reason=""
+    if csi_pair_read; then
+      reason="$(csi_pair_mismatch)"
+      if [[ -z "$reason" ]]; then
+        reason="$(csi_pair_unready)"
+        if [[ -z "$reason" ]]; then
+          return 0
+        fi
+      else
+        print_error "the managed wrapper pair for backup ${CSI_EXPECTED_BACKUP} is not this claim's: ${reason}"
+        return 1
+      fi
+    elif [[ "$CSI_PAIR_FATAL" == true ]]; then
+      print_error "$CSI_PAIR_REASON"
+      return 1
+    else
+      reason="$CSI_PAIR_REASON"
+    fi
+    if [[ "$SECONDS" -ge "$deadline" ]]; then
+      print_error "timed out after ${timeout}s waiting for a ready wrapper pair for backup ${CSI_EXPECTED_BACKUP}: ${reason:-no reason recorded}"
+      return 1
+    fi
+    sleep "$POLL_INTERVAL"
+  done
+}
+
+# csi_pair_refresh - re-read the pair after the wait, reporting what makes it
+# unreadable instead of asserting against a stale copy.
+csi_pair_refresh() {
+  if csi_pair_read; then
+    return 0
+  fi
+  print_error "${CSI_PAIR_REASON:-the managed wrapper pair could not be read}"
+  return 1
+}
+
+# assert_csi_content_source - the content describes exactly the backup the index
+# names, under Longhorn's driver and a Retain policy.
+assert_csi_content_source() {
+  local driver policy handle
+  if ! csi_pair_refresh; then
+    return 1
+  fi
+  driver="$(pair_field "$CSI_CONTENT_JSON" '.spec.driver // ""')"
+  policy="$(pair_field "$CSI_CONTENT_JSON" '.spec.deletionPolicy // ""')"
+  handle="$(pair_field "$CSI_CONTENT_JSON" '.spec.source.snapshotHandle // ""')"
+  if [[ "$driver" != "$CSI_DRIVER" ]]; then
+    print_error "the content's driver is '${driver}', not ${CSI_DRIVER}"
+    return 1
+  fi
+  if [[ "$policy" != "$CSI_RETAIN_POLICY" ]]; then
+    print_error "the content's deletionPolicy is '${policy}', not ${CSI_RETAIN_POLICY}: deleting the wrapper must never delete the backup"
+    return 1
+  fi
+  if [[ "$handle" != "${CSI_HANDLE_SCHEME}${CSI_VOLUME}/${CSI_EXPECTED_BACKUP}" ]]; then
+    print_error "the content's snapshot handle is '${handle}', not ${CSI_HANDLE_SCHEME}${CSI_VOLUME}/${CSI_EXPECTED_BACKUP}"
+    return 1
+  fi
+  return 0
+}
+
+# assert_csi_pair_identity - both objects carry this environment's managed labels
+# for this claim and backup, and the snapshot is bound to exactly that content.
+assert_csi_pair_identity() {
+  local bound content_name snapshot_name
+  if ! csi_pair_refresh; then
+    return 1
+  fi
+  snapshot_name="$(pair_field "$CSI_SNAPSHOT_JSON" '.metadata.name // ""')"
+  content_name="$(pair_field "$CSI_CONTENT_JSON" '.metadata.name // ""')"
+  bound="$(pair_field "$CSI_SNAPSHOT_JSON" '.status.boundVolumeSnapshotContentName // ""')"
+  if [[ "$content_name" != "${snapshot_name}-content" ]]; then
+    print_error "the content is named '${content_name}', not '${snapshot_name}-content'"
+    return 1
+  fi
+  if [[ "$bound" != "$content_name" ]]; then
+    print_error "the snapshot is bound to '${bound}', not to '${content_name}'"
+    return 1
+  fi
+  local what got expected
+  while IFS=$'\t' read -r what got expected; do
+    case "$what" in
+    *label* | *annotation* | *class* | *"source content"*)
+      if [[ "$got" != "$expected" ]]; then
+        print_error "${what} is '${got}', not '${expected}'"
+        return 1
+      fi
+      ;;
+    *) ;;
+    esac
+  done <<<"$(csi_pair_facts)"
+  return 0
+}
+
+tier_csi() {
+  section "Tier CSI: restore index and snapshot wrapper preparation"
+
+  if ! create_namespace; then
+    check_fail "could not create the test namespace ${NAMESPACE}"
+    return 1
+  fi
+  if ! step "fixture namespace ${NAMESPACE} holds no fixture PVC from another run" \
+    assert_no_foreign_fixtures "$NAMESPACE"; then
+    return 1
+  fi
+
+  if ! step "ConfigMap ${MIURA_NS}/${CSI_CONFIGMAP} carries this environment's CSI restore configuration" \
+    load_csi_config; then
+    check_fail "CSI preparation: without a usable restore-csi configuration there is neither an index nor a wrapper to verify"
+    return 1
+  fi
+  step "VolumeSnapshotClass ${CSI_SNAPSHOT_CLASS} is the ${CSI_RETAIN_POLICY}-policy ${CSI_DRIVER} class every wrapper names" \
+    assert_csi_snapshot_class
+  step "Secret ${MIURA_NS}/${SECRET_RESTORE_CSI} carries the reconciler's backup-plane key pair" \
+    assert_secret_keys "$MIURA_NS" "$SECRET_RESTORE_CSI" "$CSI_ACCESS_KEY_ID" "$CSI_SECRET_ACCESS_KEY"
+
+  # Readiness of the process is not readiness of a snapshot: this only says the
+  # function is deployed, which is why the index and the pair are verified below.
+  step "restore-scanner Function is Ready in ${MIURA_NS} (deployment only: it says nothing about a prepared snapshot)" \
+    assert_restore_scanner
+
+  if ! step "Longhorn has an enabled RecurringJob for backup group '${JOB_GROUP}'" ensure_recurring_job_for_group; then
+    check_fail "CSI preparation: no RecurringJob groups '${JOB_GROUP}', so this run's claim is never backed up and nothing can be verified from the index"
+    return 1
+  fi
+  if ! step "scratch PVC ${NAMESPACE}/${CSI_FIXTURE_PVC} is Longhorn-backed, filled with marker data and backed up" \
+    ensure_backed_up_pvc "$CSI_FIXTURE_PVC"; then
+    return 1
+  fi
+
+  if ! CSI_VOLUME="$(pvc_volume_handle "$NAMESPACE" "$CSI_FIXTURE_PVC")" || [[ -z "$CSI_VOLUME" ]]; then
+    check_fail "CSI preparation: ${NAMESPACE}/${CSI_FIXTURE_PVC} has no Longhorn volume handle"
+    return 1
+  fi
+  if ! CSI_CLAIM_UID="$(claim_uid "$NAMESPACE" "$CSI_FIXTURE_PVC")" || [[ -z "$CSI_CLAIM_UID" ]]; then
+    check_fail "CSI preparation: ${NAMESPACE}/${CSI_FIXTURE_PVC} carries no uid, so the index cannot be matched to it"
+    return 1
+  fi
+  local expected
+  if ! expected="$(expected_csi_backup "$CSI_VOLUME")" || [[ -z "$expected" ]]; then
+    check_fail "CSI preparation: no completed Longhorn backup of ${CSI_VOLUME} records a readable creation time, so the index has nothing to be verified against"
+    return 1
+  fi
+  IFS=$'\t' read -r CSI_EXPECTED_BACKUP CSI_EXPECTED_CREATED_AT <<<"$expected"
+
+  # The index is what ties a wrapper to a backup, so a run that cannot verify it
+  # stops here rather than polling for a pair no expectation can be held against.
+  if ! step "the restore index ${CSI_BUCKET}/${CSI_INDEX_KEY} records ${NAMESPACE}/${CSI_FIXTURE_PVC} at volume ${CSI_VOLUME} with completed backup ${CSI_EXPECTED_BACKUP}" \
+    wait_for_csi_index; then
+    return 1
+  fi
+  step "a managed VolumeSnapshot and VolumeSnapshotContent exist once for backup ${CSI_EXPECTED_BACKUP} and both report readyToUse" \
+    wait_for_csi_pair
+  step "the content names ${CSI_HANDLE_SCHEME}${CSI_VOLUME}/${CSI_EXPECTED_BACKUP} under ${CSI_DRIVER} with deletionPolicy ${CSI_RETAIN_POLICY}" \
+    assert_csi_content_source
+  step "the snapshot is bound to exactly that content and the pair carries this environment's managed labels and class" \
+    assert_csi_pair_identity
+
+  print_status "the index entry, the wrapper pair and the backup behind it stay: nothing here deletes a wrapper, and a ready pair is neither an admission nor a restore"
+  return 0
+}
+
 #--- Cleanup ----------------------------------------------------------------
 
 # purge_canary_objects - best-effort removal of everything this run wrote into
@@ -2460,7 +3182,7 @@ purge_canary_objects() {
   local -a targets=(
     "${BUCKET_LONGHORN}:${SECRET_LONGHORN}:${LONGHORN_NS}:AWS_ACCESS_KEY_ID:AWS_SECRET_ACCESS_KEY"
   )
-  if ! longhorn_only; then
+  if ! longhorn_scope; then
     targets+=(
       "${BUCKET_CNPG}:${SECRET_CNPG}:${POSTGRES_NS}:ACCESS_KEY_ID:ACCESS_SECRET_KEY"
       "${BUCKET_SEAWEEDFS}:${SECRET_SEAWEEDFS}:${SEAWEEDFS_NS}:AWS_ACCESS_KEY_ID:AWS_SECRET_ACCESS_KEY"
@@ -2498,7 +3220,7 @@ cleanup() {
   if [[ "$KEEP" == true ]]; then
     print_warning "--keep: leaving test fixtures and objects in place"
     print_warning "  namespace ${NAMESPACE}, run id ${RUN_ID}"
-    if ! longhorn_only; then
+    if ! longhorn_scope; then
       if [[ -n "$CNPG_BACKUP_NAME" ]]; then
         print_warning "  CNPG Backup ${POSTGRES_NS}/${CNPG_BACKUP_NAME} (deleting it later also removes the backup from the object store)"
         print_warning "  marker table backup_stack_tests in the ${CNPG_CLUSTER} 'postgres' database, plus its ${RUN_ID} row"
@@ -2508,7 +3230,10 @@ cleanup() {
     if [[ "$EPHEMERAL_JOB" == true ]]; then
       print_warning "  Longhorn RecurringJob ${LONGHORN_NS}/${EPHEMERAL_JOB_NAME} (the --ephemeral-recurring-job fixture, if this run created it)"
     fi
-    if longhorn_only; then
+    if csi_tier; then
+      print_warning "  the wrapper pair prepared for ${NAMESPACE}/${CSI_FIXTURE_PVC} and the Longhorn backup it names: nothing here deletes a wrapper or a backup, and the index entry the reconciler wrote stays"
+    fi
+    if longhorn_scope; then
       print_warning "  test objects under ${OBJECT_PREFIX}/${RUN_ID}/ in ${BUCKET_LONGHORN}"
     else
       print_warning "  test objects under ${OBJECT_PREFIX}/${RUN_ID}/ in ${BUCKET_LONGHORN}, ${BUCKET_CNPG} and ${BUCKET_SEAWEEDFS}"
@@ -2521,8 +3246,8 @@ cleanup() {
   purge_canary_objects
 
   # A --longhorn-only run created none of the CNPG objects, so none of them is
-  # read or removed here either.
-  if ! longhorn_only; then
+  # read or removed here either. Neither did a tier-csi run.
+  if ! longhorn_scope; then
     remove_cnpg_recovery_cluster
   fi
   # The --ephemeral-recurring-job fixture, if this run (or an earlier --keep one)
@@ -2530,7 +3255,7 @@ cleanup() {
   # this can only ever delete this script's own job.
   kc -n "$LONGHORN_NS" delete recurringjobs.longhorn.io "$EPHEMERAL_JOB_NAME" \
     --ignore-not-found --wait=false >/dev/null 2>&1
-  if ! longhorn_only && [[ -n "$CNPG_BACKUP_NAME" ]]; then
+  if ! longhorn_scope && [[ -n "$CNPG_BACKUP_NAME" ]]; then
     print_warning "deleting CNPG Backup ${POSTGRES_NS}/${CNPG_BACKUP_NAME} also removes that backup from the object store"
     print_warning "the marker table backup_stack_tests stays in the ${CNPG_CLUSTER} 'postgres' database (it holds the row the recovery drill verifies)"
     kc -n "$POSTGRES_NS" delete backup.postgresql.cnpg.io "$CNPG_BACKUP_NAME" \
@@ -2550,7 +3275,7 @@ cleanup() {
     kc delete namespace "$NAMESPACE" --ignore-not-found --wait=false >/dev/null 2>&1
   fi
 
-  if ! longhorn_only; then
+  if ! longhorn_scope; then
     pod_namespaces=("$BRIDGE_NS" "$LONGHORN_NS" "$POSTGRES_NS" "$SEAWEEDFS_NS" "$NAMESPACE")
   fi
   for ns in "${pod_namespaces[@]}"; do
@@ -2601,9 +3326,9 @@ validate_options() {
     return 1
   fi
   case "$TIER" in
-  tier0 | tier1 | tier2 | tier3 | all) ;;
+  tier0 | tier1 | tier2 | tier3 | tier-csi | all) ;;
   *)
-    print_error "unknown tier '${TIER}': expected tier0, tier1, tier2, tier3 or all"
+    print_error "unknown tier '${TIER}': expected tier0, tier1, tier2, tier3, tier-csi or all"
     return 1
     ;;
   esac
@@ -2621,6 +3346,7 @@ run_tier() {
   tier1) tier1 ;;
   tier2) tier2 ;;
   tier3) tier3 ;;
+  tier-csi) tier_csi ;;
   esac
   if [[ "${#FAILED[@]}" -gt "$before" ]]; then
     print_warning "$1 recorded failures; the later tiers build on it, so the run stops here"
@@ -2646,12 +3372,18 @@ main() {
   if longhorn_only; then
     print_status "longhorn-only mode: CNPG and SeaweedFS resources are never read, created or cleaned up"
   fi
+  if csi_tier; then
+    print_status "CSI preparation mode: only the restore index and the wrapper pair of this run's own claim are verified - no legacy restore drill, no other consumer, and no deletion of a wrapper"
+  fi
   if [[ "$DESTRUCTIVE" != true ]]; then
     print_status "non-destructive mode: no live stack object is deleted or scaled"
   fi
 
   case "$TIER" in
   all)
+    # Deliberately not including tier-csi: an environment that has not opted into
+    # CSI reconciliation has no index and no wrapper, so folding it into `all`
+    # would fail every cluster that has not opted in.
     tiers=(tier0 tier1 tier2)
     if [[ "$DESTRUCTIVE" == true ]]; then
       tiers+=(tier3)

@@ -41,8 +41,34 @@
 #
 # Schedule: every minute. The interval is a race-window knob (see above), not a
 # cost knob: a tick is a handful of list/get calls plus one ConfigMap write.
+#
+# CSI restore reconciliation (internal/csireconcile) runs in the same tick when
+# this deployment opts in. It keeps one environment's restore index object in the
+# Longhorn backup target and prepares the pre-provisioned CSI snapshot pair a
+# restore would be admitted from. Nothing here admits a claim and nothing deletes
+# a snapshot object; it records history and prepares wrappers only. The opt-in is
+# entirely per environment, in the two objects `envFrom` below references, so no
+# environment's identity is written into this manifest.
 triggers:
   schedules:
     - cron: "*/1 * * * *"
 runtime:
   serviceAccountName: restore-scanner
+  # Per-environment configuration, none of it in this repository:
+  #
+  #   restore-csi-config       the CSI reconciler's non-secret configuration, rendered by applications/rclone-bridge
+  #                            (values `restoreCSI`) when that chart's `restoreCSI.enabled` is true
+  #   restore-csi-credentials  the backup-plane key pair, synced out of Vault by k8s-resources/vault-config's
+  #                            `restore-csi` entry; its keys are RESTORE_CSI_ACCESS_KEY_ID and
+  #                            RESTORE_CSI_SECRET_ACCESS_KEY
+  #
+  # Both are optional: a cluster that has not opted in has neither object, and this function runs the legacy scanner alone.
+  # Neither reaches a running pod on its own - environment is read when the pod starts, so a scale-from-zero picks it up,
+  # while an in-place change (or a rotated credential) needs the pod replaced.
+  envFrom:
+    - configMapRef:
+        name: restore-csi-config
+        optional: true
+    - secretRef:
+        name: restore-csi-credentials
+        optional: true

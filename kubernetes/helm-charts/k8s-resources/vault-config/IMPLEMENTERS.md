@@ -127,9 +127,9 @@ Three cases, one rule on both sides (the chart's inline copy of
   (`common.generateEnabledValues`), so `prowlarr.enabled: true` in a cluster's
   `master-stack.yaml` enables the `prowlarr` entry, both from VSO's side and from
   the Terraform side.
-- **group** — `longhorn-backup`, `postgres-backup` and `seaweedfs-remote` name
-  `rclone-bridge` in `groupName`; `n8n-config` names `n8n`. Enabling the named
-  entry provisions the whole family.
+- **group** — `longhorn-backup`, `postgres-backup`, `seaweedfs-remote` and
+  `restore-csi` name `rclone-bridge` in `groupName`; `n8n-config` names `n8n`.
+  Enabling the named entry provisions the whole family.
 - **disabled** — an entry that is neither switched on nor grouped stays inert:
   no VSO objects, no Vault resources. A disabled postgres entry means its role's
   `-postgres-user` `Secret` does not exist, so `postgres-config` roles have to

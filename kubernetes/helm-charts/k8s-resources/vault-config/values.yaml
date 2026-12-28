@@ -436,12 +436,13 @@ your-spotify:
         type: string
         default: XXXXXXXX
     mongodbPassword: {}
-# The Google-Drive backup stack (kubernetes/helm-charts/applications/rclone-bridge): four entries, one group.
+# The Google-Drive backup stack (kubernetes/helm-charts/applications/rclone-bridge): five entries, one group.
 #
 #   rclone-bridge      - the bridge's own config Secret (rclone.conf + the per-plane SigV4 auth-key CSVs)
 #   longhorn-backup    - Longhorn's backupTargetCredentialSecret
 #   postgres-backup    - the CNPG cluster's barman object-store credentials
 #   seaweedfs-remote   - SeaweedFS' remote-mount credentials
+#   restore-csi        - the restore reconciler's own backup-plane credentials
 #
 # These are ordinary entries: this chart defines what each one holds, and the Vault side (mount, KV secret, policy,
 # Kubernetes auth role) is created by the generic per-entry generator in nix/terraform/modules/vault
@@ -465,8 +466,9 @@ your-spotify:
 # one consumer's credential leaves the other two alone. See the chart's README for what a rotation means to an in-flight
 # Longhorn/CNPG backup.
 #
-# The one thing this family needs on top of the generic generator is `groupName`: the three consumer entries are not
-# apps, so a cluster opts the whole family in by enabling the rclone-bridge app, which master-stack mirrors into this
+# The one thing this family needs on top of the generic generator is `groupName`: the consumer entries (including
+# `restore-csi`, whose Secret the restore reconciler reads in `miura`) are not apps, so a cluster opts the whole family in by
+# enabling the rclone-bridge app, which master-stack mirrors into this
 # chart's values as `rclone-bridge: {enabled: ...}` (main.yaml's `common.generateEnabledValues`). `mkVaultSecrets` applies
 # the same rule the chart's `common.isItemEnabled` does (an entry is enabled by its own flag, or by the flag of the entry
 # it names in `groupName`), so the Vault side and the VSO side always agree on which entries exist.
@@ -664,3 +666,37 @@ seaweedfs-remote:
       overrideSpecial: "!@#$%^&*-+?"
     # The data plane: this is the live remote mount, so it reads through the VFS cache.
     AWS_ENDPOINTS: http://rclone-bridge-data.backup.svc.cluster.local:8080
+# The CSI restore reconciler's backup-plane access (functions/restore-scanner's `csireconcile` path). It signs its own
+# HEAD/GET/PUT against the Longhorn backup target, so it signs with the same key pair Longhorn's backup target uses - the two
+# `random_password`s `longhorn-backup` above declares - synced into a namespace of its own instead of read across one.
+#
+# The Secret name and both key names are a fixed contract: functions/restore-scanner/miura.yaml references this Secret from
+# `runtime.envFrom`, and the function reads exactly RESTORE_CSI_ACCESS_KEY_ID and RESTORE_CSI_SECRET_ACCESS_KEY. The VSO
+# objects are the ordinary ones, authenticated with the auth role below, so the chart also creates the ServiceAccount that
+# role binds.
+#
+# Bootstrap: this entry's Vault side (mount `restore-csi`, its KV secret, policy and Kubernetes auth role) is emitted by
+# nix/terraform's generic per-entry generator, so `terragrunt apply` the cluster's `vault` module before VSO can sync the
+# Secret. A cluster that never applies it has no credentials, and the function's CSI path refuses to run (it fails every tick
+# rather than reconciling on a guess) while its legacy path keeps running.
+restore-csi:
+  enabled: false
+  groupName: rclone-bridge
+  secretDestinationNamespace: miura
+  secretName: restore-csi-credentials
+  mount: restore-csi
+  namespaces: miura
+  serviceAccounts: restore-csi
+  serviceAccount:
+    name: restore-csi
+    create: true
+  data:
+    # Same generated credentials the bridge entry names in `accessKeyLonghorn`/`authKeyLonghorn` and `longhorn-backup` in
+    # AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY: one credential signs with the same values everywhere it appears, and
+    # `overrideSpecial` repeats the narrowed charset that keeps `=` and `:` out of an access key id.
+    RESTORE_CSI_ACCESS_KEY_ID:
+      key_name: rclone-longhorn-access-key
+      overrideSpecial: "!@#$%^&*-+?"
+    RESTORE_CSI_SECRET_ACCESS_KEY:
+      key_name: rclone-longhorn-secret-key
+      overrideSpecial: "!@#$%^&*-+?"

@@ -1,8 +1,8 @@
 // Package csireconcile keeps an environment's restore index and prepares the
 // pre-provisioned CSI snapshot objects a restoration of a claim is admitted from.
 //
-// Nothing here is wired into the scanner's runtime: the package stays inactive
-// until admission and bootstrap are proven, so no policy is enabled by it.
+// The scanner runs this package only when its deployment enables it. Nothing here
+// admits a claim: no policy is installed by it.
 //
 // One run does two things in order: it grows the environment's restore index from
 // what the cluster and the backup plane currently show, then reconciles the
@@ -109,6 +109,15 @@ type Report struct {
 	ClaimsBlocked int
 	// Readiness is the per-claim result.
 	Readiness []ClaimReadiness
+}
+
+// String renders the report for logging.
+func (r Report) String() string {
+	return fmt.Sprintf(
+		"outcome=%s holder=%q lease=%t index=%t claims=%d observations=%d wrappers=%d ready=%d blocked=%d",
+		r.Outcome, r.Holder, r.LeaseAcquired, r.IndexWritten,
+		r.Claims, r.Observations, r.WrappersCreated, r.ClaimsReady, r.ClaimsBlocked,
+	)
 }
 
 // Deps are the clients one Reconciler works through.

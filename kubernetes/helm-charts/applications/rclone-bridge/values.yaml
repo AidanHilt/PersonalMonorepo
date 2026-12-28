@@ -84,6 +84,38 @@ restoreScanner:
   # it, so a cluster that moved Longhorn would have to set all three.
   longhornNamespace: longhorn-system
 #--------------------------------------------------------------------------------------------------------------------------------------------
+# CSI restore reconciliation (the restore-scanner function's `csireconcile` path). OFF by default: the legacy scanner above runs either way,
+# and this path only records history and prepares snapshot wrappers once a cluster opts in.
+#
+# Opting in renders two objects: a dedicated Retain `VolumeSnapshotClass` and the non-secret `restore-csi-config` ConfigMap. The function
+# reads that ConfigMap, and the Vault-synced `restore-csi-credentials` Secret, through `runtime.envFrom` in
+# functions/restore-scanner/miura.yaml, so both names are a contract with that manifest. Nothing secret is here: the backup-plane key pair
+# is the same generated credential Longhorn's own backup target signs with, synced out of Vault by k8s-resources/vault-config's
+# `restore-csi` entry.
+#--------------------------------------------------------------------------------------------------------------------------------------------
+restoreCSI:
+  enabled: false
+  # Where the ConfigMap lives, and the namespace the reconciler's Lease and its claim history are read in.
+  namespace: miura
+  # The lease that keeps overlapping runs apart. Best effort: the backup plane ignores conditional writes, so a run that outlives its
+  # lease can still be overtaken and can still overwrite a newer index.
+  leaseName: restore-csi-reconcile
+  # Where Longhorn's own Backup CRs live (a contract with the scanner's configuration and with `restoreScanner.longhornNamespace`).
+  longhornNamespace: longhorn-system
+  # The dedicated class every prepared wrapper names. Never a default class: a snapshot prepared under a class another controller owns is
+  # not a restore source, which is why this pair is created here with a Retain deletion policy.
+  snapshotClassName: restore-csi-longhorn
+  # Per-environment identity. The restore index object is named `restore-index-<environment>.json` in the backup target, so two
+  # environments can never share one index.
+  environment: ""
+  # The backup target this reconciler reads and writes itself, which is the same target Longhorn backs up to (a bucket name and the
+  # directory inside it, plus the SigV4 signing region Longhorn's `backupTarget` names).
+  backup:
+    endpoint: ""
+    bucket: ""
+    prefix: ""
+    region: ""
+#--------------------------------------------------------------------------------------------------------------------------------------------
 # Longhorn recurring BACKUP jobs: what actually schedules the backups the restore path above restores from. Also
 # cluster-scoped to `longhorn-system`, not this chart's `backup` namespace.
 #

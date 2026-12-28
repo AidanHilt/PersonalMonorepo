@@ -104,6 +104,125 @@ esac
 
 printf 'call ns=%s verb=%s resource=%s name=%s raw=%s\n' "$ns" "$verb" "$resource" "$name" "$*" >>"$STUB_LOG"
 
+# --- CSI restore state -----------------------------------------------------
+# The restore index document and the wrapper pair the reconciler would have written
+# for this run's own fixture claim. The backup identity is derived from the newest
+# Backup this stand-in has reported, which is the same list the script derives its
+# own expectation from, so the two agree without the harness knowing the run id.
+# STUB_CSI_INDEX and STUB_CSI_PAIR select the negative states.
+csi_backup_count() {
+  local count
+  count="$(cat "$STUB_STATE" 2>/dev/null || printf '0')"
+  count="${count:-0}"
+  if [[ "$count" -lt 2 ]]; then
+    count=2
+  fi
+  printf '%s' "$count"
+}
+
+csi_backup_created_at() {
+  printf '2026-01-01T00:%02d:00Z' "$1"
+}
+
+csi_newest_backup() {
+  printf 'backup-%s' "$(( $(csi_backup_count) - 1 ))"
+}
+
+csi_newest_backup_created_at() {
+  csi_backup_created_at "$(( $(csi_backup_count) - 1 ))"
+}
+
+csi_claim() { printf '%s' "${STUB_CSI_CLAIM:-scratch-csi}"; }
+csi_namespace() { printf '%s' "${STUB_CSI_NAMESPACE:-backup-test}"; }
+csi_environment() { printf '%s' "${STUB_CSI_ENVIRONMENT:-staging-cluster}"; }
+csi_snapshot_name() { printf 'rs-%s-stub' "$(csi_claim)"; }
+csi_content_name() { printf '%s-content' "$(csi_snapshot_name)"; }
+
+# csi_managed_labels - the labels both prepared objects carry.
+csi_managed_labels() {
+  printf '"restore-csi.miura.io/managed":"true","restore-csi.miura.io/environment":"%s","restore-csi.miura.io/claim":"%s","restore-csi.miura.io/backup":"%s","app.kubernetes.io/managed-by":"restore-scanner"' \
+    "$(csi_environment)" "$(csi_claim)" "$(csi_newest_backup)"
+}
+
+# csi_snapshot_item - one managed VolumeSnapshot. STUB_CSI_PAIR=unready leaves the
+# binding empty and both readiness flags false, which is the state a poll has to
+# keep waiting for.
+csi_snapshot_item() {
+  local ready=true bound
+  bound="$(csi_content_name)"
+  if [[ "${STUB_CSI_PAIR:-ready}" == unready ]]; then
+    ready=false
+    bound=""
+  fi
+  printf '{"metadata":{"name":"%s","namespace":"%s","labels":{%s},"annotations":{"restore-csi.miura.io/source-volume":"vol-1"}},"spec":{"volumeSnapshotClassName":"%s","source":{"volumeSnapshotContentName":"%s"}},"status":{"readyToUse":%s,"boundVolumeSnapshotContentName":"%s"}}' \
+    "$(csi_snapshot_name)" "$(csi_namespace)" "$(csi_managed_labels)" \
+    "${STUB_CSI_SNAPSHOT_CLASS:-restore-csi-longhorn}" "$(csi_content_name)" "$ready" "$bound"
+}
+
+# csi_content_item - one managed VolumeSnapshotContent. STUB_CSI_PAIR=mismatched
+# points its snapshot handle at another backup, which no wait can correct.
+csi_content_item() {
+  local ready=true handle
+  handle="bak://vol-1/$(csi_newest_backup)"
+  if [[ "${STUB_CSI_PAIR:-ready}" == unready ]]; then
+    ready=false
+  fi
+  if [[ "${STUB_CSI_PAIR:-ready}" == mismatched ]]; then
+    handle="bak://vol-1/backup-other"
+  fi
+  printf '{"metadata":{"name":"%s","labels":{%s},"annotations":{"restore-csi.miura.io/source-volume":"vol-1","restore-csi.miura.io/backup-created-at":"%s"}},"spec":{"volumeSnapshotRef":{"namespace":"%s","name":"%s"},"source":{"snapshotHandle":"%s"},"driver":"driver.longhorn.io","deletionPolicy":"Retain","volumeSnapshotClassName":"%s"},"status":{"readyToUse":%s}}' \
+    "$(csi_content_name)" "$(csi_managed_labels)" "$(csi_newest_backup_created_at)" \
+    "$(csi_namespace)" "$(csi_snapshot_name)" "$handle" \
+    "${STUB_CSI_SNAPSHOT_CLASS:-restore-csi-longhorn}" "$ready"
+}
+
+# csi_index_item VOLUME BACKUP - one claim record of the restore index, for the
+# fixture claim of the namespace the scenario is running in.
+csi_index_item() {
+  printf '{"namespace":"%s","claim":"%s","claimUID":"uid-%s","sourceVolume":"%s","sourceVolumes":["%s"],"backups":[{"volumeName":"%s","backupName":"%s","createdAt":"%s"}]}' \
+    "$(csi_namespace)" "$(csi_claim)" "$(csi_claim)" "$1" "$1" "$1" "$2" "$3"
+}
+
+# csi_index_document - the document the index canary pod prints, selected by
+# STUB_CSI_INDEX: ok (default), missing-record, malformed, unreadable,
+# wrong-environment, wrong-volume, wrong-backup or ambiguous-record.
+csi_index_document() {
+  local mode="${STUB_CSI_INDEX:-ok}"
+  local environment claims
+  environment="$(csi_environment)"
+  case "$mode" in
+  unreadable)
+    printf 'INDEX-BEGIN\nINDEX-READ-FAILED\n'
+    return 0
+    ;;
+  malformed)
+    printf 'INDEX-BEGIN\nINDEX-DOCUMENT this is not a json document\nINDEX-END\n'
+    return 0
+    ;;
+  esac
+  case "$mode" in
+  missing-record) claims="" ;;
+  wrong-environment)
+    environment="prod-cluster"
+    claims="$(csi_index_item vol-1 "$(csi_newest_backup)" "$(csi_newest_backup_created_at)")"
+    ;;
+  wrong-volume)
+    claims="$(csi_index_item vol-other "$(csi_newest_backup)" "$(csi_newest_backup_created_at)")"
+    ;;
+  wrong-backup)
+    claims="$(csi_index_item vol-1 backup-other "$(csi_newest_backup_created_at)")"
+    ;;
+  ambiguous-record)
+    claims="$(csi_index_item vol-1 "$(csi_newest_backup)" "$(csi_newest_backup_created_at)"),$(csi_index_item vol-1 "$(csi_newest_backup)" "$(csi_newest_backup_created_at)")"
+    ;;
+  *)
+    claims="$(csi_index_item vol-1 "$(csi_newest_backup)" "$(csi_newest_backup_created_at)")"
+    ;;
+  esac
+  printf 'INDEX-BEGIN\nINDEX-DOCUMENT {"version":1,"environment":"%s","claims":[%s]}\nINDEX-END\n' \
+    "$environment" "$claims"
+}
+
 case "$verb" in
 version)
   echo "Client Version: v1.32.0"
@@ -184,7 +303,25 @@ get)
   secret)
     # Every key any consumer's Secret is asserted to carry, in one object:
     # assert_secret_keys only reads key presence, never a value.
-    echo '{"data":{"rclone.conf":"","authKeyDataPlane":"","authKeyBackupPlane":"","AWS_ACCESS_KEY_ID":"","AWS_SECRET_ACCESS_KEY":"","AWS_ENDPOINTS":"","ACCESS_KEY_ID":"","ACCESS_SECRET_KEY":""}}'
+    echo '{"data":{"rclone.conf":"","authKeyDataPlane":"","authKeyBackupPlane":"","AWS_ACCESS_KEY_ID":"","AWS_SECRET_ACCESS_KEY":"","AWS_ENDPOINTS":"","ACCESS_KEY_ID":"","ACCESS_SECRET_KEY":"","RESTORE_CSI_ACCESS_KEY_ID":"","RESTORE_CSI_SECRET_ACCESS_KEY":""}}'
+    ;;
+  volumesnapshotclass)
+    # The class the chart renders under restoreCSI: Longhorn's driver, Retain.
+    printf '{"metadata":{"name":"%s"},"driver":"driver.longhorn.io","deletionPolicy":"Retain"}\n' "$name"
+    ;;
+  volumesnapshots)
+    case "${STUB_CSI_PAIR:-ready}" in
+    missing) echo '{"items":[]}' ;;
+    ambiguous) printf '{"items":[%s,%s]}\n' "$(csi_snapshot_item)" "$(csi_snapshot_item)" ;;
+    *) printf '{"items":[%s]}\n' "$(csi_snapshot_item)" ;;
+    esac
+    ;;
+  volumesnapshotcontents)
+    case "${STUB_CSI_PAIR:-ready}" in
+    missing) echo '{"items":[]}' ;;
+    ambiguous) printf '{"items":[%s,%s]}\n' "$(csi_content_item)" "$(csi_content_item)" ;;
+    *) printf '{"items":[%s]}\n' "$(csi_content_item)" ;;
+    esac
     ;;
   endpoints)
     echo '{"subsets":[{"addresses":[{"ip":"10.43.0.10"}]}]}'
@@ -199,6 +336,18 @@ get)
     echo '{"metadata":{}}'
     ;;
   configmap)
+    # The restore reconciler's non-secret configuration, rendered by the
+    # rclone-bridge chart when restoreCSI.enabled is true. STUB_NO_CSI_CONFIG models
+    # an environment that never opted in.
+    if [[ "$name" == restore-csi-config ]]; then
+      if [[ "${STUB_NO_CSI_CONFIG:-false}" == true ]]; then
+        echo "Error from server (NotFound): configmaps \"restore-csi-config\" not found" >&2
+        exit 1
+      fi
+      printf '{"metadata":{"name":"restore-csi-config"},"data":{"RESTORE_CSI_ENABLED":"true","RESTORE_CSI_ENVIRONMENT":"%s","RESTORE_CSI_SNAPSHOT_CLASS":"%s","RESTORE_CSI_NAMESPACE":"miura","RESTORE_CSI_LEASE_NAME":"restore-csi-reconcile","RESTORE_CSI_LONGHORN_NAMESPACE":"longhorn-system","RESTORE_CSI_BACKUP_ENDPOINT":"http://rclone-bridge-backup.backup.svc.cluster.local:8080","RESTORE_CSI_BACKUP_BUCKET":"longhorn-backups","RESTORE_CSI_BACKUP_PREFIX":"","RESTORE_CSI_BACKUP_REGION":"local"}}\n' \
+        "$(csi_environment)" "${STUB_CSI_SNAPSHOT_CLASS:-restore-csi-longhorn}"
+      exit 0
+    fi
     # The restore-scanner's state ConfigMap, whose keys are per claim. The script
     # asks for the live (`pvc.<ns>_<claim>`) and archived (`deleted.<ns>_<claim>`)
     # key of each of its own fixtures, so the stand-in derives them from the PVCs
@@ -287,13 +436,15 @@ get)
     # starting from none. The script records the count before it takes its own
     # backup and then waits for one more, so each such wait resolves on the next
     # read, while a fixture that must have no history at all (the no-backup
-    # drill) sees one as soon as anything has been counted.
+    # drill) sees one as soon as anything has been counted. Each CR carries the
+    # name and backupstore creation time a restore index record or a prepared
+    # wrapper is expected to name.
     seen=$(($(cat "$STUB_STATE") + 1))
     printf '%s\n' "$seen" >"$STUB_STATE"
     items=""
     index=1
     while [[ "$index" -lt "$seen" ]]; do
-      items+="${items:+,}{\"status\":{\"volumeName\":\"vol-1\",\"state\":\"Completed\"}}"
+      items+="${items:+,}{\"metadata\":{\"name\":\"backup-${index}\",\"labels\":{\"backup-volume\":\"vol-1\",\"backup-name\":\"backup-${index}\"}},\"status\":{\"volumeName\":\"vol-1\",\"state\":\"Completed\",\"backupCreatedAt\":\"$(csi_backup_created_at "$index")\"}}"
       index=$((index + 1))
     done
     printf '{"items":[%s]}\n' "$items"
@@ -317,6 +468,12 @@ get)
       echo "Error from server (NotFound): pods \"$name\" not found" >&2
       exit 1
     fi
+    # An index read the plane refuses is a pod that fails, exactly as rclone exits
+    # non-zero on a missing object.
+    if [[ "$name" == backup-stack-tests-index-* && "${STUB_CSI_INDEX:-ok}" == unreadable ]]; then
+      echo "Failed"
+      exit 0
+    fi
     echo "${STUB_POD_PHASE:-Succeeded}"
     ;;
   cluster.postgresql.cnpg.io)
@@ -329,6 +486,11 @@ get)
   ;;
 logs)
   case "$resource" in
+  backup-stack-tests-index-*)
+    # The index-read canary's log: the document itself between the markers the
+    # embedded canary prints.
+    csi_index_document
+    ;;
   deploy/pingsource-mt-adapter)
     # The adapter that POSTs each tick: a rejected delivery only ever shows up
     # here, and the status code it names is the sink's answer.
@@ -457,6 +619,14 @@ stub_reset() {
   sc_pvc_list_json=""
   sc_pvc_stuck=false
   sc_pvc_delete_wait=""
+  sc_no_csi_config=false
+  sc_csi_environment=staging-cluster
+  sc_csi_snapshot_class=restore-csi-longhorn
+  sc_csi_namespace=""
+  sc_csi_index=ok
+  sc_csi_pair=ready
+  sc_csi_index_wait=""
+  sc_csi_pair_wait=""
   : >"$sc_log"
   : >"$sc_objects"
   : >"$sc_state"
@@ -488,8 +658,16 @@ invoke() {
     STUB_PODS_JSON="$sc_pods_json" \
     STUB_PVC_LIST_JSON="$sc_pvc_list_json" \
     STUB_PVC_STUCK="$sc_pvc_stuck" \
+    STUB_NO_CSI_CONFIG="$sc_no_csi_config" \
+    STUB_CSI_ENVIRONMENT="$sc_csi_environment" \
+    STUB_CSI_SNAPSHOT_CLASS="$sc_csi_snapshot_class" \
+    STUB_CSI_NAMESPACE="$sc_csi_namespace" \
+    STUB_CSI_INDEX="$sc_csi_index" \
+    STUB_CSI_PAIR="$sc_csi_pair" \
     BACKUP_STACK_TESTS_SCANNER_WAIT="$sc_scanner_wait" \
     BACKUP_STACK_TESTS_PVC_DELETE_WAIT="$sc_pvc_delete_wait" \
+    BACKUP_STACK_TESTS_CSI_INDEX_WAIT="$sc_csi_index_wait" \
+    BACKUP_STACK_TESTS_CSI_PAIR_WAIT="$sc_csi_pair_wait" \
     BACKUP_STACK_TESTS_KUBECTL="$STUB" \
     "$SCRIPT" "$@" >"$sc_out" 2>&1 || status=$?
   sed -e "s/${ESC}\\[[0-9;]*m//g" "$sc_out" >"$sc_plain"
@@ -1098,6 +1276,293 @@ scenario_longhorn_only_destructive_gate() {
     "longhorn-only destructive gate: no API call is made before the refusal"
 }
 
+# --- tier-csi --------------------------------------------------------------
+
+# A run whose index and wrapper pair read back consistent passes every check of
+# the CSI preparation tier. The tier is a preparation check only: it deletes and
+# re-creates no claim and never reads or writes a restore reference, which is the
+# guard that it runs no legacy `spec.fromBackup` drill.
+scenario_csi_preparation_passes() {
+  stub_reset csi-preparation
+  local ns="backup-test-csi-preparation"
+  sc_csi_namespace="$ns"
+
+  if ! invoke tier-csi --namespace "$ns" --ephemeral-recurring-job; then
+    fail "csi preparation: tier-csi should pass when the index and the pair read back consistent"
+    show "$sc_plain"
+  fi
+
+  expect_in_output "PASS ConfigMap miura/restore-csi-config carries this environment's CSI restore configuration" \
+    "csi preparation: the chart's configuration is read"
+  expect_in_output "PASS VolumeSnapshotClass restore-csi-longhorn is the Retain-policy driver.longhorn.io class every wrapper names" \
+    "csi preparation: the class object is asserted"
+  expect_in_output "PASS Secret miura/restore-csi-credentials carries the reconciler's backup-plane key pair" \
+    "csi preparation: the credential Secret is asserted"
+  expect_in_output "PASS restore-scanner Function is Ready in miura (deployment only: it says nothing about a prepared snapshot)" \
+    "csi preparation: deployment readiness is reported separately from a prepared snapshot"
+  expect_in_output "PASS Longhorn has an enabled RecurringJob for backup group 'standard'" \
+    "csi preparation: the recurring-job gate runs"
+  expect_in_output "PASS scratch PVC $ns/scratch-csi is Longhorn-backed, filled with marker data and backed up" \
+    "csi preparation: the fixture claim is backed up"
+  expect_in_output "PASS the restore index longhorn-backups/restore-index-staging-cluster.json records $ns/scratch-csi at volume vol-1 with completed backup backup-" \
+    "csi preparation: the index is read through the backup plane and verified"
+  expect_in_output "PASS a managed VolumeSnapshot and VolumeSnapshotContent exist once for backup backup-" \
+    "csi preparation: the wrapper pair is found exactly once and ready"
+  expect_in_output "PASS the content names bak://vol-1/backup-" \
+    "csi preparation: the content's source identity is asserted"
+  expect_in_output "PASS the snapshot is bound to exactly that content" \
+    "csi preparation: the binding and managed identity are asserted"
+
+  expect_in_log "ns=$ns verb=get resource=volumesnapshots name= " \
+    "csi preparation: the pair is looked up by the reconciler's own labels"
+  expect_in_log "restore-csi.miura.io/claim=scratch-csi" \
+    "csi preparation: the lookup names the claim"
+  expect_in_log "restore-csi.miura.io/backup=backup-" \
+    "csi preparation: the lookup names the indexed backup"
+  expect_in_log "verb=get resource=volumesnapshotcontents name= " \
+    "csi preparation: the cluster-scoped content is looked up too"
+  expect_in_log "applied Pod miura backup-stack-tests-index-" \
+    "csi preparation: the index is read by a canary pod in miura, next to the credential Secret"
+
+  # The credential reaches the canary only as a secretKeyRef, never as a value.
+  if ! grep -rqF 'name: restore-csi-credentials' "$sc_applies"; then
+    fail "csi preparation: the index canary does not mount the reconciler's credential Secret"
+    show "$sc_log"
+  fi
+  if ! grep -rqF 'RESTORE_CSI_ACCESS_KEY_ID' "$sc_applies"; then
+    fail "csi preparation: the index canary does not read the reconciler's own access key"
+    show "$sc_log"
+  fi
+
+  reject_in_output "restore-scanner set spec.fromBackup" \
+    "csi preparation: no legacy restore drill verdict is reported"
+  reject_in_log "fromBackup" \
+    "csi preparation: no restore reference is read or written"
+  reject_in_log "verb=delete resource=pvc name=scratch-csi " \
+    "csi preparation: the fixture claim is never deleted by name, so nothing is re-created"
+  expect_in_log "ns=$ns verb=delete resource=pvc name= " \
+    "csi preparation: cleanup still removes this run's own claims by label"
+}
+
+# An environment that never opted in has no configuration object, which is a
+# failure of the tier rather than a skip: without it there is no index to verify.
+scenario_csi_missing_config() {
+  stub_reset csi-missing-config
+  local ns="backup-test-csi-missing-config"
+  sc_csi_namespace="$ns"
+  sc_no_csi_config=true
+
+  if invoke tier-csi --namespace "$ns" --ephemeral-recurring-job; then
+    fail "csi missing config: a run without a restore-csi configuration must not exit 0"
+  fi
+
+  expect_in_output "FAIL ConfigMap miura/restore-csi-config carries this environment's CSI restore configuration" \
+    "csi missing config: the configuration check records the failure"
+  expect_in_output "has not opted into CSI restore reconciliation" \
+    "csi missing config: the error names the opt-in it is missing"
+  reject_in_output "PASS ConfigMap miura/restore-csi-config" \
+    "csi missing config: nothing downstream is reported as passing"
+  reject_in_log "applied Pod miura backup-stack-tests-index-" \
+    "csi missing config: no index read is even attempted"
+}
+
+# A document that is present but not JSON cannot correct itself, so the tier fails
+# on the spot instead of polling out its whole index wait.
+scenario_csi_index_malformed() {
+  stub_reset csi-index-malformed
+  local ns="backup-test-csi-index-malformed"
+  sc_csi_namespace="$ns"
+  sc_csi_index=malformed
+
+  if invoke tier-csi --namespace "$ns" --ephemeral-recurring-job; then
+    fail "csi index malformed: a document that is not JSON must fail the tier"
+  fi
+
+  expect_in_output "the restore index is present but unusable: the restore index object restore-index-staging-cluster.json is not parseable JSON" \
+    "csi index malformed: the malformed document is named"
+  expect_in_output "FAIL the restore index longhorn-backups/restore-index-staging-cluster.json records $ns/scratch-csi" \
+    "csi index malformed: the index check records the failure"
+  reject_in_output "timed out after" \
+    "csi index malformed: a malformed document is not polled for"
+}
+
+# An index for another environment is refused rather than read: two environments
+# must never share one index.
+scenario_csi_index_wrong_environment() {
+  stub_reset csi-index-wrong-environment
+  local ns="backup-test-csi-index-wrong-environment"
+  sc_csi_namespace="$ns"
+  sc_csi_index=wrong-environment
+
+  if invoke tier-csi --namespace "$ns" --ephemeral-recurring-job; then
+    fail "csi index wrong environment: another environment's index must fail the tier"
+  fi
+
+  expect_in_output "the environment is \"prod-cluster\", want \"staging-cluster\"" \
+    "csi index wrong environment: the difference is named"
+  reject_in_output "timed out after" \
+    "csi index wrong environment: the refusal is not a timeout"
+}
+
+# A record that is absent is polled for (the reconciler ticks every minute) and
+# then reported as a timeout naming what never appeared.
+scenario_csi_index_missing_record() {
+  stub_reset csi-index-missing-record
+  local ns="backup-test-csi-index-missing-record"
+  sc_csi_namespace="$ns"
+  sc_csi_index=missing-record
+  sc_csi_index_wait=0
+  sc_csi_pair_wait=0
+
+  if invoke tier-csi --namespace "$ns" --ephemeral-recurring-job; then
+    fail "csi index missing record: an index without this run's claim must fail the tier"
+  fi
+
+  expect_in_output "timed out after 0s waiting for longhorn-backups/restore-index-staging-cluster.json to record $ns/scratch-csi: the index holds no record for $ns/scratch-csi yet" \
+    "csi index missing record: the timeout names the claim and the reason"
+  expect_in_output "FAIL the restore index longhorn-backups/restore-index-staging-cluster.json records $ns/scratch-csi" \
+    "csi index missing record: the index check records the failure"
+}
+
+# The index's volume generation is what a restore source is addressed by, so a
+# record naming another volume is a mismatch, not a missing record.
+scenario_csi_index_wrong_volume() {
+  stub_reset csi-index-wrong-volume
+  local ns="backup-test-csi-index-wrong-volume"
+  sc_csi_namespace="$ns"
+  sc_csi_index=wrong-volume
+
+  if invoke tier-csi --namespace "$ns" --ephemeral-recurring-job; then
+    fail "csi index wrong volume: a record naming another volume must fail the tier"
+  fi
+
+  expect_in_output "the record source volume is \"vol-other\", want \"vol-1\"" \
+    "csi index wrong volume: the generation difference is named"
+  reject_in_output "timed out after" \
+    "csi index wrong volume: a mismatched generation is not polled for"
+}
+
+# The backup identity is the other half: a record naming another backup of the
+# right volume cannot be the source of this run's claim.
+scenario_csi_index_wrong_backup() {
+  stub_reset csi-index-wrong-backup
+  local ns="backup-test-csi-index-wrong-backup"
+  sc_csi_namespace="$ns"
+  sc_csi_index=wrong-backup
+
+  if invoke tier-csi --namespace "$ns" --ephemeral-recurring-job; then
+    fail "csi index wrong backup: a record naming another backup must fail the tier"
+  fi
+
+  expect_in_output "the record holds no backup backup-" \
+    "csi index wrong backup: the missing backup reference is named"
+  reject_in_output "timed out after" \
+    "csi index wrong backup: a mismatched backup is not polled for"
+}
+
+# Two records for one claim are ambiguous: neither can be said to be the claim's
+# history, so the index is refused rather than read.
+scenario_csi_index_ambiguous() {
+  stub_reset csi-index-ambiguous
+  local ns="backup-test-csi-index-ambiguous"
+  sc_csi_namespace="$ns"
+  sc_csi_index=ambiguous-record
+
+  if invoke tier-csi --namespace "$ns" --ephemeral-recurring-job; then
+    fail "csi index ambiguous: two records for one claim must fail the tier"
+  fi
+
+  expect_in_output "the index holds 2 records for $ns/scratch-csi" \
+    "csi index ambiguous: the duplicate records are named"
+  reject_in_output "timed out after" \
+    "csi index ambiguous: an ambiguous index is not polled for"
+}
+
+# An index read the backup plane refuses is a failure whatever the reason, and the
+# message has to say which side could not answer.
+scenario_csi_index_unreadable() {
+  stub_reset csi-index-unreadable
+  local ns="backup-test-csi-index-unreadable"
+  sc_csi_namespace="$ns"
+  sc_csi_index=unreadable
+  sc_csi_index_wait=0
+  sc_csi_pair_wait=0
+
+  if invoke tier-csi --namespace "$ns" --ephemeral-recurring-job; then
+    fail "csi index unreadable: an unreadable index must fail the tier"
+  fi
+
+  expect_in_output "canary pod miura/backup-stack-tests-index-" \
+    "csi index unreadable: the failed read is reported as a failed pod"
+  expect_in_output "the backup plane or the CSI credential Secret is unavailable" \
+    "csi index unreadable: the object store and the credential are named as the sides that could not answer"
+  expect_in_output "INDEX-READ-FAILED" \
+    "csi index unreadable: the canary's own log is shown"
+  expect_in_output "FAIL the restore index longhorn-backups/restore-index-staging-cluster.json records $ns/scratch-csi" \
+    "csi index unreadable: the index check records the failure"
+}
+
+# A prepared pair that names another backup is refused immediately: nothing ever
+# updates a wrapper, so waiting cannot change it.
+scenario_csi_pair_mismatched() {
+  stub_reset csi-pair-mismatched
+  local ns="backup-test-csi-pair-mismatched"
+  sc_csi_namespace="$ns"
+  sc_csi_pair=mismatched
+
+  if invoke tier-csi --namespace "$ns" --ephemeral-recurring-job; then
+    fail "csi pair mismatched: a pair naming another backup must fail the tier"
+  fi
+
+  expect_in_output "the managed wrapper pair for backup backup-" \
+    "csi pair mismatched: the pair is reported as not this claim's"
+  expect_in_output "the content's snapshot handle is bak://vol-1/backup-other, want bak://vol-1/backup-" \
+    "csi pair mismatched: the difference is named"
+  expect_in_output "FAIL a managed VolumeSnapshot and VolumeSnapshotContent exist once for backup backup-" \
+    "csi pair mismatched: the pair check records the failure"
+  reject_in_output "timed out after" \
+    "csi pair mismatched: a mismatched pair is not polled for"
+}
+
+# A pair the controller has not reported ready is polled for, then reported as a
+# timeout that names what was still missing.
+scenario_csi_pair_unready() {
+  stub_reset csi-pair-unready
+  local ns="backup-test-csi-pair-unready"
+  sc_csi_namespace="$ns"
+  sc_csi_pair=unready
+  sc_csi_pair_wait=0
+
+  if invoke tier-csi --namespace "$ns" --ephemeral-recurring-job; then
+    fail "csi pair unready: an unready pair must fail the tier"
+  fi
+
+  expect_in_output "timed out after 0s waiting for a ready wrapper pair for backup backup-" \
+    "csi pair unready: the timeout names the pair"
+  expect_in_output "the snapshot content is not readyToUse" \
+    "csi pair unready: the reason names the unready object"
+  expect_in_output "FAIL a managed VolumeSnapshot and VolumeSnapshotContent exist once for backup backup-" \
+    "csi pair unready: the pair check records the failure"
+}
+
+# Two objects carrying the same claim and backup labels are ambiguous, and nothing
+# about that resolves by waiting either.
+scenario_csi_pair_ambiguous() {
+  stub_reset csi-pair-ambiguous
+  local ns="backup-test-csi-pair-ambiguous"
+  sc_csi_namespace="$ns"
+  sc_csi_pair=ambiguous
+
+  if invoke tier-csi --namespace "$ns" --ephemeral-recurring-job; then
+    fail "csi pair ambiguous: two managed snapshots for one backup must fail the tier"
+  fi
+
+  expect_in_output "2 managed VolumeSnapshots carry the claim and backup labels, so the pair is ambiguous" \
+    "csi pair ambiguous: the ambiguity is named"
+  reject_in_output "timed out after" \
+    "csi pair ambiguous: an ambiguous pair is not polled for"
+}
+
 scenario_manifest_names
 scenario_volume_label_association
 scenario_rejected_job
@@ -1116,6 +1581,18 @@ scenario_longhorn_only_tier2_gate_failure
 scenario_scanner_timeout_diagnostics
 scenario_scanner_timeout_bounded_logs
 scenario_longhorn_only_destructive_gate
+scenario_csi_preparation_passes
+scenario_csi_missing_config
+scenario_csi_index_malformed
+scenario_csi_index_wrong_environment
+scenario_csi_index_missing_record
+scenario_csi_index_wrong_volume
+scenario_csi_index_wrong_backup
+scenario_csi_index_ambiguous
+scenario_csi_index_unreadable
+scenario_csi_pair_mismatched
+scenario_csi_pair_unready
+scenario_csi_pair_ambiguous
 
 if [[ "$failures" -ne 0 ]]; then
   printf '%s assertion(s) failed\n' "$failures" >&2

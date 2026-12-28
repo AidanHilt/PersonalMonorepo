@@ -1,8 +1,7 @@
 // Package restoreindex defines the restore index: one versioned JSON document
 // per environment recording, per namespace/claim, the newest completed Longhorn
 // backups observed across volume generations. It is the record of a claim's
-// history that outlives the Backup CRs describing it, and it is not wired into
-// the scanner's runtime.
+// history that outlives the Backup CRs describing it.
 package restoreindex
 
 import (

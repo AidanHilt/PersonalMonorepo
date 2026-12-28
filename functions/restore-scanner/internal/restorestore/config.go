@@ -1,7 +1,7 @@
 // Package restorestore addresses the Longhorn backup plane directly: it names
 // backup metadata objects in the backupstore layout, reads and writes the
-// restore index object, and answers whether a backup's metadata exists. It is
-// not wired into the scanner's runtime.
+// restore index object, and answers whether a backup's metadata exists. The
+// scanner uses it only when its deployment enables CSI reconciliation.
 package restorestore
 
 import (

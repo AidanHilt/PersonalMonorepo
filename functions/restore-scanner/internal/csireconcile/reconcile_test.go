@@ -680,3 +680,11 @@ func TestRunDeniesAClaimWhosePresenceIsUnknown(t *testing.T) {
 	}
 	wantContains(t, report.Readiness[0].Reason, "presence is unknown")
 }
+
+func TestReportStringNamesHowTheRunEnded(t *testing.T) {
+	report := Report{Outcome: OutcomeLeaseHeld, Holder: "pod-a-token1"}
+
+	wantContains(t, report.String(), "outcome=lease-held-elsewhere")
+	wantContains(t, report.String(), "lease=false")
+	wantContains(t, report.String(), "index=false")
+}

@@ -66,7 +66,7 @@ It is produced by the usual pipeline, never by hand:
    (ns `postgres`) and `seaweedfs-remote-credentials` (ns `seaweedfs`).
 
 Those four Secret names/keys are a fixed contract with the consumers (Longhorn's `backupTargetCredentialSecret`, the CNPG
-cluster spec, SeaweedFS' remote mount) - see the four entries at the bottom of
+cluster spec, SeaweedFS' remote mount) - see the entries at the bottom of
 `kubernetes/helm-charts/k8s-resources/vault-config/values.yaml`.
 
 The remote name is set once, in `rcloneBridge.remote` below, and the `[<remote>]` heading of the synced `rclone.conf`
@@ -129,7 +129,7 @@ What that buys, and what it does not:
    them into the bridge's `--auth-key` CSVs and into each consumer's Secret, and keeps them in state. Terraform never
    re-rolls them spontaneously, so a rotation is a deliberate `-replace` of that one resource - and because the bridge and
    that consumer read the same resource, the new value lands in the CSV and in the consumer's Secret in the same apply. See
-   the `Rotation` note at the top of the four entries in `kubernetes/helm-charts/k8s-resources/vault-config/values.yaml`.
+   the `Rotation` note at the top of those entries in `kubernetes/helm-charts/k8s-resources/vault-config/values.yaml`.
 
    The entry path used by the checked-in `terragrunt/staging-cluster/vault/terragrunt.hcl` is `Server/Rclone Bridge`;
    change it there if yours differs.
@@ -215,6 +215,9 @@ The two things the scanner touches that a ClusterRole cannot scope are granted a
   `status.url` yet and the restore URL has to be composed from the configured backupstore.
 - `restoreScanner.longhornNamespace` is a hard contract with the scanner's own `LonghornNamespace` and with
   `longhornRecurringJobs.namespace`; all three name where Longhorn's CRs live.
+- With `restoreCSI.enabled`, a third Role (`<release>-restore-scanner-lease`) grants `get`/`create`/`update` on `leases` in
+  `restoreCSI.namespace`, and the ClusterRole gains the namespace and snapshot rules listed under "CSI restore
+  reconciliation" below.
 
 `helm lint` only renders the chart's own `values.yaml`, so the rendered RBAC is worth one look after a change here:
 
@@ -235,6 +238,115 @@ So the Argo CD side of this lives in the app's `master-stack` entry, not in the 
 ConfigMap's `/data`, plus the `RespectIgnoreDifferences=true` sync option `master-stack` adds to an Application that
 declares one. Metadata and existence stay Argo CD's; only the `data` field belongs to the scanner. A cluster that renders
 this chart some other way has to reproduce both halves, or the scanner's state is wiped on every sync.
+
+## CSI restore reconciliation (off by default, on in staging)
+
+The restore-scanner function has a second restore path beside the legacy `spec.fromBackup` scanner: a CSI reconciler
+(`functions/restore-scanner/internal/csireconcile`) that owns one environment's restore index and prepares the
+pre-provisioned CSI snapshot pair a restored claim would be admitted from. The chart's own default is `restoreCSI.enabled:
+false`; turning it on is a per-cluster decision in that cluster's `master-stack` entry, and `staging-cluster` is the one
+environment that sets it true today.
+
+The legacy `spec.fromBackup` path is still the only path that ever initiates a restore, and it is unchanged here: it does not
+work on Longhorn 1.7 (the chart this repo pins today) and stays running as-is until the CSI path replaces it.
+
+| `restoreCSI.enabled: true` renders | Purpose |
+| --- | --- |
+| `VolumeSnapshotClass` `<restoreCSI.snapshotClassName>` (`driver.longhorn.io`, `deletionPolicy: Retain`) | the class every prepared wrapper names; a default class would let another controller's snapshot stand in for a backup |
+| ConfigMap `restore-csi-config` in `<restoreCSI.namespace>` | the reconciler's non-secret configuration; the function reads it through `runtime.envFrom` |
+| `Role`/`RoleBinding` `<release>-restore-scanner-lease` | `get`/`create`/`update` on `leases` in `<restoreCSI.namespace>`, the lease that keeps overlapping runs apart |
+| two rules on `<release>-restore-scanner` ClusterRole | `get` on `namespaces`, and `get`/`create` on `volumesnapshots` plus `volumesnapshotcontents` |
+
+`helm lint` only renders the default values, where `restoreCSI.enabled` is false and all of the above is absent, so render the
+opted-in branch after changing anything here:
+
+```sh
+chart=kubernetes/helm-charts/applications/rclone-bridge
+helm dependency build "$chart"
+render="$(helm template rclone-bridge "$chart" --set restoreCSI.enabled=true \
+  --set restoreCSI.environment=example --set restoreCSI.backup.bucket=longhorn-backups)"
+printf '%s' "$render" | grep -A 4 'kind: VolumeSnapshotClass'
+printf '%s' "$render" | grep -A 14 'restore-csi-config$'
+printf '%s' "$render" | grep -B 1 -A 12 'restore-scanner-lease$'
+```
+
+What one tick does, once enabled: it grows the environment's index from what the cluster currently binds and from the
+Longhorn `Backup` CRs, writes it back unconditionally, then makes a pair exist for each retained reference. It **admits
+nothing**: no PVC, no `VolumeSnapshot` consumer and no policy reads it, and there is no admission implementation yet. It also
+**deletes nothing**: no wrapper is ever removed, adopted, overwritten or pointed somewhere else, and the `Retain` policy is
+what keeps a wrapper's deletion from touching the backup behind it.
+
+The credentials are not in this chart. The reconciler signs its own requests against the Longhorn backup target with the same
+key pair Longhorn's `backupTargetCredentialSecret` uses, synced into namespace `miura` as `restore-csi-credentials`
+(`RESTORE_CSI_ACCESS_KEY_ID`/`RESTORE_CSI_SECRET_ACCESS_KEY`) by `k8s-resources/vault-config`'s `restore-csi` entry, which
+belongs to the same group as the rest of this stack.
+
+### Bootstrapping and opting in
+
+1. `terragrunt apply` the cluster's `vault` module. The `restore-csi` Vault entry's mount, KV secret, policy and Kubernetes
+auth role are emitted by `nix/terraform`'s generic per-entry generator, so they do not exist until that apply runs. Nothing
+about the function can stand in for it.
+2. Let `hashi-vault` and its `vault-config` dependentApp sync, then confirm both objects exist in `miura`:
+
+   ```sh
+   kubectl -n miura get secret restore-csi-credentials
+   kubectl -n miura get vaultauth restore-csi-auth
+   ```
+
+3. Set `restoreCSI.enabled: true` for that cluster (its `master-stack.yaml` entry's `defaultValues`, or a
+   `configuration-data/<cluster>/rclone-bridge.yaml` value file) together with its own `restoreCSI.environment` and
+   `backup` block, and let Argo CD sync. `staging-cluster` already does this, so a staging bootstrap is steps 1, 2 and 4.
+4. Replace the function's pod so it reads the new environment: environment from a ConfigMap or Secret is resolved when the
+   pod starts, so a Knative scale-from-zero picks it up but a running pod does not. The same applies to a rotated credential,
+   and to any later change of `restoreCSI.environment` or `backup`.
+
+Until step 2 has produced the Secret, or until step 4 replaces a pod that predates it, an enabled deployment reconciles
+nothing: the function logs the missing configuration every tick and fails that tick's CSI run, while its legacy path keeps
+running. Nothing about that is silent - the run's own log line names the unset or unreadable configuration - and nothing about
+it is admitted either way, because no policy reads the index or the wrappers.
+
+`restoreCSI.environment` is the reconciler's identity: it names the index object (`restore-index-<environment>.json` in the
+backup target) and the labels on every wrapper it prepares, which is why two environments can never share one index and why
+nothing defaults it.
+
+### Opting out
+
+Set `restoreCSI.enabled: false`. That removes the `VolumeSnapshotClass`, the ConfigMap and the lease RBAC from the release and
+stops new wrapper preparation; the wrappers and the index object already written stay, because nothing here deletes them.
+Dropping the ConfigMap's `RESTORE_CSI_ENABLED` is enough to stop the reconciler on its own, and the legacy scanner keeps
+running either way.
+
+### Checking it
+
+```sh
+kubectl -n miura get configmap restore-csi-config
+kubectl get volumesnapshotclass restore-csi-longhorn -o jsonpath='{.deletionPolicy}'
+kubectl -n miura get lease restore-csi-reconcile
+kubectl get volumesnapshots,volumesnapshotcontents -A -l restore-csi.miura.io/managed=true
+kubectl -n miura logs -l serving.knative.dev/service=restore-scanner -c user-container --tail=100 \
+  | grep -E 'restore-scanner: (legacy|csi)'
+
+# the index object itself, under the backup target's directory
+rclone --config rclone.conf cat gdrive:longhorn-backups/restore-index-staging-cluster.json | jq .
+```
+
+The tick's log line names each path and how it ended, e.g. `csi: outcome=completed lease=true index=true claims=N ready=N
+blocked=N`. A `busy` or `lease-held-elsewhere` outcome is logged as `no work done` on purpose: those runs did nothing, and the
+request is still a success. **`ready=` is a report, not an admission decision** - nothing acts on it, and a claim it names as
+ready is not thereby restorable.
+
+### Deployment risks
+
+- **A missing index starts empty, and that loses history.** An index object that is confirmed absent (from a bucket that
+  answered for itself) is initialised empty with a conspicuous warning, because an absent index cannot be told apart from a
+  lost one. Nothing recorded before that point is recovered: a claim whose volume was already deleted has no reference to
+  restore from until a later run records one, and a claim can be deleted in the meantime. An index that is merely
+  unreadable, malformed, or written for another environment fails the run instead of being replaced.
+- **Run serialization is best effort.** The backup plane ignores conditional writes, so the lease narrows the window rather
+  than fencing it: a run that pauses past its lease duration can be overtaken and can still overwrite a newer index when it
+  resumes. That residual stale-writer overwrite is an accepted risk, not a bug to be found later.
+- **Superseded wrappers accumulate.** Each claim retains its three newest references, and each retained reference has its own
+  pair, so a claim that churns through backups leaves pairs behind for good. There is no automatic deletion to schedule.
 
 ## Longhorn backup coverage (recurring jobs)
 
