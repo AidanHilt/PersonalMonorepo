@@ -404,7 +404,11 @@ is still open.
 
 `--detached` (on `start-agent.sh`) starts both the session and its
 approval helper in the background; `--audit` passes `--audit-integrity`
-to `nono run`; `--dry-run` prints the resolved command and planned
+to `nono run`; `--voice` (macOS only, foreground only, off by default)
+turns on picrophone's `/voice` by starting the host-side
+`voice-launch-helper` — see "Voice input" below for what it does and
+what it grants; `--dry-run` prints the resolved command
+and planned
 ACL/share actions without running anything. Run any script with
 `--help` for its full flag reference.
 
@@ -481,6 +485,487 @@ default at the RBAC layer is the real backstop — the permission-
 extension `deny` rules on `kubectl apply`/`delete`/`exec`
 (`config/agent/extensions/pi-permission-system/config.json`) are defense
 in depth on top of this, not a substitute for it.
+
+## Voice input (`/voice`, macOS trial)
+
+Voice input comes from [picrophone](https://github.com/zenyui/picrophone),
+pinned as an ordinary npm extension in `extensions/package.json`
+(`picrophone` 0.10.3; its `picrophone-darwin` helper-app package comes in as
+upstream's optional dependency), so it builds into the same
+`pi-extra-extensions` bundle as everything else. It is a **macOS-first
+trial**: Linux gets no voice implementation at all (see "Linux" below), and
+nothing about the macOS path has been validated on hardware yet (see
+"Unverified"). Bump the pin by editing that one file and re-running the
+extension update tooling, like any other extension.
+
+Upstream also declares an optional dependency on `picrophone-win32`, which
+was never published; the lockfile carries a placeholder for it so the
+bundle's `npm ci` accepts the tree (see
+[extensions/README.md](extensions/README.md) "`picrophone` (voice) and its
+win32 placeholder").
+
+### Upstream behaviour (retained as-is)
+
+Per upstream's README for 0.10.3 — claimed, not verified here — `/voice`
+cycles through three states, so run it repeatedly to select one:
+
+- **off** — voice input disabled (the startup state).
+- **auto** — records until you pause, transcribes on the pause, sends the
+  transcript as your next turn, and speaks the reply aloud.
+- **push-to-talk** — hold to record, release, and the transcript is placed
+  in the editor unsent, for you to edit and submit with Enter (nothing is
+  spoken).
+
+Transcription defaults to upstream's WhisperKit `base` model; replies use
+`AVSpeechSynthesizer`. Upstream's `docs/engines.md` is the reference for
+swapping engines. macOS 13 or newer is required.
+
+### Wake phrase, voice and speaking rate
+
+Three session settings live in `PI_CODING_AGENT_DIR/picrophone.json` (inside
+the sandbox that is `/var/lib/pi/.pi/agent/picrophone.json`), the file
+picrophone seeds on its first `/voice`. Both new sections are optional, so a
+file written before they existed still loads and simply gets the defaults.
+
+```json
+{
+  "version": 2,
+  "stt": { "engine": "whisper", "whisper": { "model": "base" } },
+  "tts": {
+    "engine": "av",
+    "system": { "voice": "com.apple.voice.compact.en-GB.Daniel", "rate": 1.3 },
+    "qwen": { "voice": "aiden" }
+  },
+  "wake": { "phrases": ["jarvis"] }
+}
+```
+
+- **`wake.phrases`** — the spoken wake phrases, default `jarvis`. A fresh
+  utterance has to *open* with one of them (case, spacing and surrounding
+  punctuation do not matter, and whole words only, so `jarvisonic` is not
+  `jarvis`); everything after the phrase is the request, word for word. A phrase
+  on its own is not a request: it plays a short earcon and nothing is sent. Set
+  it to what you actually say — `["hey jarvis"]` is a different phrase from
+  `["jarvis"]`. `/wake` shows them, `/wake hey jarvis, computer` sets them for
+  this session (at most four, 40 characters each) and `/wake reset` goes back
+  to the file. The file itself is re-read per utterance, so editing it applies
+  without restarting voice mode.
+- **The bare control words are unaffected.** `stop`/`cancel`/`wait` still
+  interrupt with no wake phrase (strict when nothing is playing, loose while we
+  speak), and `mute`/`unmute` still work bare. While our own reply is playing
+  the transcript is our echo, so only a wake phrase is heard there — and it may
+  sit anywhere in the garbled line: the words after it become the new utterance
+  and the playback is cut. See "Unverified" for how reliable that is on
+  hardware.
+- **Conversational follow-ups need no wake phrase.** For one minute after a
+  reply finishes playing, ordinary speech goes straight through, so you can just
+  answer back ("and the second one?"). Each finished reply restarts that minute;
+  a new turn, a `stop`, `mute` or `/voice` off ends it immediately. Only a reply
+  opens it — the thinking acknowledgment never does — and the short echo tail
+  right after playback still wants a wake phrase. Outside the window a fresh
+  utterance has to open with a wake phrase as before.
+- **`tts.system.voice`** — the AVSpeech voice identifier used when `tts.engine`
+  is `av` or `auto`. It is one `--voice` on this session's own synth, never a
+  system-wide macOS voice setting. The default is the compact en-GB voice
+  `com.apple.voice.compact.en-GB.Daniel`: leave the field out (or blank) and
+  that is what speaks, and put another `voices` id here to override it for this
+  Pi session. A configured voice always wins, and a file written before this
+  section existed keeps working — it simply gets the default.
+- **`tts.system.rate`** — the speaking rate as a multiple of the engine's own
+  default, `1.3` unless you say otherwise; the accepted range is `0.5`–`2.0` and
+  anything else falls back to `1.3`. It is a factor, never a rate in the synth's
+  own units, because the engines behind picrophone do not share one. The host
+  helper translates it per engine: `av` takes an absolute `AVSpeechUtterance`
+  rate, where the voice's default is `0.5` and macOS clamps to `0`–`1`, so `1.3`
+  arrives as `--rate 0.65`; `say` takes whole words per minute, where the default
+  is `175`, so `1.3` arrives as `--rate 228`. `qwen` has no rate control at all,
+  and an `auto` (or unpinned) engine may resolve to one that has none, so neither
+  is handed a rate: they speak at their own default and the `/voice` notice says
+  so. The extension normalizes into the same window the helper validates, so a
+  rate the extension allows is never refused on the way to the synth.
+
+Settings are read when voice mode starts (`/voice` off, then on) — except the
+wake phrases, which are read per utterance.
+
+**Auditioning voices.** Do not take anyone's word for which voice is best:
+listen to them. From the host, as yourself (the pinned binary is readable):
+
+```sh
+BIN=/var/lib/pi/.pi/agent/extensions/node_modules/picrophone-darwin/bin/picrophone
+"$BIN" voices                                   # one JSON line per installed voice
+# av: an absolute AVSpeechUtterance rate, 0..1, where 0.5 is the default
+"$BIN" tts --voice 'com.apple.voice.compact.en-US.Samantha' --rate 0.65 <<< "This is the reply you would hear."
+# say: whole words per minute, where 175 is the default
+"$BIN" tts --engine say --voice Samantha --rate 228 <<< "This is the reply you would hear."
+```
+
+The `--rate` here is the engine's own unit, not the `tts.system.rate` factor: a
+configured `1.3` is `0.65` for `av` and `228` for `say`.
+
+Each `voices` line carries `id`, `name`, `language` and `quality`. The default
+`com.apple.voice.compact.en-GB.Daniel` is one of them; put the `id` you like into
+`tts.system.voice`, run `/voice` off and on again, and that voice speaks the
+replies.
+
+**The thinking acknowledgment.** Upstream played a looping hum while the agent
+worked. This stack plays one short preprogrammed acknowledgment instead
+("Mm-hm.", "On it.", "One moment.", picked at random) once the turn has been
+silent for two seconds, and not at all if a reply starts speaking first. It
+travels through the same playback queue as the reply, so the two never overlap,
+and a barge-in, a stop, `/voice` off or the end of the turn cancels it.
+
+### First use: app, permissions, model
+
+The extension is a thin client: recording and transcription happen in a
+separately launched **Picrophone.app**, and speech output is produced by the
+pinned `picrophone` binary through the same host-side helper (see "Playback
+failures are reported" below). Because nothing in the
+sandbox may reach macOS LaunchServices, the app is started for the session by
+a small **host-side helper** (`voice-launch-helper`, run as you, from the
+`--voice` launch — see "What this stack does" below): the extension sends it
+one token-authenticated request over a private socket, and the helper runs
+`/usr/bin/open` on the pinned `Picrophone.app` bundle for the socket `pi`
+binds under the temp directory (`tmpdir()/picrophone`). So:
+
+1. **Microphone and Speech Recognition prompts (`TCC`) are shown for
+   Picrophone.app, on first launch** — grant them in whatever GUI session
+   the app ends up in. They are tied to the app's signature, so a
+   `picrophone-darwin` version bump can re-prompt.
+2. **The WhisperKit model downloads on first use**, inside the app process,
+   into `~/Library/Caches/picrophone`. That is the app's own home, not
+   `pi`'s sandbox home (`/var/lib/pi`), and the download is outbound from
+   the app rather than from the sandbox — no nono approval is involved.
+   Expect a one-time delay and some network on the first utterance.
+
+### Linux
+
+No voice implementation. `extra-extensions.nix`'s `linuxOmittedExtensions`
+skips the flat per-extension copy of `picrophone` on Linux, so `pi` never
+discovers it and `/voice` does not exist there. The dependency itself stays
+declared on every platform, so there is still one lockfile and one
+`npmDepsHash`: Linux builds resolve it into `node_modules` and ignore it.
+
+### What this stack does — and deliberately does not do
+
+One narrow sandbox grant exists for voice input, and nothing else:
+
+- **The socket bind.** `pi` binds the socket at
+  `tmpdir()/picrophone/stt-<pid>-<time>.sock`; the app connects to it from
+  outside. Both base profiles therefore grant
+  `filesystem.unix_socket_dir_bind` on `/tmp/picrophone`, gated with
+  `when: macos` — bind and connect on DIRECT children of that one directory,
+  non-recursive, no other path, no Linux change. `/tmp` being read-write is
+  not enough on its own: Seatbelt treats a pathname AF_UNIX `bind(2)` as a
+  network operation, and the extension failed with `listen EPERM` while the
+  same bind as `pi` succeeded outside nono. The grant implies read-write on
+  that directory, which both profiles already had for all of `/tmp`, so it
+  adds no path reach.
+- `start-agent.sh` creates `/tmp/picrophone` first (macOS only, both
+  personas) as `pi`-owned mode `0700`, because `/tmp` is world-writable: a
+  directory another user created first could let them connect to the socket.
+  A foreign-owned directory there is reported and left alone rather than
+  chmod'd (`pi` then can't bind, which fails closed).
+- **Two ACL entries, and only for a voice launch.** `0700` keeps every other
+  user out — including you: Picrophone.app runs outside the sandbox in your own
+  GUI session, and connecting to a socket in a `pi`-owned `0700` directory
+  fails with `EACCES` for a non-owner. So when the launch carries
+  `--voice`, the launcher adds exactly two macOS ACL entries
+  on `/tmp/picrophone`, for the invoking user:
+
+  ```sh
+  /bin/chmod +a "user:$USER allow search" /tmp/picrophone
+  /bin/chmod +a "user:$USER allow write,file_inherit,only_inherit" /tmp/picrophone
+  ```
+
+  `search` lets you traverse the directory. The second entry is inherited by
+  the children created in it (`file_inherit`) and applies to nothing else
+  (`only_inherit`), so every socket `pi` binds there arrives with a `write`
+  ACE for you — the app needs `write` to `connect(2)`, and the directory
+  itself gains no write. Nothing else is inherited, and no other principal is
+  granted anything.
+
+  Both entries are **persistent, not per-session**:
+
+  - No launch removes them — not the session's own shutdown, not
+    `nix run .#stop`, and not a launch *without* `--voice`,
+    which does not touch the ACLs at all. That is what a second, concurrent
+    Pi session relies on.
+  - Re-applying is idempotent: re-running the launcher strips the invoking
+    user's existing entries before adding these two, so repeated launches
+    neither accumulate duplicates nor leave an older, wider grant in place.
+  - Any *other* principal's entry that would let it traverse the directory or
+    reach its future children is refused rather than worked around. Without
+    `--voice` that is a warning and the launch continues with
+    voice unavailable; with the flag it is a hard error and the session does
+    not start. A directory that is not `pi`-owned, or a symlink at that path,
+    is handled the same way.
+  - The trust this encodes: **the invoking user is as trusted as `pi` for this
+    socket**. The extension's socket has no authentication, so whoever can
+    reach it can speak for the app. That is acceptable because this stack
+    assumes exactly one logged-in host user (multiple concurrent Pi sessions
+    are fine — they share the same two entries), and it is the reason the
+    directory stays dedicated, `pi`-owned and `0700` instead of being widened
+    generally.
+- **The app is launched by a host helper, never by the sandbox.** The
+  sandbox keeps NO LaunchServices access at all — `open_urls` brokering is
+  untouched, and nothing in the session can hand an app, file or URL to macOS
+  LaunchServices. `--voice` (macOS only, refused on any other OS, refused
+  together with `--detached` since the helper lives exactly as long as the
+  launcher) starts `voice-launch-helper`, a small stdlib-only Go binary, as
+  **you**:
+
+  ```sh
+  nix run .#start-agent -- --voice
+  # or, through the wrapper that injects secrets:
+  start-pi-agent -- --voice
+  ```
+
+  The helper binds a Unix socket in a fresh `0700` directory under `/tmp`
+  and leaves both owner-only (`0600` socket), then grants exactly the
+  sandboxed `pi` account the two entries it needs — `search` on that
+  directory and `write` (what `connect(2)` checks) on the socket:
+
+  ```sh
+  /bin/chmod +a "user:pi allow search" <session directory>
+  /bin/chmod +a "user:pi allow write"  <session directory>/launch.sock
+  ```
+
+  No group or world bit is ever involved, and no other principal is named.
+  Both entries are applied after `bind(2)` and re-read with `/bin/ls -lde`
+  before the helper announces anything; if either one cannot be applied and
+  verified, the helper exits instead of publishing a socket the session could
+  never reach. That ordering is what makes the launcher's "the info file
+  exists" gate also mean "the access is in place". The helper then writes its
+  socket path and a 256-bit random per-session token to a `0600` info file
+  (created exclusively, so a file already at that path is never written into)
+  and prints neither to any log. The launcher reads that file, exports
+  `PI_VOICE_LAUNCH_SOCKET`/`PI_VOICE_LAUNCH_TOKEN` into the session
+  (environment only — never argv), and passes `--unix-socket <path>` to
+  `gen-profile.sh`, so the generated profile grants
+  `filesystem.unix_socket` (connect) on exactly that socket and nothing else.
+  The helper is killed, and its socket and directory removed, by the
+  launcher's own `EXIT` trap — the same teardown that covers every startup
+  failure.
+- **The request, and what the helper refuses.** One newline-terminated JSON
+  object per connection, carrying exactly one of a launch
+  (`{"token": ..., "argv": [...]}`) or a playback
+  (`{"token": ..., "tts": {"text": ..., "engine": ..., "voice": ..., "rate": ...}}`). The
+  helper refuses a request that carries both or neither. For a launch it
+  (a) compares the token in constant time, (b) accepts only picrophone's own
+  `stt` option list — `--socket`, `--silence-ms`, `--locale`, `--on-device`,
+  `--engine apple|whisper`, `--model` — each value validated and every other
+  token refused, (c) requires the `--socket` path to be a direct child of
+  `/tmp/picrophone` named `stt-<pid>-<time>.sock`, a **real** socket (not a
+  symlink, and not reached through one) owned by `pi`, and (d) runs the fixed
+  `/usr/bin/open` with an argv it builds itself — never a shell, never an
+  executable or an app path from the request. The app bundle is the launcher's
+  choice: the read-only `pi-extra-extensions` store output, refused unless it
+  is inside `/nix/store`, named `Picrophone.app` and not group/other-writable.
+  Launch failures come back as one bounded message quoting `open`'s stderr.
+  A playback is bounded to 32 KiB of text, an engine from `auto|av|say|qwen`,
+  a voice identifier and a rate factor between `0.5` and `2.0` that the helper
+  translates into the named engine's own units, and runs the `picrophone` binary
+  from that same bundle with the text on stdin; it answers after the audio
+  finished, reports only a status or signal, and is killed as a process group if
+  the connection closes, the bound expires or the helper shuts down.
+  Without `--voice` there is no helper and no fallback: `/voice` reports that
+  voice input is not enabled for this session and that it should be relaunched
+  with `start-agent.sh --voice`, which is also what a `nix run .#shell`
+  session reports (shells never carry voice).
+- **What the token does not buy.** It authenticates a request; it does not
+  isolate anything else running as the same `pi` identity, which can read the
+  same environment and speak for the session. The trust boundary is
+  `pi`-as-session, exactly as it is for picrophone's own unauthenticated
+  callback socket.
+- The helper app runs OUTSIDE the nono profile — the helper starts it as you,
+  so it inherits neither the Seatbelt/Landlock grants nor `pi`'s restricted
+  home.
+- `picrophone-darwin` is excluded from the bundle's `.d.ts`/`.map` trim
+  (`trimImmuneDirs`), because deleting files out of a code-signed `.app`
+  invalidates its signature.
+- `extra-extensions.nix` patches picrophone's macOS transport
+  (`extension/voice/native/mac.ts`) at build time and writes small diagnostics
+  modules beside it, so a refused `open`, an app that never connects back, or a
+  spoken reply that never played is reported instead of passing silently (see
+  "Launch failures are reported" and "Playback failures are reported" above,
+  and IMPLEMENTERS.md).
+
+If the trial turns out to need a grant that is still missing, add the
+narrowest one to the profile (or `gen-profile.sh` for a per-launch path) and
+record the evidence there — do not widen the sandbox wholesale, and do not add
+a host-side privilege bridge.
+
+### Executable bits
+
+Both binaries — `picrophone-darwin/bin/picrophone` and
+`Picrophone.app/Contents/MacOS/Picrophone` — have to stay executable: the
+extension reads the helper's version by running `picrophone version`, and the
+app is started through `open`. The bundle in the Nix store ships them `0555`;
+the launcher's seeding copy is what carries that mode into the agent dir
+(`agent/` for work, `agent-dm/` under `--profile dm`), so the copy preserves
+modes and then restores owner write, because that directory is reseeded in
+place on every launch. If `/voice` reports `picrophone: failed to read
+version; rebuild the binary.`, check the deployed modes first:
+
+```sh
+ls -l /var/lib/pi/.pi/agent/extensions/node_modules/picrophone-darwin/bin/
+```
+
+A relaunch repairs an already-flattened `0644` file. Changing a file's mode
+does not disturb the `.app` signature or its TCC grants — a code signature
+covers file contents, not POSIX modes.
+
+### Launch failures are reported
+
+The helper runs `open -n` and answers with its outcome; the app then connects
+back over the socket. Things that used to leave `/voice` stuck on "starting…"
+now surface as one notification:
+
+- `picrophone: failed to launch Picrophone.app (the voice launch helper refused
+  the launch: …)` — the helper refused the request (bad token, a socket that is
+  not this session's, an option outside picrophone's list). The quoted reason is
+  what to capture in a report.
+- `… (could not start the launch: …)` — the request itself could not be made
+  (most often: no `--voice`, so there is no helper to ask).
+- `… (could not reach the voice launch helper: …)` — nothing accepted the
+  connection on the helper's socket.
+- `… (nothing connected within 30s)` — the helper launched the app but it never
+  dialled back (the TCC prompt the `pi` user cannot see, a re-sign gatekeeper
+  refusal, or a socket the app cannot reach).
+
+Each of those also closes the socket server and removes its `.sock` file, so
+there is no stale path for the next attempt. Turning voice off, a session
+shutdown, or a normal accepted launch must never produce any of these.
+`/tmp/picrophone-ext.log` keeps a trace of the launch, of STT message types
+and of each `tts` child's exit code and signal — never of the text itself.
+
+### Playback failures are reported
+
+A reply is spoken by `picrophone tts` on the HOST: the sandboxed process cannot
+start the synth itself (as `pi`, both `tts say` and `tts av` exited 0 and
+produced no audio, while the same commands were audible as the invoking user),
+so `speak()` asks the same host helper that launches the app, and the helper
+runs the pinned `picrophone` binary from the app's own bundle as you. The text
+travels on the child's stdin, never in an argument, an environment variable, a
+file or a log.
+
+The request's connection stays open until the audio has finished, so the
+helper's answer is the real outcome, and a failed one is reported, naming the
+engine (`auto` when the config picks none):
+
+- `picrophone: picrophone tts (av) exited with status 1` — the synth failed.
+  The text itself never comes back: an engine may echo it, so the helper
+  discards the synth's output and reports only its status.
+- `… was killed by SIGSEGV` — the synth died on a signal nobody sent.
+- `… could not start: …` — the helper refused the request or could not run the
+  pinned binary (an option outside picrophone's own list, a text past the
+  32 KiB bound, no `--voice` in this session).
+- `… produced no completion within 15s` — the safety cap killed it. That bound
+  scales with the reply, from 15s up to 120s; the helper applies its own
+  backstop of 40s to 3min.
+- `… was cancelled: the client closed the connection` — barge-in, `/voice` off
+  or a dead session took the playback with it (the helper kills the whole
+  process group it started, so a forked synth cannot survive).
+
+Barge-in, `/voice` off, a session shutdown and every normal reply stay silent.
+Anything stderr echoes back from the reply is scrubbed to `[spoken text]`
+before it is shown, and the reply itself is never written to
+`/tmp/picrophone-ext.log`.
+
+### Unverified (validate by hand)
+
+None of the following has been exercised on hardware. Each is a plausible
+failure point, and any one of them failing blocks the trial pending a design
+decision:
+
+1. **The host helper's own socket.** The sandboxed `pi` account reaches the
+   helper's socket as a different uid, through a `0700` directory and a `0600`
+   socket in `/tmp`, reached only through the two per-user ACL entries the
+   helper applies and re-reads (`user:pi allow search` on the directory,
+   `user:pi allow write` on the socket) and authenticated by the per-session
+   token. The token half and the ACL mechanics are pinned by the helper's own
+   tests; still unverified on hardware is whether nono's exact
+   `filesystem.unix_socket` connect grant is what `connect(2)` needs for a
+   path outside `/nix/store`.
+2. **TCC.** Microphone / Speech Recognition consent needs a foreground GUI
+   session owned by the user the app runs as. A prompt the `pi` user can
+   never see fails closed: no recording, no transcript.
+3. **Socket reachability.** The extension binds
+   `tmpdir()/picrophone/stt-<pid>-<time>.sock` and the app must connect to it
+   from outside the sandbox. That bind path is granted on both personas
+   (macOS only, direct children of `/tmp/picrophone`, see "What this stack
+   does" above), and the launcher creates the directory `pi`-owned mode
+   `0700` and grants the invoking user the two ACL entries described there.
+   The ACL half was established on a macOS host: with only a `search` entry
+   the connect still failed `EACCES`, and with the inheriting `write` entry a
+   freshly created socket connected successfully. Still unverified: whether
+   that bind grant is what the original `listen EPERM` needed
+   (`nono why --unix-socket <path> --socket-op bind` reports macOS socket
+   binds as unrestricted under nono 0.82.0's default policy), and whether the
+   app's own callback works end to end from the user's GUI session — that part
+   is only covered by the manual checklist below. `tmpdir()` for the sandboxed
+   process is `/tmp` because `TMPDIR` is not in the profile's
+   `environment.allow_vars`, but that is not pinned anywhere.
+4. **Signature survival.** The app bundle is copied through the Nix store and
+   into `PI_CODING_AGENT_DIR`; if the copy or any store rewriting disturbs
+   the bundle, Gatekeeper refuses it and TCC grants tied to the old signature
+   stop applying.
+5. **Speech output through the helper.** A reply's audio is produced by the
+   pinned `picrophone` binary run by the host helper as you (the sandboxed
+   synth produced no sound while both `tts say` and `tts av` exited 0). That
+   the helper runs it, streams the text on stdin and reports the real status is
+   pinned by its own tests and the extension's, but whether audio actually
+   reaches the speakers this way has not been exercised on hardware.
+6. **Wake detection while we speak.** The transcript captured over our own
+   playback is our echo mixed with the user, so the wake phrase is accepted
+   anywhere in it and the words after it are taken as the new utterance. Nobody
+   has measured how often that fires on a false positive (our own reply saying
+   the phrase) or loses the start of the user's sentence. Nothing here depends
+   on it for safety: a bare `stop`/`cancel`, `/voice` off and `/mute` all work
+   without it, and the wake gate applies only to spoken utterances — never to a
+   typed message or a slash command.
+7. **Resource cleanup.** The microphone is held by the app, not by `pi`. If a
+   session dies mid-recording, or you change `--name` with a recording open,
+   quit the helper (`osascript -e 'quit app "Picrophone"'`) and remove any
+   stale socket left under the payload's `tmpdir()/picrophone` before
+   retrying, or the next launch may talk to a dead app. Errors inside a
+   `/voice` turn surface as pi command/tool errors in the transcript rather
+   than being swallowed — that is the intended visibility, and what to
+   capture in a report.
+
+### Manual macOS validation checklist
+
+Run these in order and record the outcome of each:
+
+1. `nix run .#start-agent -- --voice` (work persona) — the opt-in is required
+   for voice, see "What this stack does" above — then
+   `ls -ld /tmp/picrophone` → the directory exists, is owned by `pi`, mode
+   `0700`; `ls -le /tmp/picrophone` → exactly two ACL entries for you
+   (`allow search` and `allow write,file_inherit,only_inherit`).
+2. `/voice` → the command exists and reports its (off) state.
+3. `/voice` again → auto mode, and Picrophone.app is running
+   (`pgrep -fl Picrophone`). While a recording is open, `ls -l /tmp/picrophone`
+   should show the live `stt-*.sock` — if it never appears, the bind grant is
+   not what the extension needs and the transcript will report the error.
+4. Grant microphone and Speech Recognition when prompted, then say
+   "Jarvis, what time is it" → the wake phrase is stripped, `what time is it`
+   is sent, and the reply is spoken by `com.apple.voice.compact.en-GB.Daniel`
+   (the default voice) at 1.3 times that voice's default rate.
+   `/wake` reports `jarvis`; say "what time is it" on its own from a cold start →
+   nothing is sent, but the same words said within a minute of the reply
+   finishing are sent with no wake phrase.
+5. While the reply is speaking, say "stop" (or "Jarvis, stop") → the playback
+   is cut. Say a bare "mute", then "unmute" → dictation pauses and resumes
+   without leaving voice mode.
+6. Start a turn that takes more than two seconds ("Jarvis, read the file and
+   summarise it") → one short acknowledgment is spoken, once, and the reply
+   takes over from it.
+7. `ls ~/Library/Caches/picrophone` → the WhisperKit model is cached there
+   after the first successful transcription.
+8. End the session, then confirm no `Picrophone` process survives and no
+   socket is left behind.
+9. Relaunch and repeat step 3 → the app starts without re-prompting for
+   permissions and without re-downloading the model.
 
 ## Agent skills (build-time, pinned)
 

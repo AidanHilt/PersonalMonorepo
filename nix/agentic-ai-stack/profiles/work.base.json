@@ -38,6 +38,12 @@
     "read": [],
     "unix_socket": [
       "/nix/var/nix/daemon-socket/socket"
+    ],
+    "unix_socket_dir_bind": [
+      {
+        "path": "/tmp/picrophone",
+        "when": "macos"
+      }
     ]
   },
   "network": {
@@ -78,7 +84,6 @@
     ],
     "allow_localhost": true
   },
-  "allow_launch_services": true,
   "rollback": {
     "exclude_patterns": [
       "node_modules",

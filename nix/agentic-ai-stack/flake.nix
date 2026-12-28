@@ -83,11 +83,1410 @@
             inherit drv;
           };
 
+        # Test for picrophone's `open`-launch diagnostics, whose payload is
+        # extra-extensions.nix's picrophoneOpenDiagnostics. Every path is driven
+        # by a fake clock and a fake child, so nothing here spawns a process or
+        # opens a socket.
+        picrophoneOpenDiagnosticsTest = ''
+          import assert from "node:assert/strict";
+          import { test } from "node:test";
+
+          import {
+            OPEN_CONNECT_TIMEOUT_MS,
+            OPEN_STDERR_LIMIT,
+            createOpenLaunch,
+            createStderrBuffer,
+            messageTypeName,
+          } from "./open-diagnostics.mjs";
+
+          function fakeChild() {
+            const data = [];
+            return {
+              stderr: {
+                on(event, listener) {
+                  data.push(listener);
+                },
+              },
+              stderrData(text) {
+                for (const listener of data) listener(text);
+              },
+            };
+          }
+
+          function fakeClock() {
+            const timers = [];
+            return {
+              schedule(run, ms) {
+                const timer = { run, ms, cancelled: false };
+                timers.push(timer);
+                return timer;
+              },
+              cancel(timer) {
+                timer.cancelled = true;
+              },
+              get pending() {
+                return timers.filter((timer) => !timer.cancelled);
+              },
+              fire() {
+                for (const timer of this.pending) {
+                  timer.cancelled = true;
+                  timer.run();
+                }
+              },
+            };
+          }
+
+          function harness(overrides = {}) {
+            const clock = fakeClock();
+            const warnings = [];
+            const logs = [];
+            let cleans = 0;
+            const launch = createOpenLaunch({
+              ...overrides,
+              onMessage: (message) => warnings.push(message.message),
+              cleanup: () => {
+                cleans += 1;
+              },
+              log: (message) => logs.push(message),
+              schedule: (run, ms) => clock.schedule(run, ms),
+              cancel: (timer) => clock.cancel(timer),
+            });
+            return { launch, clock, warnings, logs, child: fakeChild(), cleans: () => cleans };
+          }
+
+          test("a spawn error warns once, releases the socket and drops the timeout", () => {
+            const { launch, clock, warnings, child, cleans } = harness();
+            launch.track(child);
+
+            launch.spawnFailed(Object.assign(new Error("voice launch helper is not configured"), { code: "ENOENT" }));
+
+            assert.deepEqual(warnings, [
+              "failed to launch Picrophone.app (could not start the launch: voice launch helper is not configured)",
+            ]);
+            assert.equal(cleans(), 1);
+            assert.equal(clock.pending.length, 0, "a reported failure must cancel the timeout");
+          });
+
+          test("a non-zero open exit quotes its status and the bounded stderr tail", () => {
+            const { launch, clock, warnings, child, cleans } = harness();
+            launch.track(child);
+
+            child.stderrData("LSApplicationCheckIn() failed");
+            child.stderrData("LSOpenURLsWithRole() failed with error -10810 for Picrophone.app");
+            launch.exited(1);
+
+            assert.equal(warnings.length, 1);
+            assert.match(warnings[0], /open exited with status 1/);
+            assert.match(warnings[0], /error -10810/);
+            assert.equal(cleans(), 1);
+            assert.equal(clock.pending.length, 0);
+          });
+
+          test("an open exit by signal is reported as such", () => {
+            const { launch, warnings, child } = harness();
+            launch.track(child);
+
+            launch.exited(null, "SIGKILL");
+
+            assert.equal(warnings.length, 1);
+            assert.match(warnings[0], /open was killed by SIGKILL/);
+          });
+
+          test("a zero open exit is expected: the app connects separately", () => {
+            const { launch, warnings, child, cleans } = harness();
+            launch.track(child);
+
+            launch.exited(0);
+
+            assert.deepEqual(warnings, []);
+            assert.equal(cleans(), 0);
+          });
+
+          test("an app that never connects warns once after the timeout, then cleans up", () => {
+            const { launch, clock, warnings, child, cleans } = harness();
+            launch.track(child);
+
+            assert.equal(clock.pending.length, 1);
+            assert.equal(clock.pending[0].ms, OPEN_CONNECT_TIMEOUT_MS);
+            clock.fire();
+
+            assert.deepEqual(warnings, [
+              "failed to launch Picrophone.app (nothing connected within 30s)",
+            ]);
+            assert.equal(cleans(), 1);
+          });
+
+          test("a late failure after the timeout warns and cleans up only once", () => {
+            const { launch, clock, warnings, child, cleans } = harness();
+            launch.track(child);
+            launch.exited(0);
+            clock.fire();
+
+            child.stderrData("too late");
+            launch.exited(1);
+
+            assert.equal(warnings.length, 1);
+            assert.match(warnings[0], /nothing connected within 30s/);
+            assert.equal(cleans(), 1);
+          });
+
+          test("a connection cancels the timeout and silences later events", () => {
+            const { launch, clock, warnings, child, cleans } = harness();
+            launch.track(child);
+
+            launch.connected();
+            assert.equal(clock.pending.length, 0, "connecting must cancel the timeout");
+
+            launch.exited(0);
+            launch.exited(1, null);
+            launch.spawnFailed(new Error("late"));
+            clock.fire();
+
+            assert.deepEqual(warnings, []);
+            assert.equal(cleans(), 0);
+          });
+
+          test("stopping the session silences every later event", () => {
+            const { launch, clock, warnings, child, cleans } = harness();
+            launch.track(child);
+
+            launch.stopped();
+            assert.equal(clock.pending.length, 0, "stopping must cancel the timeout");
+
+            launch.exited(1);
+            clock.fire();
+            launch.spawnFailed(new Error("late"));
+
+            assert.deepEqual(warnings, []);
+            assert.equal(cleans(), 0);
+          });
+
+          test("a stop before the launch is tracked stays silent", () => {
+            const { launch, clock, warnings, child, cleans } = harness();
+            launch.stopped();
+
+            launch.track(child);
+            launch.exited(1);
+
+            assert.deepEqual(warnings, []);
+            assert.equal(clock.pending.length, 0);
+            assert.equal(cleans(), 0);
+          });
+
+          test("a socket that cannot be created is reported as a bind failure", () => {
+            const { launch, clock, warnings, child, cleans } = harness();
+            launch.track(child);
+
+            launch.listenFailed("listen EPERM: operation not permitted");
+
+            assert.equal(warnings.length, 1);
+            assert.match(warnings[0], /could not create the voice socket/);
+            assert.match(warnings[0], /EPERM/);
+            assert.equal(cleans(), 1);
+            assert.equal(clock.pending.length, 0);
+          });
+
+          test("the timeout is configurable and reads out in seconds or milliseconds", () => {
+            const millis = harness({ timeoutMs: 2500 });
+            millis.launch.track(millis.child);
+            assert.equal(millis.clock.pending[0].ms, 2500);
+            millis.clock.fire();
+            assert.match(millis.warnings[0], /nothing connected within 2500ms/);
+
+            const seconds = harness({ timeoutMs: 15000 });
+            seconds.launch.track(seconds.child);
+            seconds.clock.fire();
+            assert.match(seconds.warnings[0], /nothing connected within 15s/);
+          });
+
+          test("the stderr buffer keeps only its tail, bounded and on one line", () => {
+            const bounded = createStderrBuffer(10);
+            bounded.push("1234567890abc");
+            assert.equal(bounded.excerpt(), "…4567890abc");
+
+            const flat = createStderrBuffer();
+            flat.push("  first\n\n\tsecond  ");
+            assert.equal(flat.excerpt(), "first second");
+
+            const huge = createStderrBuffer();
+            huge.push("x".repeat(OPEN_STDERR_LIMIT * 2));
+            assert.ok(huge.excerpt().length <= 401, "the excerpt stays notification-sized");
+          });
+
+          test("only the message type survives logging", () => {
+            assert.equal(messageTypeName({ type: "final", text: "a spoken secret" }), "final");
+            assert.equal(messageTypeName({ type: "partial", text: "a spoken secret" }), "partial");
+            assert.equal(messageTypeName("raw line"), "unknown");
+            assert.equal(messageTypeName(null), "unknown");
+          });
+        '';
+
+        # Test for the host-helper launch request, whose payload is
+        # extra-extensions.nix's picrophoneVoiceLaunch. Every path is driven by a
+        # fake clock and a fake socket, so nothing here opens a connection or
+        # starts a process.
+        picrophoneVoiceLaunchTest = ''
+          import assert from "node:assert/strict";
+          import { EventEmitter } from "node:events";
+          import { test } from "node:test";
+
+          import {
+            VOICE_LAUNCH_NOT_ENABLED,
+            VOICE_LAUNCH_RESPONSE_LIMIT,
+            VOICE_LAUNCH_SOCKET_VAR,
+            VOICE_LAUNCH_TIMEOUT_MS,
+            VOICE_LAUNCH_TOKEN_VAR,
+            requestVoiceLaunch,
+          } from "./voice-launch.mjs";
+
+          const STT_SOCKET = "/tmp/picrophone/stt-4242-1700000000.sock";
+
+          function fakeClock() {
+            const timers = [];
+            return {
+              schedule(run, ms) {
+                const timer = { run, ms, cancelled: false };
+                timers.push(timer);
+                return timer;
+              },
+              cancel(timer) {
+                timer.cancelled = true;
+              },
+              get pending() {
+                return timers.filter((timer) => !timer.cancelled);
+              },
+              fire() {
+                for (const timer of this.pending) {
+                  timer.cancelled = true;
+                  timer.run();
+                }
+              },
+            };
+          }
+
+          function fakeSocket() {
+            const emitter = new EventEmitter();
+            const socket = {
+              written: [],
+              ended: false,
+              destroyed: false,
+              on(event, listener) {
+                emitter.on(event, listener);
+                return socket;
+              },
+              setEncoding() {},
+              write(text) {
+                socket.written.push(text);
+              },
+              end() {
+                socket.ended = true;
+              },
+              destroy() {
+                socket.destroyed = true;
+              },
+              emit(event, ...args) {
+                emitter.emit(event, ...args);
+              },
+            };
+            return socket;
+          }
+
+          function harness(options = {}) {
+            const clock = fakeClock();
+            const socket = fakeSocket();
+            const errors = [];
+            const closes = [];
+            const logs = [];
+            const connects = [];
+            const launch = requestVoiceLaunch({
+              env: options.env || {},
+              argv: options.argv || ["stt", "--socket", STT_SOCKET, "--engine", "apple"],
+              log: (message) => logs.push(message),
+              connect: (path) => {
+                connects.push(path);
+                if (options.connectThrows) throw new Error("no such socket");
+                return socket;
+              },
+              schedule: (run, ms) => clock.schedule(run, ms),
+              cancel: (timer) => clock.cancel(timer),
+            });
+            launch.on("error", (error) => errors.push(error.message));
+            launch.on("close", (code) => closes.push(code));
+            return { launch, socket, clock, errors, closes, logs, connects };
+          }
+
+          const enabled = {
+            [VOICE_LAUNCH_SOCKET_VAR]: "/tmp/pi-voice-abc/launch.sock",
+            [VOICE_LAUNCH_TOKEN_VAR]: "0f1e2d3c",
+          };
+
+          test("without the helper it reports the actionable warning and connects to nothing", () => {
+            const { socket, clock, errors, logs, connects } = harness({ env: {} });
+
+            assert.deepEqual(connects, []);
+            assert.deepEqual(errors, []);
+            assert.deepEqual(logs, [VOICE_LAUNCH_NOT_ENABLED]);
+            assert.equal(clock.pending.length, 1);
+            assert.equal(clock.pending[0].ms, 0, "the warning is delivered asynchronously");
+
+            clock.fire();
+
+            assert.deepEqual(errors, [VOICE_LAUNCH_NOT_ENABLED]);
+            assert.match(errors[0], /--voice/);
+            assert.equal(socket.written.length, 0, "nothing may be launched without the helper");
+          });
+
+          test("exactly one token-authenticated request travels, with no executable or app", () => {
+            const { socket, errors, closes } = harness({ env: enabled });
+
+            socket.emit("connect");
+            assert.equal(socket.written.length, 1);
+            assert.ok(socket.written[0].endsWith("\n"), "the request is newline-terminated");
+            const request = JSON.parse(socket.written[0]);
+            assert.deepEqual(Object.keys(request).sort(), ["argv", "token"]);
+            assert.equal(request.token, enabled[VOICE_LAUNCH_TOKEN_VAR]);
+            assert.deepEqual(request.argv, ["stt", "--socket", STT_SOCKET, "--engine", "apple"]);
+            assert.equal(socket.written[0].includes("open"), false, "the request names no executable");
+            assert.equal(socket.written[0].includes("Picrophone.app"), false, "the request names no app");
+
+            socket.emit("data", '{"ok":true}\n');
+
+            assert.deepEqual(errors, []);
+            assert.deepEqual(closes, [0]);
+            assert.equal(socket.destroyed, true, "the request socket is released");
+          });
+
+          test("an accepted launch leaves the caller waiting for the app to dial back", () => {
+            const { socket, clock, closes } = harness({ env: enabled });
+            socket.emit("connect");
+            socket.emit("data", '{"ok":true}\n');
+            assert.deepEqual(closes, [0]);
+            assert.deepEqual(clock.pending, [], "the request timeout is dropped once answered");
+          });
+
+          test("a refusal quotes the helper's bounded reason", () => {
+            const { socket, errors, closes } = harness({ env: enabled });
+            socket.emit("connect");
+            socket.emit("data", '{"ok":false,"error":"invalid session token"}\n');
+
+            assert.deepEqual(closes, []);
+            assert.equal(errors.length, 1);
+            assert.match(errors[0], /refused the launch/);
+            assert.match(errors[0], /invalid session token/);
+          });
+
+          test("an answer without a reason still reports the refusal", () => {
+            const { socket, errors } = harness({ env: enabled });
+            socket.emit("connect");
+            socket.emit("data", '{"ok":false}\n');
+            assert.match(errors[0], /no reason given/);
+          });
+
+          test("a socket error, a bare close and a timeout each warn once", () => {
+            const failed = harness({ env: enabled });
+            failed.socket.emit("error", new Error("connect ENOENT"));
+            assert.equal(failed.errors.length, 1);
+            assert.match(failed.errors[0], /could not reach the voice launch helper/);
+            assert.match(failed.errors[0], /connect ENOENT/);
+
+            const closed = harness({ env: enabled });
+            closed.socket.emit("close");
+            assert.equal(closed.errors.length, 1);
+            assert.match(closed.errors[0], /without answering/);
+
+            const timedOut = harness({ env: enabled });
+            assert.equal(timedOut.clock.pending[0].ms, VOICE_LAUNCH_TIMEOUT_MS);
+            timedOut.clock.fire();
+            assert.equal(timedOut.errors.length, 1);
+            assert.match(timedOut.errors[0], /did not answer within 10s/);
+          });
+
+          test("an oversized, malformed or unparseable answer is refused", () => {
+            const huge = harness({ env: enabled });
+            huge.socket.emit("connect");
+            huge.socket.emit("data", "x".repeat(VOICE_LAUNCH_RESPONSE_LIMIT + 1));
+            assert.equal(huge.errors.length, 1);
+            assert.match(huge.errors[0], /larger than/);
+
+            const malformed = harness({ env: enabled });
+            malformed.socket.emit("connect");
+            malformed.socket.emit("data", "not json\n");
+            assert.match(malformed.errors[0], /not JSON/);
+          });
+
+          test("a transport that cannot be created is reported, not thrown", () => {
+            const { clock, errors } = harness({ env: enabled, connectThrows: true });
+            assert.deepEqual(errors, []);
+            assert.equal(clock.pending.length, 1, "the request timeout is dropped first");
+            clock.fire();
+            assert.equal(errors.length, 1);
+            assert.match(errors[0], /could not reach the voice launch helper/);
+          });
+
+          test("nothing after the first outcome reports a second one", () => {
+            const { socket, clock, errors, closes } = harness({ env: enabled });
+            socket.emit("connect");
+            socket.emit("data", '{"ok":true}\n');
+
+            socket.emit("data", '{"ok":false,"error":"late"}\n');
+            socket.emit("error", new Error("late"));
+            socket.emit("close");
+            clock.fire();
+
+            assert.deepEqual(errors, []);
+            assert.deepEqual(closes, [0]);
+          });
+        '';
+
+        # Test for picrophone's wake phrases, whose payload is
+        # extra-extensions.nix's picrophoneWakePhrases. Every case goes through
+        # the payload's own decision logic; nothing here talks to pi, a socket or
+        # an audio device.
+        picrophoneWakePhrasesTest = ''
+          import assert from "node:assert/strict";
+          import { test } from "node:test";
+
+          import {
+            DEFAULT_WAKE_PHRASES,
+            MAX_WAKE_PHRASES,
+            WAKE_PHRASE_MAX_CHARS,
+            detectWake,
+            normalizeWakePhrase,
+            parseWakeArgument,
+            resolveWakePhrases,
+          } from "./wake-phrases.mjs";
+
+          test("a session listens for jarvis until one is configured", () => {
+            assert.deepEqual(DEFAULT_WAKE_PHRASES, ["jarvis"]);
+            assert.deepEqual(resolveWakePhrases(undefined), ["jarvis"]);
+            assert.deepEqual(resolveWakePhrases([]), ["jarvis"]);
+            assert.deepEqual(resolveWakePhrases(["", "   "]), ["jarvis"]);
+            assert.deepEqual(resolveWakePhrases("jarvis"), ["jarvis"], "a bare string is not a list");
+            assert.deepEqual(resolveWakePhrases([42, null]), ["jarvis"]);
+          });
+
+          test("a phrase normalizes to lowercase single-spaced words", () => {
+            assert.equal(normalizeWakePhrase("  Hey,   Jarvis!  "), "hey, jarvis");
+            assert.equal(normalizeWakePhrase("...jarvis..."), "jarvis");
+            assert.equal(normalizeWakePhrase(7), "");
+          });
+
+          test("a fresh utterance must open with the phrase, which is then dropped", () => {
+            assert.deepEqual(detectWake("Jarvis, what's the weather", ["jarvis"], "start"), {
+              heard: true,
+              phrase: "jarvis",
+              rest: "what's the weather",
+            });
+            assert.equal(detectWake("JARVIS open the pod bay doors", ["jarvis"]).rest, "open the pod bay doors");
+            assert.equal(detectWake("jarvis!!!   turn on the lights", ["jarvis"]).rest, "turn on the lights");
+            assert.equal(detectWake("jarvis", ["jarvis"]).rest, "", "the phrase alone is no request");
+          });
+
+          test("a sentence that merely mentions the phrase is not an utterance", () => {
+            assert.equal(detectWake("hey jarvis turn on the lights", ["jarvis"], "start").heard, false);
+            assert.equal(detectWake("could you ask jarvis about it", ["jarvis"], "start").heard, false);
+            assert.equal(detectWake("jarvisonic sound", ["jarvis"], "start").heard, false);
+            assert.equal(detectWake("nothing to hear here", ["jarvis"], "start").heard, false);
+          });
+
+          test("a transcript captured over our own audio may carry the phrase anywhere", () => {
+            assert.deepEqual(detectWake("pop jarvis stop the music", ["jarvis"], "anywhere"), {
+              heard: true,
+              phrase: "jarvis",
+              rest: "stop the music",
+            });
+            assert.equal(detectWake("jarvis what time is it", ["jarvis"], "anywhere").rest, "what time is it");
+            assert.equal(detectWake("jarvisonic", ["jarvis"], "anywhere").heard, false);
+            assert.equal(detectWake("nothing here", ["jarvis"], "anywhere").heard, false);
+            // The echo limitation, stated as behaviour: a phrase buried in our own
+            // speech leaves the words after it as the utterance.
+            assert.equal(detectWake("the jarvis log is long", ["jarvis"], "anywhere").rest, "log is long");
+          });
+
+          test("every phrase the session listens for is tried, earliest match first", () => {
+            assert.equal(detectWake("Computer, dim the lights", ["hey jarvis", "computer"]).rest, "dim the lights");
+            assert.equal(detectWake("hey jarvis dim the lights", ["hey jarvis", "computer"]).rest, "dim the lights");
+            assert.deepEqual(
+              detectWake("jarvis dim the lights", ["lights", "jarvis"], "anywhere"),
+              { heard: true, phrase: "jarvis", rest: "dim the lights" },
+            );
+          });
+
+          test("a phrase list is de-duplicated, bounded and never empty", () => {
+            assert.deepEqual(resolveWakePhrases(["jarvis", "Jarvis", "JARVIS"]), ["jarvis"]);
+            assert.equal(resolveWakePhrases(["a", "b", "c", "d", "e"]).length, MAX_WAKE_PHRASES);
+            assert.deepEqual(resolveWakePhrases(["x".repeat(WAKE_PHRASE_MAX_CHARS + 1)]), ["jarvis"]);
+            assert.deepEqual(resolveWakePhrases(["x".repeat(WAKE_PHRASE_MAX_CHARS)]), ["x".repeat(WAKE_PHRASE_MAX_CHARS)]);
+          });
+
+          test("/wake parses one or more phrases", () => {
+            assert.deepEqual(parseWakeArgument("hey jarvis"), { ok: true, phrases: ["hey jarvis"] });
+            assert.deepEqual(parseWakeArgument("Hey Jarvis, computer"), {
+              ok: true,
+              phrases: ["hey jarvis", "computer"],
+            });
+            assert.deepEqual(parseWakeArgument("jarvis; jarvis"), { ok: true, phrases: ["jarvis"] });
+            assert.equal(parseWakeArgument("").ok, false);
+            assert.equal(parseWakeArgument(undefined).ok, false);
+            assert.match(parseWakeArgument("jarvis, ").error, /may not be blank/);
+            assert.match(parseWakeArgument("a,b,c,d,e").error, /at most/);
+            assert.match(parseWakeArgument("x".repeat(WAKE_PHRASE_MAX_CHARS + 1)).error, /characters/);
+          });
+
+          test("an unusable transcript is never a request", () => {
+            assert.deepEqual(detectWake(undefined, ["jarvis"]), { heard: false, phrase: "", rest: "" });
+            assert.deepEqual(detectWake("jarvis go", []), { heard: false, phrase: "", rest: "" });
+            assert.deepEqual(detectWake(42, ["jarvis"]), { heard: false, phrase: "", rest: "" });
+          });
+        '';
+
+        # Test for picrophone's one spoken acknowledgment per thinking turn, whose
+        # payload is extra-extensions.nix's picrophoneAckTimer. Every case runs on a
+        # fake clock with an injected pick, so nothing here waits or speaks.
+        picrophoneAckTimerTest = ''
+          import assert from "node:assert/strict";
+          import { test } from "node:test";
+
+          import { ACK_DELAY_MS, ACK_PHRASES, createAcknowledgment } from "./ack-timer.mjs";
+
+          function fakeClock() {
+            const timers = [];
+            return {
+              schedule(run, ms) {
+                const timer = { run, ms, cancelled: false };
+                timers.push(timer);
+                return timer;
+              },
+              clear(timer) {
+                timer.cancelled = true;
+              },
+              get pending() {
+                return timers.filter((timer) => !timer.cancelled);
+              },
+              fire() {
+                for (const timer of this.pending) {
+                  timer.cancelled = true;
+                  timer.run();
+                }
+              },
+            };
+          }
+
+          function harness(options = {}) {
+            const clock = fakeClock();
+            const spoken = [];
+            const logs = [];
+            const ack = createAcknowledgment({
+              phrases: options.phrases,
+              delayMs: options.delayMs,
+              random: options.random,
+              acknowledge: (phrase) => spoken.push(phrase),
+              log: (message) => logs.push(message),
+              schedule: (run, ms) => clock.schedule(run, ms),
+              clear: (timer) => clock.clear(timer),
+            });
+            return { ack, clock, spoken, logs };
+          }
+
+          test("a silent turn is acknowledged once, after two seconds", () => {
+            const { ack, clock, spoken } = harness();
+            assert.equal(ACK_DELAY_MS, 2000);
+            ack.start();
+            assert.equal(clock.pending.length, 1);
+            assert.equal(clock.pending[0].ms, 2000, "the acknowledgment waits two seconds");
+            assert.deepEqual(spoken, [], "nothing is said before the delay");
+            clock.fire();
+            assert.equal(spoken.length, 1);
+            assert.ok(ACK_PHRASES.includes(spoken[0]), "a preprogrammed acknowledgment is spoken");
+          });
+
+          test("a reply that speaks first is its own acknowledgment", () => {
+            const { ack, clock, spoken, logs } = harness();
+            ack.start();
+            ack.cancel("the reply started speaking");
+            assert.deepEqual(clock.pending, [], "the timer is cleared, not left to fire");
+            clock.fire();
+            assert.deepEqual(spoken, []);
+            assert.equal(logs.length, 1);
+            assert.match(logs[0], /cancelled \(the reply started speaking\)/);
+          });
+
+          test("the turn ending before the delay cancels the acknowledgment", () => {
+            const { ack, clock, spoken } = harness();
+            ack.start();
+            ack.cancel("the turn ended");
+            clock.fire();
+            assert.deepEqual(spoken, []);
+            assert.deepEqual(clock.pending, []);
+          });
+
+          test("cancelling a fired acknowledgment is silent and changes nothing", () => {
+            const { ack, clock, spoken, logs } = harness();
+            ack.start();
+            clock.fire();
+            ack.cancel("late");
+            assert.equal(spoken.length, 1);
+            assert.equal(logs.filter((line) => line.includes("cancelled")).length, 0);
+          });
+
+          test("a fired acknowledgment never fires twice", () => {
+            const { ack, clock, spoken } = harness();
+            ack.start();
+            clock.fire();
+            ack.start();
+            clock.fire();
+            assert.equal(spoken.length, 1);
+            assert.deepEqual(clock.pending, []);
+          });
+
+          test("starting twice schedules one acknowledgment", () => {
+            const { ack, clock, spoken } = harness();
+            ack.start();
+            ack.start();
+            assert.equal(clock.pending.length, 1);
+            clock.fire();
+            assert.equal(spoken.length, 1);
+          });
+
+          test("the pick is random, bounded and never undefined", () => {
+            for (const [draw, want] of [
+              [() => 0, ACK_PHRASES[0]],
+              [() => 0.999, ACK_PHRASES[ACK_PHRASES.length - 1]],
+              [() => 1, ACK_PHRASES[ACK_PHRASES.length - 1]],
+              [() => Number.NaN, ACK_PHRASES[0]],
+              [() => -1, ACK_PHRASES[0]],
+            ]) {
+              const { ack, clock, spoken } = harness({ random: draw });
+              ack.start();
+              clock.fire();
+              assert.deepEqual(spoken, [want]);
+            }
+          });
+
+          test("a session with no acknowledgment text says nothing", () => {
+            const { ack, clock, spoken } = harness({ phrases: [] });
+            ack.start();
+            assert.deepEqual(clock.pending, []);
+            clock.fire();
+            assert.deepEqual(spoken, []);
+          });
+        '';
+
+        # Test for picrophone's conversational follow-up window, whose payload is
+        # extra-extensions.nix's picrophoneFollowUpWindow. Every case runs on a
+        # fake clock, so nothing here waits, speaks or talks to pi.
+        picrophoneFollowUpWindowTest = ''
+          import assert from "node:assert/strict";
+          import { test } from "node:test";
+
+          import { FOLLOW_UP_WINDOW_MS, createFollowUpWindow } from "./follow-up-window.mjs";
+
+          function fakeClock() {
+            const timers = [];
+            let time = 0;
+            return {
+              now: () => time,
+              schedule(run, ms) {
+                const timer = { run, ms, due: time + ms, cancelled: false };
+                timers.push(timer);
+                return timer;
+              },
+              clear(timer) {
+                timer.cancelled = true;
+              },
+              get pending() {
+                return timers.filter((timer) => !timer.cancelled);
+              },
+              advance(ms) {
+                time += ms;
+                for (const timer of this.pending) {
+                  if (timer.due > time) continue;
+                  timer.cancelled = true;
+                  timer.run();
+                }
+              },
+            };
+          }
+
+          function harness(options = {}) {
+            const clock = fakeClock();
+            const logs = [];
+            const window = createFollowUpWindow({
+              ...options,
+              now: () => clock.now(),
+              schedule: (run, ms) => clock.schedule(run, ms),
+              clear: (timer) => clock.clear(timer),
+              log: (message) => logs.push(message),
+            });
+            return { window, clock, logs };
+          }
+
+          test("a session starts with no follow-up window", () => {
+            const { window, clock, logs } = harness();
+            assert.equal(FOLLOW_UP_WINDOW_MS, 60000);
+            assert.equal(window.isOpen(), false);
+            assert.deepEqual(clock.pending, []);
+            assert.deepEqual(logs, []);
+          });
+
+          test("a reply opens it for exactly one minute", () => {
+            const { window, clock } = harness();
+            window.arm();
+            assert.equal(clock.pending.length, 1);
+            assert.equal(clock.pending[0].ms, 60000, "the window lasts one minute");
+            assert.equal(window.isOpen(), true);
+            clock.advance(FOLLOW_UP_WINDOW_MS - 1);
+            assert.equal(window.isOpen(), true, "the last millisecond is still inside");
+            clock.advance(1);
+            assert.equal(window.isOpen(), false, "the minute is over");
+            assert.deepEqual(clock.pending, [], "the expiry is not left pending");
+          });
+
+          test("each completed reply restarts the minute", () => {
+            const { window, clock, logs } = harness();
+            window.arm();
+            clock.advance(30000);
+            window.arm();
+            assert.equal(clock.pending.length, 1, "the earlier expiry is dropped, not stacked");
+            clock.advance(30000);
+            assert.equal(window.isOpen(), true, "the second reply restarted the minute");
+            clock.advance(30000);
+            assert.equal(window.isOpen(), false);
+            assert.equal(logs.filter((line) => line.includes("open for")).length, 2);
+          });
+
+          test("a barge-in closes it and takes the pending expiry with it", () => {
+            const { window, clock, logs } = harness();
+            window.arm();
+            window.close("speech was interrupted");
+            assert.equal(window.isOpen(), false);
+            assert.deepEqual(clock.pending, []);
+            clock.advance(FOLLOW_UP_WINDOW_MS);
+            assert.equal(window.isOpen(), false, "it never reopens itself");
+            assert.match(logs[1], /closed \(speech was interrupted\)/);
+          });
+
+          test("leaving voice mode closes it", () => {
+            const { window, clock, logs } = harness();
+            window.arm();
+            window.close("voice mode stopped");
+            assert.equal(window.isOpen(), false);
+            clock.advance(FOLLOW_UP_WINDOW_MS);
+            assert.equal(window.isOpen(), false);
+            assert.equal(logs.filter((line) => line.includes("closed")).length, 1);
+          });
+
+          test("closing a window that was never opened is silent", () => {
+            const { window, clock, logs } = harness();
+            window.close("the next turn started");
+            window.close("the next turn started");
+            assert.deepEqual(logs, []);
+            assert.deepEqual(clock.pending, []);
+          });
+
+          test("a stale expiry never touches the window that replaced it", () => {
+            const { window, clock } = harness();
+            window.arm();
+            const first = clock.pending[0];
+            window.arm();
+            first.run();
+            assert.equal(window.isOpen(), true, "the superseded expiry is ignored");
+            window.close("speech was interrupted");
+            first.run();
+            assert.equal(window.isOpen(), false, "a closed window stays closed");
+            window.arm();
+            assert.equal(window.isOpen(), true, "a later reply opens a fresh window");
+          });
+
+          test("a configured window and an unusable one", () => {
+            const short = harness({ windowMs: 500 });
+            short.window.arm();
+            assert.equal(short.clock.pending[0].ms, 500);
+            short.clock.advance(500);
+            assert.equal(short.window.isOpen(), false);
+
+            const fallback = harness({ windowMs: Number.NaN });
+            fallback.window.arm();
+            assert.equal(fallback.clock.pending[0].ms, FOLLOW_UP_WINDOW_MS);
+          });
+        '';
+
+        # Test for picrophone's system voice settings, whose payload is
+        # extra-extensions.nix's picrophoneVoiceConfig. The cases are the on-disk
+        # shapes a session can meet: a file written before `tts.system` and `wake`
+        # existed, one the agent edited, and one the schema would have rejected.
+        picrophoneVoiceConfigTest = ''
+          import assert from "node:assert/strict";
+          import { test } from "node:test";
+
+          import {
+            DEFAULT_TTS_RATE,
+            DEFAULT_TTS_VOICE,
+            TTS_RATE_MAX,
+            TTS_RATE_MIN,
+            describeVoiceSettings,
+            normalizeRate,
+            resolveVoiceSettings,
+          } from "./voice-config.mjs";
+          import { DEFAULT_WAKE_PHRASES } from "./wake-phrases.mjs";
+
+          const OLD_FILE = {
+            version: 2,
+            stt: { engine: "whisper", whisper: { model: "base" } },
+            tts: { engine: "av", qwen: { voice: "aiden" } },
+          };
+
+          test("a file written before these sections existed keeps working", () => {
+            assert.deepEqual(resolveVoiceSettings(OLD_FILE), {
+              voice: DEFAULT_TTS_VOICE,
+              rate: DEFAULT_TTS_RATE,
+              wakePhrases: DEFAULT_WAKE_PHRASES,
+            });
+          });
+
+          test("nothing at all resolves to the defaults", () => {
+            for (const config of [undefined, null, 42, "config", [], {}]) {
+              const settings = resolveVoiceSettings(config);
+              assert.equal(settings.voice, DEFAULT_TTS_VOICE);
+              assert.equal(settings.rate, DEFAULT_TTS_RATE);
+              assert.deepEqual(settings.wakePhrases, DEFAULT_WAKE_PHRASES);
+            }
+          });
+
+          test("the stack's default voice is the installed compact en-GB one", () => {
+            assert.equal(DEFAULT_TTS_VOICE, "com.apple.voice.compact.en-GB.Daniel");
+          });
+
+          test("the default rate is 1.3 times the engine default and inside the window", () => {
+            assert.equal(DEFAULT_TTS_RATE, 1.3);
+            assert.ok(TTS_RATE_MIN < DEFAULT_TTS_RATE && DEFAULT_TTS_RATE <= TTS_RATE_MAX);
+          });
+
+          test("a configured voice and rate are honored", () => {
+            const settings = resolveVoiceSettings({
+              ...OLD_FILE,
+              tts: { ...OLD_FILE.tts, system: { voice: " com.apple.voice.compact.en-US.Samantha ", rate: 1.15 } },
+            });
+            assert.equal(settings.voice, "com.apple.voice.compact.en-US.Samantha");
+            assert.equal(settings.rate, 1.15);
+          });
+
+          test("an unusable rate falls back to the default instead of a session", () => {
+            for (const rate of [0.1, 2.5, -1, 0, Number.NaN, Number.POSITIVE_INFINITY, "1.3", null, true]) {
+              assert.equal(normalizeRate(rate), DEFAULT_TTS_RATE, "rate " + String(rate));
+            }
+            assert.equal(normalizeRate(TTS_RATE_MIN), TTS_RATE_MIN);
+            assert.equal(normalizeRate(TTS_RATE_MAX), TTS_RATE_MAX);
+          });
+
+          test("an unusable voice falls back to the default instead of the engine's pick", () => {
+            for (const voice of [undefined, "", "   ", 42, null, [], {}]) {
+              const settings = resolveVoiceSettings({ tts: { system: { voice } } });
+              assert.equal(settings.voice, DEFAULT_TTS_VOICE, "voice " + String(voice));
+            }
+          });
+
+          test("an explicit voice always wins over the default", () => {
+            for (const voice of ["com.apple.voice.compact.en-US.Samantha", " aiden ", DEFAULT_TTS_VOICE]) {
+              const settings = resolveVoiceSettings({ tts: { system: { voice } } });
+              assert.equal(settings.voice, voice.trim());
+            }
+          });
+
+          test("a configured wake phrase list wins over the default", () => {
+            assert.deepEqual(resolveVoiceSettings({ wake: { phrases: ["Hey Jarvis"] } }).wakePhrases, [
+              "hey jarvis",
+            ]);
+            assert.deepEqual(resolveVoiceSettings({ wake: {} }).wakePhrases, DEFAULT_WAKE_PHRASES);
+            assert.deepEqual(resolveVoiceSettings({ wake: { phrases: [] } }).wakePhrases, DEFAULT_WAKE_PHRASES);
+          });
+
+          test("the settings describe themselves for a notice", () => {
+            assert.equal(
+              describeVoiceSettings(resolveVoiceSettings(undefined), "av"),
+              "rate 1.3x, voice com.apple.voice.compact.en-GB.Daniel, wake jarvis",
+            );
+            assert.equal(
+              describeVoiceSettings({ voice: "Samantha", rate: 1.5, wakePhrases: ["hey jarvis", "computer"] }, "say"),
+              "rate 1.5x, voice Samantha, wake hey jarvis, computer",
+            );
+          });
+
+          test("the notice never claims a rate the engine cannot take", () => {
+            for (const engine of ["qwen", "auto", undefined, "", "open"]) {
+              assert.equal(
+                describeVoiceSettings({ rate: 1.3, wakePhrases: ["jarvis"] }, engine),
+                "rate 1.3x (only av and say have a rate), engine default voice, wake jarvis",
+                "engine " + String(engine),
+              );
+            }
+          });
+        '';
+
+        # Test for picrophone's `picrophone tts` playback diagnostics, whose
+        # payload is extra-extensions.nix's picrophoneTtsDiagnostics. Every path is
+        # driven by a fake child and an explicit timeout, so nothing here spawns a
+        # process or waits on a real one.
+        picrophoneTtsDiagnosticsTest = ''
+          import assert from "node:assert/strict";
+          import { test } from "node:test";
+
+          import {
+            REDACTED_TEXT,
+            TTS_STDERR_LIMIT,
+            createStderrBuffer,
+            createTtsRun,
+            redactSpokenText,
+          } from "./tts-diagnostics.mjs";
+
+          const SPOKEN = "the deployment finished at noon";
+
+          function fakeChild() {
+            const listeners = [];
+            return {
+              stderr: {
+                on(event, listener) {
+                  listeners.push(listener);
+                },
+              },
+              stderrData(text) {
+                for (const listener of listeners) listener(text);
+              },
+            };
+          }
+
+          function harness(options = {}) {
+            const warnings = [];
+            const logs = [];
+            const run = createTtsRun({
+              warn: (message) => warnings.push(message),
+              log: (message) => logs.push(message),
+              engine: options.engine,
+              timeoutMs: options.timeoutMs,
+              redact: options.redact === undefined ? redactSpokenText(SPOKEN) : options.redact,
+            });
+            const child = fakeChild();
+            run.track(child);
+            return { run, child, warnings, logs };
+          }
+
+          test("a normal exit reports nothing, stderr or not", () => {
+            const quiet = harness();
+            quiet.run.exited(0, null);
+            assert.deepEqual(quiet.warnings, []);
+
+            const noisy = harness();
+            noisy.child.stderrData("warning: voice data missing\n");
+            noisy.run.exited(0, null);
+            assert.deepEqual(noisy.warnings, [], "stderr alone is not a failure");
+          });
+
+          test("a nonzero exit quotes the engine, the status and the stderr tail", () => {
+            const { run, child, warnings } = harness({ engine: "av" });
+            child.stderrData("error: " + SPOKEN + " (AVSpeech: no voice installed)");
+            run.exited(1, null);
+
+            assert.equal(warnings.length, 1);
+            assert.match(warnings[0], /^picrophone tts \(av\) exited with status 1: /);
+            assert.match(warnings[0], /no voice installed/);
+            assert.ok(warnings[0].includes(REDACTED_TEXT), "the spoken text is scrubbed");
+            assert.equal(warnings[0].includes(SPOKEN), false, "the spoken text never reaches the warning");
+          });
+
+          test("a nonzero exit without stderr still reports the status", () => {
+            const { run, warnings } = harness({ engine: "say" });
+            run.exited(2, null);
+            assert.deepEqual(warnings, ["picrophone tts (say) exited with status 2"]);
+          });
+
+          test("an unspecified engine is reported as auto", () => {
+            const { run, warnings } = harness();
+            run.exited(1, null);
+            assert.match(warnings[0], /^picrophone tts \(auto\) exited with status 1$/);
+          });
+
+          test("a spawn failure reports its reason", () => {
+            const { run, warnings, logs } = harness({ engine: "av" });
+            run.spawnFailed(new Error("spawn /nix/store/x/bin/picrophone ENOENT"));
+
+            assert.equal(warnings.length, 1);
+            assert.match(warnings[0], /^picrophone tts \(av\) could not start: spawn .* ENOENT$/);
+            assert.deepEqual(logs, warnings, "the trace keeps the reported warning, not the text");
+          });
+
+          test("an intentional stop stays silent", () => {
+            const { run, child, warnings } = harness();
+            child.stderrData("terminated\n");
+            run.stopped();
+            run.exited(null, "SIGTERM");
+            assert.deepEqual(warnings, [], "barge-in and voice-off are not failures");
+          });
+
+          test("an unexpected signal is reported", () => {
+            const { run, warnings } = harness({ engine: "av" });
+            run.exited(null, "SIGSEGV");
+            assert.equal(warnings.length, 1);
+            assert.match(warnings[0], /was killed by SIGSEGV/);
+          });
+
+          test("a close without a status is reported", () => {
+            const { run, warnings } = harness();
+            run.exited(null, null);
+            assert.match(warnings[0], /exited without a status/);
+          });
+
+          test("a timeout reports once and the kill it triggers stays silent", () => {
+            const { run, warnings } = harness({ timeoutMs: 15000 });
+            run.timedOut();
+            run.exited(null, "SIGKILL");
+            assert.equal(warnings.length, 1);
+            assert.match(warnings[0], /produced no completion within 15s/);
+          });
+
+          test("a timeout quotes its own bound", () => {
+            const { run, warnings } = harness({ timeoutMs: 14500 });
+            run.timedOut();
+            assert.match(warnings[0], /within 14500ms/);
+          });
+
+          test("one playback reports at most one warning", () => {
+            const { run, child, warnings } = harness();
+            child.stderrData("boom\n");
+            run.exited(1, null);
+            run.exited(1, null);
+            run.timedOut();
+            run.spawnFailed(new Error("late"));
+            run.stopped();
+            run.exited(null, "SIGKILL");
+            assert.equal(warnings.length, 1);
+          });
+
+          test("the stderr buffer keeps only its tail, bounded and on one line", () => {
+            const bounded = createStderrBuffer(10);
+            bounded.push("1234567890abc");
+            assert.equal(bounded.excerpt(), "…4567890abc");
+
+            const flat = createStderrBuffer();
+            flat.push("  first\n\n\tsecond  ");
+            assert.equal(flat.excerpt(), "first second");
+
+            const huge = createStderrBuffer();
+            huge.push("x".repeat(TTS_STDERR_LIMIT));
+            huge.push("error: " + SPOKEN);
+            assert.ok(huge.excerpt().length <= 401, "the excerpt stays notification-sized");
+            assert.ok(huge.excerpt().startsWith("…"), "the dropped head is marked");
+          });
+
+          test("the scrubber hides the spoken text and its lines", () => {
+            const redact = redactSpokenText("first line of speech\nsecond line of speech");
+            assert.equal(redact("heard: first line of speech"), "heard: " + REDACTED_TEXT);
+            assert.equal(redact("first line of speech second line of speech"), REDACTED_TEXT);
+            assert.equal(redact("something else entirely"), "something else entirely");
+            assert.equal(redactSpokenText("ok")("smoke ok"), "smoke ok", "two letters are not a needle");
+          });
+
+          test("a scrubber given no text leaves stderr alone", () => {
+            const { child, warnings, run } = harness({ redact: redactSpokenText("") });
+            child.stderrData("error: nothing to speak");
+            run.exited(1, null);
+            assert.deepEqual(warnings, ["picrophone tts (auto) exited with status 1: error: nothing to speak"]);
+          });
+        '';
+
+        # Test for picrophone's helper-hosted speech output, whose payload is
+        # extra-extensions.nix's picrophoneTtsPlayback. Every path is driven by a
+        # fake clock and a fake socket, so nothing here opens a connection or
+        # starts a process.
+        picrophoneTtsPlaybackTest = ''
+          import assert from "node:assert/strict";
+          import { EventEmitter } from "node:events";
+          import { test } from "node:test";
+
+          import {
+            TTS_PLAYBACK_NOT_ENABLED,
+            TTS_PLAYBACK_RESPONSE_LIMIT,
+            TTS_PLAYBACK_SOCKET_VAR,
+            TTS_PLAYBACK_TOKEN_VAR,
+            requestTtsPlayback,
+          } from "./tts-playback.mjs";
+
+          const SPOKEN = "the deployment finished at noon";
+
+          function fakeClock() {
+            const timers = [];
+            return {
+              schedule(run, ms) {
+                const timer = { run, ms, cancelled: false };
+                timers.push(timer);
+                return timer;
+              },
+              cancel(timer) {
+                timer.cancelled = true;
+              },
+              get pending() {
+                return timers.filter((timer) => !timer.cancelled);
+              },
+              fire() {
+                for (const timer of this.pending) {
+                  timer.cancelled = true;
+                  timer.run();
+                }
+              },
+            };
+          }
+
+          function fakeSocket() {
+            const emitter = new EventEmitter();
+            const socket = {
+              written: [],
+              destroyed: false,
+              on(event, listener) {
+                emitter.on(event, listener);
+                return socket;
+              },
+              setEncoding() {},
+              write(text) {
+                socket.written.push(text);
+              },
+              destroy() {
+                socket.destroyed = true;
+              },
+              emit(event, ...args) {
+                emitter.emit(event, ...args);
+              },
+            };
+            return socket;
+          }
+
+          function harness(options = {}) {
+            const clock = fakeClock();
+            const socket = fakeSocket();
+            const errors = [];
+            const closes = [];
+            const logs = [];
+            const connects = [];
+            const handle = requestTtsPlayback({
+              text: options.text === undefined ? SPOKEN : options.text,
+              engine: options.engine,
+              voiceId: options.voiceId,
+              rate: options.rate,
+              env: options.env || {},
+              log: (message) => logs.push(message),
+              connect: (path) => {
+                connects.push(path);
+                if (options.connectThrows) throw new Error("no such socket");
+                return socket;
+              },
+              schedule: (run, ms) => clock.schedule(run, ms),
+            });
+            handle.on("error", (error) => errors.push(error.message));
+            handle.on("close", (code, signal) => closes.push({ code, signal }));
+            return { handle, socket, clock, errors, closes, logs, connects };
+          }
+
+          const enabled = {
+            [TTS_PLAYBACK_SOCKET_VAR]: "/tmp/pi-voice-abc/launch.sock",
+            [TTS_PLAYBACK_TOKEN_VAR]: "0f1e2d3c",
+          };
+
+          function leaksText(value) {
+            return String(value).includes(SPOKEN);
+          }
+
+          test("without the helper nothing is spoken and the warning says what to do", () => {
+            const { handle, socket, clock, errors, logs, connects } = harness({ env: {} });
+
+            handle.stdin.end();
+
+            assert.deepEqual(connects, []);
+            assert.deepEqual(errors, [], "the warning is delivered asynchronously");
+            assert.equal(socket.written.length, 0, "nothing may be spoken without the helper");
+            assert.equal(clock.pending.length, 1);
+
+            clock.fire();
+
+            assert.deepEqual(errors, [TTS_PLAYBACK_NOT_ENABLED]);
+            assert.match(errors[0], /--voice/);
+            assert.equal(leaksText(errors[0]), false);
+            assert.equal(leaksText(logs.join("\n")), false);
+          });
+
+          test("one authenticated request carries the text and names no executable", () => {
+            // The rate on the request is the configured factor of the engine's
+            // own default: the host helper, not this sandbox, translates it into
+            // the units picrophone's --rate takes.
+            const { handle, socket, clock, errors, closes, logs } = harness({
+              env: enabled,
+              engine: "av",
+              voiceId: "com.apple.voice.compact.en-US.Samantha",
+              rate: 1.3,
+            });
+
+            assert.equal(socket.written.length, 0, "the request waits for the text");
+            handle.stdin.end(SPOKEN);
+            socket.emit("connect");
+
+            assert.equal(socket.written.length, 1);
+            assert.ok(socket.written[0].endsWith("\n"), "the request is newline-terminated");
+            const request = JSON.parse(socket.written[0]);
+            assert.deepEqual(Object.keys(request).sort(), ["token", "tts"]);
+            assert.equal(request.token, enabled[TTS_PLAYBACK_TOKEN_VAR]);
+            assert.deepEqual(request.tts, {
+              text: SPOKEN,
+              engine: "av",
+              voice: "com.apple.voice.compact.en-US.Samantha",
+              rate: 1.3,
+            });
+            assert.equal(socket.written[0].includes("picrophone"), false, "the request names no executable");
+            assert.equal(socket.written[0].includes("Picrophone.app"), false, "the request names no app");
+            assert.equal(leaksText(logs.join("\n")), false, "the trace keeps no part of the text");
+            assert.equal(clock.pending.length, 0, "a started playback schedules nothing");
+
+            socket.emit("data", '{"ok":true}\n');
+
+            assert.deepEqual(errors, []);
+            assert.deepEqual(closes, [{ code: 0, signal: null }]);
+            assert.equal(socket.destroyed, true, "the request socket is released");
+          });
+
+          test("an unset engine, voice and rate are left out of the request", () => {
+            const { handle, socket } = harness({ env: enabled });
+            handle.stdin.end(SPOKEN);
+            socket.emit("connect");
+            assert.deepEqual(Object.keys(JSON.parse(socket.written[0]).tts), ["text"]);
+          });
+
+          test("a rate the configuration did not resolve is not sent as a number", () => {
+            for (const rate of [undefined, Number.NaN, Infinity]) {
+              const { handle, socket } = harness({ env: enabled, rate });
+              handle.stdin.end(SPOKEN);
+              socket.emit("connect");
+              assert.deepEqual(
+                Object.keys(JSON.parse(socket.written[0]).tts),
+                ["text"],
+                "rate " + String(rate) + " must not travel",
+              );
+            }
+          });
+
+          test("the close reports a finished playback, not an accepted request", () => {
+            const { handle, socket, closes } = harness({ env: enabled });
+            handle.stdin.end(SPOKEN);
+            socket.emit("connect");
+            socket.emit("data", '{"ok"');
+            assert.deepEqual(closes, [], "a partial answer settles nothing");
+          });
+
+          test("a refusal quotes the helper's bounded reason and never the text", () => {
+            const { handle, socket, clock, errors, closes, logs } = harness({ env: enabled, engine: "say" });
+            handle.stdin.end(SPOKEN);
+            socket.emit("connect");
+            socket.emit("data", '{"ok":false,"error":"the tts text is 0 bytes, at most 32768 are allowed"}\n');
+            clock.fire();
+
+            assert.deepEqual(closes, []);
+            assert.equal(errors.length, 1);
+            assert.match(errors[0], /refused the playback/);
+            assert.match(errors[0], /at most 32768/);
+            assert.equal(leaksText(errors[0]), false);
+            assert.equal(leaksText(logs.join("\n")), false);
+          });
+
+          test("an answer without a reason still reports the refusal", () => {
+            const { handle, socket, clock, errors } = harness({ env: enabled });
+            handle.stdin.end(SPOKEN);
+            socket.emit("connect");
+            socket.emit("data", '{"ok":false}\n');
+            clock.fire();
+            assert.match(errors[0], /no reason given/);
+          });
+
+          test("an oversized or unparseable answer is refused", () => {
+            const huge = harness({ env: enabled });
+            huge.handle.stdin.end(SPOKEN);
+            huge.socket.emit("connect");
+            huge.socket.emit("data", "x".repeat(TTS_PLAYBACK_RESPONSE_LIMIT + 1));
+            huge.clock.fire();
+            assert.equal(huge.errors.length, 1);
+            assert.match(huge.errors[0], /larger than/);
+
+            const malformed = harness({ env: enabled });
+            malformed.handle.stdin.end(SPOKEN);
+            malformed.socket.emit("connect");
+            malformed.socket.emit("data", "not json\n");
+            malformed.clock.fire();
+            assert.match(malformed.errors[0], /not JSON/);
+          });
+
+          test("a socket error, a bare close and a transport failure are reported", () => {
+            const failed = harness({ env: enabled });
+            failed.handle.stdin.end(SPOKEN);
+            failed.socket.emit("connect");
+            failed.socket.emit("error", new Error("connect ENOENT"));
+            failed.clock.fire();
+            assert.equal(failed.errors.length, 1);
+            assert.match(failed.errors[0], /could not reach the voice helper/);
+            assert.match(failed.errors[0], /connect ENOENT/);
+
+            const closed = harness({ env: enabled });
+            closed.handle.stdin.end(SPOKEN);
+            closed.socket.emit("close");
+            closed.clock.fire();
+            assert.match(closed.errors[0], /closed the connection before the playback finished/);
+
+            const transport = harness({ env: enabled, connectThrows: true });
+            transport.handle.stdin.end(SPOKEN);
+            transport.clock.fire();
+            assert.match(transport.errors[0], /could not reach the voice helper: no such socket/);
+          });
+
+          test("kill stops the playback and settles the run once", () => {
+            const { handle, socket, errors, closes, logs } = harness({ env: enabled });
+            handle.stdin.end(SPOKEN);
+            socket.emit("connect");
+
+            handle.kill("SIGTERM");
+
+            assert.equal(socket.destroyed, true, "the helper sees the connection go away");
+            assert.deepEqual(closes, [{ code: null, signal: "SIGTERM" }]);
+            assert.deepEqual(errors, [], "a stop is not a failure");
+            assert.equal(leaksText(logs.join("\n")), false);
+
+            socket.emit("data", '{"ok":false,"error":"late"}\n');
+            socket.emit("close");
+            handle.kill("SIGKILL");
+
+            assert.deepEqual(closes, [{ code: null, signal: "SIGTERM" }]);
+            assert.deepEqual(errors, []);
+          });
+
+          test("nothing after the first outcome reports a second one", () => {
+            const { handle, socket, clock, errors, closes } = harness({ env: enabled });
+            handle.stdin.end(SPOKEN);
+            socket.emit("connect");
+            socket.emit("data", '{"ok":true}\n');
+
+            socket.emit("data", '{"ok":false,"error":"late"}\n');
+            socket.emit("error", new Error("late"));
+            socket.emit("close");
+            handle.kill("SIGTERM");
+            clock.fire();
+
+            assert.deepEqual(errors, []);
+            assert.deepEqual(closes, [{ code: 0, signal: null }]);
+          });
+        '';
+
         fixtureChecks = {
           # approval-helper's package build runs `go test ./...` (see its
           # doCheck/checkPhase above); this named check keeps that tested
           # derivation in the aggregate even if `packages` ever drops it.
           approval-helper-tests = self.packages.${system}.approval-helper;
+
+          # Same for the voice launch helper: its behavioural tests (token
+          # auth, socket ownership/symlink handling, option and app pins) run as
+          # part of the package build.
+          voice-launch-helper-tests = self.packages.${system}.voice-launch-helper;
 
           gen-profile-self-test =
             pkgs.runCommand "gen-profile-self-test"
@@ -175,6 +1574,19 @@
                 jq -e "$cmds.nix.from.session.invocation_policy.allow | map(select(.argv.prefix == [\"--version\"])) | length == 1" "$profile" >/dev/null ||
                   fail "the nix invocation allow list is missing the exact prefix [\"--version\"]"
 
+                # 6. picrophone's voice socket is the ONLY place bind is granted,
+                #    and only for DIRECT children of one directory, on macOS
+                #    (seatbelt treats unix-socket bind as a network operation;
+                #    /tmp being read-write does not imply it). Anything wider --
+                #    unix_socket_dir, a subtree grant -- would let the session
+                #    bind sockets anywhere under those roots.
+                jq -e '(.filesystem.unix_socket_dir_bind // []) == [{"path":"/tmp/picrophone","when":"macos"}]' "$profile" >/dev/null ||
+                  fail "the work profile's unix_socket_dir_bind is not the single macOS-only /tmp/picrophone direct-child directory"
+                jq -e '((.filesystem.unix_socket_dir // []) + (.filesystem.unix_socket_subtree // []) + (.filesystem.unix_socket_subtree_bind // [])) | length == 0' "$profile" >/dev/null ||
+                  fail "the work profile grants a Unix socket directory/subtree range wider than direct children of /tmp/picrophone"
+                jq -e '(.filesystem.unix_socket // []) == ["/nix/var/nix/daemon-socket/socket"]' "$profile" >/dev/null ||
+                  fail "the work profile's connect-only unix_socket grants are no longer exactly the Nix daemon socket"
+
                 touch $out
               '';
 
@@ -212,11 +1624,19 @@
 
                 cmds='.command_policies.commands'
 
-                # 1. No Nix daemon access at all -- there is no unix_socket
-                #    grant, so nothing here can talk to the daemon through a
-                #    socket even if a nix binary were reachable.
+                # 1. No Nix daemon access at all -- no connect-only unix_socket
+                #    grant for the daemon, so nothing here can talk to it even
+                #    if a nix binary were reachable. The one socket grant the
+                #    persona does carry is picrophone's voice socket, and it is
+                #    only bind/connect on DIRECT children of a single macOS
+                #    directory -- a property worth pinning as such rather than
+                #    by forbidding socket grants wholesale.
                 jq -e '((.filesystem.unix_socket // []) | length) == 0' "$profile" >/dev/null ||
-                  fail "the DM profile still grants filesystem.unix_socket"
+                  fail "the DM profile still grants filesystem.unix_socket (connect) access"
+                jq -e '(.filesystem.unix_socket_dir_bind // []) == [{"path":"/tmp/picrophone","when":"macos"}]' "$profile" >/dev/null ||
+                  fail "the DM profile's Unix socket grant is not the single macOS-only /tmp/picrophone direct-child directory"
+                jq -e '((.filesystem.unix_socket_dir // []) + (.filesystem.unix_socket_subtree // []) + (.filesystem.unix_socket_subtree_bind // [])) | length == 0' "$profile" >/dev/null ||
+                  fail "the DM profile grants a Unix socket directory/subtree range wider than direct children of /tmp/picrophone"
 
                 # 2. Exactly the six system-mutating commands, each deny-only,
                 #    and NO mediated `nix` command policy (there is no socket
@@ -262,6 +1682,1415 @@
                 got_url="$(jq -r '.network.approval_backends.dialog.url' "$profile")"
                 [ "$got_url" = "$webhook_url" ] ||
                   fail "approval webhook url is '$got_url', expected '$webhook_url'"
+
+                touch $out
+              '';
+
+          # picrophone's voice socket needs TWO halves to line up: the profiles
+          # grant bind on direct children of one directory (macOS only), and the
+          # launcher has to have that same directory existing, pi-owned and mode
+          # 0700, before nono starts. work-profile/dm-profile never run the
+          # launcher, so the cross-check (launcher constant against both base
+          # profiles) and the directory preparation itself are exercised here.
+          picrophone-socket-dir =
+            pkgs.runCommand "picrophone-socket-dir-check"
+              {
+                nativeBuildInputs = [
+                  pkgs.bash
+                  pkgs.coreutils
+                  pkgs.gawk
+                  pkgs.gnugrep
+                  pkgs.jq
+                ];
+                launcher = ./scripts/start-agent.sh;
+                workProfile = ./profiles/work.base.json;
+                dmProfile = ./profiles/dm.base.json;
+              }
+              ''
+                set -eu
+
+                fail() {
+                  echo "picrophone-socket-dir-check FAIL: $*" >&2
+                  exit 1
+                }
+
+                # 1. One directory, one name: the launcher's constant and both
+                #    base profiles' grant have to agree, or the directory the
+                #    launcher prepares is not the one the sandbox lets `pi` bind
+                #    in.
+                sock_dir="$(awk -F'"' '/^PICROPHONE_SOCKET_DIR=/ { print $2; exit }' "$launcher")"
+                case "$sock_dir" in
+                  /*) ;;
+                  *) fail "could not read PICROPHONE_SOCKET_DIR from start-agent.sh (got '$sock_dir')" ;;
+                esac
+                for pair in "work:$workProfile" "dm:$dmProfile"; do
+                  name="''${pair%%:*}"
+                  profile="''${pair#*:}"
+                  [ "$(jq -r '.filesystem.unix_socket_dir_bind[0].path // "<missing>"' "$profile")" = "$sock_dir" ] ||
+                    fail "the $name profile does not grant unix_socket_dir_bind on '$sock_dir' (the launcher's PICROPHONE_SOCKET_DIR)"
+                  [ "$(jq -r '.filesystem.unix_socket_dir_bind[0].when // "<missing>"' "$profile")" = "macos" ] ||
+                    fail "the $name profile's '$sock_dir' socket grant is not gated to macOS"
+                done
+
+                # 2. The preparation is macOS-gated (picrophone has no Linux
+                #    implementation and the grant is macOS-only) and runs for
+                #    whichever persona launched, since both share one bundle.
+                grep -B3 -F 'prepare_picrophone_socket_dir "$PICROPHONE_SOCKET_DIR"' "$launcher" > gate.txt ||
+                  fail "start-agent.sh no longer calls prepare_picrophone_socket_dir for \$PICROPHONE_SOCKET_DIR"
+                grep -Fq 'Darwin' gate.txt ||
+                  fail "prepare_picrophone_socket_dir is no longer gated to macOS"
+
+                # 3. The extracted function, run with `sudo -u pi` reduced to the
+                #    command itself (this build user owns every path here).
+                awk '/^prepare_picrophone_socket_dir\(\)/ { infn = 1 } infn { print } infn && /^}/ { exit }' "$launcher" > fn.sh
+                grep -Fq 'sudo -u pi test -O' fn.sh ||
+                  fail "the preparation no longer verifies that 'pi' owns the socket directory (a foreign-owned /tmp dir would let its owner reach the socket)"
+                grep -Fq 'chmod 700' fn.sh ||
+                  fail "the preparation no longer restricts the socket directory to mode 0700"
+                sudo() {
+                  while [ "$#" -gt 0 ] && [ "$1" = "-u" ]; do shift 2; done
+                  "$@"
+                }
+                . ./fn.sh
+
+                # 4. An absent directory is created, owned by 'pi', mode 0700.
+                prepare_picrophone_socket_dir "$PWD/work/tmp/picrophone" ||
+                  fail "preparing a missing socket directory failed"
+                [ -d "$PWD/work/tmp/picrophone" ] || fail "the socket directory was not created"
+                [ "$(stat -c '%a' "$PWD/work/tmp/picrophone")" = 700 ] ||
+                  fail "socket directory mode is $(stat -c '%a' "$PWD/work/tmp/picrophone"), expected 700"
+
+                # 5. A pre-existing loose directory is tightened, and its
+                #    contents (stand-ins for a live socket) are left alone.
+                printf 'socket\n' > "$PWD/work/tmp/picrophone/stt-1-2.sock"
+                chmod 0755 "$PWD/work/tmp/picrophone"
+                prepare_picrophone_socket_dir "$PWD/work/tmp/picrophone" ||
+                  fail "re-preparing an existing socket directory failed"
+                [ "$(stat -c '%a' "$PWD/work/tmp/picrophone")" = 700 ] ||
+                  fail "an existing 0755 socket directory was not tightened to 700"
+                [ -f "$PWD/work/tmp/picrophone/stt-1-2.sock" ] ||
+                  fail "preparing the socket directory removed its contents"
+
+                touch $out
+              '';
+
+          # The other half of that directory: Picrophone.app runs OUTSIDE the
+          # sandbox, in the invoking user's GUI session, so the pi-owned 0700
+          # directory also has to let that one user through -- exactly two macOS
+          # ACL entries, granted only for a voice launch, kept across sessions,
+          # idempotent, never widened. macOS's own ACL engine is not available to
+          # this build, so the launcher's two ACL primitives (/bin/ls listing,
+          # /bin/chmod mutation) are replaced with a simulated entry list and the
+          # launcher's REAL decision logic is what runs.
+          picrophone-socket-acl =
+            pkgs.runCommand "picrophone-socket-acl-check"
+              {
+                nativeBuildInputs = [
+                  pkgs.bash
+                  pkgs.coreutils
+                  pkgs.gawk
+                  pkgs.gnugrep
+                ];
+                launcher = ./scripts/start-agent.sh;
+                common = ./scripts/lib-common.sh;
+                stop = ./scripts/stop.sh;
+                shell = ./scripts/shell.sh;
+              }
+              ''
+                set -eu
+
+                fail() {
+                  echo "picrophone-socket-acl-check FAIL: $*" >&2
+                  exit 1
+                }
+
+                work="$PWD/work"
+                mkdir -p "$work/sock" "$work/acl"
+                acl_file="$work/acl/entries"
+                acl_ops="$work/acl/ops"
+                invoker="$(id -un)"
+                : > "$acl_file"
+                : > "$acl_ops"
+
+                # Every function the preparation path is made of, extracted from
+                # the launcher by name (so none of them can be dropped without its
+                # extraction coming up empty) and sourced in definition order.
+                for fn in \
+                  picrophone_socket_dir_acl \
+                  picrophone_socket_dir_acl_list \
+                  picrophone_socket_dir_acl_normalize \
+                  picrophone_socket_dir_acl_specs \
+                  picrophone_socket_dir_acl_desired \
+                  picrophone_socket_dir_acl_current \
+                  picrophone_socket_dir_acl_strip \
+                  picrophone_socket_dir_acl_apply \
+                  picrophone_socket_dir_acl_conflict \
+                  prepare_picrophone_socket_dir
+                do
+                  awk -v name="$fn" 'index($0, name "()") == 1 { infn = 1 } infn { print } infn && /^}/ { exit }' \
+                    "$launcher" > "$work/acl/$fn.sh"
+                  [ -s "$work/acl/$fn.sh" ] || fail "start-agent.sh no longer defines $fn"
+                  . "$work/acl/$fn.sh"
+                done
+                grep -Fq '/bin/ls -lde' "$work/acl/picrophone_socket_dir_acl_list.sh" ||
+                  fail "ACL inspection no longer uses /bin/ls -lde (GNU ls has no ACL view in that format)"
+                grep -Fq '/bin/chmod' "$work/acl/picrophone_socket_dir_acl.sh" ||
+                  fail "ACL mutation no longer uses /bin/chmod (GNU chmod has no -a/+a)"
+                grep -Fq 'sudo -u pi' "$work/acl/picrophone_socket_dir_acl.sh" ||
+                  fail "ACL mutation no longer runs as 'pi' -- the directory's owner is the only identity that can rewrite its ACL without root"
+
+                # A simulated macOS ACL store: one "<principal> <allow|deny>
+                # <perms>" line per entry, in index order. The listing prints it in
+                # /bin/ls -lde's own " N: ..." shape; the mutation replays the
+                # launcher's own chmod operations against it and records each one.
+                picrophone_socket_dir_acl_list() {
+                  awk '{ printf " %d: %s\n", NR - 1, $0 }' "$acl_file"
+                }
+                picrophone_socket_dir_acl() {
+                  printf '%s %s\n' "$1" "$2" >> "$acl_ops"
+                  case "$1" in
+                  "+a")
+                    printf '%s\n' "$2" >> "$acl_file"
+                    ;;
+                  "-a#")
+                    awk -v drop="$2" 'NR - 1 != drop' "$acl_file" > "$acl_file.new"
+                    mv "$acl_file.new" "$acl_file"
+                    ;;
+                  *)
+                    fail "unexpected ACL operation: $1 $2"
+                    ;;
+                  esac
+                }
+                sudo() {
+                  while [ "$#" -gt 0 ] && [ "$1" = "-u" ]; do shift 2; done
+                  if [ "$1" = "test" ] && [ "$2" = "-O" ] && [ "''${foreign:-0}" = "1" ]; then
+                    return 1
+                  fi
+                  "$@"
+                }
+                reset_acl() {
+                  printf '%s\n' "$@" > "$acl_file"
+                  : > "$acl_ops"
+                }
+                invoker_entries() {
+                  grep -Fc "user:$invoker " "$acl_file" || true
+                }
+
+                # 1. A voice launch grants exactly two entries for the invoking
+                #    user -- search on the directory, and write inherited by its
+                #    children -- and leaves another principal's entries alone.
+                reset_acl "user:pi allow read" "group:staff deny delete"
+                prepare_picrophone_socket_dir "$work/sock" 1 ||
+                  fail "preparing the socket directory for a voice launch failed"
+                [ "$(invoker_entries)" = 2 ] ||
+                  fail "the voice launch left $(invoker_entries) entry/entries for $invoker, expected exactly 2"
+                grep -Fxq "user:$invoker allow search" "$acl_file" ||
+                  fail "the invoking user's 'allow search' entry on the socket directory is missing"
+                grep -Fxq "user:$invoker allow write,file_inherit,only_inherit" "$acl_file" ||
+                  fail "the invoking user's 'allow write,file_inherit,only_inherit' entry is missing"
+                grep -Fxq "user:pi allow read" "$acl_file" || fail "an unrelated entry for pi was dropped"
+                grep -Fxq "group:staff deny delete" "$acl_file" || fail "an unrelated deny entry was dropped"
+                [ "$(stat -c '%a' "$work/sock")" = 700 ] || fail "the socket directory is no longer mode 0700"
+
+                # 2. A repeat launch changes nothing at all: no duplicate entries
+                #    and no chmod issued.
+                : > "$acl_ops"
+                prepare_picrophone_socket_dir "$work/sock" 1 ||
+                  fail "a second voice launch over an already-granted directory failed"
+                if [ -s "$acl_ops" ]; then
+                  fail "a repeat voice launch re-applied ACL changes: $(cat "$acl_ops")"
+                fi
+                [ "$(invoker_entries)" = 2 ] ||
+                  fail "a repeat voice launch duplicated the invoking user's entries ($(invoker_entries))"
+
+                # 3. A stale, wider entry for the invoking user is replaced rather
+                #    than kept alongside the two approved ones.
+                reset_acl "user:pi allow read" "user:$invoker allow read,write,file_inherit"
+                prepare_picrophone_socket_dir "$work/sock" 1 ||
+                  fail "replacing a stale entry for the invoking user failed"
+                [ "$(invoker_entries)" = 2 ] ||
+                  fail "a stale entry for $invoker survived alongside the approved ones ($(invoker_entries) entries)"
+                grep -Fxq "user:$invoker allow search" "$acl_file" ||
+                  fail "the stale entry's replacement is missing 'allow search'"
+                grep -Fxq "user:$invoker allow write,file_inherit,only_inherit" "$acl_file" ||
+                  fail "the stale entry's replacement is missing the inheriting write"
+                if grep -Fq 'allow read,write,file_inherit' "$acl_file"; then
+                  fail "the stale wider entry for $invoker is still present"
+                fi
+
+                # 4. A launch WITHOUT --voice neither adds nor
+                #    removes anything, on a granted directory or a fresh one, so a
+                #    concurrent voice session keeps the socket it is serving.
+                : > "$acl_ops"
+                prepare_picrophone_socket_dir "$work/sock" 0 ||
+                  fail "a launch without --voice failed on a granted directory"
+                if [ -s "$acl_ops" ]; then
+                  fail "a non-voice launch touched the socket directory's ACLs: $(cat "$acl_ops")"
+                fi
+                [ "$(invoker_entries)" = 2 ] ||
+                  fail "a non-voice launch changed the invoking user's entries ($(invoker_entries))"
+                rm -rf "$work/plain"
+                mkdir -p "$work/plain"
+                : > "$acl_file"
+                : > "$acl_ops"
+                prepare_picrophone_socket_dir "$work/plain" 0 ||
+                  fail "a launch without --voice failed on a fresh directory"
+                if [ -s "$acl_ops" ] || [ -s "$acl_file" ]; then
+                  fail "a non-voice launch invented ACL entries: $(cat "$acl_ops")"
+                fi
+
+                # 5. Another principal's entry that reaches the directory or its
+                #    future children is refused, and nothing is modified: hard
+                #    failure for a voice launch, warning-and-continue otherwise.
+                for unsafe in \
+                  "user:everyone allow read,search" \
+                  "user:everyone allow write,file_inherit,only_inherit" \
+                  "group:staff allow add_file,add_subdirectory"
+                do
+                  reset_acl "user:pi allow read" "$unsafe"
+                  before="$(cat "$acl_file")"
+                  if prepare_picrophone_socket_dir "$work/sock" 1 2>"$work/acl/err"; then
+                    fail "a voice launch accepted an unsafe entry ('$unsafe')"
+                  fi
+                  grep -Fq -- "$unsafe" "$work/acl/err" ||
+                    fail "the refusal does not quote the offending entry ('$unsafe'): $(cat "$work/acl/err")"
+                  [ "$(cat "$acl_file")" = "$before" ] ||
+                    fail "an unsafe entry ('$unsafe') was modified instead of refused"
+                  if [ -s "$acl_ops" ]; then
+                    fail "an unsafe entry ('$unsafe') was chmod'd instead of refused: $(cat "$acl_ops")"
+                  fi
+                  reset_acl "user:pi allow read" "$unsafe"
+                  prepare_picrophone_socket_dir "$work/sock" 0 2>/dev/null ||
+                    fail "a launch without --voice stopped on an unsafe entry ('$unsafe')"
+                  if [ -s "$acl_ops" ]; then
+                    fail "a non-voice launch chmod'd an unsafe entry ('$unsafe')"
+                  fi
+                done
+
+                # 6. A deny entry grants nothing, so it is not a conflict and is
+                #    preserved.
+                reset_acl "user:everyone deny delete"
+                prepare_picrophone_socket_dir "$work/sock" 1 ||
+                  fail "a deny entry for everyone was treated as an unsafe grant"
+                grep -Fxq "user:everyone deny delete" "$acl_file" ||
+                  fail "the deny entry for everyone was dropped"
+                [ "$(invoker_entries)" = 2 ] ||
+                  fail "the voice launch did not grant the two entries alongside a deny entry"
+
+                # 7. A directory that is not pi-owned is left alone, and a symlink
+                #    at that path is never followed (no mkdir through it, no ACL
+                #    change behind it).
+                before="$(cat "$acl_file")"
+                if foreign=1 prepare_picrophone_socket_dir "$work/sock" 1 2>"$work/acl/err"; then
+                  fail "a voice launch accepted a socket directory that is not owned by 'pi'"
+                fi
+                grep -Fq "not owned by 'pi'" "$work/acl/err" ||
+                  fail "the refusal no longer explains that the directory is not owned by 'pi'"
+                foreign=1 prepare_picrophone_socket_dir "$work/sock" 0 2>/dev/null ||
+                  fail "a launch without --voice stopped on a foreign-owned directory"
+                [ "$(cat "$acl_file")" = "$before" ] ||
+                  fail "a foreign-owned socket directory had its ACLs changed"
+
+                ln -s "$work/sock" "$work/sock-link"
+                if prepare_picrophone_socket_dir "$work/sock-link" 1 2>"$work/acl/err"; then
+                  fail "a voice launch followed a symlinked socket directory"
+                fi
+                grep -Fq 'symlink' "$work/acl/err" ||
+                  fail "the symlink refusal does not say the path is a symlink"
+                [ "$(cat "$acl_file")" = "$before" ] ||
+                  fail "a symlinked socket directory had its ACLs changed"
+
+                # 8. Persistence: the entries outlive every session, so only this
+                #    launcher's voice path may change them. A non-voice launch
+                #    leaves them in place (above), and no shutdown path -- the
+                #    release/stop wrappers or the shared library they use -- even
+                #    knows the directory's name.
+                [ "$(grep -Fc 'picrophone_socket_dir_acl_apply "' "$launcher")" = 1 ] ||
+                  fail "the ACL grant is applied from somewhere other than prepare_picrophone_socket_dir"
+                for other in "$common" "$stop" "$shell"; do
+                  if grep -Fq 'PICROPHONE_SOCKET_DIR' "$other"; then
+                    fail "$(basename "$other") references PICROPHONE_SOCKET_DIR, so a shutdown path can reach the socket directory's ACLs"
+                  fi
+                done
+                grep -Fq 'prepare_picrophone_socket_dir "$PICROPHONE_SOCKET_DIR" "$VOICE_FLAG"' "$launcher" ||
+                  fail "the socket directory is no longer prepared with this launch's --voice state, so a non-voice launch could grant (or remove) the entries"
+                grep -A2 -F 'prepare_picrophone_socket_dir "$PICROPHONE_SOCKET_DIR" "$VOICE_FLAG"' "$launcher" |
+                  grep -Fq 'exit 1' ||
+                  fail "the launcher no longer stops when a voice launch cannot prepare the socket directory safely"
+
+                touch $out
+              '';
+
+          # --voice is the launcher's ONLY path to picrophone's voice input, and
+          # it has to stay explicit, platform-gated and foreground-only: the
+          # sandbox gets NO LaunchServices access at all, the host-side helper
+          # launches the app instead. --dry-run prints the resolved nono command
+          # without running sudo/nono/the helpers, so the real launcher can be
+          # invoked here for the default, enabled and refused cases; its `uname`
+          # is shimmed so BOTH platform branches are covered on either build
+          # host. The helper's own launch path is only reachable after the
+          # dry-run exit, so that half is pinned at the source level.
+          voice-flag =
+            pkgs.runCommand "voice-flag-check"
+              {
+                nativeBuildInputs = [
+                  pkgs.bash
+                  pkgs.coreutils
+                  pkgs.git
+                  pkgs.gnugrep
+                ];
+              }
+              ''
+                set -eu
+
+                fail() {
+                  echo "voice-flag-check FAIL: $*" >&2
+                  exit 1
+                }
+
+                launcher=${./scripts/start-agent.sh}
+                shell_sh=${./scripts/shell.sh}
+                common_sh=${./scripts/lib-common.sh}
+                work_profile=${./profiles/work.base.json}
+                dm_profile=${./profiles/dm.base.json}
+                stack=${./.}
+                work="$PWD/work"
+                mkdir -p "$work/home" "$work/tmp" "$work/bin" "$work/repo" "$work/mono/nix"
+                export HOME="$work/home"
+                export TMPDIR="$work/tmp"
+
+                # A stand-in monorepo root: the launcher sources lib-common.sh
+                # from $PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack/scripts
+                # and resolves gen-profile.sh against the same path.
+                ln -s "$stack" "$work/mono/nix/agentic-ai-stack"
+                export PERSONAL_MONOREPO_LOCATION="$work/mono"
+
+                # Stub tool paths: resolve_stack_bin only needs absolute,
+                # resolvable paths, and --dry-run invokes none of them.
+                for tool in nono pi jq approval-helper voice-launch-helper; do
+                  printf '#!/bin/sh\nexit 1\n' > "$work/bin/$tool"
+                  chmod +x "$work/bin/$tool"
+                done
+                export PI_STACK_NONO_BIN="$work/bin/nono"
+                export PI_STACK_PI_BIN="$work/bin/pi"
+                export PI_STACK_JQ_BIN="$work/bin/jq"
+                export PI_STACK_APPROVAL_HELPER_BIN="$work/bin/approval-helper"
+                export PI_STACK_VOICE_LAUNCH_HELPER_BIN="$work/bin/voice-launch-helper"
+                printf 'ca\n' > "$work/ca-bundle.pem"
+                export PI_STACK_CA_BUNDLE="$work/ca-bundle.pem"
+
+                # --dry-run still resolves the workdir's git author identity
+                # (the work profile hard-fails without one), so the workdir is
+                # a repository that carries it.
+                git -C "$work/repo" init -q
+                git -C "$work/repo" config user.name "Voice Flag Check"
+                git -C "$work/repo" config user.email "check@example.invalid"
+                cd "$work/repo"
+
+                # Per-platform `uname` shims (see the comment above the check).
+                # The shim's shebang is this flake's own bash rather than
+                # /bin/sh, which a sandboxed Linux build does not necessarily
+                # have.
+                for pair in linux:Linux darwin:Darwin; do
+                  plat="''${pair%%:*}"
+                  name="''${pair#*:}"
+                  mkdir -p "$work/uname-$plat"
+                  printf '#!%s\necho %s\n' "${pkgs.bash}/bin/bash" "$name" > "$work/uname-$plat/uname"
+                  chmod +x "$work/uname-$plat/uname"
+                done
+
+                # resolved_nono_line LABEL PLATFORM ARGS...: runs the real
+                # launcher's --dry-run under the given uname shim and prints the
+                # resolved nono command line it would have run.
+                resolved_nono_line() {
+                  label="$1"
+                  plat="$2"
+                  shift 2
+                  # dry_out, not out: $out is this runCommand's own output path.
+                  dry_out="$(PATH="$work/uname-$plat:$PATH" bash "$launcher" --dry-run "$@" 2>&1)" ||
+                    fail "$label: the launcher's --dry-run failed: $dry_out"
+                  printf '%s\n' "$dry_out" | grep -F -- '--allow-cwd' ||
+                    fail "$label: the launcher's --dry-run printed no resolved nono command: $dry_out"
+                }
+
+                # dry_run LABEL PLATFORM ARGS...: the launcher's whole --dry-run
+                # output under the given uname shim.
+                dry_run() {
+                  label="$1"
+                  plat="$2"
+                  shift 2
+                  PATH="$work/uname-$plat:$PATH" bash "$launcher" --dry-run "$@" 2>&1 ||
+                    fail "$label: the launcher's --dry-run failed (see above)"
+                }
+
+                # 1. Default: voice is off, so no host helper is involved and
+                #    nothing on the nono command line hands out LaunchServices.
+                default_out="$(dry_run "default" darwin)"
+                printf '%s\n' "$default_out" | grep -Fq -- 'off (no host-side launch helper' ||
+                  fail "--dry-run does not report voice as off by default: $default_out"
+                if printf '%s\n' "$default_out" | grep -Fq -- '--allow-launch-services'; then
+                  fail "the launcher still passes nono's LaunchServices opt-in"
+                fi
+
+                # 2. --voice is reported, and the sandbox still gets NO
+                #    LaunchServices access: the host helper launches the app.
+                voice_out="$(dry_run "voice" darwin --voice)"
+                printf '%s\n' "$voice_out" | grep -Fq -- 'ON (macOS) -- would start the host-side voice-launch-helper' ||
+                  fail "--dry-run does not report the voice helper with --voice: $voice_out"
+                if printf '%s\n' "$voice_out" | grep -Fq -- '--allow-launch-services'; then
+                  fail "--voice handed the sandbox LaunchServices access: $voice_out"
+                fi
+
+                # 3. OS behavior: any non-Darwin host refuses --voice outright,
+                #    before any grant/sudo work.
+                set +e
+                dry_out="$(PATH="$work/uname-linux:$PATH" bash "$launcher" --dry-run --voice 2>&1)"
+                status=$?
+                set -e
+                [ "$status" -ne 0 ] ||
+                  fail "the launcher accepted --voice on a non-Darwin host (exit $status, output: $dry_out)"
+                case "$dry_out" in
+                *macOS-only*) ;;
+                *) fail "the non-Darwin refusal does not say --voice is macOS-only: $dry_out" ;;
+                esac
+
+                # 4. --voice cannot be combined with --detached: the helper is
+                #    torn down with this launcher process.
+                set +e
+                dry_out="$(PATH="$work/uname-darwin:$PATH" bash "$launcher" --dry-run --voice --detached 2>&1)"
+                status=$?
+                set -e
+                [ "$status" -ne 0 ] ||
+                  fail "the launcher accepted --voice with --detached (exit $status, output: $dry_out)"
+                case "$dry_out" in
+                *--detached*) ;;
+                *) fail "the --voice/--detached refusal does not name --detached: $dry_out" ;;
+                esac
+
+                # 5. --detached without voice still resolves, and carries no
+                #    voice wiring at all.
+                detached_line="$(resolved_nono_line "detached" darwin --detached | grep -F -- '--detached')" ||
+                  fail "--dry-run --detached printed no --detached nono command line"
+                if printf '%s\n' "$detached_line" | grep -Fq -- 'allow-launch-services'; then
+                  fail "--detached still carries a LaunchServices opt-in: $detached_line"
+                fi
+
+                # 6. The widened option and its per-run record are gone from every
+                #    script that carried them, and neither profile opens nono's
+                #    LaunchServices gate any more.
+                for script in "$launcher" "$shell_sh" "$common_sh"; do
+                  if grep -Fq -- '--allow-launch-services' "$script"; then
+                    fail "$(basename "$script") still passes nono's LaunchServices opt-in"
+                  fi
+                  if grep -Fq 'launch_services_flag' "$script"; then
+                    fail "$(basename "$script") still records or reads the LaunchServices opt-in"
+                  fi
+                done
+                for profile in "$work_profile" "$dm_profile"; do
+                  if grep -Fq 'allow_launch_services' "$profile"; then
+                    fail "$(basename "$profile") still opens nono's LaunchServices gate"
+                  fi
+                done
+
+                # 7. The voice helper is started from the FOREGROUND path only,
+                #    with the store app bundle, before the profile that grants its
+                #    socket is generated, and with the token never on argv.
+                block_line="$(grep -n -F '# --- Voice: the host-side launch helper' "$launcher" | cut -d: -f1)"
+                [ -n "$block_line" ] || fail "start-agent.sh no longer has a voice helper block"
+                fg_line="$(grep -n -F 'if [ "$DETACHED_FLAG" != "1" ]; then' "$launcher" | cut -d: -f1)"
+                [ -n "$fg_line" ] || fail "start-agent.sh no longer has a foreground branch"
+                [ "$block_line" -gt "$fg_line" ] ||
+                  fail "the voice helper block is not inside the foreground branch"
+                grep -Fq -- '--info-file "$VOICE_INFO_FILE" --parent-pid "$$"' "$launcher" ||
+                  fail "the voice helper is not started as a child of this launcher"
+                grep -Fq '"$EXTRA_EXT_PATH/node_modules/picrophone-darwin/bin/Picrophone.app"' "$launcher" ||
+                  fail "the voice helper is not given the pinned pi-extra-extensions app bundle"
+                grep -Fq 'VOICE_GEN_ARGS=(--unix-socket "$PI_VOICE_LAUNCH_SOCKET")' "$launcher" ||
+                  fail "the generated profile is no longer granted connect access to exactly the helper's socket"
+                grep -Fq 'export PI_VOICE_LAUNCH_SOCKET PI_VOICE_LAUNCH_TOKEN' "$launcher" ||
+                  fail "the voice helper's socket and token no longer reach pi through the environment"
+                if grep -Fq -- '--token' "$launcher"; then
+                  fail "start-agent.sh puts a token on a command line"
+                fi
+                helper_line="$(grep -n -F -- '--info-file "$VOICE_INFO_FILE"' "$launcher" | cut -d: -f1)"
+                gen_line="$(grep -n -F '"$GEN_PROFILE_SH" --base "$BASE_PROFILE"' "$launcher" | head -1 | cut -d: -f1)"
+                [ -n "$helper_line" ] && [ -n "$gen_line" ] && [ "$helper_line" -lt "$gen_line" ] ||
+                  fail "the voice helper's socket is not bound before the profile that grants it is generated"
+
+                touch $out
+              '';
+
+          # picrophone's win32 placeholder (see extensions/README.md): 0.10.3
+          # declares an optional dependency that was never published, so the
+          # lockfile has to carry a placeholder `npm ci` accepts and lockfile
+          # regeneration has to put it back. Regenerating for real needs npm
+          # plus the registry, so the re-add side is pinned by asserting the
+          # update script still contains it; everything else is checked against
+          # the real lockfile/manifest.
+          picrophone-lockfile =
+            pkgs.runCommand "picrophone-lockfile-check"
+              {
+                nativeBuildInputs = [
+                  pkgs.bash
+                  pkgs.coreutils
+                  pkgs.gnugrep
+                  pkgs.jq
+                ];
+              }
+              ''
+                set -eu
+                lock=${./extensions/package-lock.json}
+                manifest=${./extensions/package.json}
+                update_script=${./scripts/update-pi-extensions.sh}
+                key="node_modules/picrophone/node_modules/picrophone-win32"
+
+                fail() {
+                  echo "picrophone-lockfile-check FAIL: $*" >&2
+                  exit 1
+                }
+
+                jq empty "$lock" || fail "extensions/package-lock.json is not valid JSON"
+
+                want="$(jq -r '.dependencies.picrophone // "<missing>"' "$manifest")"
+                [ "$want" != "<missing>" ] ||
+                  fail "extensions/package.json does not declare picrophone"
+
+                # The declared version, the root lock entry and the resolved
+                # package entry have to agree, or `npm ci` sees a stale tree.
+                got_root="$(jq -r '.packages[""].dependencies.picrophone // "<missing>"' "$lock")"
+                [ "$got_root" = "$want" ] ||
+                  fail "lockfile root dependency for picrophone is '$got_root', package.json says '$want'"
+                got_pkg="$(jq -r '.packages["node_modules/picrophone"].version // "<missing>"' "$lock")"
+                [ "$got_pkg" = "$want" ] ||
+                  fail "lockfile picrophone entry is '$got_pkg', package.json says '$want'"
+
+                # picrophone-win32 is declared optional but was never
+                # published: the placeholder has to exist, be optional, carry
+                # the same version, and resolve/verify nothing -- a resolved or
+                # integrity field would send the npm cache fetch after a 404.
+                jq -e --arg k "$key" --arg v "$want" \
+                  '.packages[$k] | .optional == true and .version == $v' "$lock" >/dev/null ||
+                  fail "missing optional placeholder entry $key at version $want"
+                jq -e --arg k "$key" \
+                  '.packages[$k] | (has("resolved") or has("integrity")) | not' "$lock" >/dev/null ||
+                  fail "placeholder $key carries resolved/integrity"
+
+                # picrophone-darwin is an ordinary os-gated optional dependency.
+                jq -e '.packages["node_modules/picrophone-darwin"] | .optional == true and (.os == ["darwin"])' "$lock" >/dev/null ||
+                  fail "node_modules/picrophone-darwin is not an os-gated optional dependency"
+
+                # Regeneration drops the placeholder, so the update script has
+                # to re-add it (see extensions/README.md).
+                grep -Fq "$key" "$update_script" ||
+                  fail "scripts/update-pi-extensions.sh no longer re-adds $key after lockfile regeneration"
+
+                touch $out
+              '';
+
+          # The two name-keyed gates that keep picrophone honest: dropping
+          # either regresses silently (Linux would discover a /voice that cannot
+          # record, or the .d.ts trim would de-sign Picrophone.app). Asserted at
+          # eval time because a Linux bundle cannot be built on Darwin.
+          picrophone-platform-gating =
+            assert pkgs.lib.assertMsg
+              (builtins.elem "picrophone" self.packages.${system}.pi-extra-extensions.linuxOmittedExtensions)
+              "extra-extensions.nix: picrophone must stay in linuxOmittedExtensions (no Linux voice implementation)";
+            assert pkgs.lib.assertMsg
+              (builtins.elem "picrophone-darwin" self.packages.${system}.pi-extra-extensions.trimImmuneDirs)
+              "extra-extensions.nix: picrophone-darwin must stay in trimImmuneDirs (code-signed Picrophone.app)";
+            pkgs.runCommand "picrophone-platform-gating-check" { } ''
+              touch $out
+            '';
+
+          # The picrophone helper and Picrophone.app's binary have to be
+          # EXECUTABLE at both ends of their trip: in the built bundle (where
+          # Nix normalizes modes) and in the pi-owned agent dir the launcher
+          # reseeds on every launch. Both were 0644 on a real deployment, so
+          # `picrophone version` failed with EACCES and the extension reported
+          # "failed to read version". The seeding half runs the launcher's OWN
+          # seed_bundle_as_pi (extracted from start-agent.sh, with a `sudo`
+          # shim) against a store-like source and a destination that already
+          # lost the exec bit, so it covers both platforms; the built bundle's
+          # own modes are only asserted on Darwin, where picrophone-darwin is
+          # installed.
+          extension-bundle-modes =
+            pkgs.runCommand "extension-bundle-modes-check"
+              {
+                nativeBuildInputs = [
+                  pkgs.bash
+                  pkgs.coreutils
+                  pkgs.gawk
+                  pkgs.gnugrep
+                ];
+                bundle = self.packages.${system}.pi-extra-extensions;
+                isDarwin = if pkgs.stdenv.hostPlatform.isDarwin then "1" else "0";
+              }
+              ''
+                set -eu
+
+                fail() {
+                  echo "extension-bundle-modes-check FAIL: $*" >&2
+                  exit 1
+                }
+
+                launcher=${./scripts/start-agent.sh}
+
+                # 1. Both bundles are seeded through the mode-preserving
+                #    function, and nothing copies with --no-preserve=mode again
+                #    (`--no-preserve=mode` creates each destination file with
+                #    the default 0666/0777 masked by the umask, dropping the
+                #    exec bits).
+                seeded="$(grep -Fc 'seed_bundle_as_pi "' "$launcher" || true)"
+                [ "$seeded" = 2 ] ||
+                  fail "start-agent.sh seeds $seeded bundle(s) through seed_bundle_as_pi, expected 2 (extensions and skills)"
+                if grep -Fq -- '--no-preserve=mode' "$launcher"; then
+                  fail "start-agent.sh still copies with --no-preserve=mode, which drops the store's exec bits"
+                fi
+
+                # 2. The built bundle ships both binaries executable.
+                helper="$bundle/node_modules/picrophone-darwin/bin/picrophone"
+                app="$bundle/node_modules/picrophone-darwin/bin/Picrophone.app/Contents/MacOS/Picrophone"
+                if [ "$isDarwin" = 1 ]; then
+                  for bin in "$helper" "$app"; do
+                    [ -f "$bin" ] || fail "the built bundle is missing $bin"
+                    [ -x "$bin" ] ||
+                      fail "not executable in the built bundle: $bin (mode $(stat -c '%a' "$bin"))"
+                  done
+                fi
+
+                # 3. Seeding: a read-only store-like source over a destination
+                #    that an earlier mode-dropping copy already flattened.
+                work="$PWD/work"
+                mkdir -p "$work/src/bin/Picrophone.app/Contents/MacOS" "$work/dest/bin"
+                printf 'helper\n' > "$work/src/bin/picrophone"
+                printf 'app\n' > "$work/src/bin/Picrophone.app/Contents/MacOS/Picrophone"
+                printf '{}\n' > "$work/src/package.json"
+                printf 'stale\n' > "$work/dest/bin/picrophone"
+                chmod 0555 "$work/src/bin" "$work/src/bin/Picrophone.app/Contents/MacOS"
+                chmod 0555 "$work/src/bin/picrophone" "$work/src/bin/Picrophone.app/Contents/MacOS/Picrophone"
+                chmod 0444 "$work/src/package.json"
+                chmod 0644 "$work/dest/bin/picrophone"
+
+                # The real function body, run with `sudo -u pi` reduced to the
+                # command itself (the build user owns every path here).
+                awk '/^seed_bundle_as_pi/ { infn = 1 } infn { print } infn && /^}/ { exit }' "$launcher" > "$work/seed_fn.sh"
+                grep -Fq -- 'cp -R --preserve=mode' "$work/seed_fn.sh" ||
+                  fail "start-agent.sh's seed_bundle_as_pi no longer copies with --preserve=mode"
+                grep -Fq -- 'chmod -R u+w' "$work/seed_fn.sh" ||
+                  fail "start-agent.sh's seed_bundle_as_pi no longer restores owner write on the copy"
+                sudo() {
+                  while [ "$#" -gt 0 ] && [ "$1" = "-u" ]; do shift 2; done
+                  "$@"
+                }
+                . "$work/seed_fn.sh"
+
+                seed_bundle_as_pi "$work/src" "$work/dest" ||
+                  fail "seed_bundle_as_pi failed"
+
+                [ "$(cat "$work/dest/bin/picrophone")" = helper ] ||
+                  fail "seeding did not replace an existing destination file's contents"
+                for f in "$work/dest/bin/picrophone" "$work/dest/bin/Picrophone.app/Contents/MacOS/Picrophone" \
+                  "$work/dest/bin" "$work/dest/bin/Picrophone.app/Contents/MacOS"; do
+                  [ -x "$f" ] || fail "not executable after seeding: $f (mode $(stat -c '%a' "$f"))"
+                  [ -w "$f" ] || fail "not owner-writable after seeding, so the next launch cannot reseed: $f"
+                done
+                [ -x "$work/dest/bin/picrophone" ] ||
+                  fail "reseeding did not restore the exec bit on a destination file that had lost it"
+
+                # 4. A second seed over the freshly seeded tree is idempotent.
+                seed_bundle_as_pi "$work/src" "$work/dest" ||
+                  fail "a second seeding run over an existing destination failed"
+                [ -x "$work/dest/bin/picrophone" ] ||
+                  fail "a second seeding run lost the exec bit"
+
+                # 5. The read-only source (a stand-in for the store) is never
+                #    rewritten.
+                [ "$(stat -c '%a' "$work/src/bin/picrophone")" = 555 ] ||
+                  fail "seeding changed the source tree's modes"
+
+                touch $out
+              '';
+
+          # Startup diagnostics for picrophone's `open` launch (see
+          # extra-extensions.nix's picrophoneOpenDiagnostics and IMPLEMENTERS.md
+          # "Voice input (`picrophone`, macOS only)"). The payload's decision
+          # logic runs deterministically under `node --test` with a fake clock
+          # and a fake child, and the source the build actually ships is asserted
+          # to be wired to it.
+          picrophone-open-diagnostics =
+            pkgs.runCommand "picrophone-open-diagnostics-check"
+              {
+                nativeBuildInputs = [
+                  pkgs.bash
+                  pkgs.coreutils
+                  pkgs.gnugrep
+                  pkgs.nodejs_24
+                ];
+                diagnostics = self.packages.${system}.pi-extra-extensions.picrophoneOpenDiagnostics;
+                diagnosticsTest = picrophoneOpenDiagnosticsTest;
+                bundle = self.packages.${system}.pi-extra-extensions;
+              }
+              ''
+                set -eu
+                work="$PWD/work"
+                mkdir -p "$work/home" "$work/tmp"
+                export HOME="$work/home"
+                export TMPDIR="$work/tmp"
+
+                fail() {
+                  echo "picrophone-open-diagnostics-check FAIL: $*" >&2
+                  exit 1
+                }
+
+                # Byte-identical to what installPhase writes beside mac.ts.
+                printf '%s' "$diagnostics" > "$work/open-diagnostics.mjs"
+                printf '%s' "$diagnosticsTest" > "$work/open-diagnostics.test.mjs"
+
+                # Failure, timeout, connection, stop and cleanup decisions, with
+                # no process, socket, or host launcher involved.
+                (cd "$work" && node --test open-diagnostics.test.mjs) ||
+                  fail "the open-launch diagnostics tests failed"
+
+                # The bundle carries the module as mac.ts imports it.
+                native="$bundle/node_modules/picrophone/extension/voice/native"
+                mac="$native/mac.ts"
+                [ -f "$mac" ] || fail "the built bundle is missing $mac"
+                cmp -s "$work/open-diagnostics.mjs" "$native/open-diagnostics.mjs" ||
+                  fail "the module beside mac.ts is not the payload this check ran"
+
+                # One single-line wiring call carries both the failure sink and
+                # the socket release, and the timeout is the module's own bound.
+                grep -Fq 'createOpenLaunch({ timeoutMs: OPEN_CONNECT_TIMEOUT_MS, log, onMessage, cleanup })' "$mac" ||
+                  fail "mac.ts does not wire the diagnostics to open, the warn sink and cleanup"
+
+                for needle in \
+                  'from "./open-diagnostics.mjs"' \
+                  'launch.track(child)' \
+                  'launch.connected()' \
+                  'launch.stopped()' \
+                  'launch.spawnFailed(e)' \
+                  'launch.exited(code, signal)' \
+                  'launch.listenFailed('
+                do
+                  grep -Fq "$needle" "$mac" ||
+                    fail "mac.ts is not wired to the diagnostics ('$needle' absent)"
+                done
+
+                # Stop must silence the pending timeout instead of reporting it.
+                grep -A1 -F 'stopped = true;' "$mac" | grep -Fq 'launch.stopped();' ||
+                  fail "stop() does not tell the diagnostics the session is over"
+
+                # Transcripts and audio never reach the log file.
+                if grep -Fq 'JSON.stringify(obj)' "$mac"; then
+                  fail "mac.ts still logs whole STT messages (transcripts)"
+                fi
+                grep -Fq 'messageTypeName(obj)' "$mac" ||
+                  fail "STT logging does not reduce to the message type"
+
+                touch $out
+              '';
+
+          # Playback diagnostics for picrophone's `picrophone tts` child (see
+          # extra-extensions.nix's picrophoneTtsDiagnostics and IMPLEMENTERS.md
+          # "Voice input (picrophone, macOS only)"). The payload's decision logic
+          # runs deterministically under `node --test` against a fake child, and the
+          # source the build actually ships is asserted to be wired to it, all the
+          # way out to Pi's UI.
+          picrophone-tts-diagnostics =
+            pkgs.runCommand "picrophone-tts-diagnostics-check"
+              {
+                nativeBuildInputs = [
+                  pkgs.bash
+                  pkgs.coreutils
+                  pkgs.gnugrep
+                  pkgs.nodejs_24
+                ];
+                ttsDiagnostics = self.packages.${system}.pi-extra-extensions.picrophoneTtsDiagnostics;
+                ttsDiagnosticsTest = picrophoneTtsDiagnosticsTest;
+                bundle = self.packages.${system}.pi-extra-extensions;
+              }
+              ''
+                set -eu
+                work="$PWD/work"
+                mkdir -p "$work/home" "$work/tmp"
+                export HOME="$work/home"
+                export TMPDIR="$work/tmp"
+
+                fail() {
+                  echo "picrophone-tts-diagnostics-check FAIL: $*" >&2
+                  exit 1
+                }
+
+                # Byte-identical to what installPhase writes beside mac.ts.
+                printf '%s' "$ttsDiagnostics" > "$work/tts-diagnostics.mjs"
+                printf '%s' "$ttsDiagnosticsTest" > "$work/tts-diagnostics.test.mjs"
+
+                # Success, exit statuses, a signal, a stop, a timeout, the stderr
+                # tail and the scrubber, with no process involved.
+                (cd "$work" && node --test tts-diagnostics.test.mjs) ||
+                  fail "the tts playback diagnostics tests failed"
+
+                native="$bundle/node_modules/picrophone/extension/voice/native"
+                voice="$bundle/node_modules/picrophone/extension/voice"
+                mac="$native/mac.ts"
+                index="$bundle/node_modules/picrophone/extension/index.ts"
+                [ -f "$mac" ] || fail "the built bundle is missing $mac"
+                cmp -s "$work/tts-diagnostics.mjs" "$native/tts-diagnostics.mjs" ||
+                  fail "the module beside mac.ts is not the payload this check ran"
+
+                # The synth itself never runs in the sandbox: speak() asks the host
+                # helper instead (see the picrophone-tts-playback check).
+                if grep -Fq 'spawn(BIN, args, { stdio: ["pipe", "ignore", "ignore"] });' "$mac"; then
+                  fail "speak() still spawns the tts binary inside the sandbox"
+                fi
+
+                for needle in \
+                  'from "./tts-diagnostics.mjs"' \
+                  'createTtsRun({' \
+                  'warn: opts.warn' \
+                  'redact: redactSpokenText(text)' \
+                  'tts.track(child)' \
+                  'tts.exited(code, signal)' \
+                  'tts.spawnFailed(e)' \
+                  'tts.timedOut()' \
+                  'tts.stopped()'
+                do
+                  grep -Fq "$needle" "$mac" ||
+                    fail "mac.ts is not wired to the tts diagnostics ('$needle' absent)"
+                done
+
+                # The safety timer reports the timeout before the SIGKILL it fires.
+                grep -A3 -F 'tts.timedOut();' "$mac" | grep -Fq 'child.kill("SIGKILL")' ||
+                  fail "the speak() safety timer does not end the run's timeout"
+
+                # An intentional kill silences the warning it would otherwise raise.
+                grep -A2 -F 'kill: () => {' "$mac" | grep -Fq 'tts.stopped();' ||
+                  fail "SpeakHandle.kill() does not tell the diagnostics the playback was stopped"
+
+                # The sink travels from the UI to speak(), through the providers.
+                grep -Fq 'warn?: (message: string) => void;' "$voice/protocol.ts" ||
+                  fail "SpeakOptions carries no warn sink"
+                for provider in "$voice/tts/system.ts" "$voice/tts/qwen.ts"; do
+                  grep -Fq 'warn: opts.warn' "$provider" ||
+                    fail "$(basename "$provider") does not pass the warn sink to speak()"
+                done
+                grep -Fq 'ctx.ui.notify("picrophone: " + message, "error")' "$index" ||
+                  fail "index.ts does not route the tts warning to Pi's UI"
+                [ "$(grep -Fc 'warn })' "$index")" = 2 ] ||
+                  fail "not both speak() calls in index.ts carry the warn sink"
+
+                # The spoken text is neither logged nor persisted.
+                if grep -Eq 'log\([^)]*text' "$mac"; then
+                  fail "mac.ts logs the spoken text"
+                fi
+                if grep -Fq 'appendFileSync' "$work/tts-diagnostics.mjs"; then
+                  fail "the tts diagnostics module writes to disk"
+                fi
+
+                touch $out
+              '';
+
+          # picrophone's speech output goes to the host helper instead of a
+          # sandboxed `picrophone tts` child (see extra-extensions.nix's
+          # picrophoneTtsPlayback and IMPLEMENTERS.md "Voice input (picrophone,
+          # macOS only)"). The payload's decision logic runs deterministically
+          # under `node --test` with a fake clock and a fake socket, and the source
+          # the build actually ships is asserted to be wired to it, with the spoken
+          # text confined to the request body.
+          picrophone-tts-playback =
+            pkgs.runCommand "picrophone-tts-playback-check"
+              {
+                nativeBuildInputs = [
+                  pkgs.bash
+                  pkgs.coreutils
+                  pkgs.gnugrep
+                  pkgs.nodejs_24
+                ];
+                ttsPlayback = self.packages.${system}.pi-extra-extensions.picrophoneTtsPlayback;
+                ttsPlaybackTest = picrophoneTtsPlaybackTest;
+                bundle = self.packages.${system}.pi-extra-extensions;
+              }
+              ''
+                set -eu
+                work="$PWD/work"
+                mkdir -p "$work/home" "$work/tmp"
+                export HOME="$work/home"
+                export TMPDIR="$work/tmp"
+
+                fail() {
+                  echo "picrophone-tts-playback-check FAIL: $*" >&2
+                  exit 1
+                }
+
+                # Byte-identical to what installPhase writes beside mac.ts.
+                printf '%s' "$ttsPlayback" > "$work/tts-playback.mjs"
+                printf '%s' "$ttsPlaybackTest" > "$work/tts-playback.test.mjs"
+
+                # No helper, one request, a finished playback, a refusal, a broken
+                # transport, a barge-in and the no-second-outcome rule, all with no
+                # process or socket involved.
+                (cd "$work" && node --test tts-playback.test.mjs) ||
+                  fail "the tts playback request tests failed"
+
+                native="$bundle/node_modules/picrophone/extension/voice/native"
+                mac="$native/mac.ts"
+                [ -f "$mac" ] || fail "the built bundle is missing $mac"
+                cmp -s "$work/tts-playback.mjs" "$native/tts-playback.mjs" ||
+                  fail "the module beside mac.ts is not the payload this check ran"
+
+                for needle in \
+                  'from "./tts-playback.mjs"' \
+                  'requestTtsPlayback({' \
+                  'tts.track(child);'
+                do
+                  grep -Fq "$needle" "$mac" ||
+                    fail "mac.ts is not wired to the host helper ('$needle' absent)"
+                done
+
+                # The synth never runs in the sandbox, and the text is never an
+                # argument to anything.
+                if grep -Fq 'args.push("--voice", opts.voiceId);' "$mac"; then
+                  fail "mac.ts still builds the tts command line inside the sandbox"
+                fi
+                if grep -Fq 'spawn(BIN, args, { stdio: ["pipe", "ignore", "ignore"] });' "$mac"; then
+                  fail "speak() still spawns the tts binary inside the sandbox"
+                fi
+
+                # The spoken text reaches neither the log file nor a module's log.
+                if grep -Eq 'log\([^)]*text' "$mac"; then
+                  fail "mac.ts logs the spoken text"
+                fi
+                if grep -Eq 'log\([^)]*(text|spoken)' "$work/tts-playback.mjs"; then
+                  fail "tts-playback.mjs logs the spoken text"
+                fi
+
+                touch $out
+              '';
+
+          # picrophone's launch request goes to the host helper instead of `open`
+          # (see extra-extensions.nix's picrophoneVoiceLaunch and
+          # IMPLEMENTERS.md "Voice input (picrophone, macOS only)"). The payload's
+          # decision logic runs deterministically under `node --test` with a fake
+          # clock and a fake socket, and the source the build actually ships is
+          # asserted to be wired to it with no direct-open fallback.
+          picrophone-voice-launch =
+            pkgs.runCommand "picrophone-voice-launch-check"
+              {
+                nativeBuildInputs = [
+                  pkgs.bash
+                  pkgs.coreutils
+                  pkgs.gnugrep
+                  pkgs.nodejs_24
+                ];
+                voiceLaunch = self.packages.${system}.pi-extra-extensions.picrophoneVoiceLaunch;
+                voiceLaunchTest = picrophoneVoiceLaunchTest;
+                bundle = self.packages.${system}.pi-extra-extensions;
+              }
+              ''
+                set -eu
+                work="$PWD/work"
+                mkdir -p "$work/home" "$work/tmp"
+                export HOME="$work/home"
+                export TMPDIR="$work/tmp"
+
+                fail() {
+                  echo "picrophone-voice-launch-check FAIL: $*" >&2
+                  exit 1
+                }
+
+                # Byte-identical to what installPhase writes beside mac.ts.
+                printf '%s' "$voiceLaunch" > "$work/voice-launch.mjs"
+                printf '%s' "$voiceLaunchTest" > "$work/voice-launch.test.mjs"
+
+                (cd "$work" && node --test voice-launch.test.mjs) ||
+                  fail "the voice launch request tests failed"
+
+                native="$bundle/node_modules/picrophone/extension/voice/native"
+                mac="$native/mac.ts"
+                [ -f "$mac" ] || fail "the built bundle is missing $mac"
+                cmp -s "$work/voice-launch.mjs" "$native/voice-launch.mjs" ||
+                  fail "the module beside mac.ts is not the payload this check ran"
+
+                for needle in \
+                  'from "./voice-launch.mjs"' \
+                  'requestVoiceLaunch({ argv: args.slice(3), log })' \
+                  'launch.track(child);'
+                do
+                  grep -Fq "$needle" "$mac" ||
+                    fail "mac.ts is not wired to the host helper ('$needle' absent)"
+                done
+
+                # The sandbox never hands an app to LaunchServices itself, and the
+                # app bundle/executable are the helper's to choose -- never
+                # picrophone's to send.
+                if grep -Fq 'spawn("open"' "$mac"; then
+                  fail "mac.ts still spawns open directly"
+                fi
+                if grep -Fq 'args.slice(0)' "$mac"; then
+                  fail "mac.ts sends the app bundle to the host helper"
+                fi
+
+                touch $out
+              '';
+
+          # picrophone's wake phrases (see extra-extensions.nix's
+          # picrophoneWakePhrases and IMPLEMENTERS.md "Voice input"). The payload's
+          # decision logic runs under `node --test`, and the index.ts the build
+          # actually ships is asserted to gate every utterance through it -- for a
+          # fresh utterance, for an interruption over our own audio, and without
+          # swallowing the bare stop and mute words.
+          picrophone-wake-phrases =
+            pkgs.runCommand "picrophone-wake-phrases-check"
+              {
+                nativeBuildInputs = [
+                  pkgs.bash
+                  pkgs.coreutils
+                  pkgs.gnugrep
+                  pkgs.nodejs_24
+                ];
+                wakePhrases = self.packages.${system}.pi-extra-extensions.picrophoneWakePhrases;
+                wakePhrasesTest = picrophoneWakePhrasesTest;
+                bundle = self.packages.${system}.pi-extra-extensions;
+              }
+              ''
+                set -eu
+                work="$PWD/work"
+                mkdir -p "$work/home" "$work/tmp"
+                export HOME="$work/home"
+                export TMPDIR="$work/tmp"
+
+                fail() {
+                  echo "picrophone-wake-phrases-check FAIL: $*" >&2
+                  exit 1
+                }
+
+                # Byte-identical to what installPhase writes beside mac.ts.
+                printf '%s' "$wakePhrases" > "$work/wake-phrases.mjs"
+                printf '%s' "$wakePhrasesTest" > "$work/wake-phrases.test.mjs"
+
+                (cd "$work" && node --test wake-phrases.test.mjs) ||
+                  fail "the wake-phrase tests failed"
+
+                native="$bundle/node_modules/picrophone/extension/voice/native"
+                index="$bundle/node_modules/picrophone/extension/index.ts"
+                [ -f "$native/wake-phrases.mjs" ] || fail "the built bundle is missing $native/wake-phrases.mjs"
+                [ -f "$index" ] || fail "the built bundle is missing $index"
+                cmp -s "$work/wake-phrases.mjs" "$native/wake-phrases.mjs" ||
+                  fail "the module beside mac.ts is not the payload this check ran"
+
+                for needle in \
+                  'from "./voice/native/wake-phrases.mjs"' \
+                  'const wake = detectWake(' \
+                  'detectWake(text, wakePhrases(), "start")' \
+                  'const interruption = detectWake(' \
+                  'detectWake(text, wakePhrases(), "anywhere")' \
+                  'wake.rest' \
+                  'if (!wake.heard) {' \
+                  'playChime("blip");' \
+                  'wakeOverride = parsed.phrases;' \
+                  'pi.registerCommand("wake", {'
+                do
+                  grep -Fq "$needle" "$index" ||
+                    fail "index.ts is not wired to the wake phrases ('$needle' absent)"
+                done
+
+                # A bare stop or mute word is still heard without a wake phrase:
+                # the wake gate sits after both, so "stop" and "mute" keep working
+                # as they always did.
+                stop_line=$(grep -n 'if (muted ? containsStopWord(text) : isStopWord(text)) {' "$index" | head -1 | cut -d: -f1)
+                mute_line=$(grep -n 'if (isMuteWord(text)) {' "$index" | head -1 | cut -d: -f1)
+                gate_line=$(grep -n 'const wake = detectWake(' "$index" | head -1 | cut -d: -f1)
+                [ -n "$stop_line" ] && [ -n "$mute_line" ] && [ -n "$gate_line" ] ||
+                  fail "index.ts no longer decides stop, mute and wake in one place"
+                [ "$stop_line" -lt "$gate_line" ] ||
+                  fail "the wake gate runs before the stop word, so a bare stop would be ignored"
+                [ "$mute_line" -lt "$gate_line" ] ||
+                  fail "the wake gate swallowed the bare mute word"
+
+                touch $out
+              '';
+
+          # picrophone's one spoken acknowledgment per thinking turn (see
+          # extra-extensions.nix's picrophoneAckTimer): the timer's state machine
+          # runs under `node --test` on a fake clock, and index.ts is asserted to
+          # replace upstream's hum with it and to cancel it on every outcome.
+          picrophone-ack-timer =
+            pkgs.runCommand "picrophone-ack-timer-check"
+              {
+                nativeBuildInputs = [
+                  pkgs.bash
+                  pkgs.coreutils
+                  pkgs.gnugrep
+                  pkgs.nodejs_24
+                ];
+                ackTimer = self.packages.${system}.pi-extra-extensions.picrophoneAckTimer;
+                ackTimerTest = picrophoneAckTimerTest;
+                bundle = self.packages.${system}.pi-extra-extensions;
+              }
+              ''
+                set -eu
+                work="$PWD/work"
+                mkdir -p "$work/home" "$work/tmp"
+                export HOME="$work/home"
+                export TMPDIR="$work/tmp"
+
+                fail() {
+                  echo "picrophone-ack-timer-check FAIL: $*" >&2
+                  exit 1
+                }
+
+                printf '%s' "$ackTimer" > "$work/ack-timer.mjs"
+                printf '%s' "$ackTimerTest" > "$work/ack-timer.test.mjs"
+
+                (cd "$work" && node --test ack-timer.test.mjs) ||
+                  fail "the acknowledgment timer tests failed"
+
+                native="$bundle/node_modules/picrophone/extension/voice/native"
+                index="$bundle/node_modules/picrophone/extension/index.ts"
+                [ -f "$native/ack-timer.mjs" ] || fail "the built bundle is missing $native/ack-timer.mjs"
+                [ -f "$index" ] || fail "the built bundle is missing $index"
+                cmp -s "$work/ack-timer.mjs" "$native/ack-timer.mjs" ||
+                  fail "the module beside mac.ts is not the payload this check ran"
+
+                for needle in \
+                  'from "./voice/native/ack-timer.mjs"' \
+                  'startAcknowledgment(ctx);' \
+                  'stopAcknowledgment("the reply started speaking");' \
+                  'stopAcknowledgment("the turn ended");' \
+                  'stopAcknowledgment("voice mode stopped");' \
+                  'stopAcknowledgment("speech was interrupted");' \
+                  'ack?.cancel(reason);' \
+                  'acknowledge: (phrase) => enqueueSpeak(phrase, ctx, "acknowledgment"),'
+                do
+                  grep -Fq "$needle" "$index" ||
+                    fail "index.ts is not wired to the acknowledgment ('$needle' absent)"
+                done
+
+                # The phrase is spoken through the reply queue, which is what keeps
+                # one sound from starting on top of another.
+                [ "$(grep -Fc 'stopAcknowledgment("the reply started speaking");' "$index")" -ge 2 ] ||
+                  fail "a reply no longer cancels the pending acknowledgment"
+
+                # The hum is gone, not merely unused.
+                for gone in 'cues?.hum()' 'stopHum' 'humming';
+                do
+                  if grep -Fq "$gone" "$index"; then
+                    fail "index.ts still carries the hum ('$gone' present)"
+                  fi
+                done
+
+                touch $out
+              '';
+
+          # picrophone's system voice settings (see extra-extensions.nix's
+          # picrophoneVoiceConfig): the config-compatibility rules run under
+          # `node --test`, and the built index.ts, mac.ts and system.ts are asserted
+          # to carry the voice and the rate out to the host helper -- never to a
+          # local process.
+          picrophone-voice-settings =
+            pkgs.runCommand "picrophone-voice-settings-check"
+              {
+                nativeBuildInputs = [
+                  pkgs.bash
+                  pkgs.coreutils
+                  pkgs.gnugrep
+                  pkgs.nodejs_24
+                ];
+                voiceConfig = self.packages.${system}.pi-extra-extensions.picrophoneVoiceConfig;
+                voiceConfigTest = picrophoneVoiceConfigTest;
+                wakePhrases = self.packages.${system}.pi-extra-extensions.picrophoneWakePhrases;
+                helper = ./voice-launch-helper/main.go;
+                bundle = self.packages.${system}.pi-extra-extensions;
+              }
+              ''
+                set -eu
+                work="$PWD/work"
+                mkdir -p "$work/home" "$work/tmp"
+                export HOME="$work/home"
+                export TMPDIR="$work/tmp"
+
+                fail() {
+                  echo "picrophone-voice-settings-check FAIL: $*" >&2
+                  exit 1
+                }
+
+                printf '%s' "$voiceConfig" > "$work/voice-config.mjs"
+                printf '%s' "$wakePhrases" > "$work/wake-phrases.mjs"
+                printf '%s' "$voiceConfigTest" > "$work/voice-config.test.mjs"
+
+                (cd "$work" && node --test voice-config.test.mjs) ||
+                  fail "the voice settings tests failed"
+
+                native="$bundle/node_modules/picrophone/extension/voice/native"
+                index="$bundle/node_modules/picrophone/extension/index.ts"
+                mac="$native/mac.ts"
+                system="$bundle/node_modules/picrophone/extension/voice/tts/system.ts"
+                protocol="$bundle/node_modules/picrophone/extension/voice/protocol.ts"
+                for f in "$native/voice-config.mjs" "$index" "$mac" "$system" "$protocol";
+                do
+                  [ -f "$f" ] || fail "the built bundle is missing $f"
+                done
+                cmp -s "$work/voice-config.mjs" "$native/voice-config.mjs" ||
+                  fail "the module beside mac.ts is not the payload this check ran"
+
+                for needle in \
+                  'from "./voice/native/voice-config.mjs"' \
+                  'system: Type.Optional(' \
+                  'rate: Type.Optional(Type.Number({ minimum: TTS_RATE_MIN, maximum: TTS_RATE_MAX })),' \
+                  'phrases: Type.Optional(' \
+                  'system: { voice: DEFAULT_TTS_VOICE, rate: DEFAULT_TTS_RATE }' \
+                  'wake: { phrases: DEFAULT_WAKE_PHRASES.slice() }' \
+                  'const settings = resolveVoiceSettings(cfg);' \
+                  'voiceId: settings.voice, rate: settings.rate' \
+                  'resolveVoiceSettings(readConfig().config).wakePhrases' \
+                  '...systemSpeak(), warn'
+                do
+                  grep -Fq "$needle" "$index" ||
+                    fail "index.ts does not carry the voice settings ('$needle' absent)"
+                done
+
+                # The stack's own default voice is a named constant, it is what the
+                # seeded file carries, and the host helper accepts it: its pattern
+                # allows letters, digits, space and . _ : - up to 64 characters.
+                grep -Fq 'DEFAULT_TTS_VOICE = "com.apple.voice.compact.en-GB.Daniel"' "$work/voice-config.mjs" ||
+                  fail "the stack no longer defaults to the installed compact en-GB voice"
+                printf '%s' 'com.apple.voice.compact.en-GB.Daniel' |
+                  grep -Eq '^[A-Za-z0-9 ._:-]{1,64}$' ||
+                  fail "the default voice is not a voice identifier the host helper accepts"
+                grep -Fq 'ttsVoicePattern' "$helper" ||
+                  fail "the host helper no longer validates the voice identifier"
+
+                # The voice and the rate reach the helper's request, and nothing
+                # in the sandbox builds them into a command line.
+                grep -Fq 'rate?: number;' "$protocol" || fail "SpeakOptions has no rate"
+                grep -Fq 'voiceId: opts.voiceId, rate: opts.rate, warn: opts.warn' "$system" ||
+                  fail "the system provider does not pass the voice and rate on"
+                grep -Fq 'rate: opts.rate,' "$mac" || fail "mac.ts does not hand the rate to the helper"
+                if grep -Fq 'args.push("--rate"' "$mac"; then
+                  fail "mac.ts still builds a tts command line inside the sandbox"
+                fi
+
+                # The window the extension normalizes a rate into is the window the
+                # host helper accepts: the two are written in different languages,
+                # and a rate the extension allows must never be refused on the way
+                # through the helper.
+                grep -Fq 'TTS_RATE_MIN = 0.5' "$work/voice-config.mjs" ||
+                  fail "the extension's rate window no longer starts at 0.5"
+                grep -Fq 'TTS_RATE_MAX = 2.0' "$work/voice-config.mjs" ||
+                  fail "the extension's rate window no longer ends at 2.0"
+                grep -Fq 'ttsRateMin = 0.5' "$helper" ||
+                  fail "the host helper's rate window no longer starts at 0.5"
+                grep -Fq 'ttsRateMax = 2.0' "$helper" ||
+                  fail "the host helper's rate window no longer ends at 2.0"
+
+                # The rate a request names is a factor of each engine's own
+                # default, and the helper owns the translation: a native AV rate
+                # and a words-per-minute integer are what reach picrophone's argv,
+                # never the factor itself.
+                grep -Fq 'avDefaultRate = 0.5' "$helper" ||
+                  fail "the host helper's AV default rate is no longer 0.5"
+                grep -Fq 'sayDefaultWPM = 175' "$helper" ||
+                  fail "the host helper's say default rate is no longer 175 words per minute"
+                grep -Fq 'nativeRate(o.engine, o.rate)' "$helper" ||
+                  fail "the host helper no longer translates the rate factor before its argv"
+
+                # The notice names the engines the rate does not reach, so a qwen
+                # or auto session is never told it speaks at a rate of its own.
+                grep -Fq 'only av and say have a rate' "$work/voice-config.mjs" ||
+                  fail "the voice notice no longer says which engines take a rate"
+
+                touch $out
+              '';
+
+          # picrophone's conversational follow-up window (see extra-extensions.nix's
+          # picrophoneFollowUpWindow): the window's state machine runs under
+          # `node --test` on a fake clock, and index.ts is asserted to open it from
+          # a finished reply only and to close it on every outcome.
+          picrophone-follow-up-window =
+            pkgs.runCommand "picrophone-follow-up-window-check"
+              {
+                nativeBuildInputs = [
+                  pkgs.bash
+                  pkgs.coreutils
+                  pkgs.gnugrep
+                  pkgs.nodejs_24
+                ];
+                followUpWindow = self.packages.${system}.pi-extra-extensions.picrophoneFollowUpWindow;
+                followUpWindowTest = picrophoneFollowUpWindowTest;
+                bundle = self.packages.${system}.pi-extra-extensions;
+              }
+              ''
+                set -eu
+                work="$PWD/work"
+                mkdir -p "$work/home" "$work/tmp"
+                export HOME="$work/home"
+                export TMPDIR="$work/tmp"
+
+                fail() {
+                  echo "picrophone-follow-up-window-check FAIL: $*" >&2
+                  exit 1
+                }
+
+                printf '%s' "$followUpWindow" > "$work/follow-up-window.mjs"
+                printf '%s' "$followUpWindowTest" > "$work/follow-up-window.test.mjs"
+
+                (cd "$work" && node --test follow-up-window.test.mjs) ||
+                  fail "the follow-up window tests failed"
+
+                native="$bundle/node_modules/picrophone/extension/voice/native"
+                index="$bundle/node_modules/picrophone/extension/index.ts"
+                [ -f "$native/follow-up-window.mjs" ] || fail "the built bundle is missing $native/follow-up-window.mjs"
+                [ -f "$index" ] || fail "the built bundle is missing $index"
+                cmp -s "$work/follow-up-window.mjs" "$native/follow-up-window.mjs" ||
+                  fail "the module beside mac.ts is not the payload this check ran"
+
+                for needle in \
+                  'from "./voice/native/follow-up-window.mjs"' \
+                  'createFollowUpWindow({ windowMs: FOLLOW_UP_WINDOW_MS })' \
+                  'if (!replySpoken) return;' \
+                  'followUp.arm();' \
+                  'if (kind === "reply") replySpoken = true;' \
+                  'enqueueSpeak(phrase, ctx, "acknowledgment")' \
+                  'if (!followUp.isOpen()) break;' \
+                  'followUp.close("the next turn started");' \
+                  'followUp.close("speech was interrupted");' \
+                  'followUp.close("voice mode stopped");' \
+                  'replySpoken = false;'
+                do
+                  grep -Fq "$needle" "$index" ||
+                    fail "index.ts is not wired to the follow-up window ('$needle' absent)"
+                done
+
+                # Only a reply opens it, so an acknowledgment never does: the
+                # acknowledgment is queued as itself and the window's own arm
+                # point is guarded by whether a reply spoke this turn.
+                [ "$(grep -Fc 'enqueueSpeak(phrase, ctx, "acknowledgment")' "$index")" = 1 ] ||
+                  fail "the acknowledgment is no longer queued as an acknowledgment"
+                [ "$(grep -Fc 'replySpoken = true;' "$index")" = 1 ] ||
+                  fail "the reply is recorded in more than one place"
+
+                # Exactly two reply outcomes arm it, and nowhere else does.
+                [ "$(grep -Fc 'openFollowUp();' "$index")" = 2 ] ||
+                  fail "index.ts does not arm the follow-up window at both reply outcomes"
+                [ "$(grep -Fc 'followUp.close(' "$index")" = 3 ] ||
+                  fail "index.ts does not close the follow-up window on a new turn, a barge-in and voice off"
+                [ "$(grep -Fc 'if (!followUp.isOpen()) break;' "$index")" = 1 ] ||
+                  fail "the follow-up window is consulted nowhere but the wake gate"
+
+                # Bare stop and mute still come first, and the window only decides
+                # what happens after the wake gate found no phrase.
+                stop_line=$(grep -n 'if (muted ? containsStopWord(text) : isStopWord(text)) {' "$index" | head -1 | cut -d: -f1)
+                mute_line=$(grep -n 'if (isMuteWord(text)) {' "$index" | head -1 | cut -d: -f1)
+                gate_line=$(grep -n 'const wake = detectWake(' "$index" | head -1 | cut -d: -f1)
+                follow_line=$(grep -n 'if (!followUp.isOpen()) break;' "$index" | head -1 | cut -d: -f1)
+                [ -n "$stop_line" ] && [ -n "$mute_line" ] && [ -n "$gate_line" ] && [ -n "$follow_line" ] ||
+                  fail "index.ts no longer decides stop, mute and the wake gate in one place"
+                [ "$stop_line" -lt "$follow_line" ] ||
+                  fail "the follow-up window runs before the stop word"
+                [ "$mute_line" -lt "$follow_line" ] ||
+                  fail "the follow-up window swallowed the bare mute word"
+                [ "$gate_line" -lt "$follow_line" ] ||
+                  fail "the follow-up window runs before the wake gate"
 
                 touch $out
               '';
@@ -314,6 +3143,23 @@
               runHook postCheck
             '';
           };
+
+          # Host-side launcher for picrophone's macOS voice app (see
+          # voice-launch-helper/main.go). Started only by a --voice foreground
+          # launch; stdlib-only, so there is nothing to vendor.
+          voice-launch-helper = pkgs.buildGoModule {
+            pname = "voice-launch-helper";
+            version = "0.1.0";
+            src = ./voice-launch-helper;
+            vendorHash = null;
+
+            doCheck = true;
+            checkPhase = ''
+              runHook preCheck
+              go test ./...
+              runHook postCheck
+            '';
+          };
         };
 
         apps = {
@@ -338,6 +3184,9 @@
                 export PI_STACK_PI_BIN=${pkgsUnstable.pi-coding-agent}/bin/pi
                 export PI_STACK_JQ_BIN=${pkgs.jq}/bin/jq
                 export PI_STACK_APPROVAL_HELPER_BIN=${self.packages.${system}.approval-helper}/bin/approval-helper
+                export PI_STACK_VOICE_LAUNCH_HELPER_BIN=${
+                  self.packages.${system}.voice-launch-helper
+                }/bin/voice-launch-helper
                 export PI_STACK_EXTRA_PKGS="${pkgs.lib.concatMapStringsSep " " (p: "${p}") extraPackages}"
                 export PI_STACK_EXTRA_PATH="${pkgs.lib.makeBinPath extraPackages}"
               ''

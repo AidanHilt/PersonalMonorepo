@@ -51,7 +51,11 @@
 #      order-preserving dedupe used for the store-path closure above, and
 #      only when at least one --exec-dir is given, so a base profile
 #      without command_policies.executable_dirs never grows an empty list.
-#   8. Validates the result is well-formed JSON and writes it atomically
+#   8. Appends every --unix-socket path to filesystem.unix_socket (the
+#      CONNECT grant), creating that array when the base profile has none.
+#      This is how a per-launch host-side socket (the voice launch helper's)
+#      becomes reachable without granting a directory-wide range.
+#   9. Validates the result is well-formed JSON and writes it atomically
 #      (temp file + `mv` within the same directory as --out).
 #
 # A closure lookup can be overridden (for testing, or to avoid depending on
@@ -66,7 +70,7 @@ Usage: gen-profile.sh --base <work.base.json> --out <file> \
   --webhook-url <url> --workdir <path> \
   [--add <path>]... [--clone <path>]... [--state-dir <path>] \
   [--read <path>]... [--allow-var NAME]... [--exec-dir <path>]... \
-  [--os linux|darwin]
+  [--unix-socket <path>]... [--os linux|darwin]
        gen-profile.sh --self-test
 
   --allow-var NAME   Allow-list the environment variable NAME in the
@@ -80,6 +84,11 @@ Usage: gen-profile.sh --base <work.base.json> --out <file> \
                       git's libexec/git-core), which nono's tool sandbox
                       denies for exec unless they are reachable through
                       PATH or listed in executable_dirs.
+  --unix-socket PATH Append PATH to filesystem.unix_socket -- the CONNECT
+                      grant -- (repeatable), creating that array if the
+                      base profile has none. Used for a per-launch host
+                      socket (the voice launch helper's), so the grant names
+                      exactly one path instead of a directory range.
 EOF
 }
 
@@ -94,6 +103,7 @@ CLONE_PATHS=()
 READ_PATHS=()
 ALLOW_VARS=()
 EXEC_DIRS=()
+UNIX_SOCKETS=()
 SELF_TEST=0
 
 # validate_var_name: rejects an --allow-var NAME that is not a plausible
@@ -149,6 +159,10 @@ while [[ $# -gt 0 ]]; do
     ;;
   --exec-dir)
     EXEC_DIRS+=("${2:?--exec-dir requires a path argument}")
+    shift 2
+    ;;
+  --unix-socket)
+    UNIX_SOCKETS+=("${2:?--unix-socket requires a path argument}")
     shift 2
     ;;
   --os)
@@ -211,7 +225,7 @@ build_profile() {
   shift 6
 
   local read_paths=() add_paths=() clone_paths=() allow_var_names=()
-  local exec_dir_paths=()
+  local exec_dir_paths=() unix_socket_paths=()
   local section=read
   local arg
   for arg in "$@"; do
@@ -221,6 +235,7 @@ build_profile() {
       add) section=clone ;;
       clone) section=allow_var ;;
       allow_var) section=exec_dir ;;
+      exec_dir) section=unix_socket ;;
       esac
       continue
     fi
@@ -230,6 +245,7 @@ build_profile() {
     clone) clone_paths+=("$arg") ;;
     allow_var) allow_var_names+=("$arg") ;;
     exec_dir) exec_dir_paths+=("$arg") ;;
+    unix_socket) unix_socket_paths+=("$arg") ;;
     esac
   done
 
@@ -259,7 +275,11 @@ build_profile() {
   exec_dirs_file="$(mktemp)"
   local exec_dirs_profile
   exec_dirs_profile="$(mktemp)"
-  trap 'rm -f "${tmp_profile:-}" "${reads_file:-}" "${merged_file:-}" "${cp_file:-}" "${allow_vars_file:-}" "${exec_dirs_file:-}" "${exec_dirs_profile:-}"; trap - RETURN' RETURN
+  local unix_sockets_file
+  unix_sockets_file="$(mktemp)"
+  local unix_sockets_profile
+  unix_sockets_profile="$(mktemp)"
+  trap 'rm -f "${tmp_profile:-}" "${reads_file:-}" "${merged_file:-}" "${cp_file:-}" "${allow_vars_file:-}" "${exec_dirs_file:-}" "${exec_dirs_profile:-}" "${unix_sockets_file:-}" "${unix_sockets_profile:-}"; trap - RETURN' RETURN
 
   process_read_arg() {
     local rp="$1" closure_out
@@ -361,8 +381,24 @@ build_profile() {
     cp "$allow_vars_file" "$exec_dirs_profile"
   fi
 
-  # Step 8: validate and write atomically.
-  if ! jq empty "$exec_dirs_profile" 2>/dev/null; then
+  # Step 8: filesystem.unix_socket (the CONNECT grant) gains every
+  # --unix-socket path, merged with whatever the base profile already lists
+  # through the same order-preserving dedupe. Nothing is written when no
+  # --unix-socket is given, so a base profile never grows a changed list.
+  if [[ "${#unix_socket_paths[@]}" -gt 0 ]]; then
+    {
+      jq -r '(.filesystem.unix_socket // []) | .[]' "$exec_dirs_profile"
+      printf '%s\n' "${unix_socket_paths[@]}"
+    } | order_preserving_dedupe >"$unix_sockets_file"
+    jq --rawfile sockets "$unix_sockets_file" '
+      .filesystem.unix_socket = ($sockets | split("\n") | map(select(length > 0)))
+    ' "$exec_dirs_profile" >"$unix_sockets_profile"
+  else
+    cp "$exec_dirs_profile" "$unix_sockets_profile"
+  fi
+
+  # Step 9: validate and write atomically.
+  if ! jq empty "$unix_sockets_profile" 2>/dev/null; then
     echo "gen-profile.sh: generated profile is not valid JSON" >&2
     return 1
   fi
@@ -371,7 +407,7 @@ build_profile() {
   out_dir="$(dirname "$out")"
   mkdir -p "$out_dir"
   out_tmp="$(mktemp "$out_dir/.gen-profile.XXXXXX")"
-  mv "$exec_dirs_profile" "$out_tmp"
+  mv "$unix_sockets_profile" "$out_tmp"
   mv -f "$out_tmp" "$out"
 }
 
@@ -509,7 +545,8 @@ EOF
   GEN_PROFILE_CLOSURE_CMD="bash $fake_closure" build_profile \
     "$out_darwin" "$base" "http://127.0.0.1:9999/tok" "darwin" \
     "$tmp_dir/workdir" "" \
-    "/nix/store/good-closure-root" "$tmp_dir/plain-read2" -- -- >/dev/null
+    "/nix/store/good-closure-root" "$tmp_dir/plain-read2" -- -- -- -- -- \
+    "$tmp_dir/launch.sock" >/dev/null
 
   local reads_darwin
   reads_darwin="$(jq -c '.filesystem.read' "$out_darwin")"
@@ -536,6 +573,25 @@ EOF
   exec_dirs_darwin="$(jq -c '.command_policies.executable_dirs' "$out_darwin")"
   if [[ "$exec_dirs_darwin" != "null" ]]; then
     echo "self-test FAIL: command_policies.executable_dirs was added without any --exec-dir: $exec_dirs_darwin" >&2
+    fail=1
+  fi
+
+  # --unix-socket paths land in filesystem.unix_socket -- the connect grant --
+  # after whatever the base profile already listed.
+  local unix_sockets_darwin
+  unix_sockets_darwin="$(jq -c '.filesystem.unix_socket' "$out_darwin")"
+  local expected_unix_sockets_darwin="[\"$tmp_dir/launch.sock\"]"
+  if [[ "$unix_sockets_darwin" != "$expected_unix_sockets_darwin" ]]; then
+    echo "self-test FAIL: filesystem.unix_socket mismatch: got $unix_sockets_darwin want $expected_unix_sockets_darwin" >&2
+    fail=1
+  fi
+
+  # No --unix-socket at all: the base profile's own list comes through
+  # unchanged (here: still empty), never a rewritten or invented one.
+  local unix_sockets_linux
+  unix_sockets_linux="$(jq -c '.filesystem.unix_socket' "$out_linux")"
+  if [[ "$unix_sockets_linux" != "[]" ]]; then
+    echo "self-test FAIL: filesystem.unix_socket changed without any --unix-socket: $unix_sockets_linux" >&2
     fail=1
   fi
 
@@ -617,6 +673,12 @@ main() {
   for ed in "${EXEC_DIRS[@]:-}"; do
     [ -n "$ed" ] || continue
     args+=("$ed")
+  done
+  args+=("--")
+  local us
+  for us in "${UNIX_SOCKETS[@]:-}"; do
+    [ -n "$us" ] || continue
+    args+=("$us")
   done
 
   build_profile "$OUT" "$BASE" "$WEBHOOK_URL" "$os" "$WORKDIR" "$STATE_DIR" "${args[@]}"

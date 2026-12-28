@@ -5,6 +5,13 @@
 
 set -euo pipefail
 
+# Dispatch slots IMPLEMENT-1..IMPLEMENT-$MAX_DISPATCH_SLOTS: one per-dispatch
+# agent definition (and one isolated worktree) each. Must stay in sync with
+# the worktreeAgents list in
+# nix/agentic-ai-stack/config/agent/subagents-worktrees.json -- that's what
+# actually gives each slot its own worktree.
+MAX_DISPATCH_SLOTS=10
+
 show_help() {
   cat <<'EOF'
 Usage:
@@ -12,6 +19,7 @@ Usage:
                      [--new-paths <list>] [--style-guide <text>] [--notes <text>] \
                      [--research <text>] [--tools <comma-list>]
   agent-plan-create frontmatter <agent-file.md> key=value [key=value ...] [--allow-bash <cmd>]
+  agent-plan-create frontmatter --slot <n> key=value [key=value ...] [--allow-bash <cmd>]
 
 Primary mode: writes a self-contained IMPLEMENT-subagent plan file to
 /tmp/pi-agent-plans/IMPLEMENT-<n>.md and prints ONLY that absolute path to
@@ -27,7 +35,7 @@ doing anything else, e.g.:
   contains your complete implementation plan and validation command.
 
 It also allocates a per-dispatch agent definition: it picks the first free
-slot n in 1..MAX_SLOTS for which ${agents_dir}/IMPLEMENT-n.md does not
+slot n in 1..MAX_DISPATCH_SLOTS for which ${agents_dir}/IMPLEMENT-n.md does not
 already exist (agents_dir resolves to
 ${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/agents), copies the global
 ${agents_dir}/IMPLEMENT.md template to ${agents_dir}/IMPLEMENT-n.md, and
@@ -96,7 +104,14 @@ frontmatter keys and the body untouched, and/or grants an exact-match bash
 allow rule via `--allow-bash <cmd>` (sets
 `.permission.bash["<cmd>"] = "allow"`, written as a single-line
 double-quoted mapping key so the pi permission system can parse it -- see
-the --allow-bash case in run_frontmatter for why). Requires the "yq"
+the --allow-bash case in run_frontmatter for why). The target is named
+either by an explicit .md path or by `--slot <n>`, which resolves to
+${agents_dir}/IMPLEMENT-<n>.md -- the per-dispatch definition the primary
+mode allocates -- using the same agents_dir resolution and the same
+1..MAX_DISPATCH_SLOTS pool, so amending a dispatch's permissions never needs
+the agents directory path. A missing --slot value, a slot that is not a
+number in that range, or a slot whose definition does not exist is a hard
+error before anything is written. Requires the "yq"
 (mikefarah/yq) binary on PATH. Refuses to operate on non-.md files. Refuses to write
 outside the detected repository UNLESS the target file is inside the
 resolved agents_dir (${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/agents) --
@@ -313,13 +328,8 @@ run_create() {
     exit 1
   fi
 
-  # MAX_SLOTS must stay in sync with the worktreeAgents list in
-  # nix/agentic-ai-stack/config/agent/subagents-worktrees.json (updated in
-  # a separate, parallel dispatch) -- that's what actually gives each of
-  # IMPLEMENT-1..IMPLEMENT-MAX_SLOTS its own isolated worktree.
-  local MAX_SLOTS=10
   local slot="" n per_dispatch_file
-  for ((n = 1; n <= MAX_SLOTS; n++)); do
+  for ((n = 1; n <= MAX_DISPATCH_SLOTS; n++)); do
     if [[ ! -e "$agents_dir/IMPLEMENT-$n.md" ]]; then
       slot="$n"
       break
@@ -327,7 +337,7 @@ run_create() {
   done
 
   if [[ -z "$slot" ]]; then
-    print_error "All dispatch slots (IMPLEMENT-1..IMPLEMENT-$MAX_SLOTS) are taken. Wait for one to finish (its agent file and plan file are removed on completion by 'agent-stage --slot <n>'), or clean up a stale ${agents_dir}/IMPLEMENT-<n>.md yourself, then retry."
+    print_error "All dispatch slots (IMPLEMENT-1..IMPLEMENT-$MAX_DISPATCH_SLOTS) are taken. Wait for one to finish (its agent file and plan file are removed on completion by 'agent-stage --slot <n>'), or clean up a stale ${agents_dir}/IMPLEMENT-<n>.md yourself, then retry."
     exit 1
   fi
 
@@ -454,37 +464,64 @@ run_create() {
 run_frontmatter() {
   if [[ $# -lt 2 ]]; then
     print_error "Usage: agent-plan-create frontmatter <agent-file.md> key=value [key=value ...] [--allow-bash <cmd>]"
+    print_error "       agent-plan-create frontmatter --slot <n> key=value [key=value ...] [--allow-bash <cmd>]"
     exit 1
   fi
-
-  local agent_file_arg="$1"
-  shift
 
   if ! command -v yq >/dev/null 2>&1; then
     print_error "'yq' (mikefarah/yq) is required on PATH for frontmatter merging but was not found"
     exit 1
   fi
 
-  case "$agent_file_arg" in
-  *.md) ;;
-  *)
-    print_error "Refusing to operate on '$agent_file_arg': not a .md file"
-    exit 1
-    ;;
-  esac
-
-  local agent_file
-  agent_file="$(resolve_path "$agent_file_arg")"
-
-  if [[ ! -f "$agent_file" ]]; then
-    print_error "'$agent_file' does not exist"
-    exit 1
-  fi
-
   local agents_dir
   agents_dir="$(resolve_agents_dir)"
 
-  echo "$agents_dir"
+  # The target is either an explicit .md path or --slot <n>, which resolves to
+  # the per-dispatch definition ${agents_dir}/IMPLEMENT-<n>.md through the same
+  # agents_dir resolution and slot pool the primary mode allocates from.
+  local agent_file slot=""
+  if [[ "$1" == "--slot" ]]; then
+    if [[ -z "${2:-}" ]]; then
+      print_error "--slot requires a value"
+      exit 1
+    fi
+    slot="$2"
+    shift 2
+
+    # Short-circuit so the arithmetic only ever sees a numeric slot.
+    if [[ ! "$slot" =~ ^[1-9][0-9]*$ ]] || ((slot > MAX_DISPATCH_SLOTS)); then
+      print_error "Invalid slot '$slot': expected a number in 1..$MAX_DISPATCH_SLOTS"
+      exit 1
+    fi
+
+    if [[ $# -lt 1 ]]; then
+      print_error "--slot needs at least one key=value pair or --allow-bash rule to merge"
+      exit 1
+    fi
+
+    agent_file="$agents_dir/IMPLEMENT-$slot.md"
+    if [[ ! -f "$agent_file" ]]; then
+      print_error "Dispatch slot IMPLEMENT-$slot is not allocated: '$agent_file' does not exist"
+      print_error "The primary mode allocates the first free slot in 1..$MAX_DISPATCH_SLOTS, and 'agent-stage --slot <n>' frees one on a successful stage."
+      exit 1
+    fi
+  else
+    case "$1" in
+    *.md) ;;
+    *)
+      print_error "Refusing to operate on '$1': not a .md file"
+      exit 1
+      ;;
+    esac
+
+    agent_file="$(resolve_path "$1")"
+    shift
+
+    if [[ ! -f "$agent_file" ]]; then
+      print_error "'$agent_file' does not exist"
+      exit 1
+    fi
+  fi
 
   case "$agent_file" in
   "$agents_dir"/*) ;; # Inside the per-dispatch agents dir: not part of any
@@ -535,7 +572,6 @@ run_frontmatter() {
       cmd="$2"
       print_debug "Allowing bash command '$cmd'"
 
-      echo "YQ COMMAND: yq eval -i .permission.bash[\"${placeholder_key}\"] = \"allow\" \"$frontmatter_file\"" >/tmp/command-out.txt
       yq eval -i ".permission.bash[\"${placeholder_key}\"] = \"allow\"" "$frontmatter_file"
 
       if ! grep -q -F -- "$placeholder_key" "$frontmatter_file"; then

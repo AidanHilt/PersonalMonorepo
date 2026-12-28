@@ -5,8 +5,8 @@
 # agent_dir_for, plus the live-file-sharing primitives (share_path_check,
 # share_grant, share_release and helpers,
 # git_safe_dir_env/git_author_identity_env, and the
-# RUN_DIR/shared-paths + RUN_DIR/workdir-path + RUN_DIR/profile-flag
-# bookkeeping helpers) used to share -- and later release -- the invoking
+# RUN_DIR/shared-paths + RUN_DIR/workdir-path + RUN_DIR/profile-flag bookkeeping
+# helpers) used to share -- and later release -- the invoking
 # user's workdir and every
 # --add/--clone extra LIVE at its real host path via ACLs, instead of
 # copying it into a pi-owned location. See each function's own comment

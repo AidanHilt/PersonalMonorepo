@@ -148,10 +148,11 @@ both colliding paths.
 
   `touch $out` happens only after the harness exits 0, so a failing
   assertion fails the check. Tests are opt-in and never mocked: a harness
-  exercises the real assembled code. The one harness so far
-  (`scripts/agent/agent-plan-classify/test.sh`) builds temporary fixture
-  trees with `mktemp -d` and only calls the classification/emission
-  functions — no Nix, Git, `agent-validate`, or project formatter/linter.
+  exercises the real assembled code. The two harnesses so far
+  (`scripts/agent/agent-plan-classify/test.sh`,
+  `scripts/agent/agent-plan-create/test.sh`) build temporary fixture trees
+  with `mktemp -d` and only call the real code; nothing invokes Nix, Git,
+  `agent-validate`, or a project formatter/linter.
   Native Go `_test.go` discovery is **not** implemented: a Go leaf's
   tests have to be a `test.sh` harness too.
 - **Check dependency graph**: `leaves.<name>` never references a test;
@@ -332,7 +333,8 @@ project formatter/linter, and a non-zero exit on failure (the check only
 `<leaf-name>-test` and runs as part of
 `nix build .#checks.<system>.agent-validate`. See
 [`scripts/agent/agent-plan-classify/test.sh`](scripts/agent/agent-plan-classify/test.sh)
-for the only example so far.
+and [`scripts/agent/agent-plan-create/test.sh`](scripts/agent/agent-plan-create/test.sh)
+for the harnesses that exist so far.
 
 ### Naming conventions
 
@@ -480,6 +482,15 @@ change (`agent-plan-create`), implements it in an isolated worktree
   plan as repo-relative lists. They are never turned into `agent-validate`
   arguments and no longer appear in the allow rule, so the plan file's
   `## Planning paths` section is descriptive, not executable.
+- **Amending a dispatch's frontmatter.** `agent-plan-create frontmatter`
+  takes its target either as an explicit `.md` path or as `--slot <n>`,
+  which resolves to `${agents_dir}/IMPLEMENT-<n>.md` through the same
+  `${agents_dir}` resolution and the same `1..MAX_DISPATCH_SLOTS` pool the
+  primary mode allocates from, so amending a dispatch never needs the
+  agents-directory path. A slot outside that range, or one whose definition
+  does not exist, is a hard error before anything is written. Both forms
+  merge into the existing definition in place (other keys and the body are
+  untouched) and need `yq`.
 - **`agent-format`** owns the `FORMAT` phase (`agent_format_emit_phase`);
   `agent-plan-classify` owns classification, flake ownership, tool
   requirements, and the legacy `LINT`/`BUILD_TEST` emitters plus
