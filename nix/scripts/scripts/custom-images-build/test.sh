@@ -2,12 +2,14 @@
 # Harness for custom-images-build, run as the flake check
 # "custom-images-build-test" (see mkTest in nix/scripts/flake.nix).
 #
-# The real built script runs against mocks for git, nix and crane, handed to it
-# through its documented CUSTOM_IMAGES_BUILD_{GIT,NIX,CRANE} overrides: nothing
-# here reads a Nix store, builds an image or contacts a registry. Every mock
-# call appends one line to a shared call log, which is what the ordering and
-# "which refs were written" assertions are made against. MOCK_* variables drive
-# the scenarios.
+# The real built script runs against mocks for git, nix, crane and
+# keepass-retrieve-secret, handed to it through its documented
+# CUSTOM_IMAGES_BUILD_{GIT,NIX,CRANE,KEEPASS} overrides: nothing here reads a
+# Nix store, builds an image, contacts a registry or opens a KeePass database.
+# Every mock call appends one line to a shared call log, which is what the
+# ordering and "which refs were written" assertions are made against, and the
+# crane and nix mocks copy the registry auth file they are handed so its
+# contents can be checked. MOCK_* variables drive the scenarios.
 #
 # Every run gets its stdin from /dev/null: choosing an image is interactive, so
 # the harness reaches only the prompt's refusal paths.
@@ -185,6 +187,80 @@ assert_ref_written() {
   return 0
 }
 
+authfile_of() {
+  # authfile_of <skopeo|crane>: the auth file that tool was handed, or nothing.
+  local tool="$1" line
+  line="$(grep -m 1 -E -- "^${tool} authfile " "$STATE/calls.log" 2>/dev/null || true)"
+  if [[ -z "$line" ]]; then
+    return 0
+  fi
+  printf '%s' "${line#* authfile }"
+  return 0
+}
+
+assert_private_auth() {
+  # assert_private_auth <label>: skopeo and crane were both handed one auth file,
+  # from the run's own private directory, holding exactly the mocked KeePass
+  # credential.
+  local label="$1" skopeo_file crane_file decoded
+  skopeo_file="$(authfile_of skopeo)"
+  crane_file="$(authfile_of crane)"
+  if [[ -z "$skopeo_file" || -z "$crane_file" ]]; then
+    fail "$label: both the push and crane must be handed an auth file (skopeo='${skopeo_file}' crane='${crane_file}')"
+    dump_state
+    return 0
+  fi
+  if [[ "$skopeo_file" != "$crane_file" ]]; then
+    fail "$label: skopeo and crane must read the same auth file (skopeo='${skopeo_file}' crane='${crane_file}')"
+    dump_state
+  fi
+  case "$skopeo_file" in
+  "$STATE"/tmp/custom-images-build-auth.*/config.json) ;;
+  *)
+    fail "$label: the auth file must live in the run's private temporary directory, got '${skopeo_file}'"
+    dump_state
+    ;;
+  esac
+  if [[ ! -f "$STATE/auth-config.json" ]]; then
+    fail "$label: the auth file's contents were never observed by a publishing tool"
+    dump_state
+    return 0
+  fi
+  # shellcheck disable=SC2016 # this is a jq program, not a shell expansion
+  decoded="$("$JQ" -r --arg registry "$REGISTRY" '.auths[$registry].auth // empty | @base64d' "$STATE/auth-config.json")"
+  if [[ "$decoded" != "${MOCK_PUSH_USER}:${MOCK_PUSH_PASSWORD}" ]]; then
+    fail "$label: the auth file must hold the KeePass Username:Password pair, got '${decoded}'"
+    dump_state
+  fi
+  # Two pushes, one per architecture: neither may go out without the file.
+  assert_log_count "skopeo authfile /" 2 "$label: both architecture pushes are handed the private auth file"
+  return 0
+}
+
+assert_user_auth_config_unchanged() {
+  # assert_user_auth_config_unchanged <label>: the stand-in for the user's own
+  # docker config still holds exactly what it held before the run.
+  local label="$1" expected actual
+  expected="$(printf '{"auths":{"%s":{"auth":"%s"}}}' "$REGISTRY" "$USER_AUTH_SENTINEL")"
+  actual="$(cat "$STATE/home/.docker/config.json" 2>/dev/null || true)"
+  if [[ "$actual" != "$expected" ]]; then
+    fail "$label: the user's own docker config must be left alone, got '${actual}'"
+    dump_state
+  fi
+  return 0
+}
+
+assert_no_private_leftovers() {
+  # assert_no_private_leftovers <label>: the run removed its private directory.
+  local label="$1" leftovers
+  leftovers="$(ls -A "$STATE/tmp" 2>/dev/null || true)"
+  if [[ -n "$leftovers" ]]; then
+    fail "$label: the private auth directory outlived the run: ${leftovers}"
+    dump_state
+  fi
+  return 0
+}
+
 # --- fixture ---------------------------------------------------------------
 
 WORK_DIR="$(mktemp -d)"
@@ -196,6 +272,13 @@ FLAKE="$REPO/nix/custom-images"
 HEAD_SHA="0123456789abcdef0123456789abcdef01234567"
 N2C_REV="76be9608a7f4d6c985d28b0e7be903ae2547df3e"
 IMAGE_REPO="ghcr.io/aidanhilt/it-tools"
+REGISTRY="ghcr.io"
+
+# What the mocked KeePass entry hands back, and a sentinel standing in for the
+# user's own docker config, which the script must never touch.
+MOCK_PUSH_USER="mock-push-user"
+MOCK_PUSH_PASSWORD="mock-push-password-9d4c2b"
+readonly USER_AUTH_SENTINEL="c2VudGluZWwtY29uZmln"
 
 # Set by start_case for the assertion helpers.
 STATE=""
@@ -310,21 +393,81 @@ run)
   if [[ "${1:-}" == "--" ]]; then
     shift
   fi
+  # skopeo's grammar is `skopeo [global options] SUBCOMMAND [subcommand options]
+  # SOURCE DEST`, and --authfile is a copy option rather than a global one. The
+  # mock parses exactly that, so a credential passed in the global position
+  # fails here the way the real binary fails it: FATA unknown flag.
   src=""
   dst=""
-  for arg in "$@"; do
+  authfile=""
+  subcommand=""
+  while [[ $# -gt 0 ]]; do
+    arg="$1"
+    shift
+    if [[ -z "$subcommand" ]]; then
+      case "$arg" in
+      --insecure-policy) continue ;;
+      copy) subcommand=copy ;;
+      --authfile)
+        printf 'FATA[0000] unknown flag: --authfile\n' >&2
+        exit 1
+        ;;
+      *)
+        printf 'FATA[0000] unknown global option or subcommand: %s\n' "$arg" >&2
+        exit 1
+        ;;
+      esac
+      continue
+    fi
     case "$arg" in
-    nix:*) src="${arg#nix:}" ;;
-    docker://*) dst="${arg#docker://}" ;;
+    --authfile)
+      if [[ $# -lt 1 ]]; then
+        printf 'FATA[0000] flag needs an argument: --authfile\n' >&2
+        exit 1
+      fi
+      authfile="$1"
+      shift
+      ;;
+    --*)
+      printf 'FATA[0000] unknown flag for %s: %s\n' "$subcommand" "$arg" >&2
+      exit 1
+      ;;
+    *)
+      if [[ -z "$src" ]]; then
+        src="$arg"
+      elif [[ -z "$dst" ]]; then
+        dst="$arg"
+      else
+        printf 'FATA[0000] unexpected argument: %s\n' "$arg" >&2
+        exit 1
+      fi
+      ;;
     esac
   done
-  if [[ -z "$src" || -z "$dst" ]]; then
-    printf 'nix run %s: unexpected arguments\n' "$flake" >&2
+  if [[ -z "$subcommand" ]]; then
+    printf 'FATA[0000] a subcommand is required\n' >&2
     exit 1
+  fi
+  if [[ "$src" != nix:* ]] || [[ "$dst" != docker://* ]]; then
+    printf 'FATA[0000] copy needs a nix: source and a docker:// destination, got %s and %s\n' "${src:-<none>}" "${dst:-<none>}" >&2
+    exit 1
+  fi
+  src="${src#nix:}"
+  dst="${dst#docker://}"
+  # The auth file skopeo is handed is the only credential the push reads, so it
+  # is copied out before the run removes its directory.
+  if [[ -n "$authfile" ]]; then
+    push_log "skopeo authfile ${authfile}"
+    if [[ ! -f "${state}/auth-config.json" ]]; then
+      cp "$authfile" "${state}/auth-config.json"
+    fi
+  else
+    push_log "skopeo authfile unset"
   fi
   if [[ -n "${MOCK_FAIL_PUSH:-}" ]] && [[ "$dst" == *"$MOCK_FAIL_PUSH"* ]]; then
     push_log "push-failed ${dst}"
-    printf 'denied: copy to %s failed\n' "$dst" >&2
+    # MOCK_PUSH_ERROR stands in for a failure that is not a registry refusal.
+    printf '%s\n' "${MOCK_PUSH_ERROR:-denied: copy to ${dst} failed}" >&2
     exit 1
   fi
   push_log "push ${dst} from ${flake}"
@@ -358,6 +501,16 @@ crane_slug() {
 crane_known() {
   [[ -f "${state}/digest/$(crane_slug "$1")" ]]
 }
+# crane reads the docker config named by DOCKER_CONFIG, so recording that
+# directory is what proves which credential the calls used.
+if [[ -n "${DOCKER_CONFIG:-}" ]] && [[ -f "${DOCKER_CONFIG}/config.json" ]]; then
+  crane_log "crane authfile ${DOCKER_CONFIG}/config.json"
+  if [[ ! -f "${state}/auth-config.json" ]]; then
+    cp "${DOCKER_CONFIG}/config.json" "${state}/auth-config.json"
+  fi
+else
+  crane_log "crane authfile unset"
+fi
 case "${1:-}" in
 digest)
   ref="${2:?crane digest needs a ref}"
@@ -451,17 +604,63 @@ esac
 MOCK
 }
 
+write_mock_keepass() {
+  cat >"$BIN/keepass-retrieve-secret" <<'MOCK'
+#!/bin/bash
+set -euo pipefail
+state="${MOCK_STATE:?MOCK_STATE must be set}"
+keepass_log() {
+  printf '%s\n' "$*" >>"${state}/calls.log"
+}
+field="Password"
+secret_path=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+  --key-name)
+    field="${2:?--key-name needs a value}"
+    shift 2
+    ;;
+  --secret-path)
+    secret_path="${2:?--secret-path needs a value}"
+    shift 2
+    ;;
+  *) exit 1 ;;
+  esac
+done
+keepass_log "keepass ${field} ${secret_path}"
+# The real script prints its [DEBUG] lines to stdout, where they would join a
+# captured value unless the caller pins the level.
+if [[ "${ATILS_LOG_LEVEL:-}" == "DEBUG" ]]; then
+  printf '[DEBUG] Retrieving %s from %s\n' "$field" "$secret_path"
+fi
+if [[ "${MOCK_KEEPASS_FAIL:-}" == "$field" ]]; then
+  printf '[ERROR] mock keepass failure for %s\n' "$field"
+  exit 1
+fi
+case "$field" in
+Username) printf '%s\n' "${MOCK_PUSH_USER:?MOCK_PUSH_USER must be set}" ;;
+Password) printf '%s\n' "${MOCK_PUSH_PASSWORD:?MOCK_PUSH_PASSWORD must be set}" ;;
+*) exit 1 ;;
+esac
+MOCK
+}
+
 write_mock_git
 write_mock_nix
 write_mock_crane
-chmod +x "$BIN/git" "$BIN/nix" "$BIN/crane"
+write_mock_keepass
+chmod +x "$BIN/git" "$BIN/nix" "$BIN/crane" "$BIN/keepass-retrieve-secret"
 
 start_case() {
-  # start_case <name>: fresh mock state and output file for one scenario.
+  # start_case <name>: fresh mock state, output file, HOME and TMPDIR for one
+  # scenario. HOME holds a stand-in for the user's own docker config, and TMPDIR
+  # is where the script's private auth directory has to appear and disappear.
   STATE="$WORK_DIR/state-$1"
   OUT="$WORK_DIR/out-$1.log"
   rm -rf "$STATE"
-  mkdir -p "$STATE"
+  mkdir -p "$STATE" "$STATE/home/.docker" "$STATE/tmp"
+  printf '{"auths":{"%s":{"auth":"%s"}}}\n' "$REGISTRY" "$USER_AUTH_SENTINEL" \
+    >"$STATE/home/.docker/config.json"
 }
 
 run_case() {
@@ -482,10 +681,15 @@ run_case() {
   export MOCK_BUILD_OUTPUT="${MOCK_BUILD_OUTPUT:-}"
   export MOCK_PLATFORM_ARCH="${MOCK_PLATFORM_ARCH:-}"
   export MOCK_INDEX_EXTRA="${MOCK_INDEX_EXTRA:-}"
+  export MOCK_KEEPASS_FAIL="${MOCK_KEEPASS_FAIL:-}"
+  export MOCK_PUSH_ERROR="${MOCK_PUSH_ERROR:-}"
+  export MOCK_PUSH_USER
+  export MOCK_PUSH_PASSWORD
   export CUSTOM_IMAGES_BUILD_GIT="$BIN/git"
   export CUSTOM_IMAGES_BUILD_NIX="$BIN/nix"
   export CUSTOM_IMAGES_BUILD_CRANE="$BIN/crane"
-  if "$SCRIPT" "$@" >"$OUT" 2>&1 </dev/null; then
+  export CUSTOM_IMAGES_BUILD_KEEPASS="$BIN/keepass-retrieve-secret"
+  if HOME="$STATE/home" TMPDIR="$STATE/tmp" "$SCRIPT" "$@" >"$OUT" 2>&1 </dev/null; then
     status=0
   else
     status=$?
@@ -562,6 +766,74 @@ scenario_publish() {
   assert_log_absent "crane delete" "publish: no manifest is ever deleted"
 }
 
+# --- credentials -----------------------------------------------------------
+
+# Publishing logs in with the Username and Password fields of the Miura push
+# entry, and only through a private auth file both tools read, which the run
+# then removes.
+scenario_credentials() {
+  local status
+  start_case credentials
+  status="$(run_case "feature/creds" 0 it-tools)"
+
+  assert_status "$status" 0 "credentials: exit status"
+  assert_log_contains "keepass Username Server/Miura Dev Push Secret" "credentials: the Username field of the Miura push entry is read"
+  assert_log_contains "keepass Password Server/Miura Dev Push Secret" "credentials: the Password field of the Miura push entry is read"
+  assert_call_order "keepass Username" "nix build path:${FLAKE}#packages.x86_64-linux.it-tools" "credentials: the credential is read before anything is built"
+  assert_call_order "keepass Password" "push ${IMAGE_REPO}:feature-creds-x86_64-linux from " "credentials: the credential is read before anything is pushed"
+  assert_private_auth "credentials"
+  assert_user_auth_config_unchanged "credentials"
+  assert_log_absent "$MOCK_PUSH_PASSWORD" "credentials: the password never reaches a tool's argument list or log"
+  assert_log_absent "authfile unset" "credentials: no publishing tool runs without the private auth file"
+  assert_output_absent "$MOCK_PUSH_PASSWORD" "credentials: the password is never printed"
+  assert_output_absent "$MOCK_PUSH_USER:" "credentials: the encoded credential is never printed"
+  assert_output_absent "write:packages" "credentials: a successful push is not reported as a permission refusal"
+  assert_no_private_leftovers "credentials"
+}
+
+# keepass-retrieve-secret prints [DEBUG] lines to stdout, so a DEBUG run must not
+# let them into the captured credential -- and the run must still succeed.
+scenario_debug_log_level() {
+  local status prior
+  prior="${ATILS_LOG_LEVEL-__unset__}"
+  export ATILS_LOG_LEVEL=DEBUG
+  start_case debug-log-level
+  status="$(run_case "feature/debug" 0 it-tools)"
+  if [[ "$prior" == "__unset__" ]]; then
+    unset ATILS_LOG_LEVEL
+  else
+    export ATILS_LOG_LEVEL="$prior"
+  fi
+
+  assert_status "$status" 0 "DEBUG log level: exit status"
+  assert_private_auth "DEBUG log level"
+  assert_log_absent "$MOCK_PUSH_PASSWORD" "DEBUG log level: the password never reaches a tool's argument list or log"
+  assert_output_absent "$MOCK_PUSH_PASSWORD" "DEBUG log level: the password is never printed"
+  assert_no_private_leftovers "DEBUG log level"
+}
+
+# A credential that cannot be read aborts before anything is built, pushed or
+# contacted, and leaves no private directory behind.
+scenario_credential_failure() {
+  local field status
+  for field in Username Password; do
+    MOCK_KEEPASS_FAIL="$field"
+    start_case "credential-failure-${field}"
+    status="$(run_case "feature/nocreds" 0 it-tools)"
+    MOCK_KEEPASS_FAIL=""
+
+    assert_nonzero "$status" "credential failure (${field})"
+    assert_output_contains "from KeePass failed" "credential failure (${field}): the reason is reported"
+    assert_output_contains "Server/Miura Dev Push Secret" "credential failure (${field}): the entry to fix is named"
+    assert_log_absent "nix build" "credential failure (${field}): nothing is built"
+    assert_log_absent "nix run" "credential failure (${field}): nothing is pushed"
+    assert_log_absent "crane " "credential failure (${field}): the registry is never contacted"
+    assert_log_absent "$MOCK_PUSH_PASSWORD" "credential failure (${field}): the password never reaches a tool's argument list or log"
+    assert_ref_absent "${IMAGE_REPO}:feature-nocreds" "credential failure (${field}): the branch tag is never written"
+    assert_no_private_leftovers "credential failure (${field})"
+  done
+}
+
 # --- repeated runs and colliding tags --------------------------------------
 
 # The refs are stable, so a second run on a tag that already exists replaces
@@ -595,6 +867,7 @@ scenario_dry_run() {
   assert_output_contains "would push ${IMAGE_REPO}:feature-dry-x86_64-linux" "dry run: the x86_64 ref is reported"
   assert_output_contains "would push ${IMAGE_REPO}:feature-dry-aarch64-linux" "dry run: the aarch64 ref is reported"
   assert_output_contains "would assemble and verify ${IMAGE_REPO}:feature-dry" "dry run: the final ref is reported"
+  assert_output_contains "credential is not read" "dry run: the run says no credential is read"
   assert_output_absent "staging" "dry run: no staging ref is named"
   no_calls "dry run"
 }
@@ -729,6 +1002,7 @@ scenario_build_fails() {
   assert_ref_absent "${IMAGE_REPO}:feature-buildfail-aarch64-linux" "build failure: the aarch64 ref is never written"
   assert_ref_absent "${IMAGE_REPO}:feature-buildfail" "build failure: the branch tag is never written"
   assert_output_contains "aarch64-linux was not built" "build failure: the run says the branch tag was not written"
+  assert_no_private_leftovers "build failure"
 }
 
 # A failed aarch64 push must abort before the index exists and leave the branch
@@ -748,7 +1022,30 @@ scenario_push_fails() {
     assert_ref_absent "${IMAGE_REPO}:feature-pushfail-${system}" "push failure (${system}): the failed ref is never written"
     assert_ref_absent "${IMAGE_REPO}:feature-pushfail" "push failure (${system}): the branch tag is never written"
     assert_output_contains "${system} was not pushed" "push failure (${system}): the run says the branch tag was not written"
+    assert_output_contains "write:packages" "push failure (${system}): the token scope a 403 needs is named"
+    assert_output_contains "if the registry's answer above is a 403" "push failure (${system}): the 403 hint is phrased as a possibility, not a fact"
+    assert_no_private_leftovers "push failure (${system})"
   done
+}
+
+# A push failure that is not the registry refusing the credential -- a dropped
+# connection, say -- must not be reported as a 403 or a scope problem.
+scenario_push_local_failure() {
+  local status
+  MOCK_FAIL_PUSH="x86_64-linux"
+  MOCK_PUSH_ERROR="writing blob: dial tcp 127.0.0.1:443: connect: connection refused"
+  start_case push-local-failure
+  status="$(run_case "feature/local" 0 it-tools)"
+  MOCK_FAIL_PUSH=""
+  MOCK_PUSH_ERROR=""
+
+  assert_nonzero "$status" "local push failure"
+  assert_output_contains "connect: connection refused" "local push failure: the tool's own message is reported"
+  assert_output_contains "x86_64-linux was not pushed" "local push failure: the run says the branch tag was not written"
+  assert_output_absent "write:packages" "local push failure: a local failure is not reported as a 403"
+  assert_output_absent "not accepted" "local push failure: a local failure is not reported as a 401"
+  assert_log_absent "crane index append" "local push failure: no index is assembled"
+  assert_no_private_leftovers "local push failure"
 }
 
 # A pushed image whose registry-reported platform is not the one its system
@@ -836,11 +1133,16 @@ scenario_help() {
   assert_output_contains "arrow-key picker" "help: the picker is described"
   assert_output_contains "--dry-run" "help: the dry-run option is listed"
   assert_output_contains "--nix2container-flake" "help: the tool override option is listed"
+  assert_output_contains "keepass-retrieve-secret" "help: the credential source is documented"
+  assert_output_contains "write:packages" "help: the token scope a 403 needs is documented"
   assert_output_absent "staging" "help: no staging ref is described"
   no_calls "help"
 }
 
 scenario_publish
+scenario_credentials
+scenario_debug_log_level
+scenario_credential_failure
 scenario_repeat_overwrite
 scenario_dry_run
 scenario_detached_head
@@ -853,6 +1155,7 @@ scenario_dirty_tree
 scenario_build_output_contract
 scenario_build_fails
 scenario_push_fails
+scenario_push_local_failure
 scenario_wrong_platform
 scenario_index_verification
 scenario_prompt_requires_terminal

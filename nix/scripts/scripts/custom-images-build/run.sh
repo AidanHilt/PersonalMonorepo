@@ -10,17 +10,23 @@ set -euo pipefail
 : "${EXE_git:=}"   # runtime-dependency placeholder, substituted at build time
 : "${EXE_jq:=}"    # runtime-dependency placeholder, substituted at build time
 
-# Every external command is reached through one of these four, so a harness can
-# swap in mocks without a Nix store or a registry.
+# Every external command is reached through one of these, so a harness can
+# swap in mocks without a Nix store or a registry. keepass-retrieve-secret is a
+# sibling script in this flake rather than a nixpkgs package, so it is reached
+# through PATH.
 NIX="${CUSTOM_IMAGES_BUILD_NIX:-${PKG_nix}/bin/nix}"
 CRANE="${CUSTOM_IMAGES_BUILD_CRANE:-${PKG_crane}/bin/crane}"
 GIT="${CUSTOM_IMAGES_BUILD_GIT:-${EXE_git}}"
 JQ="${CUSTOM_IMAGES_BUILD_JQ:-${EXE_jq}}"
+KEEPASS="${CUSTOM_IMAGES_BUILD_KEEPASS:-keepass-retrieve-secret}"
 
 readonly REGISTRY="ghcr.io"
 readonly REGISTRY_NAMESPACE="aidanhilt"
 readonly IMAGE_FLAKE_REL_PATH="nix/custom-images"
 readonly SYSTEMS=("x86_64-linux" "aarch64-linux")
+# The one KeePass entry the push credential comes from: its Username and
+# Password fields are the registry login.
+readonly KEEPASS_PUSH_SECRET="Server/Miura Dev Push Secret"
 # Leaves room for the longest "-aarch64-linux" architecture suffix inside the
 # 128-character registry tag limit.
 readonly MAX_BRANCH_TAG_LENGTH=114
@@ -41,6 +47,12 @@ declare -A PUSHED_DIGEST=()
 # lines, so the store path comes back through a variable instead of through
 # command substitution, which would swallow them.
 BUILT_IMAGE_PATH=""
+
+# Set by create_auth_config: the private directory holding the registry auth
+# file, and that file itself. Both are empty until authentication runs, so a
+# dry run never has anything to clean up.
+AUTH_DIR=""
+AUTH_CONFIG=""
 
 die() {
   print_error "$1" >&2
@@ -220,6 +232,100 @@ build_image() {
   BUILT_IMAGE_PATH="$image_path"
 }
 
+# Removes the private auth directory, credential included. Trapped on every
+# exit, so nothing is left behind by a failure or an interrupt.
+cleanup_auth() {
+  if [[ -n "$AUTH_DIR" ]] && [[ -d "$AUTH_DIR" ]]; then
+    rm -rf -- "$AUTH_DIR"
+  fi
+  AUTH_DIR=""
+  AUTH_CONFIG=""
+}
+
+# A trapped signal is turned into an exit so the EXIT trap, and with it
+# cleanup_auth, always runs.
+install_auth_trap() {
+  trap cleanup_auth EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+}
+
+# Reads one field of the push credential into stdout. The retrieval runs at
+# INFO because keepass-retrieve-secret prints its own [DEBUG] lines to stdout,
+# where they would otherwise join the captured value.
+retrieve_credential_field() {
+  local field="$1" value
+  # Errors go to stderr: this runs inside a command substitution, whose stdout
+  # is the credential.
+  if ! value="$(ATILS_LOG_LEVEL=INFO "$KEEPASS" --secret-path "$KEEPASS_PUSH_SECRET" --key-name "$field")"; then
+    print_error "reading the '${field}' field of '${KEEPASS_PUSH_SECRET}' from KeePass failed" >&2
+    print_error "run keepass-retrieve-secret against that entry with --key-name '${field}' by hand to see why" >&2
+    return 1
+  fi
+  if [[ -z "$value" ]]; then
+    print_error "the '${field}' field of '${KEEPASS_PUSH_SECRET}' is empty, so there is nothing to authenticate with" >&2
+    return 1
+  fi
+  printf '%s' "$value"
+}
+
+# Stages the credential as a docker-style auth file inside a private directory:
+# skopeo reads it through --authfile, crane through DOCKER_CONFIG. The user's own
+# docker config is never read or written. The password reaches base64 over a
+# pipe, never an argument list.
+create_auth_config() {
+  local username="$1" password="$2" encoded
+  install_auth_trap
+  if ! AUTH_DIR="$(mktemp -d "${TMPDIR:-/tmp}/custom-images-build-auth.XXXXXXXX")"; then
+    print_error "no private temporary directory could be created for the registry credential"
+    return 1
+  fi
+  AUTH_CONFIG="${AUTH_DIR}/config.json"
+  encoded="$(printf '%s:%s' "$username" "$password" | base64 | tr -d '\n')"
+  if [[ -z "$encoded" ]]; then
+    print_error "the registry credential could not be encoded, so there is nothing to authenticate with"
+    return 1
+  fi
+  if ! (umask 077 && printf '{"auths":{"%s":{"auth":"%s"}}}\n' "$REGISTRY" "$encoded" >"$AUTH_CONFIG"); then
+    print_error "the private registry auth file could not be written"
+    return 1
+  fi
+}
+
+# Fetches the push credential and stages it for both publishing tools. Nothing
+# is retrieved and nothing is authenticated for a dry run.
+authenticate() {
+  local username password
+  if ! username="$(retrieve_credential_field Username)"; then
+    return 1
+  fi
+  if ! password="$(retrieve_credential_field Password)"; then
+    return 1
+  fi
+  create_auth_config "$username" "$password"
+}
+
+# Every crane call reads the isolated auth directory, never the user's docker
+# config.
+crane_run() {
+  DOCKER_CONFIG="$AUTH_DIR" "$CRANE" "$@"
+}
+
+# Adds a credential hint only when a tool's own output looks like the registry
+# refusing the push. A non-zero exit on its own proves nothing -- a refused
+# connection or a full disk fails the same way -- and neither a 403 nor a 401
+# says the credential was accepted: 403 arrives after authentication and means
+# the token's scope is too narrow, 401 means the pair itself was rejected.
+print_registry_refusal_hint() {
+  local output="$1"
+  if [[ ! "$output" =~ (denied|403|[Uu]nauthorized|[Aa]uthentication|[Pp]ermission) ]]; then
+    return 0
+  fi
+  print_error "if the registry's answer above is a 403, the token of '${KEEPASS_PUSH_SECRET}' is not allowed to write ${REGISTRY}/${REGISTRY_NAMESPACE}: pushing needs the write:packages scope for that package, and a token that can only read it is not enough"
+  print_error "if it is a 401, the Username/Password pair of '${KEEPASS_PUSH_SECRET}' was not accepted"
+}
+
 # Pushes one architecture's image out of the Nix store and reads it back from
 # the registry: the digest and platform come from crane, never from the push,
 # and a wrong platform aborts before any index is assembled. The push goes
@@ -228,13 +334,23 @@ build_image() {
 # copyToRegistry wrapper, which cannot execute on a Darwin host.
 push_image() {
   local nix2container_flake="$1" system="$2" image_path="$3" image_ref="$4"
-  local digest platform expected
+  local digest platform expected output
   print_status "pushing the ${system} image to ${image_ref}"
-  if ! "$NIX" run "${nix2container_flake}#skopeo-nix2container" -- --insecure-policy copy "nix:${image_path}" "docker://${image_ref}"; then
+  # --authfile belongs to the copy subcommand, not to skopeo's global options:
+  # in the global position skopeo rejects the invocation as an unknown flag
+  # before it reads the credential.
+  if ! output="$("$NIX" run "${nix2container_flake}#skopeo-nix2container" -- --insecure-policy copy --authfile "$AUTH_CONFIG" "nix:${image_path}" "docker://${image_ref}" 2>&1)"; then
+    if [[ -n "$output" ]]; then
+      printf '%s\n' "$output" >&2
+    fi
     print_error "pushing the ${system} image to ${image_ref} failed"
+    print_registry_refusal_hint "$output"
     return 1
   fi
-  if ! digest="$("$CRANE" digest "$image_ref")"; then
+  if [[ -n "$output" ]]; then
+    printf '%s\n' "$output" >&2
+  fi
+  if ! digest="$(crane_run digest "$image_ref")"; then
     print_error "could not read back the digest of ${image_ref}"
     return 1
   fi
@@ -242,7 +358,7 @@ push_image() {
     print_error "${image_ref} reported an unusable digest '${digest}'"
     return 1
   fi
-  if ! platform="$("$CRANE" config "$image_ref" | "$JQ" -r '(.os // "") + "/" + (.architecture // "")')"; then
+  if ! platform="$(crane_run config "$image_ref" | "$JQ" -r '(.os // "") + "/" + (.architecture // "")')"; then
     print_error "could not read back the image config of ${image_ref}"
     return 1
   fi
@@ -261,26 +377,30 @@ push_image() {
 publish_index() {
   local image_repo="$1" final_ref="$2" system
   local index_digest index_manifest index_entries platform digest seen mismatched
-  local matched expected
+  local matched expected output
   local -a manifests=()
 
   for system in "${SYSTEMS[@]}"; do
     manifests+=(-m "${image_repo}@${PUSHED_DIGEST[$system]}")
   done
 
-  if "$CRANE" digest "$final_ref" >/dev/null 2>&1; then
+  if crane_run digest "$final_ref" >/dev/null 2>&1; then
     print_status "${final_ref} already exists: replacing it with a fresh index"
   fi
   print_status "assembling a multi-arch index at ${final_ref}"
-  if ! "$CRANE" index append "${manifests[@]}" -t "$final_ref"; then
+  if ! output="$(crane_run index append "${manifests[@]}" -t "$final_ref" 2>&1)"; then
+    if [[ -n "$output" ]]; then
+      printf '%s\n' "$output" >&2
+    fi
     print_error "assembling the multi-arch index at ${final_ref} failed"
+    print_registry_refusal_hint "$output"
     return 1
   fi
-  if ! index_digest="$("$CRANE" digest "$final_ref")"; then
+  if ! index_digest="$(crane_run digest "$final_ref")"; then
     print_error "could not read back the digest of ${final_ref}"
     return 1
   fi
-  if ! index_manifest="$("$CRANE" manifest "$final_ref")"; then
+  if ! index_manifest="$(crane_run manifest "$final_ref")"; then
     print_error "could not read back the manifest of ${final_ref}"
     return 1
   fi
@@ -352,6 +472,7 @@ main() {
 
   if [[ "$DRY_RUN" == true ]]; then
     print_status "dry run: nothing is built, pushed or published"
+    print_status "dry run: the '${KEEPASS_PUSH_SECRET}' credential is not read and nothing is authenticated"
     for system in "${SYSTEMS[@]}"; do
       print_status "would build path:${flake_dir}#packages.${system}.${IMAGE_NAME}"
       print_status "would push ${image_repo}:${tag}-${system}"
@@ -361,6 +482,11 @@ main() {
   fi
 
   nix2container_flake="$(resolve_nix2container_flake "$flake_dir")"
+
+  print_status "authenticating to ${REGISTRY} with the '${KEEPASS_PUSH_SECRET}' credential from KeePass"
+  if ! authenticate; then
+    die "no ${REGISTRY} push credential was available, so nothing was built or pushed"
+  fi
 
   for system in "${SYSTEMS[@]}"; do
     image_ref="${image_repo}:${tag}-${system}"
@@ -407,7 +533,15 @@ release tag and no 'latest' is ever written, and no manifest is ever deleted.
 Images build from the working tree (a path: flake ref), including uncommitted
 changes, so on a Darwin host both builds need a configured remote Linux builder,
 and pushes use the host-native skopeo-nix2container rather than the image's
-Linux-built copyToRegistry wrapper."
+Linux-built copyToRegistry wrapper.
+
+Publishing logs in to ghcr.io with the Username and Password fields of the
+KeePass entry '${KEEPASS_PUSH_SECRET}', read with keepass-retrieve-secret. The
+credential is written into a private temporary directory that only the push
+(skopeo copy --authfile) and the crane reads (DOCKER_CONFIG) use, and is removed
+on exit: your own docker config is never read or changed. A credential that
+authenticates can still get a 403 when its token cannot write the package, so
+pushing needs write:packages. --dry-run reads no credential at all."
 
 args_example "$(basename "$0")"
 args_example "$(basename "$0") it-tools"
