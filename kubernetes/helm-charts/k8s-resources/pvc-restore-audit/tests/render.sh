@@ -175,13 +175,14 @@ want "the ledger host path" "${enabled_objects}" 'path: /var/lib/staging-restore
 want "the existing-directory type" "${enabled_objects}" 'type: Directory'
 reject "a self-creating host path" "${enabled_objects}" 'DirectoryOrCreate'
 
-# The claim's half of the restore path: one group label, and no decision taken away from
-# admission.
+# The claim's half of the restore path: the group label, the `source` marker that is what makes
+# Longhorn carry it onto the volume, and no decision taken away from admission.
 want "the recurring-job group label" "${enabled_objects}" 'recurring-job-group.longhorn.io/frequent: enabled'
+want "the recurring-job source marker" "${enabled_objects}" 'recurring-job.longhorn.io/source: enabled'
 want "the single access mode" "${enabled_objects}" '- ReadWriteOnce'
 reject "a claim data source" "${enabled_objects}" 'dataSource'
 reject "the auto-restore opt-out" "${enabled_objects}" 'miura.io/auto-restore'
-reject "a per-job recurring label" "${enabled_objects}" 'recurring-job.longhorn.io/'
+reject "a per-job recurring label" "${enabled_objects}" 'recurring-job.longhorn.io/longhorn-backup-'
 
 # Read-only everywhere: the audit reports, it never repairs.
 reject "a patch verb" "${enabled_objects}" '- patch'

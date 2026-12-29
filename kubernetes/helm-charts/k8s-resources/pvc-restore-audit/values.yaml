@@ -36,10 +36,12 @@ claim:
   # compares the class a create names against the one the claim's history was recorded under.
   storageClass: ""
   size: 1Gi
-  # The audit's volume is backed up only because this group label is on the claim. Staging's
-  # `frequent` group is `longhorn-backup-frequent` (every 8 hours, keeping 2); the job itself
-  # belongs to `applications/rclone-bridge` (`longhornRecurringJobs`), and this chart never
-  # creates one.
+  # The audit's volume is backed up only because this group label is on the claim, together with the
+  # `recurring-job.longhorn.io/source: enabled` marker the template renders beside it: Longhorn 1.7
+  # carries a claim's recurring-job labels onto the volume it provisions only when that marker is
+  # present, so the group label alone would be inert. Staging's `frequent` group is
+  # `longhorn-backup-frequent` (every 8 hours, keeping 2); the job itself belongs to
+  # `applications/rclone-bridge` (`longhornRecurringJobs`), and this chart never creates one.
   recurringJobGroup: frequent
 longhornNamespace: longhorn-system
 # The RecurringJob this claim's group resolves to, which the audit reports against so a claim

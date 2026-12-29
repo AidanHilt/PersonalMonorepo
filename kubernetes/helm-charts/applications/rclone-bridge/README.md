@@ -398,24 +398,41 @@ restore a backup that still exists (see "Relationship to restore" below).
 
 ### Opting a volume in
 
-Put the group label on the volume - or on the PVC, whose `recurring-job-group.longhorn.io/*` labels Longhorn carries
-onto the volume it provisions:
+Put the labels on the volume, or on the PVC and let Longhorn carry them onto the volume it provisions. The PVC route
+needs **both** labels: Longhorn 1.7 synchronises a claim's recurring-job labels to its volume only when the claim also
+carries the marker `recurring-job.longhorn.io/source: enabled`. A claim carrying the group label without the marker is
+not synced, and a volume with no recurring-job label is never backed up - the coverage silently never happens, with no
+error anywhere to notice.
 
 ```yaml
 metadata:
   labels:
     recurring-job-group.longhorn.io/standard: enabled
+    recurring-job.longhorn.io/source: enabled
 ```
 
 - **No label means no backup, ever.** That is the intended default; nothing in this chart labels PVCs automatically.
 - `recurring-job-group.longhorn.io/<group>: enabled` attaches every job in that group.
   `recurring-job.longhorn.io/<job-name>: enabled` attaches one specific job by its `RecurringJob` name instead.
-- Label the PVC at creation. A label added to an already-provisioned volume's PVC does not retroactively reach the
-  volume: patch the `longhorn.io` `Volume` CR's labels instead (`kubectl -n longhorn-system label volumes.longhorn.io
-  <volume> ...`), or re-create the claim.
+  `recurring-job.longhorn.io/source` is the one key under that prefix that is not a job name: it is the
+  claim-to-volume sync marker both routes above need.
+- **`standard` is this chart's invariant default group**, and stays the daily group. `backup-stack-tests` labels its
+  scratch PVCs `--job-group standard`, so renaming that group breaks the harness as well as every claim already
+  carrying the label - and renaming a group leaves those claims pointing at a group with no jobs in it.
+- **Automatic enrolment is policy-owned, not chart-owned.** A PVC enrolment policy in
+  `k8s-resources/kyverno-policies` is what gives a newly created claim the default `standard` group and the source
+  marker it needs; that policy's own values decide whether a cluster runs it, and this chart renders neither label and
+  labels no claim itself. A claim that has to stay out of automatic enrolment carries the annotation
+  `miura.io/auto-enroll: "false"`, which means "do not enrol this claim" rather than "never back it up": a human who
+  adds the labels by hand still gets coverage.
+- **Nothing here re-labels a claim that already exists.** A policy sees objects created (or updated) from the moment
+  it is installed, so a claim created before that is not retroactively enrolled, and a label added to an
+  already-provisioned volume's PVC does not reach the volume either. Patch the `longhorn.io` `Volume` CR's labels
+  instead (`kubectl -n longhorn-system label volumes.longhorn.io <volume> ...`), or re-create the claim.
 - **Never** add these labels to the SeaweedFS bucket-data PVCs (`volume.dataDirs`) - a backup of that write-through
   cache is worthless and re-uploads the whole bucket on every tick. That guardrail is recorded in
-  `kubernetes/argocd/configuration-data/<cluster>/seaweedfs.yaml`.
+  `kubernetes/argocd/configuration-data/<cluster>/seaweedfs.yaml`, and staging's bucket-data claim there opts out of
+  automatic enrolment with the `miura.io/auto-enroll: "false"` annotation.
 
 ### Relationship to restore
 
@@ -441,6 +458,15 @@ longhornRecurringJobs:
 
 Group names are the label values, so renaming one (`standard` -> `daily`) means relabelling every opted-in PVC. Keep
 `standard` as the daily group: `backup-stack-tests` defaults to `--job-group standard`.
+
+### Render check
+
+`bash tests/render.sh` (Helm only, no cluster) asserts the parts of this contract a values or template edit can quietly
+break: one `RecurringJob` per enabled group, each named `longhorn-backup-<group>` in both `metadata.name` and
+`spec.name`, each `task: backup` selecting its own group and running `concurrency: 1`, the chart's default cron and
+retention, a disabled group dropping only its own job, `longhornRecurringJobs.enabled: false` rendering none, and **no
+claim in the render carrying a recurring-job label**. It cannot check what Longhorn does with a claim's labels at
+runtime - the claim-to-volume sync marker is the README's and the claim author's business, not a template's.
 
 ## Runbook notes
 

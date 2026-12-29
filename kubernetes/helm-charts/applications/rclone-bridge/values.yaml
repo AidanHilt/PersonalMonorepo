@@ -133,7 +133,8 @@ restoreCSI:
 #
 # A Longhorn backup target on its own backs nothing up: a volume is only included when a RecurringJob applies to it, and
 # that is decided by the label `recurring-job-group.longhorn.io/<group>: enabled` on the volume (or on the PVC, whose
-# recurring-job labels Longhorn carries onto the volume it provisions). Nothing here labels anything automatically:
+# recurring-job labels Longhorn 1.7 carries onto the volume it provisions only when the PVC also carries the
+# `recurring-job.longhorn.io/source: enabled` marker). Nothing here labels anything automatically:
 # coverage is opt-in per PVC, so the SeaweedFS bucket-data PVCs stay out of it by default (see the guardrail in
 # kubernetes/argocd/configuration-data/<cluster>/seaweedfs.yaml). A PVC with no such label is never backed up, and the
 # restore-scanner treats "no completed backup of the previous volume" as do-not-restore - opting out of backup is

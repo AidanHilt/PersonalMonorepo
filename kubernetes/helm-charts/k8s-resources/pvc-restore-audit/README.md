@@ -39,7 +39,7 @@ Everything lands in namespace `restore-audit`, which the chart itself renders.
 | Object | Why |
 | --- | --- |
 | `Namespace` | one namespace, out of the Istio mesh (see the gotcha below) |
-| `PersistentVolumeClaim/pvc-restore-audit-data` | the audited claim: `ReadWriteOnce`, one Longhorn group label, no `dataSource` and no opt-out |
+| `PersistentVolumeClaim/pvc-restore-audit-data` | the audited claim: `ReadWriteOnce`, the `frequent` group label plus Longhorn's label-sync marker, no `dataSource` and no opt-out |
 | `Deployment/pvc-restore-audit` | one non-root pod, uid/gid/fsGroup 20001, `Recreate` strategy |
 | `ServiceAccount` + `Role`/`RoleBinding` (this namespace) | read the claim and its `VolumeSnapshot` |
 | `ServiceAccount` + `Role`/`RoleBinding` (longhorn-system) | read Longhorn `Backup`/`Snapshot` CRs |
@@ -113,8 +113,8 @@ branch the image was published under, and passes the chart's own `enabled`, `ima
 whether ArgoCD renders the Application at all, the second whether it renders anything.
 
 Nothing else in the stack has to change: the RecurringJob it relies on belongs to
-`applications/rclone-bridge` (`longhornRecurringJobs`), and the claim needs only its group
-label to be picked up by it.
+`applications/rclone-bridge` (`longhornRecurringJobs`), and the claim carries the group label and
+the label-sync marker that job selection needs (see "Backup coverage and cadence").
 
 ## Running and inspecting it
 
@@ -195,10 +195,13 @@ no age, and the teardown helper does not name it.
 
 ## Backup coverage and cadence
 
-The claim is backed up because of one label,
-`recurring-job-group.longhorn.io/frequent: enabled`, which Longhorn carries onto the volume
-it provisions. Nothing labels it automatically: an unlabelled volume is never backed up, and
-therefore never restorable.
+The claim is backed up because of two labels on it:
+`recurring-job-group.longhorn.io/frequent: enabled`, which selects the job, and
+`recurring-job.longhorn.io/source: enabled`, which is what makes Longhorn carry the claim's
+recurring-job labels onto the volume it provisions (in the Longhorn 1.7 this stack pins, the group
+label alone is never synced, so a claim carrying only the group is silently never backed up, and
+never restorable). Nothing labels the claim automatically: the chart renders both labels itself
+rather than relying on anything else to add them, and an unlabelled volume is never backed up.
 
 Staging's `frequent` group is `longhorn-backup-frequent`, defined by
 `applications/rclone-bridge` with staging's own override: every 8 hours (`0 */8 * * *`),
@@ -262,8 +265,9 @@ kubectl -n restore-audit exec deploy/pvc-restore-audit -- /bin/pvc-restore-audit
 
 `bash tests/render.sh` (Helm only, no cluster) asserts the parts of the contract that are
 easy to break by editing values: nothing renders while `enabled` is false, the pod stays
-single-replica/`Recreate`/uid 20001 with both mounts, the claim keeps its one group label
-and gains no `dataSource` or auto-restore opt-out, no RBAC rule grants a write verb, both byte
+single-replica/`Recreate`/uid 20001 with both mounts, the claim keeps its group label and its
+Longhorn label-sync marker and gains no `dataSource`, auto-restore opt-out or per-job label, no
+RBAC rule grants a write verb, both byte
 bounds render as base-10 integers, the `master-stack` entry is disabled by default, and staging
 is what enables it.
 
@@ -286,6 +290,13 @@ the pod, the claim and the image they produce. It cannot see inside the image: w
 - **Do not add `miura.io/auto-restore: "false"`.** It is that policy's only opt-out: the
   claim would come back empty and the audit would be reporting on a restore that was never
   attempted.
+- **Do not drop the claim's `recurring-job.longhorn.io/source: enabled` label.** It is not a job
+  selector: it is the marker a claim needs before Longhorn 1.7 carries any recurring-job label onto
+  the volume it provisions. Without it the group label is inert, the volume is never backed up,
+  and the restore drill has nothing to restore from - with no error anywhere.
+- **Do not add a per-job label** (`recurring-job.longhorn.io/longhorn-backup-frequent: enabled`).
+  The group is the only knob worth holding here: a specific job name would pin this claim to a
+  schedule the `applications/rclone-bridge` groups can rename or retire.
 - **Do not scale it to two replicas** or switch the strategy to `RollingUpdate`: the claim is
   `ReadWriteOnce` and `/audit` is one host directory, so the second pod is a second writer.
 - **The namespace is out of the mesh by two mechanisms** (this chart's

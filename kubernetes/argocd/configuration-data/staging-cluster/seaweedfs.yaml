@@ -50,13 +50,30 @@ volume:
   # (`recurring-job-group.longhorn.io/*`, `recurring-job.longhorn.io/*`). A
   # Longhorn backup of a write-through cache is worthless and re-uploads the
   # whole bucket every run; Longhorn backup coverage stays on the filer/master
-  # metadata PVCs only. 4.20.0 does not expose labels for `dataDirs` entries at
-  # all (`annotations` only), so this is a comment-and-guard, not machinery.
+  # metadata PVCs only. 4.20.0 exposes `annotations`, not labels, for `dataDirs`
+  # entries, so the annotation below is what carries the guard.
+  #
+  # `miura.io/auto-enroll: "false"` tells the cluster's PVC enrolment policy
+  # (chart k8s-resources/kyverno-policies) to leave this claim unenrolled. It
+  # means "do not enrol this claim in a Longhorn recurring-job group", NOT
+  # "never back this claim up": a human who puts the group labels on it by hand
+  # still gets a backup, because Longhorn decides coverage from the labels on
+  # the volume.
+  #
+  # ACCEPTED CAVEAT: `dataDirs` render into this StatefulSet's
+  # `volumeClaimTemplates`, and those are immutable on an existing StatefulSet.
+  # Adding this annotation may therefore leave the SeaweedFS application unable
+  # to sync until the claim is replaced by a safe out-of-band procedure or the
+  # cluster is re-created by hand. Nothing here replaces the StatefulSet, and
+  # nothing should: the durable copy of this data is in Drive, so the cache
+  # claim is rebuildable and losing it costs a re-upload rather than a bucket.
   dataDirs:
     - name: data1
       type: "persistentVolumeClaim"
       size: "20Gi"
       maxVolumes: 0
+      annotations:
+        miura.io/auto-enroll: "false"
   # Metadata only (volume index for a cache-only workload), hence the small size;
   # 5Gi is the same order as the filer/master metadata PVCs below.
   idx:
