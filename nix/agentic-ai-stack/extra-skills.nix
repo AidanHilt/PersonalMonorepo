@@ -1,9 +1,9 @@
 {
   pkgs,
-  agentSkills, # the `agent-skills` flake input (Kyure-A/agent-skills-nix)
-  skillsGolang, # samber/cc-skills-golang source (flake = false)
-  skillsKubernetes, # LukasNiessen/kubernetes-skill source (flake = false)
-  skillsNixos, # michalzubkowicz/nixos-management-skill source (flake = false)
+  agentSkills,
+  skillsGolang,
+  skillsKubernetes,
+  skillsNixos,
 }:
 
 let
@@ -17,11 +17,6 @@ let
       subdir = "skills";
     };
 
-    # UNVERIFIED: nixos-management-skill's only skill, nixos-managing/, is
-    # one level below the repo root (not at the root, and not under a
-    # fixed subdir like "skills"). No `subdir` is passed here, relying on
-    # discoverCatalog doing a recursive SKILL.md scan (per the plan's
-    # description of the library) to find it there anyway.
     nixos = {
       path = skillsNixos;
     };
@@ -29,9 +24,6 @@ let
 
   catalog = agentLib.discoverCatalog sources;
 
-  # Curated skill selection -- see module header. Golang set matches the
-  # cc-skills-golang "star" tier from RESEARCH-NOTES.md; nixos-managing is
-  # nixos-management-skill's single skill.
   enable = [
     "golang-code-style"
     "golang-data-structures"
@@ -56,16 +48,9 @@ let
 
   selection = agentLib.selectSkills {
     inherit catalog allowlist sources;
-    # No per-skill transforms/overrides needed -- `enable` above is
-    # sufficient to pick the exact skill set.
     skills = { };
   };
 
-  # Bundle of every agent-skills-nix-discovered skill (golang + nixos).
-  # Final skill directory names inside this bundle MUST equal each
-  # SKILL.md frontmatter `name` (golang-xxx, nixos-managing) -- pi warns
-  # on a name/dir mismatch. Verify directory names with `nix build
-  # .#pi-extra-skills` and inspecting the result before relying on this.
   discoveredBundle = agentLib.mkBundle {
     inherit pkgs selection;
   };
@@ -78,10 +63,6 @@ let
     fi
   '';
 
-  # ---- combined output ------------------------------------------------------
-  # Same flat layout extra-extensions.nix uses: $out/<skill-name>/... for
-  # every skill, ready to be copied straight into
-  # ~/.pi-seed/agent/skills/<skill-name>/ by containers/pi/image.nix.
   extraSkills = pkgs.runCommand "pi-extra-skills" { } ''
     mkdir -p "$out"
     cp -r --no-preserve=mode "${discoveredBundle}/." "$out/"
