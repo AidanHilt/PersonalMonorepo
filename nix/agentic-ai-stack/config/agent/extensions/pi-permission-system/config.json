@@ -92,6 +92,8 @@
       "bash -n *": "allow",
       "luacheck *": "allow",
       "read -r -d *": "allow",
+      "true": "allow",
+      "command *": "allow",
       "helm install *": "deny",
       "helm upgrade *": "deny",
       "python3": "deny",
