@@ -2,7 +2,7 @@
 
 Kyverno policies that every cluster running this repository applies through the
 `master-stack` chart's `kyverno-policies` dependentApp (so they are installed
-whenever `kyverno.enabled` is set for that cluster). Three independent policy
+whenever `kyverno.enabled` is set for that cluster). Four independent policy
 sets:
 
 | Source | Policy resources | Effect |
@@ -10,6 +10,7 @@ sets:
 | `templates/istio-namespace-labeler.yaml` | `MutatingPolicy/default-istio-injection` | labels new namespaces `istio-injection: enabled`, except excluded names and opted-out namespaces |
 | `templates/nvidia-request.yaml` | `ValidatingPolicy/block-nvidia-direct-access-pods`, `ValidatingPolicy/block-nvidia-direct-access-workloads` | denies direct GPU access unless a container carries an `nvidia.com/gpu: 1` limit |
 | `templates/pvc-auto-restore.yaml` | `MutatingPolicy/pvc-auto-restore` | binds a re-created claim to the CSI snapshot of its previous volume, or refuses the create (see "PVC auto-restore contract") |
+| `templates/pvc-backup-enrollment.yaml` and `templates/pvc-backup-enrollment-rbac.yaml` | `MutatingPolicy/pvc-backup-enrollment`, `ClusterRole/kyverno-pvc-backup-enrollment` | enrolls a new claim Longhorn provisions in the `standard` recurring-job group, or refuses the create (see "PVC backup enrollment contract") |
 
 They target Kyverno 1.20 (chart `3.10.0`, pinned in
 [`master-stack/values.yaml`](../master-stack/values.yaml)) and are written in
@@ -17,10 +18,12 @@ the CEL policy types (`policies.kyverno.io/v1`: `MutatingPolicy`,
 `ValidatingPolicy`). Kyverno 1.20 does not execute the legacy
 `kyverno.io/v1` `ClusterPolicy` resources this chart used to ship.
 
-`values.yaml` gates two of the three sets: set `istio-namespace-labeler.enabled:
+`values.yaml` gates three of the four sets: set `istio-namespace-labeler.enabled:
 false` in a cluster's `master-stack` values override to stop labelling namespaces,
-and `pvc-auto-restore.enabled: true` to turn automatic restore on (see "PVC
-auto-restore contract"). The GPU policies are always rendered.
+`pvc-auto-restore.enabled: true` to turn automatic restore on (see "PVC auto-restore
+contract"), and `pvc-backup-enrollment.enabled: false` to stop automatic backup
+enrollment (see "PVC backup enrollment contract"; it is on by default). The GPU
+policies are always rendered.
 
 ## Sidecar injection contract
 
@@ -195,6 +198,125 @@ Nothing here is a bootstrap or a cluster-replacement mechanism: it decides about
 claim that is being **re-created on a cluster that already has the index and the
 prepared pair**, and a cluster rebuilt from backups is still the documented runbook.
 
+## PVC backup enrollment contract
+
+`MutatingPolicy/pvc-backup-enrollment` (values `pvc-backup-enrollment.enabled`, **on by
+default**) is the admission half of backup *coverage*. It matches `CREATE` on
+`v1/persistentvolumeclaims` in any namespace and, for a claim Longhorn provisions, adds
+the labels that put the volume in a recurring-job group. Nothing labels a claim per
+workload, and no workload has to know its claim is backed up.
+
+The effective class is resolved the way Kubernetes will resolve it, and nothing is
+inferred from a class *name*:
+
+| Claim | What the policy does |
+| --- | --- |
+| carries `miura.io/auto-enroll: "false"` | no patch: enrollment assignments are left exactly as they are |
+| `storageClassName: ""` (explicit empty) | no patch: the claim asks for no dynamic provisioning, so there is no Longhorn volume to enroll |
+| names a class | read with `resource.Get`; provisioner `driver.longhorn.io` enrolls, any other provisioner is left alone |
+| omits `storageClassName` | the cluster's default class is read with `resource.List` and resolved as below, then decided above; no class marked default, or a candidate whose `creationTimestamp` cannot be read, refuses the create |
+| names a class that cannot be read, or read a class that names no provisioner | refuses the create |
+
+A claim that omits `storageClassName` is provisioned through whichever class Kubernetes
+picks as default, so the policy resolves the default the way Kubernetes does
+(`pkg/volume/util/storageclass.go`, v1.34): a class is a candidate when either the stable
+`storageclass.kubernetes.io/is-default-class` or the beta
+`beta.storageclass.kubernetes.io/is-default-class` annotation is `"true"`; the candidate
+with the newest `creationTimestamp` wins, and candidates created in the same second break
+by ascending name. The candidates are one filtered list over the one listing, so a class
+carrying both annotations is one candidate rather than two that tie-break against each
+other, and the timestamps are compared as timestamps rather than as text.
+
+This is deliberately not the rule `functions/restore-decision` applies. That function
+refuses a claim when more than one class is marked default
+(`internal/decision/class.go`), because a restorer that guessed could restore a snapshot
+into the wrong volume. Enrollment follows the class Kubernetes will actually provision
+through, so there is no ambiguity left to refuse: resolving differently here would enroll
+a claim through a class the cluster does not use. That function is unchanged.
+
+What it patches, and what it preserves:
+
+- `recurring-job.longhorn.io/source: enabled` is always added. Longhorn copies a
+  claim's recurring-job labels onto the volume it provisions **only** when the claim
+  carries this label, so without it every other label here is inert.
+- `recurring-job-group.longhorn.io/standard: enabled` is added only when the claim
+  carries no recurring-job assignment of its own: no `recurring-job-group.longhorn.io/*`
+  key, and no `recurring-job.longhorn.io/*` key other than the source label. A claim
+  that pins a group, or one specific job, was decided about by whoever wrote it, and
+  adding the standard group as well would attach a second job to the same volume.
+- Every other label and annotation is preserved, and a claim with no label map at all
+  gets one carrying both keys. Label keys carry a `/`, so their JSON Patch paths escape
+  it as `~1`.
+
+`standard` is the group `applications/rclone-bridge` (`longhornRecurringJobs.groups`)
+calls the daily backup. The policy names it literally, so renaming that group without
+renaming it here enrolls claims in a group that has no job behind it — a claim that
+looks enrolled and is never backed up.
+
+**The `default` group invariant.** Longhorn applies the job group `default` to every
+volume that carries *no* recurring-job label at all. Nothing may ever be added to it: a
+claim this policy leaves alone (opted out, classless, another provisioner) is precisely
+a volume with no such labels, so a job in `default` would back up the claim that opted
+out and the opt-out would mean nothing. That is also why enrollment is an explicit
+positive label rather than a default: absence has to stay "not backed up".
+
+Fail-closed, like `pvc-auto-restore`: a `MutatingPolicy` has no deny verb, so
+`failurePolicy: Fail` plus a CEL runtime error **is** the refusal. A class the policy
+cannot resolve — no RBAC, a class that vanished between admission and the read, no class
+marked default at all, a default class whose `creationTimestamp` cannot be read — refuses
+the create rather than admitting a claim that was silently not enrolled, which is how a
+volume ends up with no backup and nobody noticing. The refusal is raised by converting
+the claim's own name to an integer inside a patch value, the same idiom the restore
+policy uses: a constant error expression is rejected when the policy is written, so the
+failing value has to be computed from the request.
+
+The read is `resource.Get`/`resource.List` from Kyverno's CEL `resource` library, which
+runs on the admission controller's own client. The `ClusterRole` in
+`templates/pvc-backup-enrollment-rbac.yaml` therefore grants `get`/`list` on
+`storageclasses` and carries `rbac.kyverno.io/aggregate-to-admission-controller:
+"true"`: Kyverno aggregates that label into its `kyverno:admission-controller`
+ClusterRole, so the grant reaches the controller without a binding of its own. Both
+reads sit inside the branch that needs them, so an opted-out or classless claim never
+depends on that grant or on a class existing.
+
+Every part of that read is unexercised: the library's own registration on a
+`MutatingPolicy`, the plural resource name and the empty namespace for a cluster-scoped
+object (`resource.Get('storage.k8s.io/v1', 'storageclass', '', <name>)`), and whether
+`resource.List` answers with the objects themselves or a wrapper holding them. A wrong
+answer to any of those is not a quiet degradation: the expression errors, and
+`failurePolicy: Fail` refuses **every** claim create in the cluster until it is fixed.
+That is the trade this policy makes deliberately — no backup is worse than a loud
+outage — but it is also why the first live step is a server-side dry run of this
+rendered object and one scratch claim, not a sync into a cluster with workloads
+creating claims.
+
+The default-class resolution is as unexercised as the read it sits on, and the offline
+suite cannot reach it at all: `tests/policy-render.sh` matches fragments of the rendered
+manifest, and rendered text cannot prove what an expression returns for a given cluster.
+Neither `timestamp(...)` over `creationTimestamp`, nor the two-annotation candidate test,
+has been evaluated by a Kyverno server, and this policy is fail-closed **and on by
+default**, so nothing here is grounds for enabling it in a cluster. Live validation of
+that resolution — a dry run over a cluster with two default classes and with none — comes
+first.
+
+Limitations worth knowing:
+
+- **Existing claims are not enrolled.** This is a `CREATE` rule. A claim that already
+  exists is not relabelled by anything here, and relabelling a running volume is a
+  separate decision (its volume already exists, with whatever labels Longhorn copied at
+  provisioning time).
+- **The SeaweedFS bucket-data claim is enrolled otherwise.** It is a Longhorn claim on
+  the cluster's default class, and
+  `kubernetes/argocd/configuration-data/<cluster>/seaweedfs.yaml` guards against exactly
+  that: a backup of a write-through cache re-uploads the whole bucket every run. Chart
+  4.20.0 exposes no labels for `dataDirs` entries, so that claim opts out with the
+  `miura.io/auto-enroll: "false"` annotation in that chart's values, where the guardrail
+  already lives. This chart names no namespace and no claim: a per-chart exemption here
+  would be a second copy of that guardrail, in the wrong place.
+- **Nothing here proves the labels reached a volume.** Longhorn copying a claim's
+  recurring-job labels onto its volume is Longhorn's behaviour, not this policy's, and
+  no cluster has run this revision.
+
 ## Tests
 
 `tests/cases.yaml` declares one expectation per fixture in `tests/resources/`,
@@ -239,6 +361,7 @@ a value that is not a string in `notMatched`, `contains`, `notContains` or
 | `deployment-runtimeclass-denied.yaml` | `block-nvidia-direct-access-workloads` | denied |
 | `deployment-runtimeclass-allowed.yaml` | `block-nvidia-direct-access-workloads` | allowed |
 | `cronjob-pod-template-unmatched.yaml` | `block-nvidia-direct-access-workloads` | allowed (neither policy matches it) |
+| `pvc-auto-enroll-opt-out.yaml` | `pvc-backup-enrollment` | unchanged (`miura.io/auto-enroll: "false"` opts out) |
 
 Offline runs use `kyverno 1.20.0` (nixpkgs `07b383c`). The suite's last full
 run passed all 15 cases (host command 004, candidate
@@ -248,10 +371,20 @@ blank lines) and the quoted `notContains` items — unquoted
 `- istio-injection: enabled` parses as a YAML mapping, `jq` then prints a
 multi-line object, and the runner matches `{` and `}` as forbidden substrings.
 A non-string in `notMatched`, `contains`, `notContains` or `mutated` is a hard
-error, so that class of mistake cannot come back as a passing run. The run
-above is this revision, which changes one rendered field — `controllers: []`
-in place of the `enabled: false` switch — and leaves the fixtures and their
-expectations alone.
+error, so that class of mistake cannot come back as a passing run. That run
+predates the backup-enrollment policy: the case set is now 16, and
+`pvc-auto-enroll-opt-out.yaml` has never been applied by the CLI. It is the only
+branch of that policy a fixture can reach without a cluster — every other one
+resolves a StorageClass, which the offline CLI has no cluster to read — so the
+policy's other branches are covered by rendered-text assertions only, and by
+nothing at all until a cluster runs it.
+
+The runner also renders the whole chart and gives the CLI only the policy
+documents, because the chart emits one non-policy object: the `ClusterRole` the
+enrollment policy's StorageClass read is granted by. The rendered-kind and
+API-version assertions therefore name two `MutatingPolicy` and two
+`ValidatingPolicy` resources, and every rendered policy still has to match at
+least one fixture in the whole-set control run.
 
 An offline pass is not a statement about the live cluster. `kyverno apply`
 reasons over the rendered manifests; the API server decides what is admitted and
@@ -294,25 +427,69 @@ Not established by the offline suite:
   `fresh`, `restore`, non-200, malformed, extra-member or bypass answer is exercised
   by either script. Running the suite against an enabled chart, and the remaining
   live checks, are separate steps.
+- anything about `MutatingPolicy/pvc-backup-enrollment` beyond its opt-out branch.
+  The fixture carries the opt-out annotation, which answers before any class is read,
+  so no case in this suite resolves a class, adds a label or refuses a create. Every
+  fixture that did would need a `StorageClass` the CLI does not have.
+- that the default-class resolution picks the class Kubernetes would. No candidate test,
+  `timestamp(...)` comparison or tie break has been evaluated by anything: the offline
+  suite reaches only the opt-out branch, and rendered text (below) states the rule
+  without running it. A cluster with two classes marked default, with only the beta
+  annotation set, and with none, is what decides it.
+- that Kyverno 1.20.0 serves `resource.Get` and `resource.List` to a `MutatingPolicy`.
+  Kyverno's CEL libraries document both and its `mpol` compiler registers the
+  `resource` library, but nothing in this repository has run either call, on a CLI or
+  on a server.
+- that `metadata.creationTimestamp` reaches an expression as the RFC3339 string
+  `timestamp(...)` converts, rather than as a value the conversion rejects. A rejection
+  is a runtime error, which with `failurePolicy: Fail` refuses every claim create.
+- that the aggregation label reaches the admission controller. The cluster's
+  `kyverno:admission-controller` ClusterRole aggregates roles carrying
+  `rbac.kyverno.io/aggregate-to-admission-controller: "true"` and carries no
+  `storageclasses` rule of its own, which is what the new `ClusterRole` supplies — read
+  from the live cluster, not exercised by a read through the policy.
+- that a claim is mutated, or a create refused, by that policy. Its expression is
+  unevaluated: no Longhorn claim has been admitted through it, and the refusal branch
+  has not produced a `type conversion error` anywhere.
 
 ## Rendered policy check
 
 `tests/policy-render.sh` covers the part of that gap that needs no Kyverno and no
-cluster: it renders the chart twice (`bash tests/policy-render.sh`, `helm` on
-`PATH`, `HELM` overrides it) and asserts the enabled policy's own text — the
+cluster: it renders the chart three times (`bash tests/policy-render.sh`, `helm` on
+`PATH`, `HELM` overrides it) — with `pvc-auto-restore.enabled=true`, with both gates at
+their defaults, and with `pvc-backup-enrollment.enabled=false` — and asserts the
+restore policy's own text — the
 `CREATE` rule on claims, `failurePolicy: Fail`, the exact opt-out, the
 `http.Post(url, payload, headers)` call with the claim question as its payload and
 no `.body` member, the non-reserved `targetNamespace` binding, the bypass
 short-circuit that answers both bypasses before the call, the injected-`statusCode`
 guard, the two-member `fresh` and four-member `restore` shapes, the
 `statusCode == 200` guard on both of them, the verified-`restore` condition and the
-refusal branch — and that the chart default renders no policy at all. It also
+refusal branch — and that the chart default renders no restore policy at all. It also
 rejects the two shape counts that read the Function's own members only
 (`answer.size() == 1` and `== 3`), which is the regression that refused every
 `fresh` and `restore` create on staging. It is a text assertion over the
 rendered manifest, so it catches a call shape or a branch that drifted; it never
 executes the expression, so no answer, status or bypass is exercised, and it cannot
 catch an expression a Kyverno API server rejects.
+
+For the enrollment policy the same script asserts the enablement in both directions
+(rendered with the chart defaults, absent under `pvc-backup-enrollment.enabled=false`),
+the `CREATE`-on-claims rule, `failurePolicy: Fail`, the exact opt-out annotation, the
+absent-versus-empty class distinction, the named-class `resource.Get`, the
+default-class `resource.List` with the resolution Kubernetes applies (both default
+annotations, newest `creationTimestamp` first, ascending name on a tie, one filtered
+list so a class carrying both annotations is one candidate), the
+`driver.longhorn.io` provisioner comparison, both refusal branches, the
+`recurring-job.longhorn.io/source` and `recurring-job-group.longhorn.io/standard`
+paths with their `/` escaped as `~1`, the no-labels-map branch, the
+"an existing assignment ends enrollment" test, and the `ClusterRole`'s aggregation
+label and `get`/`list` grant on `storageclasses`. It also rejects an unescaped
+recurring-job pointer, any `op: 'replace'`, an exactly-one-default rule, and a
+`creationTimestamp` ordered as text instead of as a timestamp, so neither a broken label
+path, an overwritten assignment nor a stale default rule can pass as green. None of that
+is an execution: the expression has never run, the two reads it depends on have never
+been served, and a fragment match says nothing about what the resolution returns.
 
 That gap is open for this policy today. The first revision of the expression —
 `http.Post(url, headers, body)` and an integer-valued refusal branch — passed no

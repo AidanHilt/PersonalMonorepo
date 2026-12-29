@@ -68,6 +68,7 @@ require_tool yq
 require_tool jq
 
 policies=${work_dir}/policies.yaml
+rendered=${work_dir}/rendered.yaml
 cases_json=${work_dir}/cases.json
 yq -o=json '.' "${cases_file}" >"${cases_json}"
 
@@ -116,7 +117,12 @@ if [[ -n ${cases_problems} ]]; then
   exit 1
 fi
 
-"${helm_bin}" template kyverno-policies "${chart_dir}" >"${policies}"
+"${helm_bin}" template kyverno-policies "${chart_dir}" >"${rendered}"
+
+# The chart also renders the read-only ClusterRole the admission controller's
+# StorageClass read is granted by. It is not a policy, the CLI is given only the policy
+# documents, and its own shape is asserted by tests/policy-render.sh.
+yq 'select(.kind == "MutatingPolicy" or .kind == "ValidatingPolicy")' "${rendered}" >"${policies}"
 
 # yq prints a blank line for a document its filter selects away, so every yq
 # result below drops blank lines before it is compared or counted.
@@ -125,10 +131,10 @@ policy_count=${#policy_names[@]}
 
 # --- rendered policy set ----------------------------------------------------
 
-expected_kinds=$(printf '%s\n' MutatingPolicy ValidatingPolicy ValidatingPolicy | sort)
+expected_kinds=$(printf '%s\n' MutatingPolicy MutatingPolicy ValidatingPolicy ValidatingPolicy | sort)
 actual_kinds=$(yq -N 'select(.kind != null) | .kind' "${policies}" | awk 'NF' | sort)
 if [[ ${actual_kinds} != "${expected_kinds}" ]]; then
-  fail "rendered kinds are not MutatingPolicy plus two ValidatingPolicy: ${actual_kinds//$'\n'/,}"
+  fail "rendered kinds are not two MutatingPolicy plus two ValidatingPolicy: ${actual_kinds//$'\n'/,}"
 fi
 
 actual_api_versions=$(yq -N 'select(.kind != null) | .apiVersion' "${policies}" | awk 'NF' | sort -u)

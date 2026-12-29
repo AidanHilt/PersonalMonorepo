@@ -1,0 +1,120 @@
+{{- if index .Values "pvc-backup-enrollment" "enabled" }}
+# Automatic Longhorn backup enrollment for a new claim. See this chart's README.md,
+# "PVC backup enrollment contract".
+#
+# A claim Longhorn provisions joins the `standard` recurring-job group, so it is backed
+# up by that group's job in `applications/rclone-bridge` without anything per-claim.
+# Longhorn only copies recurring-job labels from a claim onto the volume it provisions
+# when the claim carries `recurring-job.longhorn.io/source=enabled`, so that label is
+# always part of the patch. A claim that already carries an assignment of its own, is
+# provisioned by anything else, or opts out is admitted untouched.
+#
+# A MutatingPolicy has no deny verb, so `failurePolicy: Fail` plus a CEL runtime error
+# IS the refusal: a claim whose class or provisioner cannot be read is refused rather
+# than admitted silently un-enrolled.
+apiVersion: policies.kyverno.io/v1
+kind: MutatingPolicy
+metadata:
+  name: pvc-backup-enrollment
+  annotations:
+    policies.kyverno.io/title: PVC Backup Enrollment
+    policies.kyverno.io/description: >-
+      Enrolls a newly created claim provisioned by Longhorn in the `standard`
+      recurring-job group, together with the label source that makes Longhorn copy
+      recurring-job labels from the claim to its volume, and leaves a claim on another
+      provisioner, a claim with a recurring-job assignment of its own, and a claim that
+      opts out with miura.io/auto-enroll: "false" untouched.
+spec:
+  # A claim this policy cannot decide about is refused, never admitted un-enrolled.
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["persistentvolumeclaims"]
+  variables:
+    # The only opt-out, matched exactly. Nothing else is read as one.
+    - name: optedOut
+      expression: >-
+        has(object.metadata.annotations) &&
+        'miura.io/auto-enroll' in object.metadata.annotations &&
+        object.metadata.annotations['miura.io/auto-enroll'] == 'false'
+    # Whether the claim names a class at all, and whether it names one that is not
+    # null: an absent class (the cluster's default selection applies) and an explicit
+    # empty one (no dynamic provisioning) are different requests and never collapse
+    # into one.
+    - name: classSet
+      expression: >-
+        has(object.spec.storageClassName) && object.spec.storageClassName != null
+    - name: className
+      expression: >-
+        variables.classSet ? string(object.spec.storageClassName) : ''
+    - name: classless
+      expression: >-
+        variables.classSet && variables.className == ''
+    # Any recurring-job assignment already on the claim, the label source aside: a
+    # claim that carries one - a group, or one specific job - was decided about by
+    # whoever wrote it, and enrolling it in another group as well would attach a
+    # second job to the same volume.
+    - name: assigned
+      expression: >-
+        has(object.metadata.labels) &&
+        object.metadata.labels.exists(k,
+          (k.startsWith('recurring-job-group.longhorn.io/') ||
+          k.startsWith('recurring-job.longhorn.io/')) &&
+          k != 'recurring-job.longhorn.io/source')
+  mutations:
+    - patchType: JSONPatch
+      jsonPatch:
+        # The two bypasses answer without reading the cluster: an opted-out claim and a
+        # classless one keep whatever assignments they have. Every other create
+        # resolves its class first - the named one, or the class the cluster resolves as
+        # default - and only a class naming the Longhorn provisioner is enrolled. The
+        # class read and the default-class resolution are inside the branch that needs
+        # them, so a bypass never depends on the RBAC grant below or on a class
+        # existing.
+        #
+        # A claim that omits a class gets whichever class Kubernetes would pick, so the
+        # resolution is Kubernetes' own: the stable and the beta default annotation each
+        # mark a class, the newest creationTimestamp wins, and equal timestamps break by
+        # ascending name. One filtered list keeps a class marked by both annotations to
+        # a single entry. `pvc-auto-restore`'s restore-decision refuses more than one
+        # default instead; that decision is its own and is unchanged here.
+        expression: >-
+          variables.optedOut || variables.classless
+            ? []
+            : cel.bind(class,
+                variables.classSet
+                  ? resource.Get('storage.k8s.io/v1', 'storageclass', '', variables.className)
+                  : cel.bind(classes,
+                      resource.List('storage.k8s.io/v1', 'storageclass', ''),
+                      cel.bind(defaults,
+                        classes.filter(c,
+                          has(c.metadata.annotations) &&
+                          (('storageclass.kubernetes.io/is-default-class' in c.metadata.annotations &&
+                          c.metadata.annotations['storageclass.kubernetes.io/is-default-class'] == 'true') ||
+                          ('beta.storageclass.kubernetes.io/is-default-class' in c.metadata.annotations &&
+                          c.metadata.annotations['beta.storageclass.kubernetes.io/is-default-class'] == 'true'))),
+                        size(defaults) == 0
+                          ? null
+                          : cel.bind(winners,
+                              defaults.filter(c,
+                                defaults.all(d,
+                                  timestamp(d.metadata.creationTimestamp) < timestamp(c.metadata.creationTimestamp) ||
+                                  (d.metadata.creationTimestamp == c.metadata.creationTimestamp &&
+                                  string(c.metadata.name) <= string(d.metadata.name)))),
+                              size(winners) == 1 ? winners[0] : null))),
+                class == null
+                  ? [JSONPatch{op: 'add', path: '/metadata/labels', value: {'name': int(string(object.metadata.name) + ' has no storage class this policy can enroll')}}]
+                  : !has(class.provisioner) || string(class.provisioner) == ''
+                    ? [JSONPatch{op: 'add', path: '/metadata/labels', value: {'name': int(string(object.metadata.name) + ' has a storage class with no provisioner')}}]
+                    : string(class.provisioner) != 'driver.longhorn.io'
+                      ? []
+                      : has(object.metadata.labels)
+                        ? variables.assigned
+                          ? [JSONPatch{op: 'add', path: '/metadata/labels/recurring-job.longhorn.io~1source', value: 'enabled'}]
+                          : [JSONPatch{op: 'add', path: '/metadata/labels/recurring-job.longhorn.io~1source', value: 'enabled'},
+                             JSONPatch{op: 'add', path: '/metadata/labels/recurring-job-group.longhorn.io~1standard', value: 'enabled'}]
+                        : [JSONPatch{op: 'add', path: '/metadata/labels', value: {'recurring-job.longhorn.io/source': 'enabled', 'recurring-job-group.longhorn.io/standard': 'enabled'}}])
+{{- end }}

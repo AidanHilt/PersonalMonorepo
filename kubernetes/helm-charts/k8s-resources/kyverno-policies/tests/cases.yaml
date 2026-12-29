@@ -131,3 +131,12 @@
   contains: []
   notContains: []
   mutated: []
+- resource: tests/resources/pvc-auto-enroll-opt-out.yaml
+  expect: unchanged
+  policy: pvc-backup-enrollment
+  notMatched: []
+  contains: []
+  notContains:
+    - "recurring-job-group.longhorn.io/standard: enabled"
+    - "policy pvc-backup-enrollment applied to /"
+  mutated: []
