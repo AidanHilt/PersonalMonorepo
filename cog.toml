@@ -32,3 +32,9 @@ changelog_path = "kubernetes/operators/operators/miura/CHANGELOG.md"
 public_api = false
 pre_bump_hooks = ["sed -i 's/^.*$/{{version}}/' VERSION"]
 
+[monorepo.packages.pvc-restore-audit]
+path = "nix/custom-images/images/pvc-restore-audit"
+changelog_path = "nix/custom-images/images/pvc-restore-audit/CHANGELOG.md"
+public_api = false
+pre_bump_hooks = ["sed -i 's/tag = \".*\";/tag = \"{{version}}\";/' values.nix"]
+
