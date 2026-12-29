@@ -110,11 +110,24 @@ rclone-bridge:
         standard:
           cron: "0 2 * * *"
           retain: 3
-# The restore audit: ON here ONLY. It keeps a ledger of the audited claim's contents on the host, outside
-# the directories `staging-cluster-teardown` deletes, so that a re-created claim restored from a backup
-# can be checked against what it held before the wipe. Two things have to exist first, and neither is
-# created by the sync: the image (`ghcr.io/aidanhilt/pvc-restore-audit`, released separately from the
-# chart) and `/var/lib/staging-restore-audit` on big-boi-desktop, provisioned by the NixOS module for that
-# host. See the chart README for both, and for the manual ledger-rename recovery.
+# The restore audit: ON here ONLY. It keeps a ledger on the host, outside the directories
+# `staging-cluster-teardown` deletes, of the backups it proved exist, so that a re-created claim's
+# restore can be checked against it. Two things have to exist first, and neither is created by the
+# sync: the image (`ghcr.io/aidanhilt/pvc-restore-audit`, built from nix/custom-images) and
+# `/var/lib/staging-restore-audit` on big-boi-desktop, provisioned by the NixOS module for that host.
+# See the chart README for both, and for the single rename a finding prints as its recovery.
+#
+# `version` is the only revision override in this file: the chart and its image come from the branch
+# the image was published under, while every other application keeps `gitRevision`. The image tag is
+# that branch with `/` sanitized to `-` (a Docker tag cannot carry one), and `Always` re-pulls it on
+# every start because a branch tag names a moving target rather than a release.
 pvc-restore-audit:
   enabled: true
+  version: project-rockhard/backup-audit
+  defaultValues: |
+    # The chart's own switch, which the `enabled` above does not touch: that one only decides whether
+    # ArgoCD renders the Application at all.
+    enabled: true
+    image:
+      tag: project-rockhard-backup-audit
+      pullPolicy: Always

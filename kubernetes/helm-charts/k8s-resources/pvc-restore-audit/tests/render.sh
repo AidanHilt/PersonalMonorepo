@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 #
-# Asserts the rendered contract of the pvc-restore-audit chart, and the two enablement layers
-# above it. Run it as `bash tests/render.sh` from anywhere in the repository.
+# Asserts the rendered contract of the pvc-restore-audit chart, the two enablement layers above it,
+# and the Application staging's master-stack renders from them. Run it as `bash tests/render.sh`
+# from anywhere in the repository.
 #
-# Helm is the only tool it needs. It cannot see inside the image: what `serve` and `verify`
-# actually do is covered by functions/pvc-restore-audit's own tests, not here. See ../README.md,
-# "Render check".
+# Helm is the only tool it needs. It cannot see inside the image: what `serve` and `verify` actually
+# do is the image's own tests (nix/custom-images), not here. See ../README.md, "Render check".
 
 set -euo pipefail
 
@@ -71,6 +71,30 @@ block() {
     inblock && /^[^[:space:]]/ { inblock = 0 }
     inblock { print }
   ' "${file}"
+}
+
+# application prints the one Application metadata.name $2 out of the rendered stream in $1, and
+# nothing when the stream carries none.
+application() {
+  awk -v name="$2" '
+    /^---[[:space:]]*$/ {
+      if (target) {
+        printf "%s", doc
+        target = 0
+        exit
+      }
+      doc = ""
+      next
+    }
+    { doc = doc $0 "\n" }
+    $0 == "  name: " name { target = 1 }
+    END { if (target) printf "%s", doc }
+  ' "$1"
+}
+
+# revision prints the revision the Application in $1 pulls its chart from.
+revision() {
+  awk '$1 == "targetRevision:" { print $2; exit }' "$1"
 }
 
 require_tool "${helm_bin}"
@@ -186,6 +210,79 @@ elif [[ -z ${staging_entry} ]]; then
   fail "staging does not enable the pvc-restore-audit entry"
 elif ! grep -Fq 'enabled: true' <<<"${staging_entry}"; then
   fail "staging does not enable the pvc-restore-audit entry"
+fi
+
+# --- what ArgoCD actually applies -------------------------------------------
+#
+# The two layers above are values files. What the cluster sees is the Application master-stack
+# renders from them, after `tpl` has run over the entry's `defaultValues`, so the revision, the
+# chart-level enablement and the image overrides are only proven by rendering it.
+master_stack_chart="${repo_root}/kubernetes/helm-charts/k8s-resources/master-stack"
+staging_render="${work_dir}/staging-master-stack.yaml"
+staging_app="${work_dir}/staging-pvc-restore-audit.yaml"
+staging_app_objects="${work_dir}/staging-pvc-restore-audit-objects.yaml"
+staging_peer="${work_dir}/staging-rclone-bridge.yaml"
+staging_chart_values="${work_dir}/staging-chart-values.yaml"
+staging_chart="${work_dir}/staging-chart.yaml"
+staging_chart_objects="${work_dir}/staging-chart-objects.yaml"
+
+# master-stack renders k8s-resources-common's enablement helpers, so its declared dependency has to
+# be in the chart's (gitignored) charts/ directory first. `build` resolves the existing Chart.lock
+# and never rewrites it.
+if ! compgen -G "${master_stack_chart}/charts/k8s-resources-common*" >/dev/null; then
+  if ! "${helm_bin}" dependency build "${master_stack_chart}" >/dev/null; then
+    printf 'the master-stack chart dependencies could not be built\n' >&2
+    exit 1
+  fi
+fi
+"${helm_bin}" template master-stack "${master_stack_chart}" -f "${staging_values}" >"${staging_render}"
+
+application "${staging_render}" pvc-restore-audit >"${staging_app}"
+if [[ ! -s ${staging_app} ]]; then
+  fail "the rendered staging master-stack carries no pvc-restore-audit Application"
+else
+  strip_comments "${staging_app}" >"${staging_app_objects}"
+  if [[ "$(revision "${staging_app}")" != project-rockhard/backup-audit ]]; then
+    fail "the rendered staging Application does not pull its chart from project-rockhard/backup-audit"
+  fi
+  want "the chart path" "${staging_app_objects}" 'path: kubernetes/helm-charts/k8s-resources/pvc-restore-audit'
+  want "the destination namespace" "${staging_app_objects}" 'namespace: restore-audit'
+  # The chart values ArgoCD passes to helm: the chart's own switch, and the branch image it re-pulls
+  # on every start.
+  want "the chart-level enablement" "${staging_app_objects}" 'enabled: true'
+  want "the branch image tag" "${staging_app_objects}" 'tag: project-rockhard-backup-audit'
+  want "the branch image pull policy" "${staging_app_objects}" 'pullPolicy: Always'
+fi
+
+# The revision override is that Application's alone: every other one still tracks the cluster's
+# global gitRevision.
+application "${staging_render}" rclone-bridge >"${staging_peer}"
+if [[ ! -s ${staging_peer} ]]; then
+  fail "the rendered staging master-stack carries no rclone-bridge Application"
+elif [[ "$(revision "${staging_peer}")" != project-rockhard/backup ]]; then
+  fail "an Application other than pvc-restore-audit left the global gitRevision"
+fi
+
+# The same values, handed to the chart directly: what the pod is, which image it runs, and how that
+# image is fetched. `defaultValues` is a block scalar, so its body is already a values file.
+awk '
+  /^  defaultValues:[[:space:]]*[|]/ { in_values = 1; next }
+  in_values && (/^    / || /^[[:space:]]*$/) { sub(/^    /, ""); print; next }
+  in_values { exit }
+' <<<"${staging_entry}" >"${staging_chart_values}"
+if [[ ! -s ${staging_chart_values} ]]; then
+  fail "the staging entry carries no chart values to render the chart with"
+else
+  "${helm_bin}" template pvc-restore-audit "${chart_dir}" --namespace restore-audit \
+    -f "${staging_chart_values}" >"${staging_chart}"
+  strip_comments "${staging_chart}" >"${staging_chart_objects}"
+  if [[ "$(grep -c '^kind: Deployment' "${staging_chart}")" -ne 1 ]]; then
+    fail "the staging values do not render exactly one Deployment"
+  fi
+  want "the staging claim" "${staging_chart_objects}" 'kind: PersistentVolumeClaim'
+  want "the branch image" "${staging_chart_objects}" 'image: "ghcr.io/aidanhilt/pvc-restore-audit:project-rockhard-backup-audit"'
+  want "the branch pull policy" "${staging_chart_objects}" 'imagePullPolicy: Always'
+  reject "a staging restart that rolls the pod" "${staging_chart_objects}" 'RollingUpdate'
 fi
 
 if [[ ${failures} -gt 0 ]]; then

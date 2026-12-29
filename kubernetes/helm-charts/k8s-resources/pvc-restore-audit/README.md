@@ -14,22 +14,23 @@ Staging's restore path is admitted, not scripted: `MutatingPolicy/pvc-auto-resto
 `VolumeSnapshot` prepared for its previous volume, and `functions/restore-scanner` is what
 prepared that snapshot from a completed Longhorn backup. Both halves report success at the
 level of the API objects they write: a bound claim, a `readyToUse` snapshot, a `completed`
-`Backup` CR. None of them say the claim's bytes are the ones it had before.
+`Backup` CR. None of them say which backup the restored claim's data actually came from.
 
 That distinction is the point of this chart:
 
 - **backup health** — Longhorn's own verdict on the upload: the `Backup` CR reached
   `completed` and the object is in the backup target. It is evidence that *a* copy exists.
-- **the audit** — a record of what this claim's data looked like, kept outside everything a
-  teardown deletes, compared against what the volume actually serves after a restore. It is
-  evidence that *this* copy is the right one.
+- **the audit** — a record of which backups the audit *proved* exist: a checkpoint of the
+  volume's snapshots, plus the associations it watched turn into `Completed` backups. It is kept
+  outside everything a teardown deletes and checked after a restore against the handle the
+  restored claim actually came from. It is evidence that *this* copy is the right one.
 
 The ledger is why the two are different: `/var/lib/staging-restore-audit` on the staging
 host is untouched by `staging-cluster-teardown`, which deletes
 `/var/lib/rancher/rke2` and `/var/lib/longhorn` and therefore every volume. A restore that
-brings back the wrong backup, or an empty volume, still has a `completed` backup behind it
-and still passes every backup-health check; it cannot pass an audit whose expectations
-survived the wipe.
+brings back an older backup, or one the audit never proved, still has a `completed` backup
+behind it and still passes every backup-health check; it cannot pass a provenance check whose
+ledger survived the wipe.
 
 ## What the chart creates
 
@@ -50,9 +51,11 @@ human rather than a second automation.
 
 The pod mounts:
 
-- the claim at `/data` (`DATA_DIR`),
+- the claim at `/data` (`DATA_DIR`), holding the append-only hash-chained record log that travels
+  with the data it describes,
 - the host directory `/var/lib/staging-restore-audit` at `/audit` (`AUDIT_DIR`), as a
-  `hostPath` of type `Directory`.
+  `hostPath` of type `Directory`, holding `ledger.json`, `block.json` and the
+  `archive-<audit id>/` directories.
 
 `Directory` rather than `DirectoryOrCreate` is deliberate: a `DirectoryOrCreate` path is
 created `root:root 0755`, which the non-root pod cannot write, so a missing host directory
@@ -63,10 +66,15 @@ starting, which is the failure worth having.
 
 Two things must exist before a sync can succeed, and neither is created here.
 
-1. **The image.** `ghcr.io/aidanhilt/pvc-restore-audit:0.1.0`, released from
-   `functions/pvc-restore-audit` separately from this chart. The chart pins the tag and does
-   not build it; a cluster that cannot pull it sits in `ImagePullBackOff`. Build and publish
-   (and bump `image.tag` here in the same change) *before* syncing.
+1. **The image.** `ghcr.io/aidanhilt/pvc-restore-audit`, built from
+   [`nix/custom-images/images/pvc-restore-audit`](../../../../nix/custom-images/images/pvc-restore-audit)
+   (see its README) and published separately from this chart. The chart pins a tag and does not
+   build it; a cluster that cannot pull it sits in `ImagePullBackOff`. Two tags are in use: the
+   chart's default is the released `0.1.0`, and staging overrides it with
+   `project-rockhard-backup-audit` — the branch staging's `version` names, sanitized for Docker,
+   since a tag cannot carry `/` — together with `pullPolicy: Always`, because a branch tag is
+   republished as the branch moves rather than pinned to a release. Publish (and, for a release
+   build, bump `image.tag` here) *before* syncing.
 2. **The host directory.** Provisioned by NixOS on `big-boi-desktop` in
    `nix/mono-flake/machines/x86_64-linux/big-boi-desktop/configuration.nix`:
 
@@ -98,6 +106,12 @@ that deploys it is `enabled: false` too. Staging is the only cluster that turns 
 (`kubernetes/argocd/configuration-data/staging-cluster/master-stack.yaml`), at sync wave 10
 so the restore machinery it observes (wave 9) is already synced.
 
+That entry is also the only place its revision and image are set: it pins `version` to the
+branch the image was published under, and passes the chart's own `enabled`, `image.tag` and
+`image.pullPolicy` in `defaultValues`. Every other application keeps the cluster's global
+`gitRevision`, and both the entry's `enabled` and the chart's are needed — the first decides
+whether ArgoCD renders the Application at all, the second whether it renders anything.
+
 Nothing else in the stack has to change: the RecurringJob it relies on belongs to
 `applications/rclone-bridge` (`longhornRecurringJobs`), and the claim needs only its group
 label to be picked up by it.
@@ -126,33 +140,55 @@ A pod that will not start is almost always one of the two prerequisites, and it 
 | `FailedMount`/`CreateContainerConfigError` naming `/var/lib/staging-restore-audit` | the host directory has not been provisioned yet |
 | `CrashLoopBackOff` with a permission error on `/audit` | the directory exists but is not group-owned by gid 20001 |
 
-## The ledger, and renaming it by hand
+`serve` exits `0` on a pass, `1` on a fail and `2` when the outcome is inconclusive. A finding —
+the thing that stops all writes — is what it prints a `recovery:` line for before it exits.
 
-`/audit` holds the audit's own record of what `/data` is expected to look like. It is the
-only piece of this that survives `staging-cluster-teardown`, and it is what makes the
-post-teardown run meaningful, so:
+## The ledger, and the recovery a finding prints
 
-- **never delete it to clear a complaint.** A complaint is the audit doing its job; a
-  deleted ledger turns the next run into a fresh baseline that can only say "consistent
-  with itself".
-- **rename it to retire it.** After replacing the claim's contents deliberately (a
-  re-seeded fixture, a restore the operator has decided is the new baseline), the old
-  expectation no longer describes the data and every later run would report a mismatch.
-  Move it aside instead, without root:
+`/audit` is the half of the audit `staging-cluster-teardown` does not delete:
 
-  ```sh
-  ls -l /var/lib/staging-restore-audit
-  cd /var/lib/staging-restore-audit
-  mv ./<ledger file> "./<ledger file>.retired-$(date +%Y%m%dT%H%M%SZ)"
-  ```
+| File | What it is |
+| --- | --- |
+| `ledger.json` | the materialized checkpoint: the claim, the volume, the snapshot checkpoint, candidates, the backups proved to exist, prior claim UIDs and archived epochs |
+| `block.json` | the block marker: the finding that stops all writes, with the digest of the ledger it blocks |
+| `archive-<audit id>/` | where a blocked ledger goes when an operator authorizes recovery |
 
-  The next start writes a new ledger; the retired one stays on disk as evidence. The exact
-  file name is the image's business and appears in its own log lines — the host side only
-  needs the directory to be group-writable by gid 20001 and by the host user in that group,
-  which the NixOS rule above is what provides. Renaming needs write permission on the
-  directory, not on the file, so a ledger the pod wrote as `20001:20001` is still movable.
-- **restart the pod after renaming** so the new baseline is written from a known start:
-  `kubectl -n restore-audit rollout restart deploy/pvc-restore-audit`.
+The log the ledger is rebuilt from lives on the claim, as `records-*.log` under `/data`, so it is
+restored and lost with the data it describes; the ledger, the marker and the archives are the half
+that survives the wipe. Startup replays the log and refuses when the two disagree, so the ledger
+can never claim more than the log does.
+
+Recovery is one rename, and a finding prints it:
+
+```
+recovery: mv /audit/ledger.json /audit/archive-<audit id>/ledger.json
+```
+
+Use the audit id from the finding that printed it, and nothing else. That rename *is* the
+authorization: on the next start the audit checks the archived ledger's digest against the digest
+the block recorded, records the recovery, starts a new epoch keeping the archived one's proved
+associations (marked as inherited) and every audit record, then removes the block marker. It is
+spent once — the same archive cannot authorize a second recovery, and a ledger that disappears
+again needs a new finding and a new rename.
+
+Nothing else recovers the audit:
+
+- **do not delete the ledger to clear a complaint.** A complaint is the audit doing its job, and a
+  ledger missing without an authorizing archive is a `FAIL`, not a reset.
+- **restoring `ledger.json` from a host backup is not supported.** A finding means the evidence no
+  longer supports continuing, and the rename is how an operator says "I have looked, archive this
+  epoch".
+- **a capacity stop is not a finding.** It prints the cap, the footprint and the ways forward, but
+  no audit id, so there is nothing to rename: raise `MAX_AUDIT_BYTES`, or copy an
+  `archive-<audit id>/` directory off the host path and remove it there yourself, since an archive
+  stops counting against the cap once it is gone.
+
+After a recovery, restart the pod so the new epoch starts from a known point:
+`kubectl -n restore-audit rollout restart deploy/pvc-restore-audit`.
+
+The host side only has to keep the directory group-writable by gid 20001, which the NixOS rule
+above is what provides. Renaming needs write permission on the directory, not on the file, so a
+ledger the pod wrote as `20001:20001` is movable by the host user in that group.
 
 Nothing on the host deletes or cleans this directory: there is no recursive tmpfiles rule,
 no age, and the teardown helper does not name it.
@@ -168,8 +204,8 @@ Staging's `frequent` group is `longhorn-backup-frequent`, defined by
 `applications/rclone-bridge` with staging's own override: every 8 hours (`0 */8 * * *`),
 retaining 2 backups per volume. That is the number to keep in mind when reading an audit:
 the most recent completed backup of this claim is at most 8 hours older than the audit's
-ledger, so a mismatch inside that window is expected after a claim was rewritten, and one
-outside it is a restore problem.
+ledger, so after a claim is rewritten the backup carrying the new data may not be proved yet,
+and a restore that comes from it is `INCONCLUSIVE` rather than a pass or a fail.
 
 This chart creates no `RecurringJob`, no snapshot job and no schedule of its own. Deleting a
 backup or changing the cadence is `applications/rclone-bridge`'s business.
@@ -177,10 +213,14 @@ backup or changing the cadence is `applications/rclone-bridge`'s business.
 ## Limits, and failing closed
 
 `MAX_DATA_BYTES` (default 67108864 = 64 MiB) and `MAX_AUDIT_BYTES` (default 16777216 =
-16 MiB) bound how much one run reads. They are bounds, not truncation points: a claim or
-ledger larger than its bound is reported and no verdict is recorded for it. A partial scan
-that passed would claim the data is intact without having read it, which is the one failure
-mode worth being loud about.
+16 MiB) bound the bytes the audit itself occupies, one cap per mount: the log under `/data`, and
+`ledger.json`, `block.json` and the archives under `/audit`. Files that merely share a mount — the
+claim's own data above all — are not counted, so a cap can never fire on them.
+
+They are bounds, not truncation points. A write that would cross its cap is refused, nothing is
+written or deleted, and the run exits `1` with the cap, the footprint and the ways forward. A
+partial record that was allowed through would leave evidence claiming more than the audit read,
+which is the one failure mode worth being loud about.
 
 The rest of the fail-closed behaviour is structural rather than a value:
 
@@ -208,8 +248,10 @@ What survives and what does not:
 | the `VolumeSnapshot`/`VolumeSnapshotContent` wrapper pair | the chart, which re-creates the claim, the RBAC and the Deployment |
 
 The claim comes back as a create, the admission policy binds it to the snapshot prepared for
-its previous volume, the volume restores, and the audit compares what arrived against the
-ledger the teardown did not delete. Read it with:
+its previous volume, and the volume restores. The audit then checks what that restore came from
+against the ledger the teardown did not delete: `PASS` for the newest proved backup, `FAIL` for an
+older one, and `INCONCLUSIVE` for a backup it never proved or for a claim with no `dataSource` at
+all. Read it with:
 
 ```sh
 kubectl -n restore-audit logs deploy/pvc-restore-audit --tail=100
@@ -222,9 +264,14 @@ kubectl -n restore-audit exec deploy/pvc-restore-audit -- /bin/pvc-restore-audit
 easy to break by editing values: nothing renders while `enabled` is false, the pod stays
 single-replica/`Recreate`/uid 20001 with both mounts, the claim keeps its one group label
 and gains no `dataSource` or auto-restore opt-out, no RBAC rule grants a write verb, the
-`master-stack` entry is disabled by default, and staging is what enables it. It cannot see
-inside the image: what `serve` and `verify` actually do is `functions/pvc-restore-audit`'s
-own tests.
+`master-stack` entry is disabled by default, and staging is what enables it.
+
+It then renders `master-stack` with staging's values and checks the Application that would
+actually be applied: `project-rockhard/backup-audit` as its revision, the chart values it
+passes (the chart's `enabled`, the branch image tag and `pullPolicy: Always`), and that no
+other Application's revision moved. Those same values are rendered against this chart to prove
+the pod, the claim and the image they produce. It cannot see inside the image: what `serve` and
+`verify` actually do is the image's own tests, built by the `nix/custom-images` flake.
 
 ## Gotchas
 
