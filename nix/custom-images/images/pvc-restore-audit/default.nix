@@ -28,9 +28,6 @@ in
   config = {
     Entrypoint = [ "/bin/pvc-restore-audit" ];
     Cmd = [ "serve" ];
-    # The audit runs unprivileged. Both mounted directories must be writable by
-    # this id (see the chart's fsGroup), which is the only thing it needs.
-    User = "20001:20001";
     WorkingDir = "/";
   };
 }
