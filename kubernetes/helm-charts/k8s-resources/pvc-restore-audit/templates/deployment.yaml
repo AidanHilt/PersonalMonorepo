@@ -68,10 +68,13 @@ spec:
               value: {{ .Values.dataDir | quote }}
             - name: AUDIT_DIR
               value: {{ .Values.auditDir | quote }}
+            # Both bounds are base-10 integers. Helm decodes every number in a values file
+            # through encoding/json, so `maxDataBytes` arrives as a float64 and a bare `quote`
+            # renders it as `6.7108864e+07`, which the audit's strconv.ParseInt rejects.
             - name: MAX_DATA_BYTES
-              value: {{ .Values.maxDataBytes | quote }}
+              value: {{ printf "%.0f" (float64 .Values.maxDataBytes) | quote }}
             - name: MAX_AUDIT_BYTES
-              value: {{ .Values.maxAuditBytes | quote }}
+              value: {{ printf "%.0f" (float64 .Values.maxAuditBytes) | quote }}
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:

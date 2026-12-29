@@ -171,3 +171,9 @@ behind the log, a missing ledger) and asserting how startup settles them.
   Nix argument passing is lazy so a package-versioned image has no `tag` at all.
   The binary's own version comes from `-X main.version`, which this flake sets
   from `values.nix`.
+- The image root is a `runCommand`, not a `buildEnv`: `buildEnv` symlinks its
+  top-level entries into the store, which left `/etc` (and the `passwd` and
+  `group` under it) as absolute symlinks out of the rootfs, and containerd's
+  `openat("etc/passwd")` then fails with a path escape before the process
+  starts. The derivation copies fakeNss with `cp -L` and asserts a real `/etc`,
+  regular `passwd`/`group` files and no symlink at all.

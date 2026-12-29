@@ -263,8 +263,9 @@ kubectl -n restore-audit exec deploy/pvc-restore-audit -- /bin/pvc-restore-audit
 `bash tests/render.sh` (Helm only, no cluster) asserts the parts of the contract that are
 easy to break by editing values: nothing renders while `enabled` is false, the pod stays
 single-replica/`Recreate`/uid 20001 with both mounts, the claim keeps its one group label
-and gains no `dataSource` or auto-restore opt-out, no RBAC rule grants a write verb, the
-`master-stack` entry is disabled by default, and staging is what enables it.
+and gains no `dataSource` or auto-restore opt-out, no RBAC rule grants a write verb, both byte
+bounds render as base-10 integers, the `master-stack` entry is disabled by default, and staging
+is what enables it.
 
 It then renders `master-stack` with staging's values and checks the Application that would
 actually be applied: `project-rockhard/backup-audit` as its revision, the chart values it

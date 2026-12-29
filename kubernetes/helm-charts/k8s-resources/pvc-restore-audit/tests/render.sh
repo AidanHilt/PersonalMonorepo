@@ -62,6 +62,18 @@ reject() {
   fi
 }
 
+# integer_env asserts that an env var's rendered value is a base-10 integer string. Helm decodes
+# every number in a values file through encoding/json, so a bound arrives at the template as a
+# float64, and a bare `quote` renders 67108864 as `6.7108864e+07` -- which the audit's
+# strconv.ParseInt rejects, leaving the pod unable to get past its configuration.
+integer_env() {
+  local description="$1" document="$2" name="$3" found
+  found=$(grep -A 1 -E "^[[:space:]]*- name: ${name}$" "${document}" || true)
+  if ! grep -Eq '^[[:space:]]*value: "[0-9]+"$' <<<"${found}"; then
+    fail "${description} is not a base-10 integer string"
+  fi
+}
+
 # block prints one top-level entry of a values file: the key's own line and every line indented
 # under it, ending at the next top-level key.
 block() {
@@ -151,6 +163,10 @@ want "the data directory" "${enabled_objects}" 'value: "/data"'
 want "the audit directory" "${enabled_objects}" 'value: "/audit"'
 want "the data bound" "${enabled_objects}" 'value: "67108864"'
 want "the audit bound" "${enabled_objects}" 'value: "16777216"'
+# Those two are the staging-style round trip: Helm's own values decode handed the template a
+# float64 for each, which is what rendered `6.7108864e+07` into the cluster.
+integer_env "the default data bound" "${enabled_objects}" MAX_DATA_BYTES
+integer_env "the default audit bound" "${enabled_objects}" MAX_AUDIT_BYTES
 
 # Both mounts, and the ledger host path as a directory that must already exist.
 want "the data mount" "${enabled_objects}" 'mountPath: /data'
@@ -180,6 +196,24 @@ want "the injection-policy annotation" "${enabled_objects}" 'istio.io/injection-
 want "the longhorn-system role" "${enabled_objects}" 'namespace: longhorn-system'
 want "the cluster-scoped role" "${enabled_objects}" 'kind: ClusterRole'
 want "the claim namespace" "${enabled_objects}" 'namespace: restore-audit'
+
+# Custom limits, in the two shapes a value arrives in: an exponent-notated float and a plain
+# integer. Both still have to reach the pod in base-10 integer form.
+custom=${work_dir}/custom-limits.yaml
+custom_objects=${work_dir}/custom-limits-objects.yaml
+custom_values=${work_dir}/custom-limits-values.yaml
+cat >"${custom_values}" <<'EOF'
+enabled: true
+maxDataBytes: 1.34217728e+08
+maxAuditBytes: 33554432
+EOF
+"${helm_bin}" template pvc-restore-audit "${chart_dir}" --namespace restore-audit \
+  -f "${custom_values}" >"${custom}"
+strip_comments "${custom}" >"${custom_objects}"
+want "the custom data bound" "${custom_objects}" 'value: "134217728"'
+want "the custom audit bound" "${custom_objects}" 'value: "33554432"'
+integer_env "the custom data bound" "${custom_objects}" MAX_DATA_BYTES
+integer_env "the custom audit bound" "${custom_objects}" MAX_AUDIT_BYTES
 
 # Enablement: the master-stack entry is the default, and staging is the only override. Both are
 # values files rather than rendered manifests, so they are read directly.
@@ -283,6 +317,9 @@ else
   want "the branch image" "${staging_chart_objects}" 'image: "ghcr.io/aidanhilt/pvc-restore-audit:project-rockhard-backup-audit"'
   want "the branch pull policy" "${staging_chart_objects}" 'imagePullPolicy: Always'
   reject "a staging restart that rolls the pod" "${staging_chart_objects}" 'RollingUpdate'
+  # The rendered staging pod carries the same float64-decoded bounds the default render does.
+  integer_env "the staging data bound" "${staging_chart_objects}" MAX_DATA_BYTES
+  integer_env "the staging audit bound" "${staging_chart_objects}" MAX_AUDIT_BYTES
 fi
 
 if [[ ${failures} -gt 0 ]]; then
