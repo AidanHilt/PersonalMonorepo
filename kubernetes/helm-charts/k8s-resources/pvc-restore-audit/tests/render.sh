@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+#
+# Asserts the rendered contract of the pvc-restore-audit chart, and the two enablement layers
+# above it. Run it as `bash tests/render.sh` from anywhere in the repository.
+#
+# Helm is the only tool it needs. It cannot see inside the image: what `serve` and `verify`
+# actually do is covered by functions/pvc-restore-audit's own tests, not here. See ../README.md,
+# "Render check".
+
+set -euo pipefail
+
+chart_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+repo_root=$(cd "${chart_dir}/../../../.." && pwd)
+helm_bin=${HELM:-helm}
+
+work_dir=$(mktemp -d)
+failures=0
+
+cleanup() {
+  rm -rf "${work_dir}"
+}
+trap cleanup EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  failures=$((failures + 1))
+}
+
+require_tool() {
+  if ! command -v "$1" >/dev/null 2>&1; then
+    printf 'missing required tool: %s\n' "$1" >&2
+    exit 1
+  fi
+}
+
+# Rendered manifests keep the templates' own comment lines, and those comments discuss the very
+# fields the assertions below reject (a `dataSource`, an opt-out label). Comments are stripped
+# first so every assertion is about an object and never about prose.
+strip_comments() {
+  grep -v -E '^[[:space:]]*#' <"$1" || true
+}
+
+# One folded block scalar is one expression once YAML parses it, so the remaining text is
+# compared with its whitespace runs collapsed.
+normalize() {
+  tr -s '[:space:]' ' ' <"$1"
+}
+
+# want asserts that the rendered, normalized chart carries a fragment.
+want() {
+  local description="$1" document="$2" fragment="$3"
+  if ! grep -Fq -- "${fragment}" <<<"$(normalize "${document}")"; then
+    fail "${description} is missing from the rendered chart"
+  fi
+}
+
+# reject asserts the opposite: a fragment the contract must not carry.
+reject() {
+  local description="$1" document="$2" fragment="$3"
+  if grep -Fq -- "${fragment}" <<<"$(normalize "${document}")"; then
+    fail "${description} is present in the rendered chart"
+  fi
+}
+
+# block prints one top-level entry of a values file: the key's own line and every line indented
+# under it, ending at the next top-level key.
+block() {
+  local file="$1" key="$2"
+  awk -v key="${key}:" '
+    $0 == key { inblock = 1; print; next }
+    inblock && /^[^[:space:]]/ { inblock = 0 }
+    inblock { print }
+  ' "${file}"
+}
+
+require_tool "${helm_bin}"
+
+disabled=${work_dir}/disabled.yaml
+enabled=${work_dir}/enabled.yaml
+enabled_objects=${work_dir}/enabled-objects.yaml
+
+"${helm_bin}" template pvc-restore-audit "${chart_dir}" --namespace restore-audit >"${disabled}"
+"${helm_bin}" template pvc-restore-audit "${chart_dir}" --namespace restore-audit \
+  --set enabled=true >"${enabled}"
+strip_comments "${enabled}" >"${enabled_objects}"
+
+# Off stays off: a chart that rendered its claim and pod by default would deploy a ledger writer
+# into any cluster that happened to sync the chart.
+if grep -q 'kind:' "${disabled}"; then
+  fail "the disabled chart renders objects"
+fi
+
+# One pod, replaced rather than rolled, so the ReadWriteOnce claim and the single host directory
+# never have two writers.
+if [[ "$(grep -c '^kind: Deployment' "${enabled}")" -ne 1 ]]; then
+  fail "the enabled chart does not render exactly one Deployment"
+fi
+want "the single replica" "${enabled_objects}" 'replicas: 1'
+want "the recreate strategy" "${enabled_objects}" 'type: Recreate'
+reject "a rolling update" "${enabled_objects}" 'RollingUpdate'
+
+# The shared uid/gid contract: the process, the pod, and the fsGroup the claim is handed over to.
+want "the pod uid" "${enabled_objects}" 'runAsUser: 20001'
+want "the pod gid" "${enabled_objects}" 'runAsGroup: 20001'
+want "the claim fsGroup" "${enabled_objects}" 'fsGroup: 20001'
+want "the non-root guard" "${enabled_objects}" 'runAsNonRoot: true'
+want "the privilege-escalation guard" "${enabled_objects}" 'allowPrivilegeEscalation: false'
+want "the read-only root filesystem" "${enabled_objects}" 'readOnlyRootFilesystem: true'
+want "the seccomp profile" "${enabled_objects}" 'type: RuntimeDefault'
+reject "a privileged container" "${enabled_objects}" 'privileged: true'
+
+# The image contract, pinned to one released tag, and the subcommand this Deployment runs.
+want "the image" "${enabled_objects}" 'image: "ghcr.io/aidanhilt/pvc-restore-audit:0.1.0"'
+want "the binary" "${enabled_objects}" '- /bin/pvc-restore-audit'
+want "the serve subcommand" "${enabled_objects}" '- serve'
+
+# Every variable the shared contract names, and the two defaults the fail-closed bound reads.
+for env_name in POD_NAMESPACE PVC_NAME LONGHORN_NAMESPACE RECURRING_JOB DATA_DIR AUDIT_DIR \
+  MAX_DATA_BYTES MAX_AUDIT_BYTES; do
+  want "the ${env_name} variable" "${enabled_objects}" "name: ${env_name}"
+done
+want "the namespace from the downward API" "${enabled_objects}" 'fieldPath: metadata.namespace'
+want "the audited claim name" "${enabled_objects}" 'value: "pvc-restore-audit-data"'
+want "the Longhorn namespace" "${enabled_objects}" 'value: "longhorn-system"'
+want "the recurring job" "${enabled_objects}" 'value: "longhorn-backup-frequent"'
+want "the data directory" "${enabled_objects}" 'value: "/data"'
+want "the audit directory" "${enabled_objects}" 'value: "/audit"'
+want "the data bound" "${enabled_objects}" 'value: "67108864"'
+want "the audit bound" "${enabled_objects}" 'value: "16777216"'
+
+# Both mounts, and the ledger host path as a directory that must already exist.
+want "the data mount" "${enabled_objects}" 'mountPath: /data'
+want "the audit mount" "${enabled_objects}" 'mountPath: /audit'
+want "the ledger host path" "${enabled_objects}" 'path: /var/lib/staging-restore-audit'
+want "the existing-directory type" "${enabled_objects}" 'type: Directory'
+reject "a self-creating host path" "${enabled_objects}" 'DirectoryOrCreate'
+
+# The claim's half of the restore path: one group label, and no decision taken away from
+# admission.
+want "the recurring-job group label" "${enabled_objects}" 'recurring-job-group.longhorn.io/frequent: enabled'
+want "the single access mode" "${enabled_objects}" '- ReadWriteOnce'
+reject "a claim data source" "${enabled_objects}" 'dataSource'
+reject "the auto-restore opt-out" "${enabled_objects}" 'miura.io/auto-restore'
+reject "a per-job recurring label" "${enabled_objects}" 'recurring-job.longhorn.io/'
+
+# Read-only everywhere: the audit reports, it never repairs.
+reject "a patch verb" "${enabled_objects}" '- patch'
+reject "a create verb" "${enabled_objects}" '- create'
+reject "an update verb" "${enabled_objects}" '- update'
+reject "a delete verb" "${enabled_objects}" '- delete'
+
+# The namespace's opt-out from the mesh, which is the design half of the pair the exclude list in
+# kyverno-policies completes, plus the scope split (namespaced versus cluster-scoped resources)
+# and the second namespace the Longhorn CRs are read in.
+want "the injection-policy annotation" "${enabled_objects}" 'istio.io/injection-policy: "disabled"'
+want "the longhorn-system role" "${enabled_objects}" 'namespace: longhorn-system'
+want "the cluster-scoped role" "${enabled_objects}" 'kind: ClusterRole'
+want "the claim namespace" "${enabled_objects}" 'namespace: restore-audit'
+
+# Enablement: the master-stack entry is the default, and staging is the only override. Both are
+# values files rather than rendered manifests, so they are read directly.
+master_values="${repo_root}/kubernetes/helm-charts/k8s-resources/master-stack/values.yaml"
+staging_values="${repo_root}/kubernetes/argocd/configuration-data/staging-cluster/master-stack.yaml"
+
+master_entry=""
+if ! master_entry=$(block "${master_values}" "pvc-restore-audit"); then
+  fail "the master-stack values file could not be read for the pvc-restore-audit entry"
+elif [[ -z ${master_entry} ]]; then
+  fail "the master-stack values carry no pvc-restore-audit entry"
+else
+  if ! grep -Fq 'enabled: false' <<<"${master_entry}"; then
+    fail "the master-stack entry is enabled by default"
+  fi
+  if ! grep -Fq 'gitPath: kubernetes/helm-charts/k8s-resources/pvc-restore-audit' <<<"${master_entry}"; then
+    fail "the master-stack entry does not point at this chart"
+  fi
+  if ! grep -Fq 'destinationNamespace: restore-audit' <<<"${master_entry}"; then
+    fail "the master-stack entry does not target the chart's own namespace"
+  fi
+fi
+
+staging_entry=""
+if ! staging_entry=$(block "${staging_values}" "pvc-restore-audit"); then
+  fail "the staging master-stack values file could not be read for the pvc-restore-audit entry"
+elif [[ -z ${staging_entry} ]]; then
+  fail "staging does not enable the pvc-restore-audit entry"
+elif ! grep -Fq 'enabled: true' <<<"${staging_entry}"; then
+  fail "staging does not enable the pvc-restore-audit entry"
+fi
+
+if [[ ${failures} -gt 0 ]]; then
+  printf '%d assertion(s) failed\n' "${failures}" >&2
+  exit 1
+fi
+
+printf 'the rendered pvc-restore-audit chart carries its contract\n'

@@ -110,3 +110,11 @@ rclone-bridge:
         standard:
           cron: "0 2 * * *"
           retain: 3
+# The restore audit: ON here ONLY. It keeps a ledger of the audited claim's contents on the host, outside
+# the directories `staging-cluster-teardown` deletes, so that a re-created claim restored from a backup
+# can be checked against what it held before the wipe. Two things have to exist first, and neither is
+# created by the sync: the image (`ghcr.io/aidanhilt/pvc-restore-audit`, released separately from the
+# chart) and `/var/lib/staging-restore-audit` on big-boi-desktop, provisioned by the NixOS module for that
+# host. See the chart README for both, and for the manual ledger-rename recovery.
+pvc-restore-audit:
+  enabled: true

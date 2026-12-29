@@ -276,7 +276,11 @@ helm template master-stack kubernetes/helm-charts/k8s-resources/master-stack \
   objects, which only mean anything on an injected proxy, and its chart already
   pins injection for its own pods (`sidecar.istio.io/inject`). Everything
   excluded above is a control plane whose webhooks kube-apiserver dials; a
-  gateway is data plane and wants the sidecar.
+  gateway is data plane and wants the sidecar. The one exclusion that is
+  neither is `restore-audit`, which
+  [`k8s-resources/pvc-restore-audit`](k8s-resources/pvc-restore-audit) asks for
+  because an injected proxy would be a second container holding that pod's
+  claim and its host-mounted ledger, with nothing to do.
 
 - **A CEL `ValidatingPolicy` matching `pods` also decides pod controllers.**
   Kyverno derives controller rules — `CronJob` included — from it, so it denies

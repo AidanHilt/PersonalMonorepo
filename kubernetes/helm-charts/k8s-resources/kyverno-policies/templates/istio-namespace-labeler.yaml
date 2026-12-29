@@ -3,6 +3,13 @@
 # must not be sidecar-injected: kube-apiserver dials the webhook Service directly
 # (port 443 -> targetPort 8443) and that TLS stream does not survive passthrough
 # through an injected istio-proxy. See this chart's README.md.
+#
+# `restore-audit` is the other kind of exclusion: a workload that must not have a
+# second container holding its claim and its host-mounted ledger. Its chart
+# (pvc-restore-audit) also carries the `istio.io/injection-policy: "disabled"`
+# annotation, which is not enough on its own because ArgoCD's CreateNamespace can
+# create the namespace before that manifest is applied, and this policy labels any
+# namespace that has no istio-injection key yet.
 apiVersion: policies.kyverno.io/v1
 kind: MutatingPolicy
 metadata:
@@ -26,7 +33,7 @@ spec:
     - name: excluded
       expression: >-
         object.metadata.name.startsWith('kube-') ||
-        object.metadata.name in ['istio-system', 'ingress-nginx', 'vault', 'postgres', 'local-path-storage', 'nvidia', 'miura-serving', 'miura-eventing', 'knative', 'knative-serving', 'knative-eventing'] ||
+        object.metadata.name in ['istio-system', 'ingress-nginx', 'vault', 'postgres', 'local-path-storage', 'nvidia', 'miura-serving', 'miura-eventing', 'knative', 'knative-serving', 'knative-eventing', 'restore-audit'] ||
         (has(object.metadata.annotations) &&
         'istio.io/injection-policy' in object.metadata.annotations &&
         object.metadata.annotations['istio.io/injection-policy'] == 'disabled')

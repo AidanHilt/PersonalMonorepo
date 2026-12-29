@@ -38,6 +38,9 @@ The exclude list is also the reason control-plane namespaces stay
 uninjected: kube-apiserver dials their admission webhooks directly (port 443 →
 targetPort 8443) and that TLS stream does not survive passthrough through an
 injected sidecar, so every admission call to an injected control plane fails.
+`restore-audit` is the one exclusion that is not a control plane: it is
+`k8s-resources/pvc-restore-audit`, whose pod should not have a second container
+holding its claim and its host-mounted ledger.
 
 An existing `istio-injection` label is never overwritten — the policy adds the
 label only when the namespace does not already carry the key.

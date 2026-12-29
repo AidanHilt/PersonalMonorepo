@@ -1,0 +1,34 @@
+{{- if .Values.enabled }}
+# The audited claim. It carries exactly one Longhorn label - the recurring-job group, which is the
+# only thing that makes a volume eligible for backup (no label, no backup, ever) - and nothing that
+# would take the restore decision away from the cluster:
+#
+#   * no `spec.dataSource`/`dataSourceRef`: a claim that names a source is left alone by
+#     `MutatingPolicy/pvc-auto-restore`, so naming one here would silently replace the very
+#     admission path this chart exists to observe, and on a fresh cluster the claim would have to
+#     name a snapshot that does not exist yet;
+#   * no `miura.io/auto-restore: "false"` label, which is that policy's only opt-out;
+#   * no `recurring-job.longhorn.io/...` label, which would opt into one specific job instead of
+#     the group.
+#
+# Re-creating this claim is the whole restore drill: deleting it and syncing again lands a create
+# the admission policy decides, and the audit says what came back.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ .Values.claim.name }}
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "pvc-restore-audit.labels" . | nindent 4 }}
+    recurring-job-group.longhorn.io/{{ .Values.claim.recurringJobGroup }}: enabled
+spec:
+  # One writer: both the claim and the ledger behind it are single-writer resources.
+  accessModes:
+    - ReadWriteOnce
+  {{- with .Values.claim.storageClass }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.claim.size }}
+{{- end }}
