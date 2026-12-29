@@ -23,50 +23,77 @@ custom-images-build --dry-run it-tools  # report the refs, touch nothing
    tags that could collide with a ref CI owns.
 3. Builds `path:<checkout>/nix/custom-images#packages.<system>.<image>` for
    `x86_64-linux` and `aarch64-linux`.
-4. Pushes each architecture to its own **staging** tag and reads it back
-   from the registry with `crane`: the digest and the platform are taken
-   from the registry, not from the push, and a wrong platform aborts the run.
-5. Assembles a **fresh** index from the two digest-pinned manifests under a
-   staging tag of its own, verifies that the index pins exactly those two
-   digests with `linux/amd64` and `linux/arm64`, and only then copies that
-   verified index onto the branch tag.
-6. Reports the digests of everything it wrote.
+4. Pushes each architecture to its own stable ref — `<branch-tag>-x86_64-linux`
+   and `<branch-tag>-aarch64-linux` — and reads it back from the registry
+   with `crane`: the digest and the platform are taken from the registry, not
+   from the push, and a wrong platform aborts the run.
+5. Assembles a fresh multi-arch index **directly at the branch tag** from the
+   two digest-pinned manifests, then reads that index back and verifies it
+   pins exactly those two digests with `linux/amd64` and `linux/arm64`.
+6. Reports the digest of the index it published.
 
-A run that fails anywhere before step 5's final copy leaves the branch tag
-exactly as it was: the index is assembled and verified under a staging ref,
-so an incomplete set of architectures is never visible under the branch tag.
-A failed second publish simply overwrites the tag with the new verified
-index on the next successful run.
+## The refs
+
+Every run writes the same three refs for its branch tag:
+
+```
+ghcr.io/aidanhilt/<image>:<branch-tag>                  # the multi-arch index
+ghcr.io/aidanhilt/<image>:<branch-tag>-x86_64-linux
+ghcr.io/aidanhilt/<image>:<branch-tag>-aarch64-linux
+```
+
+There is no staging prefix, no run nonce and no intermediate index tag: the
+index is assembled at its final name, in one step, from the two
+architecture digests. Consequences, all deliberate and accepted:
+
+- **All three refs are mutable.** A second run on the same branch replaces
+  the two images and the index. Anything consuming them has to pull fresh
+  (`imagePullPolicy: Always`) and be restarted to pick a new build up.
+- **Tags collide on purpose.** Two branches that sanitize to the same tag
+  (`Feature/x` and `feature/x`, two long branches sharing their first 114
+  sanitized characters, or a branch name reused after its branch was
+  deleted) write the same refs, last writer wins.
+- **Concurrent runs of one tag can interleave.** Nothing serialises runs, so
+  two runs can leave the index pinning one run's `linux/amd64` image next to
+  the other run's `linux/arm64` image. Re-run to converge; each run verifies
+  only that the index pins the digests *it* pushed.
+- **Nothing is ever deleted.** The script never calls `crane delete`: deleting
+  a manifest by digest can invalidate other tags pointing at the same
+  manifest. Superseded image manifests stay in the registry, still reachable
+  through the digest the run reported.
+
+## Failure behaviour
+
+- A build or push failure aborts before any index is assembled, so the
+  branch tag keeps whatever index it had. The per-architecture refs are not
+  rolled back: an aborted run can leave one architecture updated and the
+  other still holding its previous image.
+- A failure inside the index assembly may leave the branch tag unchanged, or
+  replaced by an index the registry accepted partially — a failed network
+  request cannot be rolled back. The run reads the tag back and verifies it,
+  so a wrong index is reported rather than reported as success; re-run to
+  publish a correct one.
 
 ## The branch tag
 
 Sanitization: lowercase, every character outside `[a-z0-9._-]` becomes `-`,
 runs of `-` collapse to one, leading and trailing `-`, `.` and `_` are
-trimmed, and the result is cut to 72 characters (leaving room for the
-staging-tag suffixes inside the 128-character registry tag limit). So
+trimmed, and the result is cut to 114 characters (leaving room for the
+`-aarch64-linux` suffix inside the 128-character registry tag limit). So
 `Feature/My_Thing` publishes as `:feature-my_thing`.
 
-Consequences, all deliberate:
+Refused, because CI owns those refs: `latest`; anything shaped like a release
+version (`1.2.3`, `v1.2.3`); the cocogitto tag form (`<name>-v1.2.3`); and a
+branch name that sanitizes to nothing. A detached `HEAD` is refused as well —
+there is no branch name to tag with. No versioned release tag and no `latest`
+is ever written.
 
-- **Collisions are accepted.** Two branches that sanitize to the same tag
-  (`Feature/x` and `feature/x`, or two long branches sharing their first 72
-  sanitized characters) publish to the same tag, last writer wins. No hash or
-  run id is appended: the tag is meant to read as the branch.
-- **The branch tag is mutable.** Every run republishes it, so anything
-  consuming it has to pull fresh (`imagePullPolicy: Always`) and be
-  restarted to pick up a new build. Never publish to it from a cluster that
-  cannot do that.
-- **Refused tags.** `latest`; anything shaped like a release version
-  (`1.2.3`, `v1.2.3`) or the cocogitto tag form (`<name>-v1.2.3`); anything
-  starting with `staging-` (this script's own staging namespace); and a
-  branch name that sanitizes to nothing. A detached `HEAD` is refused as
-  well — there is no branch name to tag with.
-- **What is built is the working tree, not the commit.** The build uses a
-  `path:` flake ref, so uncommitted and untracked changes are included and
-  the image is not reproducible from `HEAD` alone. The run reports the
-  `HEAD` sha and warns when the tree is dirty. (A `git+file:` ref would
-  restrict the build to tracked files, but then a change under test could
-  not be published without committing it first.)
+What is built is the working tree, not the commit: the build uses a `path:`
+flake ref, so uncommitted and untracked changes are included and the image is
+not reproducible from `HEAD` alone. The run reports the `HEAD` sha and warns
+when the tree is dirty. (A `git+file:` ref would restrict the build to tracked
+files, but then a change under test could not be published without committing
+it first.)
 
 ## Requirements
 
@@ -92,26 +119,21 @@ out of the Nix store, instead of `nix run .#<image>.copyToRegistry`: that
 wrapper is built for the *image's* system, so on a Darwin host it would try
 to execute a Linux binary.
 
-## Staging refs are retained
+## What the test harness covers
 
-Every run writes three refs besides the branch tag:
+`custom-images-build-test` runs the built script against mocked `git`, `nix`
+and `crane` (no Nix store, no registry, no network): both architectures built
+from one checkout and pushed to the stable per-architecture refs, one index
+assembled directly at the branch tag from exactly the two pushed digests,
+repeated runs on an existing tag replacing it rather than appending, the
+refusals above, and the build, push, platform, index-verification and
+branch-tag-unwritten failure paths.
 
-```
-<registry>/<namespace>/<image>:staging-<branch-tag>-x86_64-linux-<nonce>
-<registry>/<namespace>/<image>:staging-<branch-tag>-aarch64-linux-<nonce>
-<registry>/<namespace>/<image>:staging-<branch-tag>-index-<nonce>
-```
-
-`<nonce>` is a UTC timestamp plus the pid plus a random number, so two runs —
-including two concurrent runs, or two branches that collide on the branch
-tag — never share a staging ref. They are printed at the end of every run and
-are left in place on purpose: the script never calls `crane delete`, because
-deleting a manifest by digest can invalidate *other* tags pointing at the
-same manifest. They are cheap to leave (they only reference blobs and
-manifests that are already there), and they are the audit trail for what a
-given branch tag was assembled from. Prune them by hand in the registry UI if
-that ever matters; never delete the digest that the current branch tag points
-at.
+Not covered by it, and therefore unverified until someone tries it against a
+real registry: any actual push, and `crane index append`'s behaviour against a
+tag that already holds an index. The script assumes it writes a fresh index
+for `-t <branch-tag>` (a replacement, not an append) and fails verification if
+the tag ends up pinning anything other than the two digests it just pushed.
 
 ## Pointing a deployment at a branch build
 

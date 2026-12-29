@@ -4,10 +4,6 @@
 
 set -euo pipefail
 
-# Runtime-dependency placeholders (see nix/scripts/IMPLEMENTERS.md's "Runtime
-# dependencies"). Each `:=` line only exists so shellcheck does not flag an
-# unset variable: the real value is substituted at build time, so the defaults
-# below are store paths, never whatever happens to be on PATH.
 : "${PKG_crane:=}" # runtime-dependency placeholder, substituted at build time
 : "${PKG_nix:=}"   # runtime-dependency placeholder, substituted at build time
 : "${EXE_git:=}"   # runtime-dependency placeholder, substituted at build time
@@ -24,19 +20,17 @@ readonly REGISTRY="ghcr.io"
 readonly REGISTRY_NAMESPACE="aidanhilt"
 readonly IMAGE_FLAKE_REL_PATH="nix/custom-images"
 readonly SYSTEMS=("x86_64-linux" "aarch64-linux")
-readonly STAGING_PREFIX="staging"
-# 72 leaves room for "staging-<tag>-aarch64-linux-<nonce>" inside the
-# 128-character registry tag limit, so the staging refs never need truncating.
-readonly MAX_BRANCH_TAG_LENGTH=72
-readonly MAX_TAG_LENGTH=128
+# Leaves room for the longest "-aarch64-linux" architecture suffix inside the
+# 128-character registry tag limit.
+readonly MAX_BRANCH_TAG_LENGTH=114
 
 IMAGE_NAME=""
 DRY_RUN=false
 NIX2CONTAINER_FLAKE=""
 
-# Per-architecture digests read back from the registry after each staging push,
-# keyed by system. Only ever filled once a push and its platform check passed.
-declare -A STAGED_DIGEST=()
+# Per-architecture digests read back from the registry after each push, keyed by
+# system. Only ever filled once a push and its platform check passed.
+declare -A PUSHED_DIGEST=()
 
 # Set by build_image. A builder's stdout carries its own status and error
 # lines, so the store path comes back through a variable instead of through
@@ -100,13 +94,11 @@ resolve_head() {
   printf '%s\n' "$sha"
 }
 
-# Maps a branch name onto the registry tag grammar
-# ([a-z0-9] followed by [a-z0-9._-], at most 128 characters): lowercase,
-# everything outside the allowed set becomes "-", runs of "-" collapse, leading
-# and trailing separators are trimmed, and the result is cut to
-# MAX_BRANCH_TAG_LENGTH. Truncation means two long branches can sanitize to the
-# same tag; that collision is accepted rather than disambiguated with a hash,
-# because the tag is meant to read as the branch.
+# Maps a branch name onto the registry tag grammar ([a-z0-9] followed by
+# [a-z0-9._-]): lowercase, everything outside the allowed set becomes "-", runs
+# of "-" collapse, ends are trimmed, and the result is cut to
+# MAX_BRANCH_TAG_LENGTH. Two long branches can sanitize to the same tag; that
+# collision is accepted, because the tag is meant to read as the branch.
 sanitize_branch_tag() {
   local raw="$1" tag
   tag="$(printf '%s' "$raw" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -c 'a-z0-9._-' '-')"
@@ -130,7 +122,7 @@ sanitize_branch_tag() {
 
 # Refuses anything that could collide with a ref CI owns: the arch-less release
 # tag, its "-<system>" per-architecture siblings, the "<name>-v<version>"
-# cocogitto tag form, "latest", and this script's own staging namespace.
+# cocogitto tag form, and "latest".
 assert_publishable_tag() {
   local tag="$1"
   if [[ -z "$tag" ]]; then
@@ -141,9 +133,6 @@ assert_publishable_tag() {
   fi
   if [[ "$tag" == "latest" ]]; then
     die "refusing to publish the branch tag 'latest': 'latest' and the release tags are published by CI only, and a branch build must never overwrite one"
-  fi
-  if [[ "$tag" == "${STAGING_PREFIX}-"* ]]; then
-    die "refusing to publish the branch tag '${tag}': the '${STAGING_PREFIX}-' prefix is reserved for this script's per-run staging refs"
   fi
   if [[ "$tag" =~ ^v?[0-9]+$ ]] || [[ "$tag" =~ ^v?[0-9]+([.][0-9]+)+$ ]]; then
     die "refusing to publish the branch tag '${tag}': it looks like a release version, which CI owns"
@@ -179,8 +168,7 @@ build_image() {
     return 1
   fi
   # nix2container's buildImage has one output: a single image-JSON file, which
-  # is what skopeo's `nix:` transport reads. A directory, or a missing or
-  # unparseable file, is a build that cannot be pushed.
+  # is what skopeo's `nix:` transport reads.
   if [[ -z "$image_path" || ! -f "$image_path" ]]; then
     print_error "the ${system} build did not produce an image JSON file ('${image_path}')"
     return 1
@@ -192,71 +180,68 @@ build_image() {
   BUILT_IMAGE_PATH="$image_path"
 }
 
-# Pushes one architecture's image out of the Nix store and reads the result back
-# from the registry: the digest and platform come from crane, never from the
-# push itself, and a wrong platform aborts before any index exists. The push
-# goes through the host-native skopeo-nix2container, whose `nix:` transport
-# reads the image nix2container built; it must never be the image's own
-# Linux-built copyToRegistry wrapper, which cannot execute on a Darwin host.
-stage_image() {
-  local nix2container_flake="$1" system="$2" image_path="$3" staging_ref="$4"
+# Pushes one architecture's image out of the Nix store and reads it back from
+# the registry: the digest and platform come from crane, never from the push,
+# and a wrong platform aborts before any index is assembled. The push goes
+# through the host-native skopeo-nix2container, whose `nix:` transport reads the
+# image nix2container built; it must never be the image's own Linux-built
+# copyToRegistry wrapper, which cannot execute on a Darwin host.
+push_image() {
+  local nix2container_flake="$1" system="$2" image_path="$3" image_ref="$4"
   local digest platform expected
-  print_status "staging the ${system} image at ${staging_ref}"
-  if ! "$NIX" run "${nix2container_flake}#skopeo-nix2container" -- --insecure-policy copy "nix:${image_path}" "docker://${staging_ref}"; then
-    print_error "pushing the ${system} image to ${staging_ref} failed"
+  print_status "pushing the ${system} image to ${image_ref}"
+  if ! "$NIX" run "${nix2container_flake}#skopeo-nix2container" -- --insecure-policy copy "nix:${image_path}" "docker://${image_ref}"; then
+    print_error "pushing the ${system} image to ${image_ref} failed"
     return 1
   fi
-  if ! digest="$("$CRANE" digest "$staging_ref")"; then
-    print_error "could not read back the digest of ${staging_ref}"
+  if ! digest="$("$CRANE" digest "$image_ref")"; then
+    print_error "could not read back the digest of ${image_ref}"
     return 1
   fi
   if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-    print_error "${staging_ref} reported an unusable digest '${digest}'"
+    print_error "${image_ref} reported an unusable digest '${digest}'"
     return 1
   fi
-  if ! platform="$("$CRANE" config "$staging_ref" | "$JQ" -r '(.os // "") + "/" + (.architecture // "")')"; then
-    print_error "could not read back the image config of ${staging_ref}"
+  if ! platform="$("$CRANE" config "$image_ref" | "$JQ" -r '(.os // "") + "/" + (.architecture // "")')"; then
+    print_error "could not read back the image config of ${image_ref}"
     return 1
   fi
   expected="$(platform_of_system "$system")"
   if [[ "$platform" != "$expected" ]]; then
-    print_error "${staging_ref} is ${platform}, but ${system} has to be ${expected}; refusing to publish a mismatched index"
+    print_error "${image_ref} is ${platform}, but ${system} has to be ${expected}; refusing to publish"
     return 1
   fi
-  STAGED_DIGEST["$system"]="$digest"
-  print_status "${system}: ${staging_ref}@${digest} (${platform})"
+  PUSHED_DIGEST["$system"]="$digest"
+  print_status "${system}: ${image_ref}@${digest} (${platform})"
 }
 
-# Assembles and verifies the index under its own fresh staging tag, then moves
-# that verified index onto the branch tag. Nothing ever writes the branch tag
-# from an incompletely built or incompletely uploaded set, and no manifest is
-# ever deleted: a crane delete by digest can invalidate other tags pointing at
-# the same manifest, so stale refs are retained instead.
+# Assembles the multi-arch index at the branch tag from both digest-pinned
+# image manifests, then reads it back and verifies it pins exactly those two
+# digests with their expected platforms. No manifest is ever deleted.
 publish_index() {
-  local image_repo="$1" staging_index_ref="$2" final_ref="$3" system
-  local index_digest index_manifest published index_entries platform digest seen mismatched
+  local image_repo="$1" final_ref="$2" system
+  local index_digest index_manifest index_entries platform digest seen mismatched
   local matched expected
   local -a manifests=()
 
   for system in "${SYSTEMS[@]}"; do
-    manifests+=(-m "${image_repo}@${STAGED_DIGEST[$system]}")
+    manifests+=(-m "${image_repo}@${PUSHED_DIGEST[$system]}")
   done
 
-  if "$CRANE" digest "$staging_index_ref" >/dev/null 2>&1; then
-    print_error "the staging index ref ${staging_index_ref} already exists; refusing to append to an existing index"
+  if "$CRANE" digest "$final_ref" >/dev/null 2>&1; then
+    print_status "${final_ref} already exists: replacing it with a fresh index"
+  fi
+  print_status "assembling a multi-arch index at ${final_ref}"
+  if ! "$CRANE" index append "${manifests[@]}" -t "$final_ref"; then
+    print_error "assembling the multi-arch index at ${final_ref} failed"
     return 1
   fi
-  print_status "assembling a fresh multi-arch index at ${staging_index_ref}"
-  if ! "$CRANE" index append "${manifests[@]}" -t "$staging_index_ref"; then
-    print_error "assembling the multi-arch index failed; ${final_ref} was left untouched"
+  if ! index_digest="$("$CRANE" digest "$final_ref")"; then
+    print_error "could not read back the digest of ${final_ref}"
     return 1
   fi
-  if ! index_digest="$("$CRANE" digest "$staging_index_ref")"; then
-    print_error "could not read back the digest of ${staging_index_ref}"
-    return 1
-  fi
-  if ! index_manifest="$("$CRANE" manifest "$staging_index_ref")"; then
-    print_error "could not read back the manifest of ${staging_index_ref}"
+  if ! index_manifest="$("$CRANE" manifest "$final_ref")"; then
+    print_error "could not read back the manifest of ${final_ref}"
     return 1
   fi
 
@@ -269,7 +254,7 @@ publish_index() {
     matched=""
     for system in "${SYSTEMS[@]}"; do
       expected="$(platform_of_system "$system")"
-      if [[ "$expected" == "$platform" ]] && [[ "$digest" == "${STAGED_DIGEST[$system]}" ]]; then
+      if [[ "$expected" == "$platform" ]] && [[ "$digest" == "${PUSHED_DIGEST[$system]}" ]]; then
         matched="yes"
       fi
     done
@@ -278,31 +263,15 @@ publish_index() {
     fi
   done <<<"$index_entries"
   if [[ -n "$mismatched" || "$seen" -ne 2 ]]; then
-    print_error "${staging_index_ref} does not pin exactly the two staged digests with their expected platforms (found ${seen} manifest(s):${mismatched}); ${final_ref} was left untouched"
+    print_error "${final_ref} does not pin exactly the two pushed digests with their expected platforms (found ${seen} manifest(s):${mismatched})"
     return 1
   fi
-  print_status "verified index ${staging_index_ref}@${index_digest}"
-
-  print_status "publishing ${final_ref} from the verified index"
-  if ! "$CRANE" copy "$staging_index_ref" "$final_ref"; then
-    print_error "publishing ${final_ref} failed; whatever that tag held before is unchanged"
-    return 1
-  fi
-  if ! published="$("$CRANE" digest "$final_ref")"; then
-    print_error "${final_ref} was written but its digest could not be read back"
-    return 1
-  fi
-  if [[ "$published" != "$index_digest" ]]; then
-    print_error "${final_ref} resolves to ${published}, not to the verified index ${index_digest}"
-    return 1
-  fi
-  print_status "published ${final_ref}@${published}"
+  print_status "published ${final_ref}@${index_digest}"
 }
 
 main() {
   local repo_root flake_dir branch head_sha host tag image_repo final_ref status_output
-  local nix2container_flake nonce staging_index_ref system staging_ref staging_tag
-  local -a staging_refs=()
+  local nix2container_flake system image_ref
 
   if [[ ! "$IMAGE_NAME" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
     die "image '${IMAGE_NAME}' is not a lowercase-kebab-case directory name under ${IMAGE_FLAKE_REL_PATH}/images"
@@ -335,42 +304,34 @@ main() {
     print_warning "host ${host} is not a Linux system: both image builds need a configured remote Linux builder, and pushes use the host-native skopeo-nix2container rather than a Linux copyToRegistry wrapper"
   fi
 
-  nonce="$(date -u +%Y%m%dT%H%M%S)-$$-${RANDOM}"
-
   if [[ "$DRY_RUN" == true ]]; then
     print_status "dry run: nothing is built, pushed or published"
     for system in "${SYSTEMS[@]}"; do
       print_status "would build path:${flake_dir}#packages.${system}.${IMAGE_NAME}"
-      print_status "would stage ${image_repo}:${STAGING_PREFIX}-${tag}-${system}-${nonce}"
+      print_status "would push ${image_repo}:${tag}-${system}"
     done
-    print_status "would publish ${final_ref} from a fresh index of the two verified manifests"
+    print_status "would assemble and verify ${final_ref} from both pushed digests"
     return 0
   fi
 
   nix2container_flake="$(resolve_nix2container_flake "$flake_dir")"
-  staging_index_ref="${image_repo}:${STAGING_PREFIX}-${tag}-index-${nonce}"
 
   for system in "${SYSTEMS[@]}"; do
-    staging_ref="${image_repo}:${STAGING_PREFIX}-${tag}-${system}-${nonce}"
-    # The registry limit is on the tag, not on the whole repository reference.
-    staging_tag="${staging_ref##*:}"
-    if [[ ${#staging_tag} -gt $MAX_TAG_LENGTH ]]; then
-      die "staging tag ${staging_tag} exceeds the ${MAX_TAG_LENGTH}-character registry tag limit"
-    fi
+    image_ref="${image_repo}:${tag}-${system}"
     print_status "building ${IMAGE_NAME} for ${system} from ${flake_dir}"
     if ! build_image "$flake_dir" "$system"; then
-      die "${system} was not built, so ${final_ref} was left untouched"
+      die "${system} was not built, so ${final_ref} was not written"
     fi
-    if ! stage_image "$nix2container_flake" "$system" "$BUILT_IMAGE_PATH" "$staging_ref"; then
-      die "${system} was not staged, so ${final_ref} was left untouched"
+    if ! push_image "$nix2container_flake" "$system" "$BUILT_IMAGE_PATH" "$image_ref"; then
+      die "${system} was not pushed, so ${final_ref} was not written"
     fi
-    staging_refs+=("$staging_ref")
   done
 
-  publish_index "$image_repo" "$staging_index_ref" "$final_ref"
+  if ! publish_index "$image_repo" "$final_ref"; then
+    die "no index was published at ${final_ref}"
+  fi
 
-  print_status "retained staging refs: ${staging_refs[*]} ${staging_index_ref}"
-  print_status "${final_ref} is a mutable branch tag: every run republishes it, so consumers have to pull fresh (imagePullPolicy: Always) and be restarted to pick a new build up"
+  print_status "${final_ref} is a mutable branch tag: every run replaces it, so consumers have to pull fresh (imagePullPolicy: Always) and be restarted to pick a new build up"
 }
 
 args_description "Build the nix/custom-images image for x86_64-linux and aarch64-linux from this
@@ -379,18 +340,15 @@ branch name.
 
 The branch name is sanitized into a registry tag (lowercased, anything outside
 [a-z0-9._-] becomes '-', runs collapse, ends trimmed, cut to ${MAX_BRANCH_TAG_LENGTH}
-characters), so 'Feature/My_Thing' publishes as ':feature-my_thing'. Two branches
-that sanitize to the same tag collide on purpose: the tag is meant to read as the
-branch, and the last run wins.
+characters), so 'Feature/My_Thing' publishes as ':feature-my_thing'. Each
+architecture is pushed to '<tag>-<system>' and the branch tag is reassembled
+from both digests on every run, so both are mutable. Two branches that sanitize
+to the same tag, and two concurrent runs, overwrite each other: the last
+writer wins.
 
 Refused, because CI owns those refs: 'latest', anything shaped like a release
-version ('1.2.3', 'v1.2.3') or a cocogitto tag ('<name>-v1.2.3'), and anything
-starting with 'staging-' (this script's own staging namespace). A detached HEAD
-is refused too, since there is no branch name to tag with.
-
-Each architecture is pushed to its own staging ref and read back (digest and
-platform) before the index is assembled and verified under a staging ref of its
-own; only then is the branch tag moved onto that verified index. No versioned
+version ('1.2.3', 'v1.2.3') and a cocogitto tag ('<name>-v1.2.3'). A detached
+HEAD is refused too, since there is no branch name to tag with. No versioned
 release tag and no 'latest' is ever written, and no manifest is ever deleted.
 
 Images build from the working tree (a path: flake ref), including uncommitted

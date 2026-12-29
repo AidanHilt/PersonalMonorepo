@@ -2,26 +2,12 @@
 # Harness for custom-images-build, run as the flake check
 # "custom-images-build-test" (see mkTest in nix/scripts/flake.nix).
 #
-# It runs the REAL built script ($SCRIPT_PACKAGE/bin/custom-images-build) with
-# Git, Nix and crane replaced by mocks, so nothing here reads a Nix store,
-# builds an image or contacts a registry. Only the outside world is faked:
-#
-#   - the mocks are three small scripts in a throwaway bin directory, handed to
-#     the script through its documented CUSTOM_IMAGES_BUILD_{GIT,NIX,CRANE}
-#     overrides;
-#   - every invocation of them appends one line to a shared call log, which is
-#     what the ordering and "the branch tag is only touched last" assertions
-#     are made against;
-#   - the nix mock writes a realistic buildImage output (one regular file of
-#     image JSON) and answers a staging push with a digest derived from the
-#     image path it was handed, so the index the script assembles really can be
-#     checked for digest pinning;
-#   - MOCK_GIT_BRANCH/MOCK_GIT_DIRTY/MOCK_FAIL_PUSH/MOCK_BUILD_OUTPUT drive the
-#     scenarios.
-#
-# Nothing here invokes Nix, Git, agent-validate, or a project formatter or
-# linter. Assertion helpers always return 0 and only count failures, so one
-# broken expectation cannot hide the rest under the builder's errexit.
+# The real built script runs against mocks for git, nix and crane, handed to it
+# through its documented CUSTOM_IMAGES_BUILD_{GIT,NIX,CRANE} overrides: nothing
+# here reads a Nix store, builds an image or contacts a registry. Every mock
+# call appends one line to a shared call log, which is what the ordering and
+# "which refs were written" assertions are made against. MOCK_* variables drive
+# the scenarios.
 
 # Only for the index assertions below; the script itself uses its own
 # build-time-substituted jq.
@@ -85,6 +71,16 @@ assert_output_contains() {
   return 0
 }
 
+assert_output_absent() {
+  # assert_output_absent <literal> <label>
+  local literal="$1" label="$2"
+  if grep -q -F -- "$literal" "$OUT"; then
+    fail "$label: '$literal' must not appear in the output"
+    dump_state
+  fi
+  return 0
+}
+
 assert_log_contains() {
   # assert_log_contains <literal> <label>
   local literal="$1" label="$2"
@@ -115,9 +111,19 @@ assert_log_absent() {
   return 0
 }
 
+assert_log_count() {
+  # assert_log_count <literal> <expected> <label>
+  local literal="$1" expected="$2" label="$3" count
+  count="$(grep -c -F -- "$literal" "$STATE/calls.log" 2>/dev/null || true)"
+  if [[ "$count" != "$expected" ]]; then
+    fail "$label: expected $expected call(s) containing '$literal', got $count"
+    dump_state
+  fi
+  return 0
+}
+
 no_calls() {
   # no_calls <label>: a refused or dry run must not have built or pushed
-  # anything at all.
   local label="$1"
   if [[ -s "$STATE/calls.log" ]]; then
     fail "$label: nothing may be built or pushed, but the mocks were called"
@@ -157,10 +163,20 @@ slug_of() {
 
 assert_ref_absent() {
   # assert_ref_absent <ref> <label>: the mock crane only knows a ref once it was
-  # pushed, so an absent digest entry means the ref was never written.
+  # pushed or tagged, so a missing digest entry means the ref was never written.
   local ref="$1" label="$2"
   if [[ -f "$STATE/digest/$(slug_of "$ref")" ]]; then
     fail "$label: '$ref' must not have been written"
+    dump_state
+  fi
+  return 0
+}
+
+assert_ref_written() {
+  # assert_ref_written <ref> <label>
+  local ref="$1" label="$2"
+  if [[ ! -f "$STATE/digest/$(slug_of "$ref")" ]]; then
+    fail "$label: '$ref' must have been written"
     dump_state
   fi
   return 0
@@ -242,6 +258,11 @@ case "${1:-}" in
 build)
   ref="${2:?nix build needs a flake ref}"
   push_log "nix build ${ref}"
+  if [[ -n "${MOCK_FAIL_BUILD:-}" ]] && [[ "$ref" == *"$MOCK_FAIL_BUILD"* ]]; then
+    push_log "build-failed ${ref}"
+    printf 'error: builder for %s failed\n' "$ref" >&2
+    exit 1
+  fi
   system="${ref##*packages.}"
   system="${system%%.*}"
   case "$system" in
@@ -337,6 +358,10 @@ config)
   if [[ "$ref" == *x86_64* ]]; then
     arch=amd64
   fi
+  # MOCK_PLATFORM_ARCH stands in for a registry serving the wrong platform.
+  if [[ -n "${MOCK_PLATFORM_ARCH:-}" ]]; then
+    arch="$MOCK_PLATFORM_ARCH"
+  fi
   printf '{"architecture":"%s","os":"linux"}\n' "$arch"
   ;;
 manifest)
@@ -378,6 +403,11 @@ index)
     exit 1
   fi
   crane_log "crane index append -t ${tag}"
+  # MOCK_INDEX_EXTRA stands in for an index carrying a stale third manifest.
+  if [[ "${MOCK_INDEX_EXTRA:-0}" == "1" ]]; then
+    zeros="$(printf '0%.0s' {1..64})"
+    entries="${entries}{\"digest\":\"sha256:${zeros}\",\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"platform\":{\"architecture\":\"amd64\",\"os\":\"linux\"},\"size\":1},"
+  fi
   body="{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\"manifests\":[${entries%,}]}"
   printf '%s\n' "$body" >"${state}/manifest/$(crane_slug "$tag")"
   printf '%s\n' "$body" >"${state}/last-index.json"
@@ -411,8 +441,6 @@ chmod +x "$BIN/git" "$BIN/nix" "$BIN/crane"
 
 start_case() {
   # start_case <name>: fresh mock state and output file for one scenario.
-  # Called OUTSIDE any command substitution, so the globals the assertions read
-  # are set in the harness's own shell.
   STATE="$WORK_DIR/state-$1"
   OUT="$WORK_DIR/out-$1.log"
   rm -rf "$STATE"
@@ -421,8 +449,8 @@ start_case() {
 
 run_case() {
   # run_case <branch> <dirty:0|1> [script args...]: runs the built script
-  # against the fixture checkout, writing to the STATE/OUT start_case chose,
-  # and prints its exit status. MOCK_FAIL_PUSH, when set by the caller, is
+  # against the fixture checkout, writing to the STATE/OUT start_case chose, and
+  # prints its exit status. The MOCK_* variables set by the caller are
   # forwarded.
   local branch="$1" dirty="$2"
   shift 2
@@ -433,7 +461,10 @@ run_case() {
   export MOCK_GIT_HEAD="$HEAD_SHA"
   export MOCK_GIT_DIRTY="$dirty"
   export MOCK_FAIL_PUSH="${MOCK_FAIL_PUSH:-}"
+  export MOCK_FAIL_BUILD="${MOCK_FAIL_BUILD:-}"
   export MOCK_BUILD_OUTPUT="${MOCK_BUILD_OUTPUT:-}"
+  export MOCK_PLATFORM_ARCH="${MOCK_PLATFORM_ARCH:-}"
+  export MOCK_INDEX_EXTRA="${MOCK_INDEX_EXTRA:-}"
   export CUSTOM_IMAGES_BUILD_GIT="$BIN/git"
   export CUSTOM_IMAGES_BUILD_NIX="$BIN/nix"
   export CUSTOM_IMAGES_BUILD_CRANE="$BIN/crane"
@@ -447,12 +478,32 @@ run_case() {
 
 # --- a full publish --------------------------------------------------------
 
-# A slash and a capital in the branch name have to come out as one lowercase
-# kebab tag, both architectures have to be built from the same checkout, and
-# the branch tag may only be written after the index was assembled and read
-# back from the registry.
+assert_index_pins_both() {
+  # assert_index_pins_both <label>: the last index the mock wrote pins exactly
+  # the two architectures' digests, one manifest each.
+  local label="$1" x86_digest arm_digest index_pairs count
+  x86_digest="sha256:$(slug_of "$STATE/store/x86_64-linux/image.json")"
+  arm_digest="sha256:$(slug_of "$STATE/store/aarch64-linux/image.json")"
+  index_pairs="$("$JQ" -r '.manifests[] | (.platform.os + "/" + .platform.architecture) + " " + .digest' "$STATE/last-index.json")"
+  count="$(printf '%s\n' "$index_pairs" | grep -c . || true)"
+  if [[ "$count" != "2" ]]; then
+    fail "$label: the index must hold exactly two manifests, got ${count}: ${index_pairs}"
+    dump_state
+    return 0
+  fi
+  if ! grep -q -x -F -- "linux/amd64 ${x86_digest}" <<<"$index_pairs"; then
+    fail "$label: the index must pin the pushed x86_64 digest ${x86_digest}, got: ${index_pairs}"
+  fi
+  if ! grep -q -x -F -- "linux/arm64 ${arm_digest}" <<<"$index_pairs"; then
+    fail "$label: the index must pin the pushed aarch64 digest ${arm_digest}, got: ${index_pairs}"
+  fi
+  return 0
+}
+
+# Both architectures build from the same checkout, each is pushed to its own
+# stable ref, and the branch tag is assembled once, from both digests.
 scenario_publish() {
-  local status x86_digest arm_digest index_pairs count
+  local status x86_push arm_push
   start_case publish
   status="$(run_case "Feature/My_Thing" 0 it-tools)"
 
@@ -461,52 +512,60 @@ scenario_publish() {
   assert_output_contains "branch tag: feature-my_thing" "publish: the tag is the sanitized branch"
   assert_output_contains "final ref: ${IMAGE_REPO}:feature-my_thing" "publish: the final ref is reported"
   assert_output_contains "source checkout: ${REPO} at ${HEAD_SHA}" "publish: the source state is reported"
-  assert_output_contains "published ${IMAGE_REPO}:feature-my_thing@sha256:" "publish: the published ref is reported"
-  assert_output_contains "retained staging refs:" "publish: the retained staging refs are reported"
+  assert_output_contains "published ${IMAGE_REPO}:feature-my_thing@sha256:" "publish: the published index is reported"
+  assert_output_contains "is a mutable branch tag" "publish: the run says the tag is mutable"
+  assert_output_absent "staging" "publish: no staging ref is named"
 
   assert_log_contains "nix build path:${FLAKE}#packages.x86_64-linux.it-tools" "publish: the x86_64 build comes from the checkout"
   assert_log_contains "nix build path:${FLAKE}#packages.aarch64-linux.it-tools" "publish: the aarch64 build comes from the same checkout"
   assert_log_contains "nix run github:nlewo/nix2container/${N2C_REV}#skopeo-nix2container" "publish: the push uses the pinned host-native skopeo"
-  assert_log_contains "push ${IMAGE_REPO}:staging-feature-my_thing-x86_64-linux-" "publish: the x86_64 image goes to its own staging ref"
-  assert_log_contains "push ${IMAGE_REPO}:staging-feature-my_thing-aarch64-linux-" "publish: the aarch64 image goes to its own staging ref"
+  assert_log_matches "^push ${IMAGE_REPO}:feature-my_thing-x86_64-linux from " "publish: the x86_64 image goes to its stable ref"
+  assert_log_matches "^push ${IMAGE_REPO}:feature-my_thing-aarch64-linux from " "publish: the aarch64 image goes to its stable ref"
+  assert_log_absent "staging" "publish: no staging ref is ever pushed"
 
-  assert_call_order "nix build path:${FLAKE}#packages.x86_64-linux.it-tools" "push ${IMAGE_REPO}:staging-feature-my_thing-x86_64-linux-" "publish: the x86_64 build precedes its push"
-  assert_call_order "nix build path:${FLAKE}#packages.aarch64-linux.it-tools" "crane index append" "publish: the index is only assembled after both builds"
-  assert_call_order "crane manifest ${IMAGE_REPO}:staging-feature-my_thing-index-" "crane copy" "publish: the index is verified before it is published"
-  assert_log_matches "^crane copy ${IMAGE_REPO}:staging-feature-my_thing-index-[^ ]+ ${IMAGE_REPO}:feature-my_thing$" "publish: only the verified index becomes the branch tag"
+  # Publication is direct: one index assembled at the branch tag, never via a
+  # copied intermediate.
+  assert_log_matches "^crane index append -t ${IMAGE_REPO}:feature-my_thing$" "publish: the index is assembled at the branch tag"
+  assert_log_absent "crane copy" "publish: no intermediate index is copied onto the branch tag"
+  assert_log_count "crane index append" 1 "publish: the index is assembled once"
 
-  # The branch tag is never an intermediate: nothing but the final copy may
-  # name it.
-  count="$(grep -c -E -- "crane copy .* ${IMAGE_REPO}:feature-my_thing" "$STATE/calls.log" || true)"
-  if [[ "$count" != "1" ]]; then
-    fail "publish: exactly one call may name the branch tag as a destination, got ${count}"
-    dump_state
-  fi
+  x86_push="push ${IMAGE_REPO}:feature-my_thing-x86_64-linux from "
+  arm_push="push ${IMAGE_REPO}:feature-my_thing-aarch64-linux from "
+  assert_call_order "nix build path:${FLAKE}#packages.x86_64-linux.it-tools" "$x86_push" "publish: the x86_64 build precedes its push"
+  assert_call_order "nix build path:${FLAKE}#packages.aarch64-linux.it-tools" "$arm_push" "publish: the aarch64 build precedes its push"
+  assert_call_order "$x86_push" "crane index append" "publish: the index is only assembled after the x86_64 push"
+  assert_call_order "$arm_push" "crane index append" "publish: the index is only assembled after the aarch64 push"
 
-  # Digest pinning: the index must reference the two digests the registry
-  # reported for the staged images, one per architecture.
-  x86_digest="sha256:$(slug_of "$STATE/store/x86_64-linux/image.json")"
-  arm_digest="sha256:$(slug_of "$STATE/store/aarch64-linux/image.json")"
-  index_pairs="$("$JQ" -r '.manifests[] | (.platform.os + "/" + .platform.architecture) + " " + .digest' "$STATE/last-index.json")"
-  count="$(printf '%s\n' "$index_pairs" | grep -c . || true)"
-  if [[ "$count" != "2" ]]; then
-    fail "publish: the index must hold exactly two manifests, got ${count}: ${index_pairs}"
-    dump_state
-  fi
-  if ! grep -q -x -F -- "linux/amd64 ${x86_digest}" <<<"$index_pairs"; then
-    fail "publish: the index must pin the staged x86_64 digest ${x86_digest}, got: ${index_pairs}"
-  fi
-  if ! grep -q -x -F -- "linux/arm64 ${arm_digest}" <<<"$index_pairs"; then
-    fail "publish: the index must pin the staged aarch64 digest ${arm_digest}, got: ${index_pairs}"
-  fi
-
+  assert_index_pins_both "publish"
+  assert_ref_written "${IMAGE_REPO}:feature-my_thing" "publish: the branch tag is written"
+  assert_ref_written "${IMAGE_REPO}:feature-my_thing-x86_64-linux" "publish: the x86_64 ref is written"
+  assert_ref_written "${IMAGE_REPO}:feature-my_thing-aarch64-linux" "publish: the aarch64 ref is written"
   assert_log_absent ":latest" "publish: latest is never touched"
   assert_log_absent "crane delete" "publish: no manifest is ever deleted"
 }
 
+# --- repeated runs and colliding tags --------------------------------------
+
+# The refs are stable, so a second run on a tag that already exists replaces
+# both images and the index instead of appending to them, and two branches that
+# sanitize to the same tag simply overwrite each other.
+scenario_repeat_overwrite() {
+  local status
+  start_case repeat
+  status="$(run_case "Feature/X" 0 it-tools)"
+  assert_status "$status" 0 "repeat: first run exit status"
+  status="$(run_case "feature/x" 0 it-tools)"
+  assert_status "$status" 0 "repeat: second run exit status"
+
+  assert_output_contains "already exists: replacing it with a fresh index" "repeat: the existing tag is replaced, not appended to"
+  assert_log_count "crane index append -t ${IMAGE_REPO}:feature-x" 2 "repeat: both runs assemble the index at the same tag"
+  assert_log_count "push ${IMAGE_REPO}:feature-x-x86_64-linux from " 2 "repeat: both runs reuse the same x86_64 ref"
+  assert_log_count "push ${IMAGE_REPO}:feature-x-aarch64-linux from " 2 "repeat: both runs reuse the same aarch64 ref"
+  assert_index_pins_both "repeat"
+}
+
 # --- dry run ---------------------------------------------------------------
 
-# --dry-run reports what would happen and touches nothing at all.
 scenario_dry_run() {
   local status
   start_case dry-run
@@ -515,7 +574,10 @@ scenario_dry_run() {
   assert_status "$status" 0 "dry run: exit status"
   assert_output_contains "would build path:${FLAKE}#packages.x86_64-linux.it-tools" "dry run: the x86_64 build is reported"
   assert_output_contains "would build path:${FLAKE}#packages.aarch64-linux.it-tools" "dry run: the aarch64 build is reported"
-  assert_output_contains "would publish ${IMAGE_REPO}:feature-dry" "dry run: the final ref is reported"
+  assert_output_contains "would push ${IMAGE_REPO}:feature-dry-x86_64-linux" "dry run: the x86_64 ref is reported"
+  assert_output_contains "would push ${IMAGE_REPO}:feature-dry-aarch64-linux" "dry run: the aarch64 ref is reported"
+  assert_output_contains "would assemble and verify ${IMAGE_REPO}:feature-dry" "dry run: the final ref is reported"
+  assert_output_absent "staging" "dry run: no staging ref is named"
   no_calls "dry run"
 }
 
@@ -533,7 +595,7 @@ scenario_detached_head() {
 
 scenario_reserved_tags() {
   local branch status
-  for branch in latest v1.2.3 1.2.3 2025.10 staging-mine feat-v0.1.0; do
+  for branch in latest Latest v1.2.3 1.2.3 2025.10 feat-v0.1.0; do
     start_case "reserved-${branch}"
     status="$(run_case "$branch" 0 it-tools)"
     assert_nonzero "$status" "reserved tag ($branch)"
@@ -561,12 +623,23 @@ scenario_unknown_image() {
   no_calls "unknown image"
 }
 
-# --- normalization edge cases ---------------------------------------------
+# --- branch name cleanup ---------------------------------------------------
+
+# A branch whose sanitized form starts with "staging-" is a normal branch tag.
+scenario_staging_prefix_branch() {
+  local status
+  start_case staging-prefix
+  status="$(run_case "staging/mine" 0 it-tools)"
+
+  assert_status "$status" 0 "staging-prefix branch: exit status"
+  assert_output_contains "final ref: ${IMAGE_REPO}:staging-mine" "staging-prefix branch: the tag is the sanitized branch"
+  assert_ref_written "${IMAGE_REPO}:staging-mine" "staging-prefix branch: the branch tag is written"
+}
 
 # A long branch is cut to the tag budget instead of being rejected, and the
-# staging refs still fit the 128-character registry tag limit.
+# per-architecture refs still fit the 128-character registry tag limit.
 scenario_long_branch() {
-  local branch status tag_line tag staging_ref staging_tag
+  local branch status tag_line tag arch_tag
   branch="$(printf 'a%.0s' {1..120})"
   start_case long-branch
   status="$(run_case "$branch" 0 it-tools)"
@@ -574,18 +647,16 @@ scenario_long_branch() {
   assert_status "$status" 0 "long branch: exit status"
   tag_line="$(grep -m 1 -o -E 'branch tag: [a-z0-9._-]+' "$OUT")"
   tag="${tag_line#branch tag: }"
-  if [[ ${#tag} -ne 72 ]]; then
-    fail "long branch: expected the tag to be cut to 72 characters, got ${#tag} ('${tag}')"
+  if [[ ${#tag} -ne 114 ]]; then
+    fail "long branch: expected the tag to be cut to 114 characters, got ${#tag} ('${tag}')"
     dump_state
   fi
-  staging_ref="$(grep -m 1 -o -E "push ${IMAGE_REPO}:[^ ]+" "$STATE/calls.log" || true)"
-  staging_ref="${staging_ref#push }"
-  staging_tag="${staging_ref#*:}"
-  if [[ -z "$staging_tag" || ${#staging_tag} -gt 128 ]]; then
-    fail "long branch: the staging tag must fit 128 characters, got '${staging_tag}'"
+  arch_tag="${tag}-aarch64-linux"
+  if [[ ${#arch_tag} -gt 128 ]]; then
+    fail "long branch: the per-architecture tag must fit 128 characters, got ${#arch_tag} ('${arch_tag}')"
     dump_state
   fi
-  assert_log_contains "push ${IMAGE_REPO}:staging-${tag}-x86_64-linux-" "long branch: the staging ref carries the cut tag"
+  assert_log_contains "push ${IMAGE_REPO}:${arch_tag} from " "long branch: the aarch64 ref carries the cut tag"
 }
 
 # A dirty tree is published, but the run has to say that the image is not the
@@ -602,23 +673,6 @@ scenario_dirty_tree() {
 
 # --- failure handling ------------------------------------------------------
 
-# A failed second-architecture push must abort before the index exists, and
-# must leave the branch tag untouched.
-scenario_second_arch_fails() {
-  local status
-  MOCK_FAIL_PUSH="aarch64-linux"
-  start_case arm-fails
-  status="$(run_case "feature/armfail" 0 it-tools)"
-  unset MOCK_FAIL_PUSH
-
-  assert_nonzero "$status" "arm push failure"
-  assert_log_contains "push-failed ${IMAGE_REPO}:staging-feature-armfail-aarch64-linux-" "arm push failure: the aarch64 push was attempted and failed"
-  assert_log_absent "crane index append" "arm push failure: no index is assembled"
-  assert_log_absent "crane copy" "arm push failure: nothing is published"
-  assert_output_contains "left untouched" "arm push failure: the run says the branch tag is untouched"
-  assert_ref_absent "${IMAGE_REPO}:feature-armfail" "arm push failure: the branch tag is never written"
-}
-
 # A build that returns something other than buildImage's single image-JSON file
 # is refused before anything is pushed: missing path, a directory, and a file
 # that is not image JSON.
@@ -628,18 +682,84 @@ scenario_build_output_contract() {
     MOCK_BUILD_OUTPUT="$kind"
     start_case "build-output-${kind}"
     status="$(run_case "feature/badbuild" 0 it-tools)"
-    unset MOCK_BUILD_OUTPUT
+    MOCK_BUILD_OUTPUT=""
 
     assert_nonzero "$status" "build output (${kind})"
     assert_log_contains "nix build path:${FLAKE}#packages.x86_64-linux.it-tools" "build output (${kind}): the x86_64 build was attempted"
     assert_log_absent "push " "build output (${kind}): a rejected build is never pushed"
-    assert_output_contains "left untouched" "build output (${kind}): the run says the branch tag is untouched"
+    assert_log_absent "crane index append" "build output (${kind}): no index is assembled"
     assert_ref_absent "${IMAGE_REPO}:feature-badbuild" "build output (${kind}): the branch tag is never written"
     case "$kind" in
     garbage) assert_output_contains "is not a nix2container image JSON" "build output (${kind}): the reason is reported" ;;
     *) assert_output_contains "did not produce an image JSON file" "build output (${kind}): the reason is reported" ;;
     esac
   done
+}
+
+# A failed aarch64 build must abort before the index exists and leave the
+# branch tag unwritten.
+scenario_build_fails() {
+  local status
+  MOCK_FAIL_BUILD="aarch64-linux"
+  start_case build-fails
+  status="$(run_case "feature/buildfail" 0 it-tools)"
+  MOCK_FAIL_BUILD=""
+
+  assert_nonzero "$status" "build failure"
+  assert_log_contains "build-failed path:${FLAKE}#packages.aarch64-linux.it-tools" "build failure: the aarch64 build was attempted and failed"
+  assert_log_absent "crane index append" "build failure: no index is assembled"
+  assert_ref_absent "${IMAGE_REPO}:feature-buildfail-aarch64-linux" "build failure: the aarch64 ref is never written"
+  assert_ref_absent "${IMAGE_REPO}:feature-buildfail" "build failure: the branch tag is never written"
+  assert_output_contains "aarch64-linux was not built" "build failure: the run says the branch tag was not written"
+}
+
+# A failed aarch64 push must abort before the index exists and leave the branch
+# tag unwritten.
+scenario_push_fails() {
+  local system status
+  for system in aarch64-linux x86_64-linux; do
+    MOCK_FAIL_PUSH="$system"
+    start_case "push-fails-${system}"
+    status="$(run_case "feature/pushfail" 0 it-tools)"
+    MOCK_FAIL_PUSH=""
+
+    assert_nonzero "$status" "push failure (${system})"
+    assert_log_count "push-failed ${IMAGE_REPO}:feature-pushfail-${system}" 1 "push failure (${system}): the push was attempted and failed"
+    assert_log_absent "crane index append" "push failure (${system}): no index is assembled"
+    assert_log_absent "crane copy" "push failure (${system}): nothing is published"
+    assert_ref_absent "${IMAGE_REPO}:feature-pushfail-${system}" "push failure (${system}): the failed ref is never written"
+    assert_ref_absent "${IMAGE_REPO}:feature-pushfail" "push failure (${system}): the branch tag is never written"
+    assert_output_contains "${system} was not pushed" "push failure (${system}): the run says the branch tag was not written"
+  done
+}
+
+# A pushed image whose registry-reported platform is not the one its system
+# needs is refused before any index is assembled.
+scenario_wrong_platform() {
+  local status
+  MOCK_PLATFORM_ARCH="arm64"
+  start_case wrong-platform
+  status="$(run_case "feature/platform" 0 it-tools)"
+  MOCK_PLATFORM_ARCH=""
+
+  assert_nonzero "$status" "wrong platform"
+  assert_output_contains "refusing to publish" "wrong platform: the reason is reported"
+  assert_log_absent "crane index append" "wrong platform: no index is assembled"
+  assert_ref_absent "${IMAGE_REPO}:feature-platform" "wrong platform: the branch tag is never written"
+}
+
+# An index that does not pin exactly the two pushed digests (a stale third
+# manifest, say) fails verification.
+scenario_index_verification() {
+  local status
+  MOCK_INDEX_EXTRA="1"
+  start_case index-verification
+  status="$(run_case "feature/verify" 0 it-tools)"
+  MOCK_INDEX_EXTRA=""
+
+  assert_nonzero "$status" "index verification"
+  assert_output_contains "does not pin exactly the two pushed digests" "index verification: the reason is reported"
+  assert_log_count "crane index append -t ${IMAGE_REPO}:feature-verify" 1 "index verification: the index was assembled before it was checked"
 }
 
 # --- help ------------------------------------------------------------------
@@ -653,19 +773,25 @@ scenario_help() {
   assert_output_contains "Usage:" "help: usage is printed"
   assert_output_contains "--dry-run" "help: the dry-run option is listed"
   assert_output_contains "--nix2container-flake" "help: the tool override option is listed"
+  assert_output_absent "staging" "help: no staging ref is described"
   no_calls "help"
 }
 
 scenario_publish
+scenario_repeat_overwrite
 scenario_dry_run
 scenario_detached_head
 scenario_reserved_tags
 scenario_empty_tag
 scenario_unknown_image
+scenario_staging_prefix_branch
 scenario_long_branch
 scenario_dirty_tree
-scenario_second_arch_fails
 scenario_build_output_contract
+scenario_build_fails
+scenario_push_fails
+scenario_wrong_platform
+scenario_index_verification
 scenario_help
 
 if [[ "$failures" -ne 0 ]]; then
