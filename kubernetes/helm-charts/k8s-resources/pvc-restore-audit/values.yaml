@@ -25,8 +25,8 @@ image:
 # not a host uid on the staging node: /var/lib/staging-restore-audit is group-owned by the host
 # group of the same gid, which is what lets this non-root process write the ledger and the host
 # user rename it without root. See nix/mono-flake/machines/x86_64-linux/big-boi-desktop.
-# uid: 20001
-# gid: 20001
+uid: 20001
+gid: 20001
 claim:
   # Fixed on purpose: the restore decision and the snapshot prepared for a volume are keyed on
   # namespace/name, so a re-created claim only gets its own history back under the same name.
