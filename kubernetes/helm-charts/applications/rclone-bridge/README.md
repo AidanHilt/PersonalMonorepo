@@ -374,6 +374,28 @@ require Longhorn's CRDs to exist first; that ordering is what the master-stack s
 this app wave `9`). Each job also carries `spec.name`, equal to its `metadata.name`: Longhorn 1.8's datastore validation
 rejects a `RecurringJob` whose `spec.name` is empty or differs from `metadata.name` (`invalid job Name empty`).
 
+### Per-cluster cadence and retention
+
+A cluster tightens the schedule in its own `master-stack` entry rather than in this chart, so the values above stay the
+default for every environment that says nothing. `staging-cluster` is the one that does: `frequent` every 8 hours
+keeping 2, `standard` daily keeping 3.
+
+```yaml
+longhornRecurringJobs:
+  groups:
+    frequent:
+      cron: "0 */8 * * *"
+      retain: 2
+    standard:
+      cron: "0 2 * * *"
+      retain: 3
+```
+
+**Lowering `retain` prunes backups.** It is a per-volume ceiling, not a floor: Longhorn deletes the oldest completed
+backups of a volume beyond the count as the job runs, so a cluster dropping from 14 to 3 loses those backups permanently
+the first time `longhorn-backup-standard` runs again. It also loses them as restore sources - the restore path can only
+restore a backup that still exists (see "Relationship to restore" below).
+
 ### Opting a volume in
 
 Put the group label on the volume - or on the PVC, whose `recurring-job-group.longhorn.io/*` labels Longhorn carries

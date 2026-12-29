@@ -99,3 +99,14 @@ rclone-bridge:
         bucket: longhorn-backups
         prefix: ""
         region: local
+    # Staging cadence and retention: `frequent` every 8 hours keeping 2 backups, `standard` daily keeping 3, instead of
+    # the chart's every-4-hours/7 and daily/14. Retention is a per-volume ceiling, so the next run of each job prunes the
+    # older backups it no longer covers.
+    longhornRecurringJobs:
+      groups:
+        frequent:
+          cron: "0 */8 * * *"
+          retain: 2
+        standard:
+          cron: "0 2 * * *"
+          retain: 3
