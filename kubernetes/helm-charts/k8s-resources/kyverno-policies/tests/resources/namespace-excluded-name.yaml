@@ -1,0 +1,5 @@
+# Expectation: not mutated -- 'vault' is in the exclude list.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: vault

@@ -30,13 +30,14 @@ Concretely:
 - A flake input, `personalMonorepo`, is a non-flake GitHub checkout of this
   same repository, pinned to a branch (`project-rockhard/pki` as of writing —
   see `flake.nix`'s `inputs.personalMonorepo`).
-- `lib/helm-value-loader.nix`'s `loadMergedValues "<chart>"` reads
-  `kubernetes/helm-charts/k8s-resources/<chart>/values.yaml` from that input
-  as the base values (converted from YAML to JSON via `yq`, evaluated with
-  import-from-derivation), then, for every directory under
+- `lib/helm-value-loader.nix`'s `loadMergedValues "<chart>"` reads that
+  chart's `values.yaml` from `kubernetes/helm-charts/k8s-resources/<chart>/`
+  in that input as the base values (converted from YAML to JSON via `yq`,
+  evaluated with import-from-derivation), then, for every directory under
   `kubernetes/argocd/configuration-data/<env>/`, recursively merges that
   env's `master-stack.yaml` over the base values (the env's values win on
-  conflict).
+  conflict). Application charts (`kubernetes/helm-charts/applications/`) are
+  not helm-linked: only `k8s-resources/` charts are.
 - The result is an attrset `{ <env1> = merged1; <env2> = merged2; ...;
   original = base; }` — one merged value set per configured environment, plus
   `original`: the unmerged base `values.yaml`, returned alongside the
@@ -71,11 +72,24 @@ environment).
 
 | Module | Purpose | Helm values consumed | Key variables | Provider notes |
 | --- | --- | --- | --- | --- |
-| `vault` | Creates the Vault Kubernetes auth backend + config, then one Vault KV-v2 mount/policy/auth-role/secret per enabled `vault-config` entry, per environment. | `vault-config` (every entry with `enabled: true`) | Per-entry `tfVar`s declared in `data.*` (e.g. `access_key`, `email`), plus `vault_url`, `vault_token`, `kubeconfig_*` (from the providers) | `standalone = true` — creates the `vault_auth_backend.kubernetes` resource itself. **Must be applied before every other module.** |
+| `vault` | Creates the Vault Kubernetes auth backend + config, then one Vault KV-v2 mount/policy/auth-role/secret per enabled `vault-config` entry, per environment. This is the sole owner of every Vault resource for those entries, the `seaweedfs` entry included: its mount, policy, auth role, and the KV secret at `seaweedfs/config` holding the SeaweedFS admin `access_key`/`secret_key` (the `seaweedfs` module's stacks then write their per-stack credentials into that mount instead of creating it). | `vault-config` (every entry that is enabled by its own `enabled: true` **or** by the `enabled: true` of the entry its `groupName` names) | Per-entry `tfVar`s declared in `data.*` (e.g. `access_key`, `secret_key`, `email`), plus `vault_url`, `vault_token`, `kubeconfig_*` (from the providers) | `standalone = true` — creates the `vault_auth_backend.kubernetes` resource itself. **Must be applied before every other module.** |
 | `vault-pki` | Per environment, per hostname in `istio-ingress-config` (every hostname, including bare IPs — no filtering), creates a root CA, an intermediate CA, and a `cert-manager` Vault role/policy/Kubernetes auth role. | `istio-ingress-config` (`hostnames` list per env) | None beyond the environment bools | `standalone = false` — reads the Kubernetes auth backend via `data.vault_auth_backend.kubernetes`, so it needs `vault` applied first. |
 | `authentik` | Per environment, per non-IP hostname, per `istio-ingress-config` entry with `auth.proxy.enabled: true`, creates an Authentik proxy provider, application, and outpost. | `istio-ingress-config` (every entry with `auth.proxy.enabled: true`) | `authentik_access_url`, `authentik_token`, `authentik_insecure`, `authentik_subdomain`, `secure` | `standalone = false`. Requires a running Authentik instance + API token. |
 | `miura-auth` | Per environment, per audience entry (layout-derived from `functions/**/miura.yaml`, plus the hand-listed `data.yaml` fixtures), creates the Authentik OAuth2 provider whose `client_id` **is** the audience, its scope mappings, its groups, a pre-created `service_account` user, the application, a mint-gate expression policy + policy binding on that application (which groups may mint for the audience), and a Vault KV-v2 secret at `miura-auth/<key>` with keys `client_id`, `client_secret`, `default_scopes` (the baseline `"openid profile"` a default mint requests, deliberately *excluding* that entry's `requiredScopes` — the negative JWT-test mints depend on a no-scope mint lacking the scope it is denied for). | **None** — not chart values. Reads the repository's `functions/` funcrepo layout through the `personalMonorepo` input (the same input helm-linked modules read, so the same push-then-`nix flake update` rule), plus `modules/miura-auth/data.yaml` for audiences with no layout manifest | `authentik_access_url`, `authentik_token`, `authentik_insecure`, `authentik_subdomain`, `secure`, `mint_gate_fail_closed` (default `false`: an audience with no effective mint groups gets no binding and mints exactly as before; `true` gives it a deny-all binding) | `standalone = false`. Requires a running Authentik instance + API token; `vault` applied first. Pins `goauthentik/authentik` at **2026.5.2** (first series with the writable `grant_types` argument, matching the 2026.5.0 server schema) and sets `grant_types = ["client_credentials"]` on every provider — authentik 2026.5 defaults API-created providers to an *empty* grant allowlist, which denies every grant. also sets `signing_key` to the authentik Self-signed Certificate — with signing_key unset, authentik 2026.5 signs mints with HS256 keyed on the client secret, which the served JWKS cannot verify (upstream issue 9250; diagnosed 2026-12-08). |
-| `seaweedfs` | Per environment: an admin master secret (if `vault-config`'s `seaweedfs` entry is `enabled: true`), plus a bucket + IAM user + Vault secret for every `vault-config` entry with `seaweedfsSecret.enabled: true` (currently `rxresu`, `tandoor`). | `vault-config` (`seaweedfs` entry + any entry's `seaweedfsSecret.enabled`) | `access_key`, `secret_key` (admin creds), `seaweedfs_endpoint` (default `http://localhost:8333`), `kubeconfig_*` | `standalone = false`. Requires a running SeaweedFS instance reachable at `seaweedfs_endpoint`, with admin `access_key`/`secret_key` already provisioned. |
+| `seaweedfs` | Per environment: a bucket + IAM user + Vault secret for every `vault-config` entry that has `seaweedfsSecret.enabled: true` **and** is enabled in that environment (its own `enabled: true` **or** the `enabled: true` of the entry its `groupName` names — the same rule the `vault` module applies; currently `tandoor`). Emits no Vault resources of its own beyond those per-stack credential KV secrets: the `seaweedfs` mount, its policy and auth role, and the admin-credential secret all belong to the `vault` module's mirrored `seaweedfs` entry, and this module's stacks are generated with `existingMount = true` so they write into that mount rather than creating it. | `vault-config` (any entry's `seaweedfsSecret.enabled`, gated on that entry being enabled in the environment) | `access_key`, `secret_key` (admin creds, from the same KeePass item the `vault` module's inputs use), `seaweedfs_endpoint` (default `http://localhost:8333`), `kubeconfig_*` | `standalone = false`. Requires `vault` applied first, with `vault-config`'s `seaweedfs` entry `enabled: true` in that environment (that entry creates the mount these stacks write into), and a running SeaweedFS instance reachable at `seaweedfs_endpoint`. |
+
+The Google-Drive backup stack (`kubernetes/helm-charts/applications/rclone-bridge` and the Longhorn/CNPG/SeaweedFS
+consumers it serves) has no module of its own: its four `vault-config` entries — `rclone-bridge` (mount
+`rclone-bridge`, path `rclone-bridge/config`: `rclone.conf` plus the per-plane SigV4 auth-key CSVs), `longhorn-backup`
+(`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_ENDPOINTS`), `postgres-backup` (`ACCESS_KEY_ID`/`ACCESS_SECRET_KEY`/
+`AWS_ENDPOINTS`, the names CNPG's barman object store reads) and `seaweedfs-remote` (`AWS_*`) — are ordinary entries
+provisioned by `vault`, and the three consumers are switched on by `groupName: rclone-bridge`. Only the remote's OAuth
+material comes from KeePass, as Terraform variables: `drive_client_id`, `drive_client_secret`, `drive_token` (rendered
+into `rclone.conf`). The six SigV4 credentials - a generated access key id and a generated secret access key for each of
+longhorn/cnpg/seaweedfs - are `random_password`s instead, shared between entries by `key_name` (the bridge entry and the
+consumer that signs with it declare the same one, so the duplicate definitions merge and one value reaches both the
+bridge's auth-key CSVs and the consumer's Secret). The CSVs themselves are `template` data keys, since each is several
+generated values joined by rclone's `,`/`:` separators.
 
 ### The `miura-auth` entries
 
@@ -183,7 +197,7 @@ provider at 2026.5.2.
 ### Apply order
 
 `vault` **must** be applied first — it creates the Kubernetes auth backend
-(`vault_auth_backend.kubernetes`) that `vault-pki`, `authentik`, `miura-auth`,
+(`vault_auth_backend.kubernetes`) that `vault-pki`, `authentik`, `miura-auth`
 and `seaweedfs` all read via `data.vault_auth_backend.kubernetes` (their
 `standalone = false`). The other four modules are order-independent
 relative to each other.
@@ -228,10 +242,46 @@ rxresu:
   - `{ value: ... }` — used as-is;
   - `{ tfVar: { name, type, description, default, sensitive } }` — resolved
     to `${var.<name>}`, and that variable is declared;
+  - `{ template: "…" }` — every literal `{{<dataKey>}}` in the string is
+    replaced by that data key's resolved value (literal, `tfVar` or
+    generated), for a value that is several values in one string. rclone's
+    `--auth-key` CSV (`<access_id>:<secret>,…`) is the current user;
   - `{}` or omitted — a `random_password` is generated
     (`key_name` renames the generated resource; `postgresPassword: true`
     generates a special-character-free password, for safe use in
-    Postgres/bash contexts).
+    Postgres/bash contexts). Giving two entries' data keys the same
+    `key_name` is how one generated value is shared between them: both
+    merge into one `random_password` per environment, so the resource name
+    carries that key plus the environment.
+
+The one `data` value that is required rather than optional is `authentik`'s
+`AUTHENTIK_WEB__BASE_URL`:
+
+- It is written as a `tfVar` (`tfVar.name: authentik_base_url`, `type:
+  string`, no `default`), so the module declares it as a required Terraform
+  variable and terraform fails at plan time for any environment that enables
+  `authentik` without supplying a value.
+- It is required because authentik 2026.11 made the Base URL mandatory: an
+  automated install that leaves it unset fails to boot (the server pod crash
+  loops on `ImproperlyConfigured`).
+- The value is per cluster, so it lives in that cluster's own `vault`
+  terragrunt input — `authentik_base_url` in
+  `terragrunt/<cluster>/vault/terragrunt.hcl`. Environments that do not
+  enable `authentik` never see the variable, so they need no input.
+
+One more key is read by Terraform only (the chart ignores it):
+
+- `groupName` — the entry counts as enabled when the entry named here is
+  enabled in the same environment, mirroring `k8s-resources-common`'s
+  `common.isItemEnabled` (and `mkVaultSecrets` now applies the same rule, so
+  the Vault side and the VSO side agree on which entries exist). The group's
+  own `enabled` flag is what `master-stack` mirrors into the `vault-config`
+  chart (`common.generateEnabledValues`), so one cluster-level app switch can
+  turn on a family of entries that are not apps themselves. `rclone-bridge`,
+  `longhorn-backup`, `postgres-backup` and `seaweedfs-remote` are the current
+  users: only the bridge entry is an app, the three consumers just name it.
+  An entry can therefore be provisioned with its own `enabled` still `false`
+  — it still needs every value its `data.*` references.
 
 ### An `istio-ingress-config` entry (`kubernetes/helm-charts/k8s-resources/istio-ingress-config/values.yaml`)
 
@@ -261,11 +311,21 @@ prowlarr:
 1. In the service's `vault-config` entry, add `seaweedfsSecret.enabled: true`
    (either directly in `values.yaml`, or via the relevant cluster's
    `master-stack.yaml`).
-2. Make sure the `vault-config`'s own `seaweedfs` entry is `enabled: true`
-   for that environment too, so the `seaweedfs` module has admin
-   credentials available to authenticate against the running SeaweedFS
-   instance.
-3. Push the change (helm-linked values are read from the pinned
+2. Make sure the entry is **enabled in that environment** — either its own
+   `enabled: true` (what an app's `master-stack.yaml` switch mirrors into
+   `vault-config`) or a `groupName` naming an entry that is enabled there.
+   The `seaweedfs` module emits the bucket/IAM stack only for enabled
+   entries, mirroring the rule the `vault` module uses for the same entries,
+   so a `seaweedfsSecret` on an entry that is switched off in that cluster is
+   inert — and a bucket that already exists for an entry that gets switched
+   off is planned for deletion on the next apply.
+3. Make sure the `vault-config`'s own `seaweedfs` entry is `enabled: true`
+   for that environment too. The `vault` module owns that entry's Vault
+   resources — the `seaweedfs` mount, its policy and auth role, and the KV
+   secret holding the SeaweedFS admin credentials — and the `seaweedfs`
+   module's per-stack credential secrets are written into that mount
+   (`existingMount = true`) rather than created with it.
+4. Push the change (helm-linked values are read from the pinned
    `personalMonorepo` input, not your working tree — see
    [IMPLEMENTERS.md](IMPLEMENTERS.md)) and update the flake input.
 

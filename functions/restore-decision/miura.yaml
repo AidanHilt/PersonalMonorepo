@@ -1,0 +1,82 @@
+# restore-decision — the admission-time half of the CSI restore path, cluster-local.
+#
+# One request is one question about one claim create: would this claim be
+# provisioned by Longhorn, and does the restore index have a completed backup of its
+# previous volume that a prepared VolumeSnapshot/VolumeSnapshotContent pair can
+# restore from? The answer is `fresh`, `restore` (naming the snapshot) or `deny`.
+#
+# The caller is a Kyverno `MutatingPolicy` (k8s-resources/kyverno-policies,
+# `pvc-auto-restore`) on the same cluster, and nothing else. That object decides
+# what a `restore` answer patches and refuses the create on every other answer, so
+# nothing in this manifest is an admission decision by itself: this function only
+# answers, and a deployment that cannot answer refuses every decision it is asked
+# (see main.go).
+#
+# Cluster-local by construction: `triggers.http` is deliberately absent, so miura
+# writes no hostname, no DomainMapping and no edge allow rule, and the Function is
+# reachable only through its cluster-local Knative Service —
+# `http://restore-decision.<namespace>.svc.cluster.local`. That is the URL the
+# policy's `pvc-auto-restore.endpoint` value names, and the only tested form of the
+# call.
+#
+# The scheduled trigger is artificial. The Function API requires at least one
+# trigger, and a triggerless cluster-local Function is a future enhancement (see
+# kubernetes/operators/operators/miura/IMPLEMENTERS.md); until then this daily tick
+# is what satisfies that requirement. A delivery runs no decision: `/decide` answers
+# questions and `/` only acknowledges a CloudEvent, and the two routes are separate
+# so a delivery can never be read as a question about a claim.
+triggers:
+  schedules:
+    - cron: "17 4 * * *"
+runtime:
+  serviceAccountName: restore-decision
+  port: 8080
+  # Bounded well under a webhook timeout, so a slow backup plane is a refusal
+  # instead of a stalled kube-apiserver. The process's own decision deadline is
+  # shorter still (8s), which is what the policy's failurePolicy then turns into a
+  # deny.
+  timeout: 10s
+  probes:
+    # The process's own liveness, never the backup plane's: a decision that cannot
+    # be answered is a refusal, not an unready pod.
+    liveness:
+      httpGet:
+        path: /healthz
+        port: 8080
+      periodSeconds: 20
+      timeoutSeconds: 3
+      failureThreshold: 3
+    readiness:
+      httpGet:
+        path: /healthz
+        port: 8080
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+  resources:
+    requests:
+      cpu: 20m
+      memory: 48Mi
+    limits:
+      memory: 192Mi
+  # Per-environment configuration, none of it in this repository:
+  #
+  #   restore-csi-config       the same non-secret configuration the reconciler reads, rendered by
+  #                            applications/rclone-bridge (values `restoreCSI`): the environment name, the
+  #                            snapshot class, and the backup target the index lives in
+  #   restore-csi-credentials  the backup-plane key pair, synced out of Vault by k8s-resources/vault-config's
+  #                            `restore-csi` entry; its keys are RESTORE_CSI_ACCESS_KEY_ID and
+  #                            RESTORE_CSI_SECRET_ACCESS_KEY
+  #
+  # Both are optional here for the same reason as in the reconciler's manifest: a cluster that has not opted in
+  # has neither object, and this deployment then starts and refuses every decision it is asked (see main.go).
+  # Neither reaches a running pod on its own - environment is read when the pod starts, so a scale-from-zero picks
+  # it up, while an in-place change (or a rotated credential) needs the pod replaced. A cluster with no traffic and
+  # no opted-in policy never runs a pod at all; its only delivery is this manifest's daily tick.
+  envFrom:
+    - configMapRef:
+        name: restore-csi-config
+        optional: true
+    - secretRef:
+        name: restore-csi-credentials
+        optional: true

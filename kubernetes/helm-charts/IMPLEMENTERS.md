@@ -16,11 +16,17 @@ Two kinds of chart live here:
   support multiple apps, or use the configuration from an app.
 
 This directory generally does not document individual charts — see each
-chart's own `Chart.yaml`/`values.yaml` for that. One chart carries an
-`IMPLEMENTERS.md` because its behaviour is not obvious from those files:
+chart's own `Chart.yaml`/`values.yaml` for that. Three charts carry an
+`IMPLEMENTERS.md` because their behaviour is not obvious from those files:
 [`k8s-resources/istio-ingress-config/IMPLEMENTERS.md`](k8s-resources/istio-ingress-config/IMPLEMENTERS.md),
 which covers the shared `internal-gateway` that `multiHost` ingresses bind and
-the two gateway-rendering templates. What follows are the conventions shared
+the two gateway-rendering templates, and
+[`k8s-resources/vault-config/IMPLEMENTERS.md`](k8s-resources/vault-config/IMPLEMENTERS.md),
+which covers the entry contract that chart shares with the Terraform Vault
+generator (including the CNPG role-password `Secret` naming), and
+[`k8s-resources/postgres-config/IMPLEMENTERS.md`](k8s-resources/postgres-config/IMPLEMENTERS.md),
+which covers the environment-independent cluster block, the application catalog
+and the requirement-merge rules. What follows are the conventions shared
 across charts.
 
 The Knative control plane is **not** a chart here. The retired
@@ -32,7 +38,7 @@ single writer of Knative configuration.
 
 ## Directory layout
 
-- `applications/` — per-application charts (22 currently, e.g.
+- `applications/` — per-application charts (23 currently, e.g.
   `audiobookshelf`, `jellyfin`, `sonarr`), generally based on the bjw-s
   `common` library chart (see "Application chart convention" below).
 - `k8s-resources/` — cluster-resource charts, including `master-stack`
@@ -49,10 +55,31 @@ single writer of Knative configuration.
 ### Application chart convention
 
 Every `applications/` chart depends on the [bjw-s `common` library
-chart](https://bjw-s-labs.github.io/helm-charts/) (version `1.5.1` in the
-current scaffold; see "Gotchas" for `Chart.lock`). The expected pattern,
-seen consistently across charts (`applications/jellyfin/templates/common.yaml`
-is a good reference; `sonarr`, `radarr`, etc. follow the same shape):
+chart](https://bjw-s-labs.github.io/helm-charts/), but there are two tracks,
+because the library's values API changed shape in `2.0.0`:
+
+- Charts authored on the **v1 single-controller API** (top-level `image`,
+  `service`, `persistence`) pin `common` **`1.5.1`** — `tandoor`,
+  `jellyfin`, `romm`, `sonarr`/`radarr`/`lidarr`/`prowlarr`, and the
+  scaffold in `templates/application/` are still on this track.
+- Charts authored on the **multi-controller API** (`controllers:` with named
+  controllers, each with its own containers/ports) pin `common`
+  **`4.5.0`** — `immich` and `rclone-bridge`. `applications/immich` is the
+  reference chart for this track.
+
+The rule that matters: **the API shape of a chart's `values.yaml` and
+`templates/` MUST match the `common` major it pins.** A multi-controller
+`values.yaml` against a `1.5.1` pin is not an error the library reports —
+`1.5.1` has no `controllers:` key, so it silently ignores the block and
+renders one default controller with an empty image, port `0` and duplicate
+ports. Chart values are not portable between the two tracks without a
+values rewrite: notably `persistence.<name>.type` is `pvc` in v1 and
+`persistentVolumeClaim` in v4 (`secret`, `configMap`, `hostPath` and
+`emptyDir` are unchanged).
+
+The expected pattern, seen consistently across charts
+(`applications/jellyfin/templates/common.yaml` is a good reference;
+`sonarr`, `radarr`, etc. follow the same shape):
 
 - `templates/common.yaml` calls `bjw-s.common.loader.init`, defines a
   `<app>.hardcodedValues` block of values — env vars, secrets, etc. —
@@ -83,8 +110,8 @@ across `k8s-resources` charts and provides two template functions
   over the item, falling back to `.Values.<groupName>.default` if no
   item-specific override exists.
 
-Only `master-stack` and `istio-ingress-config` currently declare
-`k8s-resources-common` as a dependency — the rest predate it. New
+Only `master-stack`, `istio-ingress-config` and `postgres-config` currently
+declare `k8s-resources-common` as a dependency — the rest predate it. New
 `k8s-resources` charts should adopt it rather than reimplementing the
 enablement/override pattern locally.
 
@@ -181,17 +208,58 @@ slated for deletion.
   directly; there is no shared application-chart template beyond the
   `common.yaml` pattern above.
 
+### `ignoreDifferences`: shared ownership of one field
+
+A handful of objects in `master-stack`'s charts are half-owned: the chart owns
+the object and its metadata, and something else writes one field of it. The
+restore scanner is the worked example — the rclone-bridge chart renders the
+`miura/restore-mappings` ConfigMap with `data: {}`, and
+`functions/restore-scanner` fills that map in as its own state.
+
+Left alone, ArgoCD diffs those keys against the empty map forever and
+`syncPolicy.automated.selfHeal` reverts every write. So `main.yaml` passes a
+per-app `ignoreDifferences` list (ArgoCD's own Application field, verbatim)
+straight into `spec.ignoreDifferences`, and — when it is set — adds
+`RespectIgnoreDifferences=true` to that Application's `syncOptions`. The second
+half is not optional: ignore-differences shapes the *diff*, and only the sync
+option makes a real sync leave the ignored field alone instead of applying the
+rendered value over it.
+
+```yaml
+rclone-bridge:
+  ignoreDifferences:
+    - group: ""
+      kind: ConfigMap
+      name: restore-mappings
+      namespace: miura
+      jsonPointers:
+        - /data
+```
+
+`multihost.yaml` does not carry the key (it renders the per-hostname `homepage`
+releases, which have no such field). `helm lint` cannot cover this branch — no
+default value sets `ignoreDifferences` — so verify a change by rendering it:
+
+```sh
+helm dependency build kubernetes/helm-charts/k8s-resources/master-stack
+helm template master-stack kubernetes/helm-charts/k8s-resources/master-stack \
+  --set rclone-bridge.enabled=true |
+  grep -A 12 'name: rclone-bridge$'
+```
+
 ## Gotchas
 
 - **Istio sidecar injection is default-on for every namespace.** The
-  `default-istio-injection` ClusterPolicy
+  `default-istio-injection` MutatingPolicy
   ([`k8s-resources/kyverno-policies`](k8s-resources/kyverno-policies/templates/istio-namespace-labeler.yaml))
   labels every new namespace `istio-injection: enabled`. A `Namespace` in a
   chart here that must *not* be injected has two designed opt-outs, and the
   convention is to use both: the namespace's name in that policy's exclude
   list, and the `istio.io/injection-policy: "disabled"` annotation on the
-  `Namespace` manifest. Do not use a hard `istio-injection: "disabled"`
-  label — the policy's `+(istio-injection): enabled` patch overwrites it.
+  `Namespace` manifest. A hard `istio-injection: "disabled"` label is
+  tolerated but is not one of the two designed opt-outs: the policy only adds
+  the label when the namespace does not already carry the key, so a hard label
+  happens to suppress it without being part of the contract.
   Namespaces created outside a chart here (e.g. operator/`destinationNamespace`
   namespaces created by ArgoCD's `CreateNamespace=true`, or miura's
   `miura-serving`/`miura-eventing`) can only rely on the exclude list. That
@@ -209,6 +277,19 @@ slated for deletion.
   pins injection for its own pods (`sidecar.istio.io/inject`). Everything
   excluded above is a control plane whose webhooks kube-apiserver dials; a
   gateway is data plane and wants the sidecar.
+
+- **A CEL `ValidatingPolicy` matching `pods` also decides pod controllers.**
+  Kyverno derives controller rules — `CronJob` included — from it, so it denies
+  pod templates that policy's own `matchConstraints` never lists.
+  `block-nvidia-direct-access-pods` in
+  [`k8s-resources/kyverno-policies`](k8s-resources/kyverno-policies/templates/nvidia-request.yaml)
+  renders `spec.autogen.podControllers.controllers: []` for that reason, and
+  keeps the separate workload policy for the controllers the legacy policy
+  named. The switch has to be that empty list rather than a boolean: the
+  `policies.kyverno.io/v1` schema declares no `enabled` key there, so one is
+  pruned on the way into the cluster, and a `ServerSideDiff=true` app then
+  diffs a field that can never exist. Probed on staging 2026-12-20; see the
+  chart's README, "GPU access contract".
 
 - **`randAlphaNum` defaults re-render under ArgoCD.** Several charts
   (`jellyfin`, `jellyseerr`, `lidarr`, `prowlarr`, `radarr`, `sonarr`,
@@ -253,6 +334,6 @@ slated for deletion.
   [kubernetes/README.md](../README.md#secrets) for why it uses AVP instead
   of VSO.
 - **Most `k8s-resources` charts don't use `k8s-resources-common` yet** —
-  only `master-stack` and `istio-ingress-config` have adopted it so far
-  (see "k8s-resources-common" above).
+  only `master-stack`, `istio-ingress-config` and `postgres-config` have
+  adopted it so far (see "k8s-resources-common" above).
 - **`Chart.lock` inconsistency** across charts (see Gotchas) is unresolved.

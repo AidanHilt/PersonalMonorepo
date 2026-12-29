@@ -1,0 +1,133 @@
+# One entry per fixture in tests/resources, consumed by tests/run.sh.
+#
+# expect:
+#   mutate    -- exit 0, and the named policy's JSON patch is applied
+#   unchanged -- exit 0, and nothing is mutated
+#   allow     -- exit 0, and the named policy passes its validations
+#   deny      -- non-zero exit, and the named policy fails a validation
+#   unmatched -- exit 0, and the named policy reports the resource out of scope
+# policy: the policy that must produce that verdict. tests/run.sh reads it from
+#   the CLI's --explain trace, which names the policies that matched and those
+#   that skipped a resource. The `Applying N policy rule(s)` header only counts
+#   the policies the CLI loaded, so it cannot stand in for a verdict.
+# notMatched: policies that must report the resource out of scope.
+# contains / notContains: substrings the CLI output must and must not carry.
+# mutated: yq expressions that must all evaluate to true against the resource
+#   block `kyverno apply` echoes for an applied mutation.
+# Every value in these four lists is a string. Quote anything containing ": ",
+# otherwise YAML parses the item as a mapping and tests/run.sh rejects the file.
+- resource: tests/resources/namespace-default.yaml
+  expect: mutate
+  policy: default-istio-injection
+  notMatched: []
+  contains:
+    - Mutation has been applied successfully.
+  notContains: []
+  mutated:
+    - .metadata.labels."istio-injection" == "enabled"
+- resource: tests/resources/namespace-existing-unrelated-label.yaml
+  expect: mutate
+  policy: default-istio-injection
+  notMatched: []
+  contains:
+    - Mutation has been applied successfully.
+  notContains: []
+  mutated:
+    - .metadata.labels."istio-injection" == "enabled"
+    - .metadata.labels.team == "demo"
+- resource: tests/resources/namespace-existing-istio-label.yaml
+  expect: unchanged
+  policy: default-istio-injection
+  notMatched: []
+  contains: []
+  notContains:
+    - "istio-injection: enabled"
+  mutated: []
+- resource: tests/resources/namespace-excluded-name.yaml
+  expect: unchanged
+  policy: default-istio-injection
+  notMatched: []
+  contains: []
+  notContains:
+    - "istio-injection: enabled"
+  mutated: []
+- resource: tests/resources/namespace-excluded-kube-prefix.yaml
+  expect: unchanged
+  policy: default-istio-injection
+  notMatched: []
+  contains: []
+  notContains:
+    - "istio-injection: enabled"
+  mutated: []
+- resource: tests/resources/namespace-annotation-opt-out.yaml
+  expect: unchanged
+  policy: default-istio-injection
+  notMatched: []
+  contains: []
+  notContains:
+    - "istio-injection: enabled"
+  mutated: []
+- resource: tests/resources/pod-runtimeclass-denied.yaml
+  expect: deny
+  policy: block-nvidia-direct-access-pods
+  notMatched: []
+  contains: []
+  notContains: []
+  mutated: []
+- resource: tests/resources/pod-runtimeclass-allowed.yaml
+  expect: allow
+  policy: block-nvidia-direct-access-pods
+  notMatched: []
+  contains: []
+  notContains: []
+  mutated: []
+- resource: tests/resources/pod-runtimeclass-two-gpu-limit-denied.yaml
+  expect: deny
+  policy: block-nvidia-direct-access-pods
+  notMatched: []
+  contains: []
+  notContains: []
+  mutated: []
+- resource: tests/resources/pod-visible-devices-denied.yaml
+  expect: deny
+  policy: block-nvidia-direct-access-pods
+  notMatched: []
+  contains: []
+  notContains: []
+  mutated: []
+- resource: tests/resources/pod-visible-devices-allowed.yaml
+  expect: allow
+  policy: block-nvidia-direct-access-pods
+  notMatched: []
+  contains: []
+  notContains: []
+  mutated: []
+- resource: tests/resources/pod-nvidia-namespace-exempt.yaml
+  expect: allow
+  policy: block-nvidia-direct-access-pods
+  notMatched: []
+  contains: []
+  notContains: []
+  mutated: []
+- resource: tests/resources/deployment-runtimeclass-denied.yaml
+  expect: deny
+  policy: block-nvidia-direct-access-workloads
+  notMatched: []
+  contains: []
+  notContains: []
+  mutated: []
+- resource: tests/resources/deployment-runtimeclass-allowed.yaml
+  expect: allow
+  policy: block-nvidia-direct-access-workloads
+  notMatched: []
+  contains: []
+  notContains: []
+  mutated: []
+- resource: tests/resources/cronjob-pod-template-unmatched.yaml
+  expect: unmatched
+  policy: block-nvidia-direct-access-workloads
+  notMatched:
+    - block-nvidia-direct-access-pods
+  contains: []
+  notContains: []
+  mutated: []

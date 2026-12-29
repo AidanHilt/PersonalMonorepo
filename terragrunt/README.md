@@ -23,8 +23,7 @@ terragrunt/
 
 A module directory's name must exactly equal the `nix/terraform` module it
 builds (`vault`, `vault-pki`, `authentik`, `miura-auth`, `seaweedfs`), and it
-must sit
-exactly three directories below the repo root
+must sit exactly three directories below the repo root
 (`terragrunt/<cluster>/<module>/`) — `root.hcl`'s `generate` block resolves
 `nix/terraform` with a fixed `../../../` relative path. A cluster
 directory's name must match the corresponding
@@ -129,6 +128,15 @@ tg vault-pki apply
 tg authentik apply
 tg seaweedfs apply
 ```
+
+`tg seaweedfs plan` / `tg seaweedfs apply` also brings the SeaweedFS S3
+port-forward up and down by itself: the module's `terragrunt.hcl` uses
+the terragrunt `before_hook`/`after_hook` pair to forward
+`svc/seaweedfs-s3` to `localhost:8333` (needed because the S3 API is
+ClusterIP-only) and shut it down again afterwards, so no manual
+`kubectl port-forward` is required. If you already have your own forward on
+8333 it is reused and left alone — see [IMPLEMENTERS.md](IMPLEMENTERS.md)
+for the mechanics.
 
 ### Plan / destroy
 

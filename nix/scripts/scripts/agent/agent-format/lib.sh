@@ -3,7 +3,9 @@
 # the formatting phase run?" question so it can evolve independently of path
 # classification: shell (shfmt), Go (go fmt), Nix (nixfmt), Lua (stylua),
 # Terraform (terraform fmt), plain YAML (yamlfmt) and Helm chart templates
-# (helmfmt).
+# (helmfmt). HCL has no FORMAT entry on purpose: terragrunt's formatter is
+# emitted as a read-only per-file LINT check by agent-plan-classify (see its
+# HCL profile), so nothing here ever rewrites a .hcl file.
 # Terraform directories are handled by whichever of `terraform` or OpenTofu's
 # `tofu` is on PATH (see tf_binary in agent-plan-classify).
 #

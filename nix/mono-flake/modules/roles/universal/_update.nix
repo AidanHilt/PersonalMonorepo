@@ -94,7 +94,7 @@ let
 
     else
       echo "Invalid option. Defaulting to remote source."
-      UPDATE__FLAKE_LOCATION="github:AidanHilt/PersonalMonorepo/project-lockstep/operator-release-test-18?dir=nix/mono-flake"
+      UPDATE__FLAKE_LOCATION="github:AidanHilt/PersonalMonorepo/project-rockhard/backup?dir=nix/mono-flake"
     fi
     fi
 

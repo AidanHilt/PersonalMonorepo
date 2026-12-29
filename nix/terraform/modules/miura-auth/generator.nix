@@ -194,7 +194,7 @@ else if duplicatedAudiences != [ ] then
   ''
 else if derived == { } then
   throw ''
-    miura-auth: the funcrepo layout under ${toString repoRoot} declares no JWT audiences (no manifest carries triggers.http.auth.jwt.audiences), so every derived audience entry would disappear. Refusing to evaluate an empty derived set: applying it would destroy the Authentik application, service account and Vault secret of every audience the layout used to declare. Restore the declaration, or correct the personalMonorepo ref the layout is read from.
+    miura-auth: the funcrepo layout under ${toString repoRoot} derives no JWT audiences, so every derived audience entry would disappear. At least one declaration must exist: either a Function manifest (functions/<dir>/miura.yaml) or a miura-defaults.yaml layer it inherits must carry triggers.http.auth.jwt.audiences. The hand-listed entries in modules/miura-auth/data.yaml are a separate source and do not satisfy this guard -- deriving nothing from the layout is still an error there. Refusing an empty derived set is deliberate: applying it could remove the Authentik application, service account and Vault secret of every audience the layout previously derived. Restore the intended declaration, or correct the personalMonorepo input the layout is read from.
   ''
 else
   derived

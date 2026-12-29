@@ -123,7 +123,10 @@ than pinning a digest/tag).
   `.Values.internalPodCIDRs`). Missing that is exactly why the un-injected
   Knative control plane's probes were answered `403 RBAC: access denied` —
   activator pod-probes hung, net-istio's ingress probes failed, diagnosed live
-  2026-12-12. See
+  2026-12-12. The CIDR is a per-cluster value, not a chart constant: staging
+  overrides it to Calico's `10.42.0.0/16` pool in
+  `configuration-data/staging-cluster/ingress-config.yaml`, because the chart
+  default describes a kind/kubeadm pod network. See
   [the chart's IMPLEMENTERS.md](helm-charts/k8s-resources/istio-ingress-config/IMPLEMENTERS.md#authorizationpolicy-layering).
 
 - **`secureValues` suppresses `configuration.enabled`.** `main.yaml` only

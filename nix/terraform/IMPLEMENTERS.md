@@ -35,14 +35,20 @@ selectively applied per cluster with `-var <env>=true`.
   `data.yaml` (the hand-listed audiences that have no layout manifest). Both
   are imported/read by that module's own `infra.nix`; nothing else uses them.
 - `lib/` — shared helper code, merged into `libFunctions`:
-  - `helm-value-loader.nix` — `loadMergedValues "<chart>"`: reads a Helm
-    chart's base `values.yaml` and merges every cluster's
-    `master-stack.yaml` over it.
+  - `helm-value-loader.nix` — `loadMergedValues "<chart>"`: reads a
+    cluster-resource chart's base `values.yaml` (from
+    `k8s-resources/<chart>/`) and merges every cluster's `master-stack.yaml`
+    over it. There is no application-chart fallback: only
+    `k8s-resources/` charts are helm-linked.
   - `vault-secret-generator.nix` — `mkVaultSecret`/`mkVaultSecrets`: turns
     one `vault-config`-shaped entry (or a whole `loadMergedValues
     "vault-config"` result) into a Vault KV-v2 mount, policy, Kubernetes
     auth role, secret, and any generated `random_password`s/`tfVar`
-    variables.
+    variables (plus `template` composition of a data value out of the
+    entry's other data values). `mkVaultSecrets` picks the entries to provision with the
+    chart's own enablement rule — an entry is enabled by its own
+    `enabled: true`, or by the `enabled: true` of the entry it names in
+    `groupName` (see [README.md](README.md)'s `groupName` note).
   - `vault-pki.nix` — `mkVaultPkiCertManager`/`mkPkiStackForEnv`: per
     hostname, a root CA, intermediate CA, and `cert-manager`
     role/policy/Kubernetes auth role.
@@ -274,29 +280,68 @@ exercises the Darwin tier.
   instance yet.
 - **Generated passwords live in Terraform state.** `random_password`
   resources created by `mkVaultSecret` for any `data.*` entry that isn't a
-  literal, `{value}`, or `{tfVar}` have their plaintext result stored in
-  Terraform state (and then written into the corresponding
-  `vault_kv_secret_v2`) — treat the state file as sensitive accordingly.
+  literal, `{value}`, `{template}`, or `{tfVar}` have their plaintext result
+  stored in Terraform state (and then written into the corresponding
+  `vault_kv_secret_v2`) — treat the state file as sensitive accordingly. They
+  are created once and never re-rolled on their own, so rotating one is an
+  explicit `-replace` of that resource.
 - **Provider version pinning is inconsistent, and pins are per-module.**
   `authentik` and `miura-auth` both use `goauthentik/authentik` but at
   different versions: `authentik` (`goauthentik/authentik`, pinned
   `2026.2.0` — proxy-grant support deliberately deferred) and `miura-auth`
   (`goauthentik/authentik`, pinned `2026.5.2` — needs the writable
   `grant_types` field, which authentik 2026.5.0+ servers require for M2M
-  providers), along with `seaweedfs` (`JonasKop/seaweedfs`, pinned
-  `0.2.0`), declare `terraform.required_providers`; `vault`, `kubernetes`,
-  and `random` do not appear anywhere in this directory, so their provider
-  versions are whatever Terraform/terragrunt resolves unpinned.
+  providers), along with `seaweedfs`
+  (`registry.terraform.io/JonasKop/seaweedfs`, pinned `0.2.0`), declare
+  `terraform.required_providers`; `vault`, `kubernetes`, and `random` do not
+  appear anywhere in this directory, so their provider versions are whatever
+  Terraform/terragrunt resolves unpinned. `seaweedfs` spells out the registry
+  hostname because that provider is published only on
+  `registry.terraform.io`, not on `registry.opentofu.org` (a bare
+  `JonasKop/seaweedfs` source fails `tofu init` with "provider not found");
+  naming the host explicitly makes `tofu init` print a warning about it on
+  every run — a trade-off the repo accepted, see
+  [IMPROVEMENTS.md](IMPROVEMENTS.md).
 - **`vault` module needs a pre-existing `vault-sa-token` secret.**
   `vault-provider.nix`'s `standalone = true` path reads a Kubernetes secret
   named by `var.auth_secret_name` (default `vault-sa-token`) in
   `var.auth_secret_namespace` (default `vault`) to configure the Kubernetes
   auth backend — that secret must already exist in-cluster before `vault`
   is applied.
-- **`seaweedfs` needs a running instance** reachable at `var.seaweedfs_endpoint`
-  (default `http://localhost:8333`), with pre-existing admin
-  `access_key`/`secret_key` supplied as `tfVar`s, plus a working
-  `kubeconfig_*` for the Vault Kubernetes auth role bindings.
+- **`seaweedfs` needs a running instance**, and Vault has to own its mount
+  first. Ownership split, because both modules read the same `vault-config`
+  entry and creating the same Vault resources twice fails with a `400`
+  "path already in use":
+  - the `vault` module owns **every** Vault resource for the `seaweedfs`
+    entry — the KV-v2 mount, policy, Kubernetes auth role, and the
+    `seaweedfs/config` secret holding the admin `access_key`/`secret_key`
+    (declared as `tfVar`s on that entry in `vault-config`'s `values.yaml`, fed
+    from KeePass by each cluster's `vault` terragrunt inputs). That entry must
+    therefore be `enabled: true` in the environment before `seaweedfs` is
+    applied.
+  - `modules/seaweedfs` owns only the SeaweedFS side (buckets, IAM
+    users/policies) plus the per-stack credential KV secrets, which its stacks
+    build with `mkVaultSecret`'s `existingMount = true` so they reference the
+    vault-owned mount by name instead of emitting a `vault_mount` of their own.
+
+  The instance itself has to be reachable at `var.seaweedfs_endpoint` (default
+  `http://localhost:8333`) while the apply runs, because the `seaweedfs`
+  provider talks to it directly. The S3 API is ClusterIP-only (the istio
+  gateway only routes the web UI), so that endpoint is served by a
+  `kubectl port-forward svc/seaweedfs-s3 -n seaweedfs 8333:8333`. The
+  `terragrunt/<cluster>/seaweedfs/terragrunt.hcl` configs manage that forward
+  themselves through a `before_hook`/`after_hook` pair on `plan`/`apply`
+  (inline `sh`, pid file `/tmp/terragrunt-seaweedfs-forward-<context>.pid`,
+  torn down after the run), so no manual forward is needed. Starting your own
+  forward works too: the hooks see port 8333 already open, reuse it, and
+  leave it running — see
+  [terragrunt/IMPLEMENTERS.md](../../terragrunt/IMPLEMENTERS.md) for the exact
+  semantics and gotchas.
+
+  The module also needs pre-existing admin `access_key`/`secret_key` supplied as
+  its own terraform variables (its own terragrunt inputs — the vault-stored copy
+  is not read back), plus a working `kubeconfig_*` for the Vault Kubernetes auth
+  role bindings.
 - **`authentik` needs a running Authentik instance** and a valid API token
   (`authentik_access_url`, `authentik_token`), since it manages live
   Authentik resources (providers/applications/outposts), not just
@@ -310,9 +355,32 @@ exercises the Darwin tier.
 - **`mkVaultSecrets` filters `original`; `authentik`/`vault-pki` don't.**
   See "How it works" above — don't assume `original` is uniformly excluded
   across every generator; check the specific one you're touching.
-- **`seaweedfs` and `vault` can both generate the same admin master
-  secret — known, untested overlap.** The `seaweedfs` module was refactored
-  to be helm-linked and has not been evaluated or tested since that
-  refactor — treat this overlap as untested rather than confirmed-working
-  or confirmed-broken, and re-check it during the full end-to-end test. See
-  [IMPROVEMENTS.md](IMPROVEMENTS.md) for the details of the duplication.
+- **`enabled: false` does not mean "not provisioned".** `mkVaultSecrets`
+  also provisions an entry whose `groupName` names an entry that is enabled
+  in the same environment (the rule `vault-config`'s chart templates use,
+  `common.isItemEnabled`). The Google-Drive backup stack is why: cluster
+  `master-stack.yaml` mirrors its `rclone-bridge` app switch into the chart's
+  values, which turns on `rclone-bridge` itself plus the three consumers
+  (`longhorn-backup`, `postgres-backup`, `seaweedfs-remote`) that are not apps
+  at all. `enabled: true` on an entry and `enabled: true` on the entry its
+  `groupName` names are the same outcome, so an entry whose own flag stays
+  `false` still needs every value its secret data references.
+
+  The flip side is that a group's entries share the values they declare: a `tfVar` declares
+  one `variable` block per name, merged by `recursiveUpdate` from every entry that
+  declares it, so two entries' declarations have to stay identical (name, description,
+  sensitivity). The same applies to a generated `random_password`: `key_name` names the
+  resource (`<key_name>-<environment>`), so entries that declare the same `key_name`
+  collapse onto one resource and must agree on its options (`length`, `special`,
+  `override_special`, `postgresPassword`) — the backup stack relies on exactly this to
+  give the bridge's auth-key CSVs and each consumer's Secret the same six SigV4 values.
+- **Vault resources for a `vault-config` entry have exactly one owning
+  module.** `mkVaultSecret` emits a mount, policy, auth role and KV secret per
+  entry, so two modules generating the same entry collide at apply time
+  (`400 path already in use`). `seaweedfs` is the case that matters: the
+  `vault` module owns that entry's whole Vault family, and the `seaweedfs`
+  module's stacks pass `existingMount = true` to write their per-stack
+  credentials into the mount the `vault` module created. Any new generator
+  writing into a mount it does not own needs the same option — otherwise it
+  re-emits `vault_mount."<mount>-<env>"` and the policy/auth-role resources
+  and the two owners fight over them.

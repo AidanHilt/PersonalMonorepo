@@ -525,8 +525,9 @@
           # work, and built with writeShellApplication for shellcheck coverage.
           # The result is only ever a check: leaves never depend on it (the
           # dependency direction is leaf package -> optional test -> the
-          # checks.<system>.agent-validate aggregate), and it never becomes a
-          # package, group, overlay entry, or devShell.
+          # checks.<system>.agent-validate aggregate, which skips the names in
+          # `aggregateExcludedChecks`), and it never becomes a package, group,
+          # overlay entry, or devShell.
           mkTest =
             e:
             let
@@ -612,11 +613,20 @@
           # agent-validate *package* stays under its own name.
           baseChecks = built.leaves // built.libChecks // built.sourceChecks // built.testChecks;
 
+          # Test harnesses that wait on operational timeouts, so they are kept
+          # out of the agent-validate aggregate. They stay exported as
+          # `checks.<system>.<name>` for explicit runs.
+          aggregateExcludedChecks = [
+            "backup-stack-tests-test"
+          ];
+
+          aggregateInputs = removeAttrs baseChecks aggregateExcludedChecks;
+
           # The flake's own checks.<system>.agent-validate aggregate: an empty
-          # marker whose real work is building every check in `baseChecks` via
-          # buildInputs, so `nix build .#checks.<system>.agent-validate` covers
-          # the whole flake (this is the contract agent-validate preflights
-          # before building it for a flake-owned change).
+          # marker whose real work is building every check in `aggregateInputs`
+          # via buildInputs, so `nix build .#checks.<system>.agent-validate`
+          # covers the whole flake (this is the contract agent-validate
+          # preflights before building it for a flake-owned change).
           #
           # That ATTRIBUTE name is fixed by the contract and must stay
           # `agent-validate`. The derivation it points at is deliberately named
@@ -629,7 +639,7 @@
           aggregateCheck =
             pkgs.runCommand "aggregate-check"
               {
-                buildInputs = builtins.attrValues baseChecks;
+                buildInputs = builtins.attrValues aggregateInputs;
               }
               ''
                 touch $out
@@ -643,7 +653,8 @@
 
           # Group bundles (symlinkJoins) are intentionally excluded here --
           # only individual packages, lib/source shellcheck checks, optional
-          # test harnesses, and the aggregate that builds all of them run.
+          # test harnesses, and the aggregate run. Every harness is exported
+          # here, including the ones the aggregate skips.
           checks = baseChecks // {
             agent-validate = aggregateCheck;
           };

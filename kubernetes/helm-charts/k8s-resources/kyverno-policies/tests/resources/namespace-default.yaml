@@ -1,0 +1,5 @@
+# Expectation: mutated -- istio-injection: enabled added.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo

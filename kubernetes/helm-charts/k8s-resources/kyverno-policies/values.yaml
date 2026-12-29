@@ -1,2 +1,13 @@
 istio-namespace-labeler:
   enabled: true
+# Automatic CSI restore for a re-created claim. OFF by default: it needs the
+# cluster-local `restore-decision` Function, an opted-in restore index
+# (`applications/rclone-bridge` values `restoreCSI`) and a prepared snapshot pair,
+# so enabling it in a cluster that has none of those would refuse every claim create
+# that has claim history. Staging enables it; see this chart's README.md, "PVC
+# auto-restore contract".
+pvc-auto-restore:
+  enabled: false
+  # The cluster-local Service of the Function that answers the question: in-cluster
+  # DNS, no host, no TLS. No form of this call has been exercised live yet.
+  endpoint: http://restore-decision.miura.svc.cluster.local/decide

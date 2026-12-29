@@ -6,6 +6,7 @@ let
     {
       standalone ? true,
       appendSuffix ? true,
+      existingMount ? false,
     }:
     let
       path = value.auth.path or key;
@@ -39,7 +40,7 @@ let
         dataKey: config:
         let
           randomPasswordKey =
-            if config.key_name or false then
+            if (config.key_name or "") != "" then
               "${config.key_name}-${environment}"
             else
               "${key}-${dataKey}-${environment}";
@@ -50,13 +51,41 @@ let
           config.value or (
             if config ? tfVar then
               "\${var.${config.tfVar.name}}"
+            else if config ? template then
+              resolveTemplate config.template
             else
               "\${random_password.${randomPasswordKey}[0].result}"
           );
 
+      # A `template` data key is composed from the entry's other data keys: every literal
+      # `{{<dataKey>}}` occurrence (no spaces inside the braces) becomes that data key's resolved
+      # value -- a literal, a `tfVar` reference, or a generated `random_password` reference. It
+      # exists for compound credentials, where one string has to carry several values: rclone's
+      # `--auth-key` (`RCLONE_AUTH_KEY`) is a stringArray option whose env encoding is RFC 4180
+      # CSV -- one field per credential, each field exactly `<access>,<secret>` (a single comma
+      # and no colon), CSV-quoted as soon as it has to carry more than one field -- so a generated
+      # credential can reach it without that credential being spelled out here (and without
+      # hardcoding an environment into a resource name). A credential rendered into such a
+      # template must avoid `,` and `"` (the CSV encoding), `=` (it travels inside SigV4's
+      # `Credential=<access>/...` field) and `:` (the separator of the auth-list form this is not);
+      # narrow `override_special` on those entries. Templates may reference other templates; a
+      # template that references itself is an evaluation-time infinite recursion.
+      resolveTemplate =
+        template:
+        let
+          dataConfigs = value.data or { };
+        in
+        builtins.foldl' (
+          acc: dataKey:
+          builtins.replaceStrings [ "{{${dataKey}}}" ] [ (resolveValue dataKey dataConfigs.${dataKey}) ] acc
+        ) template (builtins.attrNames dataConfigs);
+
       generatedKeys = lib.filterAttrs (
         dataKey: config:
-        !(config ? value) && !(config ? tfVar) && !(builtins.isString config && config != "")
+        !(config ? value)
+        && !(config ? tfVar)
+        && !(config ? template)
+        && !(builtins.isString config && config != "")
       ) (value.data or { });
 
       generatedVariables = lib.filterAttrs (dataKey: config: (config ? tfVar)) (value.data or { });
@@ -94,27 +123,19 @@ let
 
         vault_kv_secret_v2."${key}-${environment}" = {
           count = "\${var.${environment} ? 1 : 0}";
-          mount = "\${vault_mount.${mountName}-${environment}[0].path}";
+          # With `existingMount`, the mount is owned by another generator (the entry mirroring it
+          # in a different module), so it can only be referenced by its literal name -- there is
+          # no `vault_mount` resource in this stack to read the path from.
+          mount = if existingMount then mountName else "\${vault_mount.${mountName}-${environment}[0].path}";
           name = value.path or "${key}/config";
           data_json = "\${jsonencode(${builtins.toJSON (lib.mapAttrs resolveValue (value.data or { }))})}";
-        };
-
-        vault_mount."${mountName}-${environment}" = {
-          count = "\${var.${environment} ? 1 : 0}";
-          path = mountName;
-          type = "kv-v2";
-          description = "KV v2 secrets mount for ${mountName}";
-
-          options = {
-            version = "2";
-          };
         };
 
         random_password = lib.mapAttrs' (
           dataKey: config:
           let
             passwordKey =
-              if config.key_name or false then
+              if (config.key_name or "") != "" then
                 "${config.key_name}-${environment}"
               else
                 "${key}-${dataKey}-${environment}";
@@ -128,18 +149,44 @@ let
             override_special = if postgresPassword then null else config.overrideSpecial or "!@#$%&*-_=+<>:?";
           }
         ) generatedKeys;
+      }
+      # The mount itself is only created when this generator owns it. With
+      # `existingMount` the mount belongs to another module's mirror of the same
+      # entry (e.g. `vault` provisioning a mount that `seaweedfs`'s stacks write
+      # their per-stack credentials into), and creating it a second time is a
+      # "path already in use" collision at apply time.
+      // lib.optionalAttrs (!existingMount) {
+        vault_mount."${mountName}-${environment}" = {
+          count = "\${var.${environment} ? 1 : 0}";
+          path = mountName;
+          type = "kv-v2";
+          description = "KV v2 secrets mount for ${mountName}";
+
+          options = {
+            version = "2";
+          };
+        };
       };
 
       variable =
         builtins.foldl' (acc: x: acc // x) { } (
           lib.mapAttrsToList (dataKey: config: {
-            "${config.tfVar.name}" = lib.filterAttrs (_: v: v != null && v != "") {
+            # Only `null` is dropped. That keeps the two cases a `tfVar` can be in
+            # distinguishable, which is what lets some variables be required and others
+            # be optional-but-empty:
+            #
+            #   no `default` key at all -> attribute is null -> dropped -> Terraform sees
+            #     a plain variable with no default, i.e. required (fails at plan time when
+            #     unset, which is the behaviour every entry has had until now)
+            #   `default: ""`           -> attribute is ""   -> emitted as `default = ""`
+            #     (optional, empty unless supplied)
+            #
+            # A `!= ""` clause here would collapse those two into "required", as it did
+            # before: it made an explicit `default: ""` inert, which is exactly the
+            # ambiguity the rclone-bridge backup-stack variables needed resolved.
+            "${config.tfVar.name}" = lib.filterAttrs (_: v: v != null) {
               description = config.tfVar.description or null;
-              default =
-                if config.tfVar ? default then
-                  if config.tfVar.default == "" then "" else config.tfVar.default
-                else
-                  null;
+              default = config.tfVar.default or null;
               sensitive = config.tfVar.sensitive or null;
               type = config.tfVar.type or null;
             };
@@ -163,9 +210,21 @@ let
           builtins.mapAttrs (
             envName: envSecrets:
             let
-              enabledSecrets = lib.filterAttrs (
-                secretKey: secretValue: (secretValue.enabled or false) == true
-              ) envSecrets;
+              # Which entries this environment provisions. An entry counts as enabled
+              # when its own `enabled` flag is true, or when the entry it names in
+              # `groupName` is enabled in the same environment -- the exact rule the
+              # vault-config chart applies when it decides whether to render an entry's
+              # VaultAuth/VaultStaticSecret pair (`k8s-resources-common`'s
+              # `common.isItemEnabled`). `groupName` is how a cluster opts a whole family
+              # of entries in through one switch: master-stack mirrors an app's own
+              # `enabled` into that chart's values (`common.generateEnabledValues`), and
+              # the entries that are not apps themselves name it here. Keeping both sides
+              # on one rule is what lets these entries stay `enabled: false` in the shared
+              # base values and still be provisioned in the environments that turn the
+              # group on.
+              enabled = lib.attrNames (lib.filterAttrs (_: v: (v.enabled or false) == true) envSecrets);
+              isEnabled = v: (v.enabled or false) == true || builtins.elem (v.groupName or null) enabled;
+              enabledSecrets = lib.filterAttrs (_: isEnabled) envSecrets;
             in
             builtins.attrValues (
               builtins.mapAttrs (

@@ -1,0 +1,62 @@
+{{- /*
+  Longhorn recurring backup jobs: one `longhorn.io/v1beta2` RecurringJob CR per group in
+  `longhornRecurringJobs.groups`, in Longhorn's own namespace (`longhorn-system`), NOT this chart's destination namespace
+  (`backup`) - the same cross-namespace pattern as `restore-scanner.yaml`, which provisions into `miura`.
+
+  Why they live HERE: the backup target configured on Longhorn (the cluster's longhorn.yaml) is only an endpoint. Nothing
+  is ever backed up until a RecurringJob applies to a volume, and a volume is only picked up through its
+  `recurring-job-group.longhorn.io/<group>: enabled` label - no label, no backup, ever (see the chart README, "Longhorn
+  backup coverage"). This chart already owns the backup tooling and its cross-namespace resources, so the schedule lives
+  with the endpoint it writes to.
+
+  Field names are Longhorn 1.8's own (`spec.task`, `spec.cron`, `spec.retain`, `spec.concurrency`, `spec.groups`,
+  `spec.labels`, `spec.parameters`), i.e. longhorn-manager's `v1beta2.RecurringJobSpec`, which is what the
+  `recurringjobs.longhorn.io` CRD in chart 1.8.0 (pinned in master-stack/values.yaml) carries. The worktree this was
+  written in had no network access, so the fields come from the 1.8 API rather than a re-fetch of `chart/crds.yaml`;
+  re-check that one file if a future Longhorn bump renames anything.
+
+  Wave: this app is wave 9 and Longhorn is wave -10, so the CRD is always established before these CRs are applied.
+*/}}
+{{- if .Values.longhornRecurringJobs.enabled }}
+  {{- $namespace := .Values.longhornRecurringJobs.namespace }}
+  {{- range $group, $job := .Values.longhornRecurringJobs.groups }}
+    {{- if $job.enabled }}
+---
+apiVersion: longhorn.io/v1beta2
+kind: RecurringJob
+metadata:
+  # Derived from the group name on purpose: the group is the only knob, so a job name that could drift from the label
+  # PVCs actually carry (`recurring-job-group.longhorn.io/<group>`) is a footgun this avoids. Deliberately NOT named
+  # `backup`/`snapshot`, so they can never collide with Longhorn's own pre-created jobs.
+  name: {{ printf "longhorn-backup-%s" $group }}
+  namespace: {{ $namespace }}
+  labels:
+    app.kubernetes.io/name: {{ $.Chart.Name }}
+    app.kubernetes.io/instance: {{ $.Release.Name }}
+    app.kubernetes.io/managed-by: {{ $.Release.Service }}
+    backup.aidanhilt.com/recurring-job-group: {{ $group }}
+spec:
+  # Longhorn 1.8's datastore validation rejects a job whose `spec.name` is empty or differs from `metadata.name` ("invalid
+  # job Name empty"), so the job's own copy of the name is derived from the group exactly like the name above.
+  name: {{ printf "longhorn-backup-%s" $group }}
+  # A backup job (Longhorn's other tasks are `snapshot` and `filesystem-trim`).
+  task: backup
+  cron: {{ $job.cron | quote }}
+  # How many backups this job keeps per volume: Longhorn prunes the oldest completed one once the count is exceeded.
+  retain: {{ int $job.retain }}
+  # How many volumes this group backs up at once, so a tick cannot stampede the bridge.
+  concurrency: {{ int $job.concurrency }}
+  # The selector side: a volume - or a PVC, whose recurring-job labels Longhorn carries onto the volume it provisions -
+  # labelled `recurring-job-group.longhorn.io/<group>: enabled` is picked up by exactly these jobs.
+  groups:
+    - {{ $group | quote }}
+  # No extra labels on the Backup CRs these jobs create: Longhorn already sets the `backup-volume`/`backup-name` labels
+  # the restore path reads.
+  labels: {}
+  # Longhorn's per-job knobs, e.g. `full-backup-interval`. Empty (the default) means Longhorn's own defaults: one full
+  # backup, then incremental backups forever.
+  parameters:
+    {{- toYaml $job.parameters | nindent 4 }}
+    {{- end }}
+  {{- end }}
+{{- end }}

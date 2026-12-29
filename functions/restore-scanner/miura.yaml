@@ -1,0 +1,12 @@
+triggers:
+  schedules:
+    - cron: "*/1 * * * *"
+runtime:
+  serviceAccountName: restore-scanner
+  envFrom:
+    - configMapRef:
+        name: restore-csi-config
+        optional: true
+    - secretRef:
+        name: restore-csi-credentials
+        optional: true

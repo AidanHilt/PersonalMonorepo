@@ -1,0 +1,7 @@
+# Expectation: mutated -- istio-injection: enabled added, team: demo retained.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo-labelled
+  labels:
+    team: demo

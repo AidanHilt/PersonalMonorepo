@@ -1,4 +1,0 @@
-triggers:
-  http:
-    auth:
-      mode: None

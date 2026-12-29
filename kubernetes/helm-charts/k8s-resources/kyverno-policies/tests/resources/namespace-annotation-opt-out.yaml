@@ -1,0 +1,7 @@
+# Expectation: not mutated -- the istio.io/injection-policy annotation opts out.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo-opt-out
+  annotations:
+    istio.io/injection-policy: "disabled"

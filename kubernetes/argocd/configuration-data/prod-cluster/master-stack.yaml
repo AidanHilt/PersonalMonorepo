@@ -1,25 +1,18 @@
 env: prod-cluster
-
 hostnames:
   - prod-cluster-lb.lan
   - 192.168.86.3
-
 gitRevision: enable-nvidia-jellyfin
-
 bentopdf:
   enabled: true
-
 calibre-web:
   enabled: true
   configuration:
     enabled: true
-
 flaresolverr:
   enabled: true
-
 flashpaper:
   enabled: true
-
 hashi-vault:
   enabled: true
   configuration:
@@ -28,93 +21,77 @@ hashi-vault:
     vault-secrets-operator:
       configuration:
         enabled: true
-
 homepage:
   enabled: true
-
 istio:
   enabled: true
   dependentApps:
     kiali:
       enabled: false
-
 it-tools:
   enabled: true
-
 job-templates:
   enabled: true
-
 jellyfin:
   enabled: true
   configuration:
     enabled: true
-
 jellyseerr:
   enabled: true
   configuration:
     enabled: true
-
 kyverno:
   enabled: true
-
 longhorn:
   enabled: true
   configuration:
     enabled: true
-
 lidarr:
   enabled: true
   configuration:
     enabled: true
-
 metallb:
   enabled: true
   dependentApps:
     metallb-config:
       configuration:
         enabled: true
-
 navidrome:
   enabled: true
   configuration:
     enabled: true
-
 nvidia:
   enabled: true
   configuration:
     enabled: true
-
 postgres:
   enabled: true
-
+  dependentApps:
+    postgres-cluster:
+      configuration:
+        enabled: true
 prowlarr:
   enabled: true
   configuration:
     enabled: true
-
 radarr:
   enabled: true
   configuration:
     enabled: true
-
 romm:
   enabled: true
   configuration:
     enabled: true
-
 sonarr:
   enabled: true
   configuration:
     enabled: true
-
 transmission:
   enabled: true
   configuration:
     enabled: true
-
 video-stack-configuration:
   enabled: true
-
 your-spotify:
   enabled: false
   configuration:

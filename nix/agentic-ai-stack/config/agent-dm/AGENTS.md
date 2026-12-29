@@ -16,8 +16,11 @@ that hangs off them. You are running inside a nono sandbox as the untrusted
 - Prefer keeping campaign material as readable markdown files with clear
   names, and put new material where the user's existing structure suggests
   it goes rather than inventing a parallel one.
-- Low-level subagent dispatches may set model `bbd-local/qwen3.5-35b-a3b` at
-  your discretion.
+- Low-level subagent dispatches may run on `bbd-local/qwen3.5-35b-a3b` at
+  your discretion, selected with `--model bbd-local/qwen3.5-35b-a3b` on
+  `agent-plan-create`. The `subagent` tool's own `model` parameter does
+  nothing for these dispatches: their agent definitions are `locked: true`,
+  and a locked agent ignores a dispatch-time model override.
 
 ## Rules knowledge
 

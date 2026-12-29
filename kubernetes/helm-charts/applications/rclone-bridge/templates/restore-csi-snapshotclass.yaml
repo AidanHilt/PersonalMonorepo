@@ -1,0 +1,10 @@
+{{- if .Values.restoreCSI.enabled }}
+# The dedicated class the restore reconciler prepares its pre-provisioned snapshot pairs under. `Retain` is the point: deleting a
+# wrapper must never delete the backup behind it, which is also why nothing in the reconciler deletes a wrapper at all.
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshotClass
+metadata:
+  name: {{ .Values.restoreCSI.snapshotClassName }}
+driver: driver.longhorn.io
+deletionPolicy: Retain
+{{- end }}

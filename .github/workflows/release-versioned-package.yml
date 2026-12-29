@@ -1,40 +1,5 @@
 name: release-versioned-package
-# self-versioned only, for BOTH package roots. Triggered by tags
-# cocogitto/prepare-release produces: <package>-v<semver>. Only the package
-# name is parsed from the ref; WHICH flake owns that package is resolved by
-# probing each source for that source's release interface shape:
-# packages.<system>.<package>.imageName for nix/custom-images, and
-# packages.<system>.<package>-image-amd64.imageName for kubernetes/operators,
-# whose per-operator attributes are suffixed (see mk-operator.nix). So adding a
-# package needs no change here and there is no hand-maintained
-# package -> flake table to drift. sync-cog-packages guarantees the name is
-# unique across both roots, so at most one probe can hit.
-#
-# What gets published, per root:
-#
-#   container images (nix/custom-images): a per-arch image pushed from each
-#     architecture's own runner, folded into one multi-arch index under the
-#     arch-less <version> tag, which is also tagged `latest`.
-#
-#   operators (kubernetes/operators): the same per-arch images and the same
-#     multi-arch index, PLUS the operator's packaged Helm chart pushed to
-#     oci://ghcr.io/aidanhilt/<name>. Both arches are pushed from a SINGLE
-#     x86_64 runner: an operator image is cross-compiled by the Go toolchain,
-#     so packages.x86_64-linux.<name>-image-arm64 really is the arm64 image
-#     (see kubernetes/operators/IMPLEMENTERS.md "Image"). The chart is pushed
-#     with a plain `helm push` of the nix-built packaged tgz — no third-party
-#     push action.
-#
-# Publishing is all this workflow does. It deploys nothing: no ArgoCD
-# application, no helm upgrade of a live cluster.
-#
-# In both cases the per-arch pushed tag comes straight from nix2container's
-# own `imageName`/`imageTag` attributes on each built package, so the per-arch
-# push needs no manually-constructed destination at all: `copyToRegistry`
-# already knows exactly where to push. The only thing this workflow computes
-# itself is the combined, arch-less tag for the final multi-arch index,
-# derived by stripping the known "-<system>" suffix off a per-arch tag — and
-# it refuses to publish if the two arches disagree on that base version.
+
 on:
   push:
     tags:
@@ -54,10 +19,6 @@ jobs:
           tag="${GITHUB_REF_NAME}"
           package="${tag%-v*}"
           echo "package=$package" >> "$GITHUB_OUTPUT"
-  # Which flake owns this package. Split into its own job so every later job
-  # can gate on `needs.resolve.outputs.source` instead of each re-probing, and
-  # so a tag naming no package at all fails once, loudly, before anything is
-  # built.
   resolve:
     needs: parse-tag
     runs-on: ubuntu-24.04
@@ -94,7 +55,7 @@ jobs:
           EOF
           echo "::error::no package '${pkg}' exposes imageName in either flake — tag ${GITHUB_REF_NAME} does not name a releasable package"
           exit 1
-  # --- container images path (unchanged behaviour) -------------------------
+  # --- container images path -------------------------
   build-images:
     needs: [parse-tag, resolve]
     if: needs.resolve.outputs.source == 'images'
@@ -182,9 +143,6 @@ jobs:
           tag_name: ${{ github.ref_name }}
           body_path: /tmp/release-notes.md
   # --- operators path ------------------------------------------------------
-  # One runner does everything: both per-arch pushes, the index, and the chart.
-  # That is possible only because the operators flake cross-compiles its images
-  # (see the header comment); nothing here needs an arm64 builder.
   publish-operator-package:
     needs: [parse-tag, resolve]
     if: needs.resolve.outputs.source == 'operators'

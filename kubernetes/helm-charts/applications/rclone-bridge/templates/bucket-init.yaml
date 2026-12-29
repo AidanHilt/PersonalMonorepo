@@ -1,0 +1,109 @@
+{{- /*
+  Bucket init: a hook Job that makes sure each consumer's backup bucket exists in the remote.
+
+  Why a Job and not an initContainer on the plane Deployments: this runs `rclone mkdir` DIRECTLY against the remote
+  (`<remote>:<bucket>`), not through an S3 plane, so it never depends on either plane being up. An initContainer would
+  run inside the very pod whose Service has to answer the request, i.e. a deadlock.
+
+  Why a helm hook: the buckets are part of the release's contract with its consumers, so the release creates them.
+  `post-install,post-upgrade` re-runs the Job on every sync that changes the release, and
+  `hook-delete-policy: before-hook-creation` replaces the previous run (a *failed* one is left in place until then, so
+  ArgoCD shows it - failures are deliberately loud, never swallowed). `rclone mkdir` on an existing path is a no-op on
+  the drive backend, so re-running it on every upgrade costs one cheap API call per bucket.
+
+  The Job mounts the same VSO-synced Secret the Deployments do (`rcloneBridge.configSecret`) and waits, bounded, for
+  `rclone.conf` to appear in it: Vault can sync the Secret slightly after the chart is applied, and a missing file must
+  fail the hook in ~100s rather than hang forever.
+
+  No istio pod annotation here: namespace `backup` already carries kyverno's `istio.io/injection-policy: "disabled"`
+  opt-out (see k8s-resources/vault-config's `rclone-bridge` entry), so an injected sidecar cannot hold this pod open -
+  the same reason `restore-scanner.yaml` sets none.
+*/}}
+{{- if .Values.rcloneBridge.bucketInit.enabled }}
+  {{- $remote := .Values.rcloneBridge.remote }}
+  {{- $buckets := .Values.rcloneBridge.bucketInit.buckets }}
+  {{- $image := .Values.controllers.backup.containers.main.image }}
+  {{- /* An unset tag falls back to appVersion, which pins the same rclone release. */}}
+  {{- $tag := toString ($image.tag | default .Chart.AppVersion) }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  # Named from the release, like the planes' own objects: one bucket-init Job per release, replaced on each upgrade by
+  # the hook-delete-policy below.
+  name: {{ printf "%s-bucket-init" .Release.Name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: {{ .Chart.Name }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/component: bucket-init
+    app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+    helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" }}
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook-delete-policy": before-hook-creation
+spec:
+  # A few retries cover a Drive hiccup, then the hook stays Failed and visible.
+  backoffLimit: 3
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ .Chart.Name }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/managed-by: {{ .Release.Service }}
+        app.kubernetes.io/component: bucket-init
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: bucket-init
+          # The same pinned image the two planes run (values.yaml, `controllers.backup.containers.main.image`): the
+          # remote's credentials and any rclone behaviour have to match theirs exactly, so this Job must never be a
+          # second place to bump the rclone version independently.
+          image: {{ printf "%s:%s" $image.repository $tag | quote }}
+          imagePullPolicy: {{ $image.pullPolicy | default "IfNotPresent" }}
+          command:
+            - /bin/sh
+            - -c
+            - |-
+              set -eu
+
+              # Vault can sync `rclone-bridge-config` slightly after the chart is applied, so the file may be missing on
+              # the first attempt. Bounded on purpose: ~100s of 10s polls, then fail loudly.
+              attempts=10
+              attempt=0
+              while [ "$attempt" -lt "$attempts" ]; do
+                if [ -s /config/rclone.conf ]; then
+                  break
+                fi
+                attempt=$((attempt + 1))
+                echo "waiting for /config/rclone.conf (attempt $attempt/$attempts)" >&2
+                sleep 10
+              done
+              if [ ! -s /config/rclone.conf ]; then
+                echo "gave up waiting for /config/rclone.conf after $attempts attempts" >&2
+                exit 1
+              fi
+
+              # One `mkdir` per bucket in `rcloneBridge.bucketInit.buckets`, straight against the remote (no plane in the
+              # path). Idempotent: mkdir on an existing directory succeeds.
+              failed=0
+              for bucket in {{ range $index, $bucket := $buckets }}{{ if $index }} {{ end }}{{ printf "%q" $bucket }}{{ end }}; do
+                echo "ensuring remote path {{ $remote }}:$bucket" >&2
+                if ! rclone --config /config/rclone.conf mkdir "{{ $remote }}:$bucket"; then
+                  echo "could not create remote path {{ $remote }}:$bucket" >&2
+                  failed=1
+                fi
+              done
+              # Non-zero so the hook Job fails visibly when any mkdir did.
+              exit "$failed"
+          volumeMounts:
+            # Only `rclone.conf` is read from this Secret; the two plane auth-key CSVs in it are irrelevant here.
+            - name: config
+              mountPath: /config
+              readOnly: true
+      volumes:
+        - name: config
+          secret:
+            secretName: {{ .Values.rcloneBridge.configSecret }}
+            defaultMode: 0444
+{{- end }}

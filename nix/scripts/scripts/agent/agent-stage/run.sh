@@ -73,7 +73,9 @@ next step (review the staged changes, then run kommit).
      --slot <n>   Optional. After a successful stage, removes the
                   per-dispatch agent definition
                   ${agents_dir}/IMPLEMENT-<n>.md (agents_dir resolves to
-                  ${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/agents) AND its
+                  ${PI_CODING_AGENT_DIR:-/var/lib/pi/.pi/agent}/agents -- the
+                  persistent agent tree this deployment keeps under the pi
+                  sandbox user's home) AND its
                   plan file /tmp/pi-agent-plans/IMPLEMENT-<n>.md -- both
                   allocated by agent-plan-create for this dispatch --
                   freeing the slot for reuse. No error if either file is
@@ -301,7 +303,13 @@ main() {
 
   if [[ -n "$slot" ]]; then
     local agents_dir slot_file plan_dir plan_file
-    agents_dir="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/agents"
+    # Same default as agent-plan-create's resolve_agents_dir, which is where
+    # this definition came from: it mirrors FIXED_AGENT_DIR in
+    # nix/agentic-ai-stack scripts/lib-common.sh (/var/lib/pi/.pi/agent), the
+    # persistent tree this deployment keeps under the pi sandbox user's home
+    # rather than under $HOME of whoever runs this script.
+    # PI_CODING_AGENT_DIR still overrides it.
+    agents_dir="${PI_CODING_AGENT_DIR:-/var/lib/pi/.pi/agent}/agents"
     slot_file="$agents_dir/IMPLEMENT-$slot.md"
     plan_dir="/tmp/pi-agent-plans"
     plan_file="$plan_dir/IMPLEMENT-$slot.md"
