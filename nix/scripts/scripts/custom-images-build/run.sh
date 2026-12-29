@@ -1,6 +1,7 @@
 #!/bin/bash
 #include printing-and-output
 #include args-and-help
+#include arrow-select
 
 set -euo pipefail
 
@@ -27,6 +28,10 @@ readonly MAX_BRANCH_TAG_LENGTH=114
 IMAGE_NAME=""
 DRY_RUN=false
 NIX2CONTAINER_FLAKE=""
+
+# Set by select_image_name, which cannot print it: a die inside a command
+# substitution ends only the subshell.
+SELECTED_IMAGE_NAME=""
 
 # Per-architecture digests read back from the registry after each push, keyed by
 # system. Only ever filled once a push and its platform check passed.
@@ -61,6 +66,41 @@ platform_of_system() {
   aarch64-linux) printf '%s\n' "linux/arm64" ;;
   *) return 1 ;;
   esac
+}
+
+# Prints the names of the image directories directly under <images-dir>, one per
+# line and sorted. Only directories holding both default.nix and values.nix count.
+discover_image_names() {
+  local images_dir="$1" entry
+  for entry in "$images_dir"/*/; do
+    if [[ -d "$entry" ]] && [[ -f "${entry}default.nix" ]] && [[ -f "${entry}values.nix" ]]; then
+      entry="${entry%/}"
+      printf '%s\n' "${entry##*/}"
+    fi
+  done
+}
+
+# Offers the images under <images-dir> in an arrow-key picker and sets
+# SELECTED_IMAGE_NAME, failing rather than guessing when there is nothing to offer
+# or no terminal to prompt on.
+select_image_name() {
+  local images_dir="$1" name joined
+  local -a names=()
+  while IFS= read -r name; do
+    names+=("$name")
+  done < <(discover_image_names "$images_dir")
+
+  if [[ "${#names[@]}" -eq 0 ]]; then
+    die "no images found under ${images_dir}: an image directory holds both default.nix and values.nix, so there is nothing to choose from"
+  fi
+
+  joined="${names[0]}"
+  for name in "${names[@]:1}"; do
+    joined="${joined}, ${name}"
+  done
+  if ! SELECTED_IMAGE_NAME="$(arrow_select "Select an image from ${IMAGE_FLAKE_REL_PATH}/images:" "${names[@]}")"; then
+    die "no image was selected: ${IMAGE_FLAKE_REL_PATH}/images holds ${joined}, so pass one of them as IMAGE (prompting needs an interactive terminal)"
+  fi
 }
 
 resolve_repo_root() {
@@ -273,12 +313,17 @@ main() {
   local repo_root flake_dir branch head_sha host tag image_repo final_ref status_output
   local nix2container_flake system image_ref
 
-  if [[ ! "$IMAGE_NAME" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+  if [[ -n "$IMAGE_NAME" ]] && [[ ! "$IMAGE_NAME" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
     die "image '${IMAGE_NAME}' is not a lowercase-kebab-case directory name under ${IMAGE_FLAKE_REL_PATH}/images"
   fi
 
   repo_root="$(resolve_repo_root)"
   flake_dir="${repo_root}/${IMAGE_FLAKE_REL_PATH}"
+  # Only reached with no IMAGE argument, so --help and a named image never prompt.
+  if [[ -z "$IMAGE_NAME" ]]; then
+    select_image_name "${flake_dir}/images"
+    IMAGE_NAME="$SELECTED_IMAGE_NAME"
+  fi
   if [[ ! -f "${flake_dir}/images/${IMAGE_NAME}/values.nix" ]]; then
     die "no image named '${IMAGE_NAME}': ${flake_dir}/images/${IMAGE_NAME}/values.nix does not exist"
   fi
@@ -294,6 +339,7 @@ main() {
   print_status "branch: ${branch}"
   print_status "branch tag: ${tag}"
   print_status "final ref: ${final_ref}"
+  print_status "image: ${IMAGE_NAME}"
   print_status "source checkout: ${repo_root} at ${head_sha}"
 
   status_output="$("$GIT" status --porcelain)"
@@ -338,6 +384,13 @@ args_description "Build the nix/custom-images image for x86_64-linux and aarch64
 checkout, then publish both as one multi-arch index tagged with the current Git
 branch name.
 
+With no IMAGE argument the image directories under nix/custom-images/images are
+offered in an arrow-key picker (up/down move, Enter confirms). Only directories
+holding both default.nix and values.nix are offered, nothing is created, and no
+subdirectory is ever traversed. Prompting needs an interactive terminal: with
+no terminal the run fails instead of guessing an image, and nothing is built,
+pushed or reported. --help and an IMAGE argument never prompt.
+
 The branch name is sanitized into a registry tag (lowercased, anything outside
 [a-z0-9._-] becomes '-', runs collapse, ends trimmed, cut to ${MAX_BRANCH_TAG_LENGTH}
 characters), so 'Feature/My_Thing' publishes as ':feature-my_thing'. Each
@@ -356,11 +409,13 @@ changes, so on a Darwin host both builds need a configured remote Linux builder,
 and pushes use the host-native skopeo-nix2container rather than the image's
 Linux-built copyToRegistry wrapper."
 
+args_example "$(basename "$0")"
 args_example "$(basename "$0") it-tools"
 args_example "$(basename "$0") --dry-run it-tools"
+args_example "$(basename "$0") --dry-run"
 args_value "" "--nix2container-flake" NIX2CONTAINER_FLAKE "FLAKE" "Flake ref exposing skopeo-nix2container (default: the nix2container revision pinned in nix/custom-images/flake.lock)"
 args_flag "" "--dry-run" DRY_RUN "Report the tag and the refs that would be written, without building or pushing anything"
-args_positional "IMAGE" IMAGE_NAME "Image directory name under nix/custom-images/images (e.g. it-tools)" required
+args_positional "IMAGE" IMAGE_NAME "Image directory name under nix/custom-images/images (e.g. it-tools); omit it to pick one from a list" optional
 
 args_parse "$@" || {
   rc=$?

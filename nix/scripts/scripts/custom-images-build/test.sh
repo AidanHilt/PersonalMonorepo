@@ -8,6 +8,9 @@
 # call appends one line to a shared call log, which is what the ordering and
 # "which refs were written" assertions are made against. MOCK_* variables drive
 # the scenarios.
+#
+# Every run gets its stdin from /dev/null: choosing an image is interactive, so
+# the harness reaches only the prompt's refusal paths.
 
 # Only for the index assertions below; the script itself uses its own
 # build-time-substituted jq.
@@ -198,7 +201,13 @@ IMAGE_REPO="ghcr.io/aidanhilt/it-tools"
 STATE=""
 OUT=""
 
-mkdir -p "$BIN" "$FLAKE/images/it-tools"
+mkdir -p "$BIN" "$FLAKE/images/it-tools" "$FLAKE/images/transmission" \
+  "$FLAKE/images/draft" "$FLAKE/images/sketch"
+# A repo whose images directory holds no image at all, for the "nothing to
+# offer" path.
+REPO_NO_IMAGES="$WORK_DIR/repo-no-images"
+FLAKE_NO_IMAGES="$REPO_NO_IMAGES/nix/custom-images"
+mkdir -p "$FLAKE_NO_IMAGES/images"
 
 cat >"$FLAKE/flake.lock" <<EOF
 {
@@ -215,6 +224,14 @@ cat >"$FLAKE/flake.lock" <<EOF
 }
 EOF
 : >"$FLAKE/images/it-tools/values.nix"
+: >"$FLAKE/images/it-tools/default.nix"
+: >"$FLAKE/images/transmission/values.nix"
+: >"$FLAKE/images/transmission/default.nix"
+# Half an image directory each, so neither is offered; the explicit-IMAGE path
+# keys off values.nix alone.
+: >"$FLAKE/images/draft/values.nix"
+: >"$FLAKE/images/sketch/default.nix"
+: >"$FLAKE/images/README.md"
 
 write_mock_git() {
   cat >"$BIN/git" <<'MOCK'
@@ -456,7 +473,7 @@ run_case() {
   shift 2
   local status=0
   export MOCK_STATE="$STATE"
-  export MOCK_GIT_ROOT="$REPO"
+  export MOCK_GIT_ROOT="${CASE_REPO:-$REPO}"
   export MOCK_GIT_BRANCH="$branch"
   export MOCK_GIT_HEAD="$HEAD_SHA"
   export MOCK_GIT_DIRTY="$dirty"
@@ -468,7 +485,7 @@ run_case() {
   export CUSTOM_IMAGES_BUILD_GIT="$BIN/git"
   export CUSTOM_IMAGES_BUILD_NIX="$BIN/nix"
   export CUSTOM_IMAGES_BUILD_CRANE="$BIN/crane"
-  if "$SCRIPT" "$@" >"$OUT" 2>&1; then
+  if "$SCRIPT" "$@" >"$OUT" 2>&1 </dev/null; then
     status=0
   else
     status=$?
@@ -511,6 +528,7 @@ scenario_publish() {
   assert_output_contains "branch: Feature/My_Thing" "publish: the branch is reported"
   assert_output_contains "branch tag: feature-my_thing" "publish: the tag is the sanitized branch"
   assert_output_contains "final ref: ${IMAGE_REPO}:feature-my_thing" "publish: the final ref is reported"
+  assert_output_contains "image: it-tools" "publish: the explicit image is used as given"
   assert_output_contains "source checkout: ${REPO} at ${HEAD_SHA}" "publish: the source state is reported"
   assert_output_contains "published ${IMAGE_REPO}:feature-my_thing@sha256:" "publish: the published index is reported"
   assert_output_contains "is a mutable branch tag" "publish: the run says the tag is mutable"
@@ -762,6 +780,49 @@ scenario_index_verification() {
   assert_log_count "crane index append -t ${IMAGE_REPO}:feature-verify" 1 "index verification: the index was assembled before it was checked"
 }
 
+# --- prompt for the image ------------------------------------------------
+
+# With no IMAGE the script would offer the discovered images in a picker, which
+# needs a terminal: the run has to refuse, name what it found, and touch no tool.
+scenario_prompt_requires_terminal() {
+  local status
+  start_case prompt-no-terminal
+  status="$(run_case "feature/pick" 0)"
+
+  assert_nonzero "$status" "prompt without a terminal"
+  assert_output_contains "holds it-tools, transmission" "prompt without a terminal: the images that have both files are offered, in order"
+  assert_output_absent "draft" "prompt without a terminal: a directory without default.nix is not offered"
+  assert_output_absent "sketch" "prompt without a terminal: a directory without values.nix is not offered"
+  assert_output_absent "README" "prompt without a terminal: a plain file in images/ is not offered"
+  assert_output_contains "pass one of them as IMAGE" "prompt without a terminal: the fix is reported"
+  no_calls "prompt without a terminal"
+}
+
+# A dry run still has to choose an image first, so without a terminal it fails
+# before reporting anything buildable.
+scenario_prompt_dry_run() {
+  local status
+  start_case prompt-dry-run
+  status="$(run_case "feature/pick" 0 --dry-run)"
+
+  assert_nonzero "$status" "dry run without an image"
+  assert_output_absent "would build" "dry run without an image: nothing is reported as buildable"
+  no_calls "dry run without an image"
+}
+
+# Nothing to choose from is its own message, not a prompt over an empty list.
+scenario_prompt_no_images() {
+  local status
+  start_case prompt-no-images
+  CASE_REPO="$REPO_NO_IMAGES"
+  status="$(run_case "feature/pick" 0)"
+  CASE_REPO=""
+
+  assert_nonzero "$status" "prompt with no images"
+  assert_output_contains "no images found under" "prompt with no images: the reason is reported"
+  no_calls "prompt with no images"
+}
+
 # --- help ------------------------------------------------------------------
 
 scenario_help() {
@@ -771,6 +832,8 @@ scenario_help() {
 
   assert_status "$status" 0 "help: exit status"
   assert_output_contains "Usage:" "help: usage is printed"
+  assert_output_contains "[IMAGE]" "help: the image argument is optional"
+  assert_output_contains "arrow-key picker" "help: the picker is described"
   assert_output_contains "--dry-run" "help: the dry-run option is listed"
   assert_output_contains "--nix2container-flake" "help: the tool override option is listed"
   assert_output_absent "staging" "help: no staging ref is described"
@@ -792,6 +855,9 @@ scenario_build_fails
 scenario_push_fails
 scenario_wrong_platform
 scenario_index_verification
+scenario_prompt_requires_terminal
+scenario_prompt_dry_run
+scenario_prompt_no_images
 scenario_help
 
 if [[ "$failures" -ne 0 ]]; then

@@ -13,24 +13,42 @@ workflows](../../../../.github/workflows) own the versioned release tags,
 ```sh
 custom-images-build it-tools            # build, publish, report
 custom-images-build --dry-run it-tools  # report the refs, touch nothing
+custom-images-build                     # pick an image first, then the above
+custom-images-build --dry-run           # pick an image, report the refs
 ```
+
+## Choosing the image
+
+With no `IMAGE` argument the script offers the images under
+`nix/custom-images/images` in an arrow-key picker: up and down move the
+highlight (wrapping at both ends), Enter confirms. Only immediate
+subdirectories holding **both** `default.nix` and `values.nix` are offered —
+nothing is created and no subdirectory is traversed, so what the picker shows
+is exactly what the image flake can build.
+
+The picker needs an interactive terminal. Without one — a pipe, a CI job, a
+cron entry — the run fails and names the images it found instead of guessing
+one, and nothing is built, pushed or reported. `--help` and an explicit `IMAGE`
+never prompt, so scripted use is unaffected.
 
 ## What it does
 
-1. Resolves the checkout (`git rev-parse --show-toplevel`), the branch
+1. Takes the image from `IMAGE`, or picks it from the list above when the
+   argument is omitted.
+2. Resolves the checkout (`git rev-parse --show-toplevel`), the branch
    (`git rev-parse --abbrev-ref HEAD`) and `HEAD`, and reports all three.
-2. Sanitizes the branch name into a registry tag (see below) and refuses
+3. Sanitizes the branch name into a registry tag (see below) and refuses
    tags that could collide with a ref CI owns.
-3. Builds `path:<checkout>/nix/custom-images#packages.<system>.<image>` for
+4. Builds `path:<checkout>/nix/custom-images#packages.<system>.<image>` for
    `x86_64-linux` and `aarch64-linux`.
-4. Pushes each architecture to its own stable ref — `<branch-tag>-x86_64-linux`
+5. Pushes each architecture to its own stable ref — `<branch-tag>-x86_64-linux`
    and `<branch-tag>-aarch64-linux` — and reads it back from the registry
    with `crane`: the digest and the platform are taken from the registry, not
    from the push, and a wrong platform aborts the run.
-5. Assembles a fresh multi-arch index **directly at the branch tag** from the
+6. Assembles a fresh multi-arch index **directly at the branch tag** from the
    two digest-pinned manifests, then reads that index back and verifies it
    pins exactly those two digests with `linux/amd64` and `linux/arm64`.
-6. Reports the digest of the index it published.
+7. Reports the digest of the index it published.
 
 ## The refs
 
@@ -127,13 +145,20 @@ from one checkout and pushed to the stable per-architecture refs, one index
 assembled directly at the branch tag from exactly the two pushed digests,
 repeated runs on an existing tag replacing it rather than appending, the
 refusals above, and the build, push, platform, index-verification and
-branch-tag-unwritten failure paths.
+branch-tag-unwritten failure paths. It also covers image discovery and the
+prompt's refusal paths: an incomplete image directory and a plain file in
+`images/` are never offered, the discovered names are listed in order, and a
+run with no `IMAGE` and no terminal fails before anything is built — including
+under `--dry-run` — as does a checkout with no image at all.
 
 Not covered by it, and therefore unverified until someone tries it against a
 real registry: any actual push, and `crane index append`'s behaviour against a
 tag that already holds an index. The script assumes it writes a fresh index
 for `-t <branch-tag>` (a replacement, not an append) and fails verification if
 the tag ends up pinning anything other than the two digests it just pushed.
+The interactive picker itself is unverified here too — a build sandbox has no
+pty — though `arrow-select`'s own harness covers its key decoding, highlight
+movement, rendering and failure paths without one.
 
 ## Pointing a deployment at a branch build
 
