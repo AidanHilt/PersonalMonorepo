@@ -4,6 +4,12 @@ All notable changes to miura will be documented in this file. See
 guidelines.
 
 - - -
+## miura-v0.2.0 - 2026-12-29
+#### Features
+- (**deployment**) create automated backup solution (#326) - (e0c4eb2) - Aidan Hilt
+
+- - -
+
 ## miura-v0.1.4 - 2026-12-12
 #### Documentation
 - (**agentic-ai-stack**) instruct agents to keep comments short (#327) - (f4f2bce) - Aidan Hilt

@@ -2,6 +2,21 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v0.1.0 - 2026-12-29
+### Package updates
+- miura bumped to miura-v0.2.0
+### Global changes
+#### Features
+- (**deployment**) create automated backup solution (#326) - (e0c4eb2) - Aidan Hilt
+- first commit of pf2tools flake (#329) - (66c50b6) - Aidan Hilt
+- update model layout, add local models (#328) - (d9c19cd) - Aidan Hilt
+#### Bug Fixes
+- (**scripts**) fix agent-plan-create frontmatter editing (#330) - (252aa16) - Aidan Hilt
+#### Documentation
+- (**agentic-ai-stack**) instruct agents to keep comments short (#327) - (f4f2bce) - Aidan Hilt
+
+- - -
+
 ## v0.0.4 - 2026-12-12
 ### Package updates
 - miura bumped to miura-v0.1.3
