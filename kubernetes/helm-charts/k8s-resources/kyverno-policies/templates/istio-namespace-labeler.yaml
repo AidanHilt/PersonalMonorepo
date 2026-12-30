@@ -33,7 +33,7 @@ spec:
     - name: excluded
       expression: >-
         object.metadata.name.startsWith('kube-') ||
-        object.metadata.name in ['istio-system', 'ingress-nginx', 'vault', 'postgres', 'local-path-storage', 'nvidia', 'miura-serving', 'miura-eventing', 'knative', 'knative-serving', 'knative-eventing', 'restore-audit', 'metallb-system', 'longhorn-system', 'cert-manager'] ||
+        object.metadata.name in ['istio-system', 'ingress-nginx', 'vault', 'postgres', 'local-path-storage', 'nvidia', 'miura-serving', 'miura-eventing', 'knative', 'knative-serving', 'knative-eventing', 'restore-audit', 'metallb-system', 'longhorn-system', 'cert-manager', 'seaweedfs'] ||
         (has(object.metadata.annotations) &&
         'istio.io/injection-policy' in object.metadata.annotations &&
         object.metadata.annotations['istio.io/injection-policy'] == 'disabled')
