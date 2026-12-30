@@ -784,7 +784,9 @@ Five properties matter when changing it:
   `remaining_seconds`, so no single step can extend the budget. The harness
   shortens it with `STAGING_CLUSTER_TEARDOWN_GATE_DEADLINE` and the poll cadence
   with `STAGING_CLUSTER_TEARDOWN_POLL_INTERVAL`; neither knob changes what is
-  checked.
+  checked. An index read that does not parse is retried inside that budget, never
+  accepted and never granted time of its own; a document that parses but does not
+  describe this environment and this backup stays fatal on the first read.
 - **The gate never infers anything.** It runs each enrolled `RecurringJob`
   through the `Job` it clones from that job's own `CronJob`, then requires the
   `Backup` CR that run produced, reading every field it relies on back off the

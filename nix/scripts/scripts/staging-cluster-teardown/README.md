@@ -79,6 +79,17 @@ Any failure, unreadable or ambiguous answer, identity drift or expiry of the
 gate's single 30-minute budget ends the run with **nothing stopped and nothing
 deleted**. There is no flag that skips the gate.
 
+An index read that returns a document which is not JSON is not an answer. The
+reconciler rewrites `restore-index-<environment>.json` as it records backups, so a
+single read can catch a partial write, and the same object can read back valid a
+moment later. Such a read is retried, with one warning in the log, until the same
+30-minute deadline; a read still unparseable at the deadline ends the gate exactly
+like any other missing proof. The retry covers the document being unparseable, and
+nothing else: a document that parses but disagrees with this environment or with
+this backup is reported and refused at once, because no later reconciler tick turns
+it into a record of this backup. An unparseable read is never taken as fresh, as
+current or as evidence.
+
 ## What "enrolled" means
 
 Longhorn selects volumes, not claims, so coverage is read from the Longhorn
@@ -209,7 +220,8 @@ The gate refuses when:
 - **One budget.** The 30 minutes cover selection, snapshot, upload, the
   reconciler's next tick, the index record and the ledger write. A large volume,
   a slow backup plane or a reconciler that never ticks ends the gate rather than
-  waiting longer.
+  waiting longer, and an unparseable index read is read again inside that same
+  budget rather than extending it.
 - **Retention is untouched.** The gate never changes a `RecurringJob`'s
   `retain`, `cron` or `parameters`, and the `Job` it clones carries the job's own
   `parameters` unchanged. The run adds one backup per volume, which counts
@@ -264,8 +276,10 @@ whose owner reference is absent, foreign, another apiVersion or kind,
 non-controller or duplicated, a failed `Job`, a failed backup, a second backup
 of the same volume during the run, a scheduled `Job` of the same `CronJob`
 running alongside, a completed backup that is not the run's own (another volume,
-another job's label), an index that stays stale, one for another environment and
-one that is not JSON, an ambiguous or mismatched or missing wrapper pair, an
+another job's label), an index that stays stale, one that is unparseable only on
+its first read and then records the backup, one that stays unparseable, one that
+parses but is not an index, one the reader cannot read at all, one for another
+environment, an ambiguous or mismatched or missing wrapper pair, an
 absent, blocked, wrong-volume or unwitnessed audit ledger, a context whose API
 server or node is not the target's, an absent context, an API server spelling the
 host answers to (its short name, its domain form, an address it holds) and one it

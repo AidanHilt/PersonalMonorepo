@@ -33,10 +33,12 @@ set -euo pipefail
 # VolumeSnapshot/VolumeSnapshotContent pair the reconciler prepared for it
 # exists exactly once, ready, naming `bak://<volume>/<backup>`. For the claim
 # pvc-restore-audit watches, the audit's own ledger on the host must also carry
-# the association it witnessed between that snapshot and that backup. Any
-# failure, unreadable or ambiguous answer, identity drift or the overall
-# 30-minute deadline expiring ends the run with nothing stopped and nothing
-# deleted.
+# the association it witnessed between that snapshot and that backup. An index
+# read that comes back as unparseable JSON is never read as fresh or as evidence:
+# it is read again, because the reconciler rewrites that object while it records
+# backups, and only the gate's own deadline ends the retries. Any failure,
+# unreadable or ambiguous answer, identity drift or the overall 30-minute
+# deadline expiring ends the run with nothing stopped and nothing deleted.
 #
 # Those backups are taken from LIVE volumes with every application still running.
 # What this proves is that a copy of each volume's current contents reached the
@@ -1678,11 +1680,13 @@ EOF
 
 INDEX_READ_ERROR=""
 
-# index_document - read restore-index-<environment>.json through the backup plane
-# and print it. Sets INDEX_READ_ERROR to what went wrong on failure.
+# index_document OUTVAR - read restore-index-<environment>.json through the backup
+# plane into OUTVAR. Sets INDEX_READ_ERROR to what went wrong on failure, which is why
+# the document is assigned to a named variable instead of being printed: a command
+# substitution would run this in a subshell and lose the reason on the way back.
 index_document() {
+  local out="$1" pod output
   INDEX_READ_ERROR=""
-  local pod document
   if ! pod="$(index_read_pod)"; then
     INDEX_READ_ERROR="the pod that reads ${CSI_BUCKET}/${CSI_INDEX_KEY} could not be created"
     return 1
@@ -1692,13 +1696,13 @@ index_document() {
     kc -n "$MIURA_NS" delete pod "$pod" --ignore-not-found --wait=false >/dev/null 2>&1 || true
     return 1
   fi
-  document="$(kc -n "$MIURA_NS" logs "$pod" 2>/dev/null | grep -m 1 '^INDEX-DOCUMENT ' || true)"
+  output="$(kc -n "$MIURA_NS" logs "$pod" 2>/dev/null | grep -m 1 '^INDEX-DOCUMENT ' || true)"
   kc -n "$MIURA_NS" delete pod "$pod" --ignore-not-found --wait=false >/dev/null 2>&1 || true
-  if [[ -z "$document" ]]; then
+  if [[ -z "$output" ]]; then
     INDEX_READ_ERROR="the read of ${CSI_BUCKET}/${CSI_INDEX_KEY} produced no document: the object is absent, or the backup plane refused it"
     return 1
   fi
-  printf '%s' "${document#INDEX-DOCUMENT }"
+  printf -v "$out" '%s' "${output#INDEX-DOCUMENT }"
 }
 
 INDEX_HEADER_PROBLEM=$(
@@ -1763,6 +1767,7 @@ readonly INDEX_RECORD_PROBLEM
 
 INDEX_REJECT_REASON=""
 INDEX_REJECT_FATAL=false
+INDEX_REJECT_MALFORMED=false
 
 # state_entry_read LINE - split one verified-backup state line into the
 # variables STATE_NAMESPACE ... STATE_CREATED.
@@ -1771,17 +1776,21 @@ state_entry_read() {
     STATE_SNAPSHOT STATE_BACKUP STATE_STORE STATE_CREATED <<<"$1"
 }
 
-# index_record_ok LINE - one poll of the index for one verified backup. A state a
-# later reconciler tick can still rewrite is only ever a reason to keep polling; a
-# document that contradicts itself, its environment or this backup never corrects
-# itself and is reported at once.
+# index_record_ok LINE - one poll of the index for one verified backup. A failed
+# read and a document that does not parse are observations, not answers: the pod
+# reads the object while the reconciler may be rewriting it, so either can come
+# back torn and is only ever a reason to keep polling. A document that parses but
+# contradicts itself, its environment or this backup never corrects itself and is
+# reported at once, and nothing here ever accepts an unparseable read as fresh or
+# as evidence.
 index_record_ok() {
   local document problem category
   state_entry_read "$1"
   INDEX_REJECT_REASON=""
   INDEX_REJECT_FATAL=false
+  INDEX_REJECT_MALFORMED=false
 
-  if ! document="$(index_document)"; then
+  if ! index_document document; then
     INDEX_REJECT_REASON="$INDEX_READ_ERROR"
     return 1
   fi
@@ -1789,7 +1798,7 @@ index_record_ok() {
     --arg version "$CSI_INDEX_VERSION" --arg environment "$CSI_ENVIRONMENT" \
     "$INDEX_HEADER_PROBLEM")"; then
     INDEX_REJECT_REASON="${CSI_INDEX_KEY} is not parseable JSON"
-    INDEX_REJECT_FATAL=true
+    INDEX_REJECT_MALFORMED=true
     return 1
   fi
   if [[ -n "$problem" ]]; then
@@ -1817,13 +1826,20 @@ index_record_ok() {
 }
 
 # wait_for_index_record LINE - poll until the index records exactly this backup at
-# this claim's uid, volume generation and creation time.
+# this claim's uid, volume generation and creation time. An unparseable read is
+# retried within the gate's one deadline, and warned about once so a persistent
+# one is visible in the log without one warning per poll.
 wait_for_index_record() {
   local line="$1"
   local deadline=$((SECONDS + $(remaining_seconds)))
+  local malformed_warned=false
   while :; do
     if index_record_ok "$line"; then
       return 0
+    fi
+    if [[ "$INDEX_REJECT_MALFORMED" == true && "$malformed_warned" != true ]]; then
+      print_warning "backup gate: the read of ${CSI_BUCKET}/${CSI_INDEX_KEY} was not parseable JSON; reading it again until the gate's deadline, because the reconciler rewrites that object as it records backups"
+      malformed_warned=true
     fi
     if [[ "$INDEX_REJECT_FATAL" == true ]]; then
       print_error "backup gate: ${CSI_INDEX_KEY} is present but does not record this backup correctly: ${INDEX_REJECT_REASON}"

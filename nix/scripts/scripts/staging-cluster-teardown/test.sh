@@ -26,7 +26,9 @@
 #   - the Job this gate cloned carrying the same controller owner reference a
 #     scheduled tick's Job carries, so the gate's own Job is only told apart by name;
 #   - a restore index object that records the new backup, one that stays stale
-#     for the whole wait, one for another environment and one that is not JSON;
+#     for the whole wait, one that is torn on its first read and valid on the next,
+#     one that stays unparseable until the deadline, one that parses but is not an
+#     index, one whose read fails outright, and one for another environment;
 #   - the prepared VolumeSnapshot/VolumeSnapshotContent pair: consistent and
 #     ready, ambiguous, naming another backup, and never ready;
 #   - the pvc-restore-audit ledger on the host: carrying the witnessed
@@ -439,16 +441,18 @@ prepare_ledger() {
       associations: $associations[0] }' >"$CASE/ledger.json"
 }
 
-# index_document - the restore index object, built from the claims and the
-# completed backups recorded so far, shaped by the index-mode knob.
+# index_document [MODE] - the restore index object, built from the claims and the
+# completed backups recorded so far, shaped by MODE (default: the index-mode knob).
 index_document() {
   local mode environment version
-  mode="$(fixture_knob index-mode match)"
+  mode="${1:-$(fixture_knob index-mode match)}"
   environment="$(fixture_knob index-environment staging-cluster)"
   version="$(fixture_knob index-version 1)"
   case "$mode" in
   absent) return 1 ;;
   garbage) printf 'this is not a JSON document' ;;
+  not-an-index) printf '[1, 2, 3]' ;;
+  torn) printf '{"version":1,"environment":"staging-cl' ;;
   *) "$JQ" -cn \
     --slurpfile pvcs "$CASE/pvcs.json" \
     --slurpfile pvs "$CASE/pvs.json" \
@@ -593,7 +597,25 @@ get)
   esac
   ;;
 logs)
-  if document="$(index_document)"; then
+  # One pod reads the object per poll, so a mode that serves a bad read first and a
+  # good one afterwards counts the reads here.
+  index_reads=0
+  if [[ -f "$CASE/index-reads" ]]; then
+    index_reads="$(cat "$CASE/index-reads")"
+  fi
+  index_reads=$((index_reads + 1))
+  printf '%s' "$index_reads" >"$CASE/index-reads"
+  index_mode="$(fixture_knob index-mode match)"
+  case "$index_mode" in
+  torn-then-match | stale-then-match)
+    if [[ "$index_reads" -le "$(fixture_knob index-lead-reads 1)" ]]; then
+      index_mode="${index_mode%-then-match}"
+    else
+      index_mode=match
+    fi
+    ;;
+  esac
+  if document="$(index_document "$index_mode")"; then
     printf 'INDEX-DOCUMENT %s\n' "$document"
   else
     printf '%s\n' 'INDEX-READ-FAILED'
@@ -1410,21 +1432,72 @@ expect_contains "deadline expired waiting for longhorn-backups/restore-index-sta
 expect_contains "holds no backup" "stale index: the report names what the index still holds"
 expect_helper_never_ran "stale index: nothing is stopped"
 
-# 13. An index for another environment or not JSON at all: refused at once
-#     rather than polled for.
+# 13. An index for another environment parses, so it is refused at once rather than
+#     polled for: no later reconciler tick turns it into a record of this backup.
 new_case index-foreign
 knob index-environment other-cluster
 run_teardown
 expect_rc 1 "foreign index: an index for another environment is refused"
 expect_contains "is present but does not record this backup correctly" \
   "foreign index: the report says the document is unusable"
+expect_not_contains "was not parseable JSON" "foreign index: a parseable document is not retried"
 expect_helper_never_ran "foreign index: nothing is stopped"
 
+# 13b. A document that parses but is not an index at all is the same kind of answer:
+#      usable JSON, unusable index, refused once.
+new_case index-not-an-index
+knob index-mode not-an-index
+run_teardown
+expect_rc 1 "not-an-index document: a document that is not a JSON object is refused"
+expect_contains "the document is not a JSON object" \
+  "not-an-index document: the report says what the document is"
+expect_helper_never_ran "not-an-index document: nothing is stopped"
+
+# 13c. A read that comes back torn because the reconciler was rewriting the index
+#      object: the same object reads back valid a moment later, so the gate reads it
+#      again instead of treating the read as an answer.
+new_case index-torn-first
+knob index-mode torn-then-match
+DEADLINE=15
+run_teardown
+expect_rc 0 "torn first read: the gate reads again and passes on the next read"
+expect_contains "was not parseable JSON; reading it again" \
+  "torn first read: the report says the read is retried rather than used"
+expect_helper_ran "torn first read: the teardown runs"
+
+# 13d. A stale index that then records the backup: waiting is not a refusal, whether
+#      the record arrives late or the read that missed it was torn.
+new_case index-stale-then-match
+knob index-mode stale-then-match
+DEADLINE=15
+run_teardown
+expect_rc 0 "stale then matching index: the gate waits and passes"
+expect_helper_ran "stale then matching index: the teardown runs"
+
+# 13e. Unparseable on every read: retried to the gate's own deadline, and then read as
+#      no proof at all, with nothing stopped.
 new_case index-garbage
 knob index-mode garbage
+DEADLINE=3
 run_teardown
-expect_rc 1 "unparseable index: refused"
-expect_contains "is not parseable JSON" "unparseable index: the report says so"
+expect_rc 1 "persistently unparseable index: the gate refuses at the deadline"
+expect_contains "deadline expired waiting for longhorn-backups/restore-index-staging-cluster.json" \
+  "persistently unparseable index: the report names the deadline and the object"
+expect_contains "is not parseable JSON" \
+  "persistently unparseable index: the report says what it read"
+expect_helper_never_ran "persistently unparseable index: nothing is stopped"
+
+# 13f. A read that fails outright, the way an unavailable backup plane or a pod that
+#      never reads fails: retried the same way, bounded the same way, and never a
+#      reason to stop anything.
+new_case index-read-failed
+knob index-mode absent
+DEADLINE=3
+run_teardown
+expect_rc 1 "failed index read: the gate refuses at the deadline"
+expect_contains "produced no document" \
+  "failed index read: the report says the read produced nothing"
+expect_helper_never_ran "failed index read: nothing is stopped"
 
 # 14. The prepared pair: ambiguous, naming another backup, never ready.
 new_case pair-ambiguous
