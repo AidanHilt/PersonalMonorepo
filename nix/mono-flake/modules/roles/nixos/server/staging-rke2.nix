@@ -170,16 +170,56 @@ let
         configs:
           cm:
             resource.customizations.health.argoproj.io_Application: |
-              hs = {}
+              -- The begin/end comments here are markers: flake.nix's
+              -- staging-application-health fixture slices this body out between
+              -- them and runs it against stub Applications.
+              -- application-health: begin
+              -- ArgoCD folds the health it reports for the resources an
+              -- Application manages into that Application's own health, and a
+              -- child Application is one of them: without this customization
+              -- every child gates its parent -- and, through it, the
+              -- master-stack Application the cluster's setup waits on -- whether
+              -- or not anything waits for that child. Only a child carrying the
+              -- wait-for-health annotation opts in; every other child reports
+              -- Healthy to the parent and never holds a later sync wave. Nothing
+              -- here reads or writes the child's own status, so it keeps its
+              -- real ArgoCD Application status, and sync status is not part of
+              -- the decision.
+              --
+              -- obj: the Application being evaluated, injected by ArgoCD.
+              local hs = {}
               hs.status = "Progressing"
               hs.message = ""
-              if obj.status ~= nil and obj.status.health ~= nil then
-                hs.status = obj.status.health.status
+
+              local annotations = nil
+              if type(obj) == "table" and type(obj.metadata) == "table" then
+                annotations = obj.metadata.annotations
+              end
+
+              local waitForHealth = nil
+              if type(annotations) == "table" then
+                waitForHealth = annotations["miura.io/wait-for-health"]
+              end
+
+              if waitForHealth ~= "true" then
+                hs.status = "Healthy"
+                hs.message = "child health is not propagated to the parent Application"
+                return hs
+              end
+
+              -- Annotated: propagate the reported health, staying at Progressing
+              -- while the child has not reported one yet.
+              if type(obj.status) == "table" and type(obj.status.health) == "table" then
+                if obj.status.health.status ~= nil then
+                  hs.status = obj.status.health.status
+                end
                 if obj.status.health.message ~= nil then
                   hs.message = obj.status.health.message
                 end
               end
+
               return hs
+              -- application-health: end
           params:
             server.disable.auth: "true"
             server.basehref: "/argocd"

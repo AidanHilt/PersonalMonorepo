@@ -55,8 +55,14 @@ istio:
     ingress-config:
       configuration:
         enabled: true
+# Only these two children gate the master-stack Application's health, via
+# `waitForHealth` (which master-stack renders as the child Application's
+# miura.io/wait-for-health annotation). Everything else reports Healthy to the
+# cluster's health customization, so an unrelated child cannot hold later
+# waves - Vault among them - waiting on a cluster that is already usable.
 kyverno:
   enabled: true
+  waitForHealth: true
   configuration:
     enabled: true
   dependentApps:
@@ -66,6 +72,7 @@ kyverno:
     # and let ArgoCD prune the policy) restores plain PVC creation without touching the restore index or the wrappers.
     # The Function it calls is `functions/restore-decision`, served cluster-local by miura.
     kyverno-policies:
+      waitForHealth: true
       defaultValues: |
         pvc-auto-restore:
           enabled: true

@@ -17,6 +17,9 @@ metadata:
       {{- if $appDetails.syncOptions }}
     argocd.argoproj.io/compare-options: "{{ $appDetails.syncOptions }}"
       {{- end }}
+      {{- if $appDetails.waitForHealth }}
+    miura.io/wait-for-health: "true"
+      {{- end }}
 spec:
   project: default
       {{- with $appDetails.ignoreDifferences }}
@@ -89,6 +92,9 @@ metadata:
           {{- end }}
           {{- if $syncOptions }}
     argocd.argoproj.io/compare-options: "{{ $syncOptions }}"
+          {{- end }}
+          {{- if $subApp.waitForHealth }}
+    miura.io/wait-for-health: "true"
           {{- end }}
 spec:
   project: default
