@@ -775,6 +775,16 @@ expect_contains() {
   fi
 }
 
+# expect_not_contains NEEDLE DESCRIPTION - the run's output does not carry NEEDLE.
+expect_not_contains() {
+  if grep -qF -- "$1" "$CASE/clean.log"; then
+    fail_case "$2 (output carries: $1)"
+    sed_show_output
+  else
+    pass "$2"
+  fi
+}
+
 sed_show_output() {
   printf '  --- output ---\n'
   tail -n 25 "$CASE/clean.log" | while IFS= read -r line; do printf '  | %s\n' "$line"; done
@@ -969,7 +979,8 @@ expect_rc 1 "pinned job: a missing RecurringJob is refused"
 expect_contains "pins RecurringJob longhorn-backup-nightly, which is not in longhorn-system" \
   "pinned job: the report names the job that is not there"
 
-# 6. Longhorn's default group on a volume is not enrollment.
+# 6. Longhorn's automatic default group is not enrollment: a volume carrying only
+#    it is reported as not enrolled, exactly like a volume carrying no label.
 new_case default-group
 cat >"$CASE/volumes.json" <<'JSON'
 {"items":[{"metadata":{"name":"vol-audit","labels":{
@@ -977,9 +988,48 @@ cat >"$CASE/volumes.json" <<'JSON'
            "status":{"state":"attached"}}]}
 JSON
 run_teardown
-expect_rc 1 "default group: a volume labelled into it is refused"
-expect_contains "which Longhorn applies to every unlabelled volume" \
-  "default group: the report explains why it is not enrollment"
+expect_rc 0 "default group: a volume carrying only it is not enrolled and the teardown runs"
+expect_contains "carries only the default recurring-job group" \
+  "default group: the report names the automatic assignment"
+expect_contains "which is never enrollment" \
+  "default group: the report says it is not enrollment"
+expect_jobs_created 0 "default group: no Job is created for it"
+expect_helper_ran "default group: nothing is protected, so stop, then teardown"
+
+# 6a. The automatic group alongside an explicit enrollment: the explicit one
+#     decides, and the report still names the automatic one rather than hiding it.
+new_case default-group-explicit
+cat >"$CASE/volumes.json" <<'JSON'
+{"items":[{"metadata":{"name":"vol-audit","labels":{
+             "recurring-job-group.longhorn.io/default":"enabled",
+             "recurring-job-group.longhorn.io/frequent":"enabled",
+             "recurring-job.longhorn.io/source":"enabled"}},
+           "status":{"state":"attached"}}]}
+JSON
+run_teardown
+expect_rc 0 "default group plus an explicit group: the claim is enrolled and the teardown runs"
+expect_contains "is backed up by RecurringJob longhorn-backup-frequent" \
+  "default group plus an explicit group: the explicit enrollment is the one that counts"
+expect_contains "also carries the default recurring-job group" \
+  "default group plus an explicit group: the automatic group is still reported"
+expect_jobs_created 1 "default group plus an explicit group: the job's run backs it up"
+expect_helper_ran "default group plus an explicit group: stop, then teardown"
+
+# 6b. The automatic group never turns an opt-out back into enrollment: a volume
+#     whose only explicit label is disabled stays opted out.
+new_case default-group-opt-out
+cat >"$CASE/volumes.json" <<'JSON'
+{"items":[{"metadata":{"name":"vol-audit","labels":{
+             "recurring-job-group.longhorn.io/default":"enabled",
+             "recurring-job-group.longhorn.io/frequent":"disabled"}},
+           "status":{"state":"attached"}}]}
+JSON
+run_teardown
+expect_rc 0 "default group plus a disabled label: the opt-out still stands"
+expect_contains "every recurring-job label on its volume is disabled (frequent=disabled)" \
+  "default group plus a disabled label: the report names the disabled label"
+expect_jobs_created 0 "default group plus a disabled label: no Job is created"
+expect_helper_ran "default group plus a disabled label: nothing is protected"
 
 # 7. A backup job in the default group would select every unlabelled volume, so
 #    "not enrolled" could not be established for anything.
@@ -993,6 +1043,60 @@ run_teardown
 expect_rc 1 "default job: an enabled backup job in the default group is refused"
 expect_contains "which Longhorn applies to every volume with no recurring-job label" \
   "default job: the report explains the consequence"
+expect_helper_never_ran "default job: nothing is stopped"
+
+# 7a. The live-like set: every volume Longhorn provisioned without a label carries
+#     only the automatic default group, one claim is explicitly enrolled in
+#     `frequent`, and only that claim is backed up before the teardown.
+new_case live-mixed
+cat >"$CASE/pvs.json" <<'JSON'
+{"items":[{"metadata":{"name":"pv-audit"},
+           "spec":{"csi":{"driver":"driver.longhorn.io","volumeHandle":"vol-audit"}}},
+          {"metadata":{"name":"pv-postgres"},
+           "spec":{"csi":{"driver":"driver.longhorn.io","volumeHandle":"vol-postgres"}}},
+          {"metadata":{"name":"pv-cache"},
+           "spec":{"csi":{"driver":"driver.longhorn.io","volumeHandle":"vol-cache"}}},
+          {"metadata":{"name":"pv-strand-default"},
+           "spec":{"csi":{"driver":"driver.longhorn.io","volumeHandle":"vol-strand-default"}}},
+          {"metadata":{"name":"pv-strand-labelled"},
+           "spec":{"csi":{"driver":"driver.longhorn.io","volumeHandle":"vol-strand-labelled"}}}]}
+JSON
+cat >"$CASE/pvcs.json" <<'JSON'
+{"items":[{"metadata":{"name":"pvc-restore-audit-data","namespace":"restore-audit","uid":"uid-audit"},
+           "spec":{"volumeName":"pv-audit"},"status":{"phase":"Bound"}},
+          {"metadata":{"name":"data","namespace":"postgres","uid":"uid-postgres"},
+           "spec":{"volumeName":"pv-postgres"},"status":{"phase":"Bound"}},
+          {"metadata":{"name":"cache","namespace":"seaweedfs","uid":"uid-cache"},
+           "spec":{"volumeName":"pv-cache"},"status":{"phase":"Bound"}}]}
+JSON
+cat >"$CASE/volumes.json" <<'JSON'
+{"items":[{"metadata":{"name":"vol-audit","labels":{
+             "recurring-job-group.longhorn.io/frequent":"enabled",
+             "recurring-job.longhorn.io/source":"enabled"}},"status":{"state":"attached"}},
+          {"metadata":{"name":"vol-postgres","labels":{
+             "recurring-job-group.longhorn.io/default":"enabled"}},"status":{"state":"attached"}},
+          {"metadata":{"name":"vol-cache","labels":{
+             "recurring-job-group.longhorn.io/default":"enabled"}},"status":{"state":"attached"}},
+          {"metadata":{"name":"vol-strand-default","labels":{
+             "recurring-job-group.longhorn.io/default":"enabled"}},"status":{"state":"detached"}},
+          {"metadata":{"name":"vol-strand-labelled","labels":{
+             "recurring-job-group.longhorn.io/standard":"enabled"}},"status":{"state":"detached"}}]}
+JSON
+run_teardown
+expect_rc 0 "live-like set: automatically grouped volumes do not stop the teardown"
+expect_contains "restore-audit/pvc-restore-audit-data (volume vol-audit) is backed up by RecurringJob longhorn-backup-frequent" \
+  "live-like set: the audited claim is the one backed up"
+expect_contains "covers 1 claim(s)" "live-like set: the job's one run covers only that claim"
+expect_contains "postgres/data (volume vol-postgres) is not backed up by any Longhorn job" \
+  "live-like set: an automatic-default volume is reported as not backed up"
+expect_contains "seaweedfs/cache (volume vol-cache) is not backed up by any Longhorn job" \
+  "live-like set: the second automatic-default volume is reported too"
+expect_contains "Longhorn volume vol-strand-labelled is labelled for backup" \
+  "live-like set: an explicitly labelled volume behind no claim is still reported"
+expect_not_contains "Longhorn volume vol-strand-default is labelled for backup" \
+  "live-like set: an automatic-default volume behind no claim is not reported as labelled"
+expect_jobs_created 1 "live-like set: one Job is created"
+expect_helper_ran "live-like set: stop, then teardown"
 
 # 8. Two enabled jobs back the same volume: an on-demand backup can no longer be
 #    attributed to one of them.

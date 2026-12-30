@@ -72,6 +72,8 @@ readonly JOB_LABEL_PREFIX="recurring-job.longhorn.io"
 # The one key under the job prefix that is not a job name: the claim-to-volume
 # sync marker. A RecurringJob selects volumes, so no volume label carries it.
 readonly JOB_SOURCE_NAME="source"
+# Longhorn's automatic group: applied to every volume that carries no recurring-job
+# label, so it is never an enrollment.
 readonly DEFAULT_JOB_GROUP="default"
 readonly BACKUP_TASK="backup"
 # Every other Backup state is either still running or a failure.
@@ -546,9 +548,11 @@ CLAIM_SELECTION=$(
 | (if $volumeCR == null then {} else ($volumeCR.metadata.labels // {}) end) as $labels
 | prefixed($labels; $group_prefix) as $groupEntries
 | [ prefixed($labels; $job_prefix)[] | select(.name != $source_name) ] as $jobEntries
-| [ $groupEntries[] | select(.value == "enabled") | .name ] as $groups
+| [ $groupEntries[] | select(.name != $default_group) ] as $explicitGroupEntries
+| [ $groupEntries[] | select(.name == $default_group) ] as $defaultGroupEntries
+| [ $explicitGroupEntries[] | select(.value == "enabled") | .name ] as $groups
 | [ $jobEntries[] | select(.value == "enabled") | .name ] as $pinned
-| [ $groupEntries[] | select(.value != "enabled") ] as $disabledGroups
+| [ $explicitGroupEntries[] | select(.value != "enabled") ] as $disabledGroups
 | [ $jobEntries[] | select(.value != "enabled") ] as $disabledJobs
 | [ (if $kind == "unreadable" then
        "its PersistentVolume \($claim.spec.volumeName) is not in the cluster's PV list, so its storage driver cannot be read"
@@ -558,9 +562,6 @@ CLAIM_SELECTION=$(
      else empty end),
     (if $kind != "unreadable" and $volume != "" and $volumeCR == null then
        "its Longhorn volume \($volume) is not in \($longhorn_ns), so what selects it cannot be read"
-     else empty end),
-    (if ([ $groupEntries[] | select(.name == $default_group and .value == "enabled") ] | length) > 0 then
-       "its volume carries the \($default_group) recurring-job group, which Longhorn applies to every unlabelled volume and which is never enrollment"
      else empty end),
     (pinnedProblems($pinned; $jobsByName)[]),
     ([ $groups[] as $group
@@ -572,11 +573,15 @@ CLAIM_SELECTION=$(
    elif ($problems | length) > 0 then "error"
    elif ($attached | length) > 1 then "error"
    elif ($attached | length) == 1 then "enrolled"
-   elif (($groupEntries | length) + ($jobEntries | length)) == 0 then "unenrolled"
+   elif (($explicitGroupEntries | length) + ($jobEntries | length)) == 0 then "unenrolled"
    else "opted-out" end) as $decision
 | (if $decision == "enrolled" then ""
    elif $decision == "unenrolled" then
-     "its volume carries no recurring-job label, so no backup job selects it"
+     (if ($defaultGroupEntries | length) > 0 then
+        "its volume carries only the \($default_group) recurring-job group, which Longhorn applies to every volume with no recurring-job label and which is never enrollment"
+      else
+        "its volume carries no recurring-job label, so no backup job selects it"
+      end)
    elif $decision == "opted-out" then
      "every recurring-job label on its volume is disabled (\(($disabledGroups + $disabledJobs) | map("\(.name)=\(.value)") | join(", ")))"
    elif ($problems | length) > 0 then
@@ -588,6 +593,9 @@ CLAIM_SELECTION=$(
    end) as $detail
 | (if $decision == "enrolled" then
      "cron \($jobsByName[$attached[0]].spec.cron // "none"), retain \($jobsByName[$attached[0]].spec.retain // 0)"
+     + (if ($defaultGroupEntries | length) > 0 then
+          "; its volume also carries the \($default_group) recurring-job group, which Longhorn applies to every volume with no recurring-job label and which is never enrollment"
+        else "" end)
    else "" end) as $summary
 | [ $decision,
     $claim.metadata.namespace,
@@ -615,12 +623,12 @@ def byName($items): reduce $items[] as $item ({}; .[$item.metadata.name] = $item
 | ([ $pvs[] | select(.metadata.name as $name | $boundPvs | index($name)) | .spec.csi.volumeHandle // empty ] | unique) as $boundVolumes
 | .[2].items[]
 | select((.metadata.name as $name | $boundVolumes | index($name)) == null)
-| (select([ ((.metadata.labels // {}) | keys[])
-           | select(startswith($group_prefix) or startswith($job_prefix)) ] | length > 0))
+| [ ((.metadata.labels // {}) | to_entries[]
+     | select((.key | startswith($group_prefix) or startswith($job_prefix))
+              and .key != ($group_prefix + $default_group)))] as $backupLabels
+| select(($backupLabels | length) > 0)
 | [ .metadata.name,
-    ((.metadata.labels // {}) | to_entries
-     | map(select(.key | startswith($group_prefix) or startswith($job_prefix)))
-     | map("\(.key)=\(.value)") | join(", ")) ]
+    ($backupLabels | map("\(.key)=\(.value)") | join(", ")) ]
 | @tsv
 JQ
 )
@@ -723,13 +731,15 @@ report_selection() {
 
 # report_orphan_volumes - Longhorn volumes labelled for backup that no bound claim
 # references. They are not gated (no claim will ask for them back), but they are
-# never skipped silently either.
+# never skipped silently either. The automatic default group is not a backup label,
+# so a volume carrying only it is not reported as one.
 report_orphan_volumes() {
   local rows volume labels
   if ! rows="$(printf '%s\n%s\n%s\n' "$PVC_LIST" "$PV_LIST" "$VOLUME_LIST" |
     "$JQ" -s -r \
       --arg group_prefix "${GROUP_LABEL_PREFIX}/" \
       --arg job_prefix "${JOB_LABEL_PREFIX}/" \
+      --arg default_group "$DEFAULT_JOB_GROUP" \
       "${ORPHAN_SELECTION}")"; then
     print_warning "backup gate: could not work out which Longhorn volumes are behind no bound claim; every claim's own coverage is still gated"
     return 0

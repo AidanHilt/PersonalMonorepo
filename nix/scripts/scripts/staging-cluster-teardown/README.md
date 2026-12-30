@@ -91,12 +91,19 @@ Longhorn selects volumes, not claims, so coverage is read from the Longhorn
 - `recurring-job.longhorn.io/source` is the claim-to-volume sync marker, not a
   job name, and is never read as one.
 
+`recurring-job-group.longhorn.io/default` is not an assignment: Longhorn gives
+that group to every volume carrying no recurring-job label at all, and this
+repository puts no backup job in it. A volume whose only backup label is that one
+is reported as not enrolled, exactly like a volume carrying no label; a volume
+carrying it *and* an explicit assignment is judged on the explicit one alone, with
+the automatic group named in the report. The `default` entry never adds a job,
+never hides one and never turns an opt-out back into enrollment.
+
 The gate refuses rather than skipping when:
 
-- a volume carries the `default` group. Longhorn applies that group to every
-  volume with no recurring-job label at all, so it can never mean "enrolled";
-- an enabled backup job lists `default` in `spec.groups`, which would back up
-  exactly the volumes nothing labelled;
+- an enabled backup job lists `default` in `spec.groups`: it would back up every
+  volume nothing labelled, so "not enrolled" could not be established for any of
+  them;
 - an enabled backup job's `spec.name` does not equal its `metadata.name`
   (Longhorn rejects such a job, so its group silently backs nothing up);
 - a group label points at a group with no enabled `task: backup` job, or a
@@ -106,15 +113,17 @@ The gate refuses rather than skipping when:
 - a bound claim's PV or its Longhorn volume cannot be read.
 
 Explicit opt-outs are respected and reported, not treated as failures: a volume
-with no recurring-job label, or whose every recurring-job label is disabled, is
-named in the output with the statement that its data is deleted with the
-teardown and nothing brings it back. `miura.io/auto-enroll: "false"` is an
-admission-time opt-out of automatic enrolment; a volume a human labelled anyway
-still gets backed up, which is what Longhorn itself decides.
+with no recurring-job label beyond the automatic `default` group, or whose every
+explicit recurring-job label is disabled, is named in the output with the statement
+that its data is deleted with the teardown and nothing brings it back.
+`miura.io/auto-enroll: "false"` is an admission-time opt-out of automatic
+enrolment; a volume a human labelled anyway still gets backed up, which is what
+Longhorn itself decides.
 
-Longhorn volumes that carry backup labels but are behind no bound claim are
-reported and not gated: no claim will ask for them back under a name, and only
-their newest completed backup could ever come back.
+Longhorn volumes that carry an explicit backup label but are behind no bound claim
+are reported and not gated: no claim will ask for them back under a name, and only
+their newest completed backup could ever come back. A volume carrying only the
+automatic `default` group is not labelled for backup and is not reported.
 
 ## How the on-demand backup is taken
 
@@ -235,8 +244,10 @@ The gate refuses when:
 runs the built script against a `kubectl` stand-in and an `ssh` stand-in, so it
 needs no cluster and no host (`test.sh` next to this file). It covers the
 selection (enrolled, unenrolled, opted out, a group with no job, a missing
-pinned job, the default group, a backup job in the default group, one volume in
-two jobs), several volumes covered by one run, a `RecurringJob` with no
+pinned job, a volume carrying only the automatic default group, one carrying the
+default group alongside an explicit enrollment, a backup job in the default
+group, one volume in two jobs, and a live-like mixed set in which only the audited
+claim is enrolled), several volumes covered by one run, a `RecurringJob` with no
 `CronJob`, two `CronJob`s claiming one job, a `Job` whose spec is not the
 `CronJob`'s template (a job-level field and the pod template's image), a `Job`
 whose owner reference is absent, foreign, another apiVersion or kind,
