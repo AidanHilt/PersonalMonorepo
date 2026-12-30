@@ -1,35 +1,35 @@
 {{- range $appName, $app := .Values }}
-{{- $excludedNames := (list "env" "hostnames" "defaultGitRepo" "gitRevision" "configuration")}}
-{{- if not (has $appName $excludedNames) }}
-{{- $enabled := ternary $app.enabled true (hasKey $app "enabled") }}
-{{- if and $enabled ($app.multiHost | default false)}}
-{{- range $hostname := $.Values.hostnames }}
-{{- $safeHostname := $hostname | replace "." "-" }}
+  {{- $excludedNames := (list "env" "hostnames" "defaultGitRepo" "gitRevision" "configuration")}}
+  {{- if not (has $appName $excludedNames) }}
+    {{- $enabled := ternary $app.enabled true (hasKey $app "enabled") }}
+    {{- if and $enabled ($app.multiHost | default false)}}
+      {{- range $hostname := $.Values.hostnames }}
+        {{- $safeHostname := $hostname | replace "." "-" }}
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:
   name: "{{ $appName }}-{{ $safeHostname }}"
   namespace: argocd
   annotations:
-  {{- if $app.syncWave }}
+        {{- if $app.syncWave }}
     argocd.argoproj.io/sync-wave: "{{ $app.syncWave }}"
-  {{- end }}
-  {{- if $app.syncOptions }}
+        {{- end }}
+        {{- if $app.syncOptions }}
     argocd.argoproj.io/compare-options: "{{ $app.syncOptions }}"
-  {{- end }}
+        {{- end }}
 spec:
   project: default
   sources:
     - repoURL: {{ $app.repo | default $.Values.defaultGitRepo }}
       targetRevision: {{ $app.version | default $.Values.gitRevision }}
-    {{- with $app.gitPath }}
+        {{- with $app.gitPath }}
       path: {{ tpl . $ }}
-    {{- end }}
-    {{- with $app.chart }}
+        {{- end }}
+        {{- with $app.chart }}
       chart: {{ . }}
-    {{- end }}
-    {{- $isHelmChart := and (not (hasKey $app "secureValues")) (or (not (hasKey $app "helmChart")) $app.helmChart) }}
-    {{- if $isHelmChart }}
+        {{- end }}
+        {{- $isHelmChart := and (not (hasKey $app "secureValues")) (or (not (hasKey $app "helmChart")) $app.helmChart) }}
+        {{- if $isHelmChart }}
       helm:
         values: |
           env:
@@ -38,119 +38,121 @@ spec:
           config:
             useExistingConfigMap: homepage-config-{{ $safeHostname }}
         releaseName: "{{ $appName }}-{{ $safeHostname }}"
-      {{- if ($app.configuration).enabled }}
+          {{- if ($app.configuration).enabled }}
         valueFiles:
           - "$values/{{ $.Values.configuration.configurationDirectory }}/{{ $.Values.env }}/{{ $appName }}.yaml"
     - repoURL: {{ $.Values.configuration.configurationRepo }}
       targetRevision: {{ $.Values.configuration.configurationRevision | default $.Values.gitRevision }}
       ref: values
-      {{- end }}
-    {{- else if $app.secureValues }}
+          {{- end }}
+        {{- else if $app.secureValues }}
       plugin:
         name: argocd-vault-plugin-helm
         env:
           - name: HELM_VALUES
             value:
               {{- $app.secureValues | toYaml | indent 12 }}
-    {{- end }}
+        {{- end }}
   destination:
     server: 'https://kubernetes.default.svc'
-  {{- if $app.destinationNamespace }}
+        {{- if $app.destinationNamespace }}
     namespace: {{ $app.destinationNamespace }}
-  {{- end }}
+        {{- end }}
   syncPolicy:
     automated:
       prune: true
       selfHeal: true
+    {{- include "master-stack.syncRetry" $ | nindent 4 }}
     syncOptions:
       - CreateNamespace=true
-      {{- if $app.serverSideApply }}
+        {{- if $app.serverSideApply }}
       - ServerSideApply=true
-      {{- end }}
+        {{- end }}
 ---
-{{- range $subAppName, $subApp := $app.dependentApps }}
-{{- $enabled := ternary $subApp.enabled true (hasKey $subApp "enabled") }}
+        {{- range $subAppName, $subApp := $app.dependentApps }}
+          {{- $enabled := ternary $subApp.enabled true (hasKey $subApp "enabled") }}
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:
   name: "{{ $subAppName }}-{{ $safeHostname }}"
   namespace: argocd
   annotations:
-  {{- $syncWave := $subApp.syncWave | default $app.syncWave }}
-  {{- $syncOptions := $subApp.syncOptions | default $app.syncOptions }}
-  {{- if $syncWave }}
+          {{- $syncWave := $subApp.syncWave | default $app.syncWave }}
+          {{- $syncOptions := $subApp.syncOptions | default $app.syncOptions }}
+          {{- if $syncWave }}
     argocd.argoproj.io/sync-wave: "{{ $syncWave }}"
-  {{- end }}
-  {{- if $syncOptions }}
+          {{- end }}
+          {{- if $syncOptions }}
     argocd.argoproj.io/compare-options: "{{ $syncOptions }}"
-  {{- end }}
+          {{- end }}
 spec:
   project: default
   sources:
     - repoURL: {{ $subApp.repo | default $app.repo }}
-    {{- if $subApp.useDefaultGitRevision }}
+          {{- if $subApp.useDefaultGitRevision }}
       targetRevision: {{ $.Values.gitRevision }}
-    {{- else }}
+          {{- else }}
       targetRevision: {{ $subApp.version | default $app.version }}
-    {{- end }}
-    {{- with $subApp.gitPath }}
+          {{- end }}
+          {{- with $subApp.gitPath }}
       path: {{ tpl . $ }}
-    {{- end }}
-    {{- with $subApp.chart }}
+          {{- end }}
+          {{- with $subApp.chart }}
       chart: {{ . }}
-    {{- end }}
-    {{- $isHelmChart := and (not (hasKey $subApp "secureValues")) (or (not (hasKey $subApp "helmChart")) $subApp.helmChart ) }}
-    {{- if $isHelmChart }}
+          {{- end }}
+          {{- $isHelmChart := and (not (hasKey $subApp "secureValues")) (or (not (hasKey $subApp "helmChart")) $subApp.helmChart ) }}
+          {{- if $isHelmChart }}
       helm:
-        {{- if or $subApp.defaultValues $subApp.followMasterConfig }}
+            {{- if or $subApp.defaultValues $subApp.followMasterConfig }}
         values: |
-          {{- if $subApp.followMasterConfig }}
-          {{- range $key, $value := $.Values }}
-          {{- $excludedNames := (list "env" "hostnames" "defaultGitRepo" "gitRevision" "configuration")}}
-          {{- if eq $key "hostnames" }}
+              {{- if $subApp.followMasterConfig }}
+                {{- range $key, $value := $.Values }}
+                  {{- $excludedNames := (list "env" "hostnames" "defaultGitRepo" "gitRevision" "configuration")}}
+                  {{- if eq $key "hostnames" }}
           {{ $key }}:
             - {{ $hostname }}
-          {{- else if not (has $key $excludedNames) }}
+                  {{- else if not (has $key $excludedNames) }}
           {{ $key }}:
             enabled: {{ if hasKey $value "enabled" }}{{ $value.enabled }}{{ else }}false{{ end }}
-          {{- end }}
-          {{- end }}
-          {{- end }}
-        {{- end }}
+                  {{- end }}
+                {{- end }}
+              {{- end }}
+            {{- end }}
         releaseName: "{{ $subAppName }}-{{ $safeHostname }}"
-      {{- if ($subApp.configuration).enabled }}
+            {{- if ($subApp.configuration).enabled }}
         valueFiles:
           - "$values/{{ $.Values.configuration.configurationDirectory }}/{{ $.Values.env }}/{{ $subAppName }}.yaml"
     - repoURL: {{ $.Values.configuration.configurationRepo }}
       targetRevision: {{ $.Values.configuration.configurationRevision | default $.Values.gitRevision }}
       ref: values
-      {{- end }}
-    {{- else if $subApp.secureValues }}
+            {{- end }}
+          {{- else if $subApp.secureValues }}
       plugin:
         name: argocd-vault-plugin-helm
       env:
         - name: HELM_VALUES
           value:
             {{- $subApp.secureValues | toYaml | indent 8 }}
-    {{- end }}
+          {{- end }}
   destination:
     server: 'https://kubernetes.default.svc'
-  {{- $destinationNamespace := $subApp.destinationNamespace | default $app.destinationNamespace }}
-  {{- if $destinationNamespace }}
+          {{- $destinationNamespace := $subApp.destinationNamespace | default $app.destinationNamespace }}
+          {{- if $destinationNamespace }}
     namespace: {{ $destinationNamespace }}
-  {{- end }}
+          {{- end }}
   syncPolicy:
     automated:
       prune: true
       selfHeal: true
+    {{- include "master-stack.syncRetry" $ | nindent 4 }}
     syncOptions:
       - CreateNamespace=true
-      {{- if $subApp.serverSideApply }}
+          {{- if $subApp.serverSideApply }}
       - ServerSideApply=true
-      {{- end }}
+          {{- end }}
 ---
-{{- end }}
-{{- end }}
-{{- end }}
-{{- end }}
+        {{- end }}
+      {{- end }}
+    {{- end }}
+  {{- end }}
 {{- end }}

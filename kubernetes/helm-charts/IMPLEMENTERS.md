@@ -295,6 +295,47 @@ helm template master-stack kubernetes/helm-charts/k8s-resources/master-stack \
   grep -c 'miura.io/wait-for-health'
 ```
 
+### Application sync retry
+
+Every Application `master-stack` generates carries the same
+`spec.syncPolicy.retry`, so a cluster rebuild whose dependents come up late
+keeps retrying past Argo CD's default five sync attempts instead of leaving the
+directly managed PVCs unsynced until someone syncs by hand:
+
+```yaml
+retry:
+  limit: 20
+  refresh: true
+  backoff:
+    duration: 5s
+    factor: 2
+    maxDuration: 5m
+```
+
+The policy is the `master-stack.syncRetry` helper in
+`master-stack/templates/_helpers.tpl`, included by all four Application
+branches — top-level and `dependentApps` in `templates/main.yaml`, and the same
+two in `templates/multihost.yaml`. It is deliberately not a values key: every
+top-level `values.yaml` key outside `main.yaml`'s excluded list renders as an
+Application, so a global `retry:`-style key would become one.
+
+`limit: 20` with `factor: 2` growing from 5 seconds and capped at 5 minutes per
+attempt is roughly 75 minutes of backoff in total plus however long the
+attempts themselves take — finite on purpose: a revision that is genuinely
+broken surfaces as a failed sync rather than being retried forever.
+`refresh: true` re-reads the chart, its values and the live state before each
+retry, so a retry that happens after a dependency or a Vault secret was fixed
+picks the fix up.
+
+`helm lint` cannot cover this (the default values enable nothing), so
+`master-stack/tests/render.sh` renders one Application from each of the four
+branches and asserts the retry fields and the `automated`/`syncOptions` block
+around them:
+
+```sh
+bash kubernetes/helm-charts/k8s-resources/master-stack/tests/render.sh
+```
+
 ## Gotchas
 
 - **Istio sidecar injection is default-on for every namespace.** The

@@ -67,6 +67,7 @@ spec:
     automated:
       prune: true
       selfHeal: true
+    {{- include "master-stack.syncRetry" $ | nindent 4 }}
     syncOptions:
       - CreateNamespace=true
       {{- if $appDetails.serverSideApply }}
@@ -153,6 +154,7 @@ spec:
     automated:
       prune: true
       selfHeal: true
+    {{- include "master-stack.syncRetry" $ | nindent 4 }}
     syncOptions:
       - CreateNamespace=true
           {{- if $subApp.serverSideApply }}
