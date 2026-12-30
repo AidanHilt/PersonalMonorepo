@@ -1,12 +1,17 @@
 // Package restore follows a claim's restore provenance to the exact backup
-// its data came from, and decides whether the ledger can prove that backup is
-// not older than the newest backup the audit saw being created.
+// its data came from, and decides whether the witness journal's materialized
+// state can prove that backup is not older than the newest backup the audit saw
+// being created.
 //
 // The chain is fixed by how a Longhorn restore is expressed as CSI objects:
 // the claim's dataSource names a VolumeSnapshot, whose bound
 // VolumeSnapshotContent carries the driver handle
 // bak://<volume>/<backup>. Nothing here writes to the API server: every call is
 // a read, so verifying a claim never disturbs its data.
+//
+// This package decides what the API says about a restore source. The data-side
+// half -- whether the claim's own journal is an intact prefix of the witness
+// journal -- is the caller's, because only the caller opens both journals.
 package restore
 
 import (
@@ -211,8 +216,8 @@ func ParseHandle(handle string) (volume, backup string, err error) {
 	return volume, backup, nil
 }
 
-// Verify decides one claim against the ledger. A nil ledger means no evidence
-// exists yet, which can never pass.
+// Verify decides one claim against the witness journal's materialized state. A
+// nil state means no evidence exists yet, which can never pass.
 func Verify(
 	ctx context.Context, reader Reader, current *ledger.Ledger, namespace, pvcName string,
 ) (Result, error) {
@@ -233,7 +238,7 @@ func Verify(
 	result := Result{Source: source, Details: sourceNotes(source)}
 	if current == nil {
 		result.Outcome = ledger.OutcomeInconclusive
-		result.Reason = "no ledger exists, so no backup has been proved"
+		result.Reason = "no witness journal state exists yet, so no backup has been proved"
 		return result, nil
 	}
 

@@ -1,14 +1,17 @@
-// Package ledger is the durable host-path checkpoint and the decisions the
-// audit makes about it at startup.
+// Package ledger is the durable host-path state and the decisions the audit
+// makes about it at startup.
 //
-// Three things live in the audit directory on the host path, deliberately
-// independent of the hash-chained log, which lives on the claim's own mount:
+// Four things live in the audit directory on the host path, deliberately
+// independent of the claim's own mount:
 //
+//   - witness/ holds the authoritative hash-chained journal: every transition
+//     the audit ever recorded, and the only journal that survives a teardown
+//     without being cut back to a snapshot.
 //   - ledger.json is the materialized checkpoint: the claim and volume it
 //     audits, the last verification outcome, and the backups whose creation
-//     the audit proved. It is a cache of the chain, never an authority of its
-//     own: startup rebuilds the same bytes from the chain and refuses when
-//     they disagree.
+//     the audit proved. It is a cache of the witness journal, never an
+//     authority of its own: startup rebuilds the same bytes from that journal
+//     and refuses when they disagree.
 //   - block.json is the block marker: a finding that stops all further writes
 //     until an operator archives the ledger. It records the digest of the
 //     ledger it blocks, so it cannot be paired with a different ledger.
@@ -16,8 +19,8 @@
 //     archive is evidence: it is counted against the directory's byte cap and
 //     only an operator ever removes one.
 //
-// Ordering is always journal first (chain), marker or ledger second, so a
-// crash at any point leaves a state that startup can name and settle.
+// Ordering is always journal first, marker or ledger second, so a crash at any
+// point leaves a state that startup can name and settle.
 package ledger
 
 import (
@@ -27,6 +30,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/AidanHilt/PersonalMonorepo/nix/custom-images/images/pvc-restore-audit/internal/chain"
@@ -35,6 +39,12 @@ import (
 
 // FileName is the ledger file inside the data directory.
 const FileName = "ledger.json"
+
+// WitnessDirName names the directory inside the audit directory that holds the
+// authoritative witness journal. It is a subdirectory so the journal's own
+// segments and the ledger, marker and archives are separately recognisable, and
+// its whole tree counts against the audit directory's byte cap.
+const WitnessDirName = "witness"
 
 // BlockFileName is the block marker inside the data directory.
 const BlockFileName = "block.json"
@@ -113,6 +123,20 @@ type Association struct {
 	Inherited bool `json:"inherited,omitempty"`
 }
 
+// Prefix is the checkpoint a restored volume's journal was captured at: how many records of the
+// witness journal it carries, and the hash of the last one. It is recorded with the verification
+// that was decided against it, so the boundary is evidence rather than something a later run
+// infers, and so a retry cannot move it.
+type Prefix struct {
+	Records int    `json:"records"`
+	Head    string `json:"head,omitempty"`
+}
+
+// String renders the prefix for logs.
+func (p Prefix) String() string {
+	return strconv.Itoa(p.Records) + "/" + p.Head
+}
+
 // Verification is the last restore verification recorded in the epoch.
 type Verification struct {
 	AuditID string `json:"auditId"`
@@ -122,6 +146,11 @@ type Verification struct {
 	Reason  string `json:"reason,omitempty"`
 	Epoch   int    `json:"epoch"`
 	Seq     uint64 `json:"seq"`
+	// Claim is the claim uid the verification was decided about, so a record left behind by a
+	// crash cannot be mistaken for a verdict about a different restore.
+	Claim string `json:"claim,omitempty"`
+	// Prefix is the checkpoint the claim's journal was captured at when the verdict was reached.
+	Prefix *Prefix `json:"prefix,omitempty"`
 }
 
 // ArchivedEpoch is one recovered predecessor, kept as evidence.
@@ -285,14 +314,14 @@ func ArchiveName(auditID string) string {
 	return ArchivePrefix + auditID
 }
 
-// MatchesChain reports whether the loaded ledger is exactly what the chain
-// says existed at its own audit position, and returns the ledger the chain says
-// exists at the head.
-func (s *Store) MatchesChain(log *chain.Log) (bool, *Ledger, error) {
+// MatchesJournal reports whether the loaded ledger is exactly what the witness
+// journal says existed at its own audit position, and returns the ledger the
+// journal says exists at the head.
+func (s *Store) MatchesJournal(journal *chain.Log) (bool, *Ledger, error) {
 	if s.Ledger == nil {
 		return false, nil, nil
 	}
-	atLedger, err := Replay(log, s.Ledger.AuditSeq)
+	atLedger, err := Replay(journal, s.Ledger.AuditSeq)
 	if err != nil {
 		return false, nil, err
 	}
@@ -304,7 +333,7 @@ func (s *Store) MatchesChain(log *chain.Log) (bool, *Ledger, error) {
 		return false, nil, nil
 	}
 
-	head, err := Replay(log, log.Head().Seq)
+	head, err := Replay(journal, journal.Head().Seq)
 	if err != nil {
 		return false, nil, err
 	}
@@ -350,7 +379,7 @@ func (s *Store) check(name string, need int64) error {
 // artifacts in the audit directory.
 func ownsFile(entry string) bool {
 	switch {
-	case entry == FileName, entry == BlockFileName:
+	case entry == FileName, entry == BlockFileName, entry == WitnessDirName:
 		return true
 	case strings.HasPrefix(entry, ArchivePrefix):
 		return true
@@ -443,6 +472,12 @@ const (
 	// ActionRefuse stops without writing, because the evidence does not permit
 	// continuing.
 	ActionRefuse Action = "refuse"
+	// ActionFreshStart stops without writing anything, because what is on the
+	// host path cannot be turned into a witness journal: it was written by a
+	// build that kept its only journal on the claim's mount. Inferring a witness
+	// journal from a ledger is the migration this audit does not do, so the only
+	// way forward is a new environment.
+	ActionFreshStart Action = "fresh-start"
 )
 
 // Decision is the startup verdict on the evidence on disk.
@@ -463,32 +498,39 @@ type Decision struct {
 	ResolvedBlock bool
 }
 
-// Decide classifies the loaded evidence. It never writes.
-func Decide(store *Store, log *chain.Log) (Decision, error) {
+// Decide classifies the loaded evidence. It never writes. journal is the
+// authoritative witness journal; the claim's own journal is compared against it
+// before this is called, so a ledger here that the journal does not account for
+// is never explained away as a shorter mirror.
+func Decide(store *Store, journal *chain.Log) (Decision, error) {
 	ledgerPresent := store.Ledger != nil
 	blockPresent := store.Block != nil
-	chainPresent := !log.Empty()
+	journalPresent := !journal.Empty()
 
 	switch {
-	case !ledgerPresent && !blockPresent && !chainPresent:
-		return Decision{Action: ActionInit, Reason: "no ledger, no block marker and no audit records"}, nil
-
-	case !ledgerPresent && blockPresent:
-		return recoverDecision(store, log)
-
-	case ledgerPresent && !chainPresent:
+	case !journalPresent && (ledgerPresent || blockPresent):
+		what := FileName
+		if !ledgerPresent {
+			what = BlockFileName
+		}
 		return Decision{
-			Action:  ActionRefuse,
+			Action:  ActionFreshStart,
 			Outcome: OutcomeFail,
-			Reason: fmt.Sprintf("%s exists but the audit log is empty: the ledger's history is gone",
-				FileName),
+			Reason: fmt.Sprintf("%s is present but the witness journal under %s/ holds no record: this state was written by a build that kept its only journal on the claim's mount, and a witness journal is never inferred from a ledger",
+				what, WitnessDirName),
 		}, nil
 
-	case !ledgerPresent && !blockPresent && chainPresent:
+	case !ledgerPresent && !blockPresent && !journalPresent:
+		return Decision{Action: ActionInit, Reason: "no ledger, no block marker and no witness records"}, nil
+
+	case !ledgerPresent && blockPresent:
+		return recoverDecision(store, journal)
+
+	case !ledgerPresent && !blockPresent && journalPresent:
 		return Decision{
 			Action:  ActionRefuse,
 			Outcome: OutcomeFail,
-			Reason:  fmt.Sprintf("audit records exist but %s is missing and no archive authorizes recovery", FileName),
+			Reason:  fmt.Sprintf("witness records exist but %s is missing and no archive authorizes recovery", FileName),
 		}, nil
 
 	case ledgerPresent && blockPresent:
@@ -500,13 +542,13 @@ func Decide(store *Store, log *chain.Log) (Decision, error) {
 					BlockFileName, FileName),
 			}, nil
 		}
-		if resolved, err := blockResolved(log, store.Block.AuditID); err != nil {
+		if resolved, err := blockResolved(journal, store.Block.AuditID); err != nil {
 			return Decision{}, err
 		} else if resolved {
 			return Decision{
 				Action:        ActionResume,
 				ResolvedBlock: true,
-				Reason: fmt.Sprintf("the audit log records the recovery of %s but the marker is still present",
+				Reason: fmt.Sprintf("the witness journal records the recovery of %s but the marker is still present",
 					store.Block.AuditID),
 			}, nil
 		}
@@ -519,17 +561,17 @@ func Decide(store *Store, log *chain.Log) (Decision, error) {
 	}
 
 	// ledgerPresent && !blockPresent
-	if !log.Has(store.Ledger.AuditSeq, store.Ledger.AuditHead) {
+	if !journal.Has(store.Ledger.AuditSeq, store.Ledger.AuditHead) {
 		return Decision{
 			Action:  ActionRefuse,
 			Outcome: OutcomeFail,
-			Reason: fmt.Sprintf("%s position %d/%s is not in the audit log: the ledger was rolled back or does not belong to this log",
+			Reason: fmt.Sprintf("%s position %d/%s is not in the witness journal: the ledger was rolled back or does not belong to this journal",
 				FileName, store.Ledger.AuditSeq, store.Ledger.AuditHead),
 		}, nil
 	}
 	// A block record whose marker was never written is still a finding: the
 	// journal is what the audit trusts, so the run must not resume past it.
-	if unresolved, err := unresolvedBlock(log); err != nil {
+	if unresolved, err := unresolvedBlock(journal); err != nil {
 		return Decision{}, err
 	} else if unresolved != nil {
 		return Decision{
@@ -539,7 +581,7 @@ func Decide(store *Store, log *chain.Log) (Decision, error) {
 			AuditID: unresolved.AuditID,
 		}, nil
 	}
-	return Decision{Action: ActionResume, Reason: "ledger matches the audit log"}, nil
+	return Decision{Action: ActionResume, Reason: "ledger matches the witness journal"}, nil
 }
 
 // unresolvedBlock is the newest block record that no recovery has resolved.
@@ -584,7 +626,7 @@ func recoverDecision(store *Store, log *chain.Log) (Decision, error) {
 		return Decision{
 			Action:  ActionRefuse,
 			Outcome: OutcomeFail,
-			Reason: fmt.Sprintf("%s names audit %s but the audit log has no such block record: the marker was not written with this log",
+			Reason: fmt.Sprintf("%s names audit %s but the witness journal has no such block record: the marker was not written with this journal",
 				BlockFileName, block.AuditID),
 		}, nil
 	}

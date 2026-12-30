@@ -55,11 +55,16 @@ auditDir: /audit
 # pod's start loudly instead of silently producing an audit that records nothing.
 hostPath: /var/lib/staging-restore-audit
 hostPathType: Directory
-# Both are bounds on what one run will read, not truncation points: a claim or ledger larger
+# Both are bounds on what one run will read, not truncation points: a journal or ledger larger
 # than its bound is reported and nothing is written for it (fail-closed), because a partial
 # scan that passed would say the data is intact without having read it.
+#
+# The audit keeps the authoritative journal on the host path and a record-for-record mirror of it
+# on the claim, so the host bound has to carry a second copy of what the claim's bound carries,
+# plus the ledger, the marker and one archive per recovery. The mirror stops at maxDataBytes
+# first, so the journal is bounded by the smaller of the two.
 maxDataBytes: 67108864
-maxAuditBytes: 16777216
+maxAuditBytes: 100663296
 # Staging is a single-node RKE2 cluster on this host. The pod is pinned anyway, so an audit
 # that ever failed to start reports "no node matches" instead of landing on a node whose
 # host directory is not the ledger.

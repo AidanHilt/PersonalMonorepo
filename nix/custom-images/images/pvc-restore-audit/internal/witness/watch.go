@@ -185,11 +185,11 @@ func (r *Runner) observeSnapshot(ctx context.Context, snapshot *kube.LonghornSna
 		SnapshotUID: snapshot.Metadata.UID,
 		State:       ledger.CandidatePending,
 	}
-	record, err := r.log.Append(chain.KindCandidate, r.state.Epoch, &r.state.PVC, candidate)
+	record, err := r.append(chain.KindCandidate, r.state.Epoch, &r.state.PVC, candidate)
 	if err != nil {
 		return err
 	}
-	state, err := ledger.Replay(r.log, record.Seq)
+	state, err := ledger.Replay(r.witness, record.Seq)
 	if err != nil {
 		return err
 	}
@@ -328,11 +328,11 @@ func (r *Runner) assessBackups(ctx context.Context) error {
 			State:    backup.Status.State,
 			Epoch:    r.state.Epoch,
 		}
-		record, err := r.log.Append(chain.KindAssociation, r.state.Epoch, &r.state.PVC, association)
+		record, err := r.append(chain.KindAssociation, r.state.Epoch, &r.state.PVC, association)
 		if err != nil {
 			return err
 		}
-		state, err := ledger.Replay(r.log, record.Seq)
+		state, err := ledger.Replay(r.witness, record.Seq)
 		if err != nil {
 			return err
 		}
@@ -415,11 +415,11 @@ func (r *Runner) expire(ctx context.Context, snapshot, reason string) error {
 			expired.SnapshotUID = candidate.SnapshotUID
 		}
 	}
-	record, err := r.log.Append(chain.KindAssociationExpired, r.state.Epoch, &r.state.PVC, expired)
+	record, err := r.append(chain.KindAssociationExpired, r.state.Epoch, &r.state.PVC, expired)
 	if err != nil {
 		return err
 	}
-	state, err := ledger.Replay(r.log, record.Seq)
+	state, err := ledger.Replay(r.witness, record.Seq)
 	if err != nil {
 		return err
 	}
@@ -447,11 +447,11 @@ func (r *Runner) takeCheckpoint(ctx context.Context) error {
 	if r.state.Checkpoint != nil {
 		checkpoint.GapSnapshots = r.state.Checkpoint.GapSnapshots
 	}
-	record, err := r.log.Append(chain.KindCheckpoint, r.state.Epoch, &r.state.PVC, checkpoint)
+	record, err := r.append(chain.KindCheckpoint, r.state.Epoch, &r.state.PVC, checkpoint)
 	if err != nil {
 		return err
 	}
-	state, err := ledger.Replay(r.log, record.Seq)
+	state, err := ledger.Replay(r.witness, record.Seq)
 	if err != nil {
 		return err
 	}
@@ -520,7 +520,7 @@ func (r *Runner) refreshAfterGap(ctx context.Context) error {
 			ResourceVersion string   `json:"resourceVersion"`
 			Snapshots       []string `json:"snapshots"`
 		}{ResourceVersion: resourceVersion, Snapshots: gapNames}
-		if _, err := r.log.Append(chain.KindGap, r.state.Epoch, &r.state.PVC, gap); err != nil {
+		if _, err := r.append(chain.KindGap, r.state.Epoch, &r.state.PVC, gap); err != nil {
 			return err
 		}
 		r.logger.Warn("gap", "snapshots", gapNames, "resource_version", resourceVersion,
@@ -534,11 +534,11 @@ func (r *Runner) refreshAfterGap(ctx context.Context) error {
 		ReadySnapshots:  ready,
 		GapSnapshots:    ledger.MergeSnapshotNames(carriedGaps, gapNames),
 	}
-	record, err := r.log.Append(chain.KindCheckpoint, r.state.Epoch, &r.state.PVC, checkpoint)
+	record, err := r.append(chain.KindCheckpoint, r.state.Epoch, &r.state.PVC, checkpoint)
 	if err != nil {
 		return err
 	}
-	state, err := ledger.Replay(r.log, record.Seq)
+	state, err := ledger.Replay(r.witness, record.Seq)
 	if err != nil {
 		return err
 	}

@@ -51,11 +51,11 @@ human rather than a second automation.
 
 The pod mounts:
 
-- the claim at `/data` (`DATA_DIR`), holding the append-only hash-chained record log that travels
-  with the data it describes,
+- the claim at `/data` (`DATA_DIR`), holding a record-for-record mirror of the audit's journal, so
+  a snapshot of the volume carries the prefix of the evidence that existed when it was taken,
 - the host directory `/var/lib/staging-restore-audit` at `/audit` (`AUDIT_DIR`), as a
-  `hostPath` of type `Directory`, holding `ledger.json`, `block.json` and the
-  `archive-<audit id>/` directories.
+  `hostPath` of type `Directory`, holding the authoritative journal under `witness/`, plus
+  `ledger.json`, `block.json` and the `archive-<audit id>/` directories.
 
 `Directory` rather than `DirectoryOrCreate` is deliberate: a `DirectoryOrCreate` path is
 created `root:root 0755`, which the non-root pod cannot write, so a missing host directory
@@ -149,14 +149,20 @@ the thing that stops all writes — is what it prints a `recovery:` line for bef
 
 | File | What it is |
 | --- | --- |
+| `witness/records-*.log` | the authoritative append-only, hash-chained journal: every transition the audit ever recorded |
 | `ledger.json` | the materialized checkpoint: the claim, the volume, the snapshot checkpoint, candidates, the backups proved to exist, prior claim UIDs and archived epochs |
 | `block.json` | the block marker: the finding that stops all writes, with the digest of the ledger it blocks |
 | `archive-<audit id>/` | where a blocked ledger goes when an operator authorizes recovery |
 
-The log the ledger is rebuilt from lives on the claim, as `records-*.log` under `/data`, so it is
-restored and lost with the data it describes; the ledger, the marker and the archives are the half
-that survives the wipe. Startup replays the log and refuses when the two disagree, so the ledger
-can never claim more than the log does.
+The journal the ledger is rebuilt from is authoritative on the host path, under `/audit/witness`,
+so it is the half that survives the wipe; the claim's `/data` holds a mirror of the same records,
+so a snapshot of the volume freezes it at a record boundary. Startup replays the host journal and
+refuses when it and the ledger disagree, so the ledger can never claim more than the journal does.
+A restore is verified by comparing the two: the data-side mirror must be an intact prefix of the
+host journal, and the backup the claim came from must be the newest one the host journal proved.
+Only the host half is written until that verdict is in — a restore that fails or cannot be decided
+leaves the claim's `/data` exactly as the snapshot cut it, so the evidence the verdict rests on is
+still there to read.
 
 Recovery is one rename, and a finding prints it:
 
@@ -215,10 +221,12 @@ backup or changing the cadence is `applications/rclone-bridge`'s business.
 
 ## Limits, and failing closed
 
-`MAX_DATA_BYTES` (default 67108864 = 64 MiB) and `MAX_AUDIT_BYTES` (default 16777216 =
-16 MiB) bound the bytes the audit itself occupies, one cap per mount: the log under `/data`, and
-`ledger.json`, `block.json` and the archives under `/audit`. Files that merely share a mount — the
-claim's own data above all — are not counted, so a cap can never fire on them.
+`MAX_DATA_BYTES` (default 67108864 = 64 MiB) and `MAX_AUDIT_BYTES` (default 100663296 =
+96 MiB) bound the bytes the audit itself occupies, one cap per mount: the mirror under `/data`,
+and the witness journal, `ledger.json`, `block.json` and the archives under `/audit`. Files that
+merely share a mount — the claim's own data above all — are not counted, so a cap can never fire on
+them. The host bound is the larger of the two because the host path holds a full copy of the
+journal the claim mirrors, plus the ledger, the marker and one archive per recovery.
 
 They are bounds, not truncation points. A write that would cross its cap is refused, nothing is
 written or deleted, and the run exits `1` with the cap, the footprint and the ways forward. A

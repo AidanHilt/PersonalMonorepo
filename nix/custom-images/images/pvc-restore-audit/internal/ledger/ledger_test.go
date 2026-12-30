@@ -184,10 +184,11 @@ func TestDecideFreshDirectoryInitializes(t *testing.T) {
 	}
 }
 
-func TestDecideLedgerWithoutAuditLogRefuses(t *testing.T) {
+func TestDecideLedgerWithoutWitnessJournalRequiresFreshStart(t *testing.T) {
 	f := newFixture(t)
 	f.seed(t, "vol-1")
-	// Empty the log the ledger was materialized from: its history is gone.
+	// The witness journal is gone: the ledger's history is gone with it, and a
+	// witness journal is never inferred from a ledger.
 	if err := os.RemoveAll(f.logDir); err != nil {
 		t.Fatalf("clear log dir: %v", err)
 	}
@@ -201,8 +202,11 @@ func TestDecideLedgerWithoutAuditLogRefuses(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decide: %v", err)
 	}
-	if decision.Action != ledger.ActionRefuse || decision.Outcome != ledger.OutcomeFail {
-		t.Fatalf("decision %+v; want refuse/FAIL", decision)
+	if decision.Action != ledger.ActionFreshStart || decision.Outcome != ledger.OutcomeFail {
+		t.Fatalf("decision %+v; want fresh-start/FAIL", decision)
+	}
+	if !strings.Contains(decision.Reason, ledger.WitnessDirName) {
+		t.Fatalf("reason %q does not name the missing witness journal", decision.Reason)
 	}
 }
 
@@ -418,7 +422,7 @@ func TestReplayReproducesTheMaterializedLedger(t *testing.T) {
 	})
 
 	store := f.reload(t)
-	matches, head, err := store.MatchesChain(f.log)
+	matches, head, err := store.MatchesJournal(f.log)
 	if err != nil {
 		t.Fatalf("matches: %v", err)
 	}
@@ -430,7 +434,7 @@ func TestReplayReproducesTheMaterializedLedger(t *testing.T) {
 	}
 }
 
-func TestMatchesChainDetectsAnEditedLedger(t *testing.T) {
+func TestMatchesJournalDetectsAnEditedLedger(t *testing.T) {
 	f := newFixture(t)
 	f.seed(t, "vol-1")
 	f.appendAndPersist(t, chain.KindAssociation, ledger.Association{
@@ -455,7 +459,7 @@ func TestMatchesChainDetectsAnEditedLedger(t *testing.T) {
 		t.Fatalf("write: %v", err)
 	}
 
-	matches, _, err := f.reload(t).MatchesChain(f.log)
+	matches, _, err := f.reload(t).MatchesJournal(f.log)
 	if err != nil {
 		t.Fatalf("matches: %v", err)
 	}
@@ -534,6 +538,46 @@ func TestSaveCountsArchivedEpochs(t *testing.T) {
 	}
 	if err := store.Save(&state); err != nil {
 		t.Fatalf("save after the operator removed the archive: %v", err)
+	}
+}
+
+func TestSaveCountsTheWitnessJournal(t *testing.T) {
+	f := newFixture(t)
+	f.seed(t, "vol-1")
+	body, err := os.ReadFile(f.ledgerPath())
+	if err != nil {
+		t.Fatalf("read ledger: %v", err)
+	}
+
+	// The witness journal's whole tree sits inside the audit directory, so its
+	// bytes count against that directory's cap like any other evidence. A cap of
+	// twice the ledger leaves room for the ledger itself but not for a journal
+	// tree of the same size beside it.
+	witness := filepath.Join(f.auditDir, ledger.WitnessDirName)
+	if err := os.MkdirAll(witness, 0o750); err != nil {
+		t.Fatalf("mkdir witness: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(witness, "records-000001.log"), body, 0o600); err != nil {
+		t.Fatalf("write witness segment: %v", err)
+	}
+	store, err := ledger.Load(f.auditDir, int64(2*len(body)))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	state := *store.Ledger
+	state.Associations = append(state.Associations, ledger.Association{
+		Snapshot: "snap-1", Backup: "backup-1", Volume: "vol-1", State: "Completed", Epoch: 1,
+	})
+	if err := store.Save(&state); !errors.Is(err, fsx.ErrCapacity) {
+		t.Fatalf("save returned %v; want a capacity error that counts the witness journal", err)
+	}
+
+	// The cap is the operator's to raise; the journal is not the audit's to drop.
+	if err := os.RemoveAll(witness); err != nil {
+		t.Fatalf("remove witness: %v", err)
+	}
+	if err := store.Save(&state); err != nil {
+		t.Fatalf("save after the operator moved the witness journal aside: %v", err)
 	}
 }
 

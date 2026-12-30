@@ -44,6 +44,25 @@ func TestCapacityReportNamesTheCapAndTheOptions(t *testing.T) {
 	}
 }
 
+func TestFreshStartFindingPrintsAdviceInsteadOfARename(t *testing.T) {
+	var stdout bytes.Buffer
+	printFinding(&stdout, &witness.Finding{
+		AuditID: "abc123abc123",
+		Outcome: "FAIL",
+		Reason:  "the witness journal holds no record",
+		Advice:  []string{"start fresh: move /audit aside by hand"},
+	})
+	report := stdout.String()
+	for _, want := range []string{"audit id: abc123abc123", "outcome:  FAIL", "advice:", "start fresh"} {
+		if !strings.Contains(report, want) {
+			t.Fatalf("report %q does not mention %q", report, want)
+		}
+	}
+	if strings.Contains(report, "recovery:") {
+		t.Fatalf("report %q offers a rename that would not move the audit forward", report)
+	}
+}
+
 func TestUsageWithoutArguments(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	code := run(nil, &stdout, &stderr, env(nil))

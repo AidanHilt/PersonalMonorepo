@@ -162,7 +162,7 @@ want "the recurring job" "${enabled_objects}" 'value: "longhorn-backup-frequent"
 want "the data directory" "${enabled_objects}" 'value: "/data"'
 want "the audit directory" "${enabled_objects}" 'value: "/audit"'
 want "the data bound" "${enabled_objects}" 'value: "67108864"'
-want "the audit bound" "${enabled_objects}" 'value: "16777216"'
+want "the audit bound" "${enabled_objects}" 'value: "100663296"'
 # Those two are the staging-style round trip: Helm's own values decode handed the template a
 # float64 for each, which is what rendered `6.7108864e+07` into the cluster.
 integer_env "the default data bound" "${enabled_objects}" MAX_DATA_BYTES
@@ -290,11 +290,14 @@ else
 fi
 
 # The revision override is that Application's alone: every other one still tracks the cluster's
-# global gitRevision.
+# global gitRevision, whatever that value happens to be.
+global_revision=$(awk '$1 == "gitRevision:" { print $2; exit }' "${staging_values}")
 application "${staging_render}" rclone-bridge >"${staging_peer}"
 if [[ ! -s ${staging_peer} ]]; then
   fail "the rendered staging master-stack carries no rclone-bridge Application"
-elif [[ "$(revision "${staging_peer}")" != project-rockhard/backup ]]; then
+elif [[ -z ${global_revision} ]]; then
+  fail "the staging master-stack values name no global gitRevision to compare a peer against"
+elif [[ "$(revision "${staging_peer}")" != "${global_revision}" ]]; then
   fail "an Application other than pvc-restore-audit left the global gitRevision"
 fi
 

@@ -194,6 +194,49 @@ func TestTornTailIsDroppedByTheNextAppend(t *testing.T) {
 	}
 }
 
+func TestDropRepairTruncatesBeforeTheRecordThatNamesIt(t *testing.T) {
+	dir := t.TempDir()
+	log := open(t, dir, segmentCap)
+	if _, err := log.Append(chain.KindEpochInit, 1, nil, map[string]string{"reason": "first-boot"}); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	if err := log.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	path := filepath.Join(dir, "records-000001.log")
+	torn := append(append([]byte{}, readFile(t, path)...), []byte(`{"seq":2,"prev":"abc`)...)
+	writeFile(t, path, torn)
+
+	reopened := open(t, dir, segmentCap)
+	if reopened.Repair() == nil {
+		t.Fatalf("torn tail was not reported")
+	}
+	// DropRepair is the explicit truncation a caller needs when the record it writes
+	// next is not the append that would have dropped the tail itself.
+	if err := reopened.DropRepair(); err != nil {
+		t.Fatalf("drop repair: %v", err)
+	}
+	if got := readFile(t, path); strings.Contains(string(got), `{"seq":2,"prev":"abc`) {
+		t.Fatalf("the torn tail survived DropRepair: %q", got)
+	}
+	if reopened.Len() != 1 {
+		t.Fatalf("the log holds %d records after the drop; want 1", reopened.Len())
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	// A log with nothing to drop is left alone.
+	again := open(t, dir, segmentCap)
+	if err := again.DropRepair(); err != nil {
+		t.Fatalf("drop repair on a clean log: %v", err)
+	}
+	if err := again.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+}
+
 func TestCompleteButCorruptLineIsNotTorn(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, filepath.Join(dir, "records-000001.log"), []byte(`{"seq":1,"prev":"x"}`+"\n"))
@@ -404,6 +447,129 @@ func TestLookupsAndPayloads(t *testing.T) {
 	}
 	if log.SegmentBytesTotal() <= 0 {
 		t.Fatalf("segment byte total is not positive")
+	}
+}
+
+func TestAppendRecordMirrorsASegmentBoundaryAndKeepsTheChainIdentical(t *testing.T) {
+	sourceDir, mirrorDir := t.TempDir(), t.TempDir()
+	limits := chain.Limits{TotalBytes: 64 << 10, SegmentBytes: 700}
+	source := openLimits(t, sourceDir, limits)
+	mirror := openLimits(t, mirrorDir, chain.Limits{TotalBytes: 64 << 10})
+
+	// The mirror is a journal a snapshot captured at an older position: it only
+	// ever receives records the source already holds.
+	synced := 0
+	sync := func() {
+		for _, record := range source.After(uint64(synced)) {
+			if err := mirror.AppendRecord(record); err != nil {
+				t.Fatalf("mirror record %d: %v", record.Seq, err)
+			}
+			synced++
+		}
+	}
+	for i := 0; i < 24; i++ {
+		if _, err := source.Append(chain.KindCheckpoint, 1, nil,
+			map[string]string{"padding": strings.Repeat("x", 80)}); err != nil {
+			t.Fatalf("append %d: %v", i, err)
+		}
+	}
+	sync()
+
+	// Both journals hold the same records even though the mirror never decided
+	// a rotation of its own: it followed the source's segment-start records.
+	if mirror.FirstMismatch(source) != 0 {
+		t.Fatalf("the mirror diverges at record %d", mirror.FirstMismatch(source))
+	}
+	if mirror.Len() != source.Len() {
+		t.Fatalf("the mirror holds %d records, the source %d", mirror.Len(), source.Len())
+	}
+	boundaries := 0
+	for _, record := range source.Records() {
+		if record.Kind == chain.KindSegmentStart {
+			boundaries++
+		}
+	}
+	if boundaries < 1 {
+		t.Fatalf("the source never rotated, so nothing about the boundary was tested")
+	}
+	entries, err := os.ReadDir(mirrorDir)
+	if err != nil {
+		t.Fatalf("read mirror dir: %v", err)
+	}
+	if len(entries) != boundaries+1 {
+		t.Fatalf("the mirror has %d segments, want %d", len(entries), boundaries+1)
+	}
+	if source.Head().Hash != mirror.Head().Hash {
+		t.Fatalf("the two journals end at different records")
+	}
+}
+
+func TestAppendRecordRefusesARecordThatDoesNotLink(t *testing.T) {
+	sourceDir, mirrorDir := t.TempDir(), t.TempDir()
+	source := open(t, sourceDir, segmentCap)
+	mirror := open(t, mirrorDir, segmentCap)
+
+	first, err := source.Append(chain.KindEpochInit, 1, nil, map[string]string{"reason": "first-boot"})
+	if err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	second, err := source.Append(chain.KindCheckpoint, 1, nil, map[string]string{"volume": "v"})
+	if err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	third, err := source.Append(chain.KindCheckpoint, 1, nil, map[string]string{"volume": "w"})
+	if err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	if err := mirror.AppendRecord(first); err != nil {
+		t.Fatalf("mirror the first record: %v", err)
+	}
+
+	// A gap in the mirrored stream is an integrity failure, not a skip: the
+	// mirror would otherwise claim a history it never received.
+	if err := mirror.AppendRecord(third); err == nil {
+		t.Fatalf("a record after a gap was accepted")
+	}
+	// A record whose content no longer matches its hash is refused too.
+	tampered := second
+	tampered.Payload = []byte(`{"volume":"edited"}`)
+	if err := mirror.AppendRecord(tampered); err == nil {
+		t.Fatalf("a record whose hash does not cover it was accepted")
+	}
+	if mirror.Len() != 1 {
+		t.Fatalf("a refused mirror append changed the journal")
+	}
+}
+
+func TestFirstMismatchFindsTheDivergence(t *testing.T) {
+	firstDir, secondDir, longDir := t.TempDir(), t.TempDir(), t.TempDir()
+	short := open(t, firstDir, segmentCap)
+	other := open(t, secondDir, segmentCap)
+	long := open(t, longDir, segmentCap)
+
+	if short.FirstMismatch(long) != 0 {
+		t.Fatalf("two empty journals are not prefixes of each other")
+	}
+	if _, err := short.Append(chain.KindEpochInit, 1, nil, map[string]string{"reason": "first-boot"}); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	if _, err := other.Append(chain.KindEpochInit, 1, nil, map[string]string{"reason": "another-boot"}); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	if got := short.FirstMismatch(other); got != 1 {
+		t.Fatalf("FirstMismatch = %d; want 1", got)
+	}
+
+	// A journal longer than the one it is compared against diverges where the
+	// comparison runs out, provided the records it shares are identical.
+	if _, err := long.Append(chain.KindEpochInit, 1, nil, map[string]string{"reason": "first-boot"}); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	if _, err := long.Append(chain.KindCheckpoint, 1, nil, map[string]int{"n": 1}); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	if got := long.FirstMismatch(short); got != 2 {
+		t.Fatalf("FirstMismatch of a longer journal = %d; want 2", got)
 	}
 }
 

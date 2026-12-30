@@ -1,9 +1,13 @@
-// Package chain is the append-only, hash-chained evidence log.
+// Package chain is the append-only, hash-chained evidence journal.
 //
-// Every state transition the audit makes is first written here, fsynced, and
-// only then materialized into the ledger. The chain is therefore the journal:
-// a crash between the two leaves the ledger one record behind, which startup
-// replay repairs, never the other way around.
+// The audit keeps the same journal on both of its mounts. The one in the host
+// path is authoritative and never stops growing; the one on the claim's own
+// mount is a mirror of it, written record for record, and a snapshot captures
+// whatever prefix of it existed at that moment. Every state transition is
+// appended to the authoritative journal, fsynced, mirrored into the claim's
+// journal, and only then materialized into the ledger. A crash at any point
+// leaves the ledger at most one record behind and the mirror an exact prefix,
+// which is what a restore checks.
 //
 // A record carries the hash of its predecessor, so removing, reordering or
 // editing any record invalidates every later one. Segments are size-targeted
@@ -123,7 +127,8 @@ type Limits struct {
 	TotalBytes int64
 	// SegmentBytes targets one segment, so the log stays a handful of files
 	// rather than one that grows without bound. Zero derives it from
-	// TotalBytes.
+	// TotalBytes. Only the journal that decides its own rotation uses it: a
+	// mirror follows the boundaries its records name (see AppendRecord).
 	SegmentBytes int64
 }
 
@@ -445,6 +450,16 @@ func (l *Log) Head() Record { return l.head }
 // Repair is the torn tail discarded at Open, if any.
 func (l *Log) Repair() *Repair { return l.repair }
 
+// DropRepair truncates the interrupted append Open reported, and opens the segment
+// appends go to, so the bytes are gone durably before the record that names them is
+// written. It is a no-op when nothing was interrupted, and refuses a read-only log.
+func (l *Log) DropRepair() error {
+	if l.repair == nil {
+		return nil
+	}
+	return l.ensureActive()
+}
+
 // SegmentBytes is the size of the named segment.
 func (l *Log) SegmentBytes(name string) int64 {
 	info, err := os.Stat(filepath.Join(l.dir, name))
@@ -484,6 +499,22 @@ func (l *Log) Last(kind Kind) (Record, bool) {
 		}
 	}
 	return Record{}, false
+}
+
+// FirstMismatch reports the first sequence at which this log stops being an
+// exact prefix of other, or 0 when it is one. Records are compared by hash, so
+// a record edited, reordered, dropped or invented in either journal shows up
+// here; the two journals describe one history only while this returns 0.
+func (l *Log) FirstMismatch(other *Log) uint64 {
+	for i, record := range l.records {
+		if i >= len(other.records) {
+			return record.Seq
+		}
+		if other.records[i].Hash != record.Hash {
+			return record.Seq
+		}
+	}
+	return 0
 }
 
 // Payload decodes a record payload into out.
@@ -557,6 +588,91 @@ func (l *Log) Append(kind Kind, epoch int, id *Ident, payload any) (Record, erro
 	l.records = append(l.records, record)
 	l.head = record
 	return record, nil
+}
+
+// AppendRecord appends a record another journal of the same chain already
+// holds, byte for byte. It is how a mirror that a snapshot captured at an older
+// position catches up with the journal that never stopped writing: the record
+// must link to this log's head, and a segment-start record opens the next
+// segment here too, so both journals keep the same boundaries.
+//
+// Nothing is rebuilt here, including the timestamp: a rebuilt record would hash
+// differently and the two journals would stop being prefixes of each other.
+func (l *Log) AppendRecord(record Record) error {
+	if l.readOnly {
+		return fmt.Errorf("chain: %w", ErrReadOnly)
+	}
+	if got, want := record.Hash, hashOf(record); got != want {
+		return fmt.Errorf("%w: record %d hash %s does not cover its content (%s)",
+			ErrIntegrity, record.Seq, got, want)
+	}
+	wantPrev, wantSeq := genesisPrev, uint64(1)
+	if len(l.records) > 0 {
+		wantPrev, wantSeq = l.head.Hash, l.head.Seq+1
+	}
+	if record.Prev != wantPrev {
+		return fmt.Errorf("%w: record %d does not link to this journal's head", ErrIntegrity, record.Seq)
+	}
+	if record.Seq != wantSeq {
+		return fmt.Errorf("%w: record %d is out of sequence after %d",
+			ErrIntegrity, record.Seq, l.head.Seq)
+	}
+
+	line, err := json.Marshal(record)
+	if err != nil {
+		return fmt.Errorf("chain: marshal record %d: %w", record.Seq, err)
+	}
+	line = append(line, '\n')
+
+	if err := l.ensureActive(); err != nil {
+		return err
+	}
+	used, err := l.usedBytes()
+	if err != nil {
+		return err
+	}
+	if err := fsx.Check(l.dir, l.maxBytes, used, int64(len(line)),
+		fmt.Sprintf("the %s record", record.Kind)); err != nil {
+		return err
+	}
+	if record.Kind == KindSegmentStart {
+		if err := l.rotateToNext(); err != nil {
+			return err
+		}
+	}
+	if err := l.write(line); err != nil {
+		return err
+	}
+	l.records = append(l.records, record)
+	l.head = record
+	return nil
+}
+
+// rotateToNext opens the next segment without writing a boundary record, for a
+// journal that mirrors one whose segment-start record it has just received.
+// The mirror's own boundaries are therefore the other journal's, not its own.
+// A crash between opening a segment and writing its first record leaves an empty
+// one; the boundary record opens that segment rather than creating another.
+func (l *Log) rotateToNext() error {
+	if len(l.segments) == 0 {
+		return fmt.Errorf("%w: a segment boundary cannot open an empty journal", ErrIntegrity)
+	}
+	last := l.segments[len(l.segments)-1]
+	info, err := os.Stat(filepath.Join(l.dir, last))
+	if err == nil && info.Size() == 0 {
+		if l.active == nil {
+			return l.openActive()
+		}
+		return nil
+	}
+	if l.active != nil {
+		if err := l.active.Close(); err != nil {
+			return fmt.Errorf("chain: close %s: %w", last, err)
+		}
+		l.active = nil
+	}
+	l.segments = append(l.segments, segmentName(len(l.segments)+1))
+	return l.openActive()
 }
 
 // build assembles the next record and its encoded line without writing.

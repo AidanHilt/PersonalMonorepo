@@ -4,10 +4,11 @@
 // audited; a configuration the process cannot act on is refused at startup
 // rather than half-applied.
 //
-// The two directories are separate mounts on purpose. The claim's own mount
-// holds the hash-chained log, so the evidence travels with the data it
-// describes; the host path holds the ledger, the block marker and the archives,
-// so they survive the claim's teardown. Each has its own byte cap.
+// The two directories are separate mounts on purpose. The host path holds the
+// authoritative witness journal, the ledger, the block marker and the archives,
+// so they survive the claim's teardown; the claim's own mount holds a mirror of
+// that journal, so a snapshot of the volume carries the data-side prefix of it.
+// Each mount has its own byte cap.
 package config
 
 import (
@@ -35,7 +36,11 @@ const (
 	DefaultDataDir           = "/data"
 	DefaultAuditDir          = "/audit"
 	DefaultMaxDataBytes      = 64 << 20
-	DefaultMaxAuditBytes     = 16 << 20
+	// DefaultMaxAuditBytes is larger than DefaultMaxDataBytes because the host
+	// path now holds a full copy of the journal the claim's mount mirrors, plus
+	// the ledger, the marker and one archive per recovery. The mirror stops at
+	// MaxDataBytes first, so the journal is bounded by the smaller of the two.
+	DefaultMaxAuditBytes = 96 << 20
 )
 
 // Config is the resolved runtime configuration.
@@ -47,11 +52,12 @@ type Config struct {
 	// reads and the backups it accepts.
 	LonghornNamespace string
 	RecurringJob      string
-	// DataDir is the claim's own mount: it holds the hash-chained log and is
-	// bounded by MaxDataBytes.
+	// DataDir is the claim's own mount: it holds the mirror of the witness
+	// journal and is bounded by MaxDataBytes.
 	DataDir string
-	// AuditDir is the host path: it holds the ledger, the block marker and the
-	// archives, and is bounded by MaxAuditBytes.
+	// AuditDir is the host path: it holds the authoritative witness journal, the
+	// ledger, the block marker and the archives, and is bounded by
+	// MaxAuditBytes.
 	AuditDir string
 	// MaxDataBytes and MaxAuditBytes cap every byte the audit occupies in
 	// DataDir and AuditDir. Neither cap is enforced by deleting evidence.
@@ -84,7 +90,7 @@ func FromEnv(getenv func(string) string) (Config, error) {
 		return Config{}, fmt.Errorf("config: %s is required", EnvPVCName)
 	}
 	if cfg.DataDir == cfg.AuditDir {
-		return Config{}, fmt.Errorf("config: %s and %s must be different directories, so the ledger and the audit log can be lost independently",
+		return Config{}, fmt.Errorf("config: %s and %s must be different directories, so the witness journal and its mirror can be lost independently",
 			EnvDataDir, EnvAuditDir)
 	}
 	return cfg, nil

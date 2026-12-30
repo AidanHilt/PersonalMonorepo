@@ -2,9 +2,10 @@
 // provenance across cluster teardowns.
 //
 // serve watches the claim's volume for the next backup it can prove was
-// created, persisting what it proves in a hash-chained log on the claim's own
-// mount and a ledger on the host path. verify reports, without writing
-// anything, whether the claim's current data came from a backup the ledger
+// created, persisting what it proves in an authoritative hash-chained witness
+// journal on the host path, mirroring that journal onto the claim's own mount,
+// and materializing a ledger beside the witness. verify reports, without writing
+// anything, whether the claim's current data came from a backup the witness
 // proved.
 //
 // See README.md for the configuration, the file names and the recovery
@@ -55,8 +56,9 @@ Configuration (environment):
   PVC_NAME            name of the audited claim                        (required)
   LONGHORN_NAMESPACE  namespace of the Longhorn CRs                    (%s)
   RECURRING_JOB       recurring job whose backups are audited      (%s)
-  DATA_DIR            claim mount holding the hash-chained log             (%s)
-  AUDIT_DIR           host path holding the ledger, marker and archives     (%s)
+  DATA_DIR            claim mount holding the journal's mirror             (%s)
+  AUDIT_DIR           host path holding the witness journal, ledger,
+                      marker and archives                                  (%s)
   MAX_DATA_BYTES      cap on everything in DATA_DIR                        (%d)
   MAX_AUDIT_BYTES     cap on everything in AUDIT_DIR                       (%d)
 
@@ -195,7 +197,8 @@ func printVerification(w io.Writer, result restore.Result) {
 
 // printFinding writes the blocking report, including the exact host rename that
 // authorizes recovery. That command is the whole recovery interface: nothing
-// else moves the audit forward.
+// else moves the audit forward, and evidence this build cannot continue from is
+// reported with advice instead of a rename that would not help.
 func printFinding(w io.Writer, finding *witness.Finding) {
 	fmt.Fprintf(w, "audit id: %s\n", finding.AuditID)
 	fmt.Fprintf(w, "outcome:  %s\n", finding.Outcome)
@@ -205,6 +208,12 @@ func printFinding(w io.Writer, finding *witness.Finding) {
 	}
 	if rename := finding.Rename(finding.ArchiveDir); rename != "" {
 		fmt.Fprintf(w, "recovery: %s\n", rename)
+		return
+	}
+	if len(finding.Advice) > 0 {
+		for _, advice := range finding.Advice {
+			fmt.Fprintf(w, "advice:   %s\n", advice)
+		}
 		return
 	}
 	fmt.Fprintf(w, "recovery: no ledger exists yet, so there is nothing to archive; "+

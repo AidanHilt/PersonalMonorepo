@@ -1,17 +1,27 @@
 // Package witness is the audit itself: it decides what the evidence on disk
-// allows at startup, verifies the restore before it writes anything, and then
+// allows at startup, verifies the restore before it adopts a claim, and then
 // watches Longhorn for the next backup it can prove was created.
 //
 // The invariants this package enforces, in order:
 //
 //  1. The claim is read before any checkpoint is written. A restore is never
 //     assumed, and a failed read always stops the run.
-//  2. The chain is written before the ledger. A crash therefore leaves a
-//     ledger that is at most one record behind, which replay repairs.
-//  3. Nothing is accepted as ordering proof unless it was observed through a
+//  2. The authoritative witness journal is written before the claim's mirror
+//     journal, and both before the ledger. A crash therefore leaves a mirror
+//     that is an exact prefix and a ledger at most one record behind.
+//  3. The claim's journal may be shorter than the witness journal but never
+//     different. A divergence is a refusal, never a repair: rewriting it would
+//     discard evidence to make the audit continue.
+//  4. The claim's journal is read-only until the claim it belongs to is proved. A
+//     restore is decided against the prefix the volume was captured at, so
+//     nothing is mirrored into it -- not one record, not a torn tail -- before
+//     the verdict is durable. It only receives the suffix once the claim is one
+//     the ledger already describes, or a restore that has both passed
+//     verification and had its next epoch recorded.
+//  5. Nothing is accepted as ordering proof unless it was observed through a
 //     watch that started at a recorded resourceVersion. Snapshots that were
 //     already listed, or that a gap hid, can never become candidates.
-//  4. A finding is durable: it is recorded in the chain and materialized in
+//  6. A finding is durable: it is recorded in the journal and materialized in
 //     the block marker before the process exits, and only the exact archive
 //     rename it printed lets the audit continue.
 package witness
@@ -24,6 +34,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -72,6 +83,10 @@ type Finding struct {
 	Outcome string
 	Reason  string
 	Details []string
+	// Advice is what an operator can do when no archive rename moves the audit
+	// forward, which is the case for evidence this build cannot continue from:
+	// the only way out is a new environment, and nothing on disk is touched.
+	Advice []string
 	// Archive is the absolute path of the ledger file an operator must rename
 	// into the archive directory; empty when no ledger exists to archive.
 	Archive    string
@@ -128,9 +143,44 @@ type Runner struct {
 	tick         time.Duration
 	watchTimeout time.Duration
 
-	log   *chain.Log
-	store *ledger.Store
-	state *ledger.Ledger
+	// witness is the authoritative journal on the host path; claim is its
+	// mirror on the claim's own mount, which a snapshot cuts back to the prefix
+	// that existed when it was taken.
+	witness *chain.Log
+	claim   *chain.Log
+	store   *ledger.Store
+	state   *ledger.Ledger
+	// mirroring is whether the claim's journal may be written. It starts false and
+	// is only turned on once the claim that journal belongs to is proved: a first
+	// boot over an empty mount, a routine restart of the claim the ledger already
+	// describes, an operator-authorized recovery, or a restore whose verdict is
+	// durable and whose next epoch is recorded.
+	mirroring bool
+	// taken is what the two journals held when this run opened them, before
+	// anything was written: the checkpoint the volume's data was captured at, and
+	// the evidence recorded since.
+	taken checkpoint
+}
+
+// checkpoint is the pair of journal positions a run found when it opened its
+// mounts. The claim's count is the pre-snapshot checkpoint of the volume it
+// reads; the witness count is how much evidence exists now.
+type checkpoint struct {
+	ClaimRecords   int
+	WitnessRecords int
+}
+
+// prefix is the pre-restore checkpoint of the claim's journal, as the record a
+// verification carries.
+func (c checkpoint) prefix(claimHead string) ledger.Prefix {
+	return ledger.Prefix{Records: c.ClaimRecords, Head: claimHead}
+}
+
+// describe renders the checkpoint for a report. Serve and verify print the same
+// line, so an operator sees the same boundary whichever command they ran.
+func (c checkpoint) describe() string {
+	return fmt.Sprintf("pre-restore checkpoint: the claim's journal held %d of the %d records in the witness journal; %d were recorded after the volume was captured",
+		c.ClaimRecords, c.WitnessRecords, c.WitnessRecords-c.ClaimRecords)
 }
 
 // New builds a Runner.
@@ -169,18 +219,32 @@ func (r *Runner) serve(ctx context.Context) error {
 	if err := r.open(false); err != nil {
 		return err
 	}
-	defer func() { _ = r.log.Close() }()
+	defer r.closeJournals()
 
-	if err := r.recordRepair(); err != nil {
-		return err
+	// Before anything is written: the claim's journal has to be an intact prefix of the
+	// witness journal. A journal that disagrees is refused here, so the classification below
+	// never has to explain away a divergence.
+	if problem := r.prefixProblem(); problem != "" {
+		return r.freshStart(ledger.OutcomeFail, problem)
 	}
 
-	decision, err := ledger.Decide(r.store, r.log)
+	decision, err := ledger.Decide(r.store, r.witness)
 	if err != nil {
 		return err
 	}
 	r.logger.Info("startup", "decision", string(decision.Action), "reason", decision.Reason,
-		"epoch", r.epochOf(decision), "audit_records", r.log.Len())
+		"epoch", r.epochOf(decision), "witness_records", r.witness.Len(),
+		"claim_records", r.claim.Len())
+
+	// A fresh start writes nothing at all, so it is settled before any repair record. Every
+	// other action appends to the witness journal, and the first such append is what drops a
+	// tail an interrupted one left behind: it is named before that happens, never silently.
+	if decision.Action == ledger.ActionFreshStart {
+		return r.freshStart(decision.Outcome, decision.Reason)
+	}
+	if err := r.recordWitnessRepair(); err != nil {
+		return err
+	}
 
 	switch decision.Action {
 	case ledger.ActionInit:
@@ -197,9 +261,10 @@ func (r *Runner) serve(ctx context.Context) error {
 }
 
 // VerifyOnce reports the restore verification without writing anything: no
-// chain record, no ledger write, no block marker, no directory and no first
+// journal record, no ledger write, no block marker, no directory and no first
 // segment, whether the state is healthy, partial or absent. It is the read-only
-// diagnostic, so running it can never change what the audit will do.
+// diagnostic, so running it can never change what the audit will do -- not even
+// by mirroring the witness suffix into the claim's journal.
 func (r *Runner) VerifyOnce(ctx context.Context) (restore.Result, error) {
 	result, err := r.verifyOnce(ctx)
 	return result, r.capacity(err)
@@ -210,13 +275,23 @@ func (r *Runner) verifyOnce(ctx context.Context) (restore.Result, error) {
 	if err := r.open(true); err != nil {
 		return restore.Result{}, err
 	}
-	defer func() { _ = r.log.Close() }()
+	defer r.closeJournals()
 
-	decision, err := ledger.Decide(r.store, r.log)
+	if problem := r.prefixProblem(); problem != "" {
+		result := restore.Result{Outcome: ledger.OutcomeFail, Reason: problem}
+		result.Details = append(result.Details, r.freshStartAdvice()...)
+		return result, nil
+	}
+
+	decision, err := ledger.Decide(r.store, r.witness)
 	if err != nil {
 		return restore.Result{}, err
 	}
 	switch decision.Action {
+	case ledger.ActionFreshStart:
+		result := restore.Result{Outcome: decision.Outcome, Reason: decision.Reason}
+		result.Details = append(result.Details, r.freshStartAdvice()...)
+		return result, nil
 	case ledger.ActionRefuse:
 		result := restore.Result{Outcome: decision.Outcome, Reason: decision.Reason}
 		if decision.AuditID != "" {
@@ -237,46 +312,225 @@ func (r *Runner) verifyOnce(ctx context.Context) (restore.Result, error) {
 			"audit_id", r.store.Block.AuditID)
 	}
 
-	result, err := restore.Verify(ctx, r.api, r.store.Ledger, r.cfg.PodNamespace, r.cfg.PVCName)
+	current, err := r.currentState()
 	if err != nil {
 		return restore.Result{}, err
 	}
+	result, err := restore.Verify(ctx, r.api, current, r.cfg.PodNamespace, r.cfg.PVCName)
+	if err != nil {
+		return restore.Result{}, err
+	}
+	if r.taken.ClaimRecords < r.taken.WitnessRecords {
+		result.Details = append(result.Details, r.taken.describe())
+	}
 	if result.Outcome != ledger.OutcomePass {
 		result.Details = append(result.Details, fmt.Sprintf(
-			"serve will record this finding and require: mv %s %s",
+			"serve will record this finding and leave the claim's journal exactly as it arrived; it then requires: mv %s %s",
 			r.ledgerPath(), ledger.ArchivePath(r.cfg.AuditDir, "<audit id>")))
 	}
 	return result, nil
 }
 
-// open loads the chain from the claim's own mount and the ledger, marker and
-// archives from the host path. Neither directory is created unless the caller
-// may write: verify passes readOnly and leaves the filesystem untouched.
+// currentState is the ledger the witness journal says exists now, which is the
+// newest evidence rather than the materialized cache: a crash between a journal
+// record and the ledger leaves the cache behind, and neither command may report
+// against it.
+func (r *Runner) currentState() (*ledger.Ledger, error) {
+	if r.witness.Empty() {
+		return r.store.Ledger, nil
+	}
+	return ledger.Replay(r.witness, r.witness.Head().Seq)
+}
+
+// open loads the authoritative witness journal from the host path and its
+// mirror from the claim's own mount. Neither directory is created unless the
+// caller may write: verify passes readOnly and leaves the filesystem untouched.
 func (r *Runner) open(readOnly bool) error {
 	openLog, loadStore := chain.Open, ledger.Load
 	if readOnly {
 		openLog, loadStore = chain.OpenReadOnly, ledger.LoadReadOnly
 	}
 
-	log, err := openLog(r.cfg.DataDir, chain.Limits{TotalBytes: r.cfg.MaxDataBytes})
+	witness, err := openLog(r.witnessPath(), chain.Limits{TotalBytes: r.cfg.MaxAuditBytes})
 	if err != nil {
 		return err
 	}
-	r.log = log
-	r.log.SetClock(r.now)
-	if repair := log.Repair(); repair != nil {
-		r.logger.Warn("audit log ends in an interrupted append; the partial record is dropped and recorded before the next write",
-			"segment", repair.Segment, "dropped_bytes", repair.DroppedBytes,
-			"dropped_seq", repair.DroppedSeq)
+	witness.SetClock(r.now)
+	claim, err := openLog(r.cfg.DataDir, chain.Limits{TotalBytes: r.cfg.MaxDataBytes})
+	if err != nil {
+		_ = witness.Close()
+		return err
 	}
+	claim.SetClock(r.now)
 
 	store, err := loadStore(r.cfg.AuditDir, r.cfg.MaxAuditBytes)
 	if err != nil {
+		_ = witness.Close()
+		_ = claim.Close()
 		return err
 	}
-	r.store = store
+	r.witness, r.claim, r.store = witness, claim, store
 	r.state = store.Ledger
+	r.taken = checkpoint{ClaimRecords: claim.Len(), WitnessRecords: witness.Len()}
+	for _, entry := range []struct {
+		journal string
+		log     *chain.Log
+	}{
+		{ledger.WitnessDirName, witness},
+		{"claim", claim},
+	} {
+		repair := entry.log.Repair()
+		if repair == nil {
+			continue
+		}
+		r.logger.Warn("journal ends in an interrupted append; the partial record is dropped and recorded before the next write",
+			"journal", entry.journal, "segment", repair.Segment, "dropped_bytes", repair.DroppedBytes,
+			"dropped_seq", repair.DroppedSeq)
+	}
 	return nil
+}
+
+// closeJournals releases both journals.
+func (r *Runner) closeJournals() {
+	if r.claim != nil {
+		_ = r.claim.Close()
+	}
+	if r.witness != nil {
+		_ = r.witness.Close()
+	}
+}
+
+// witnessPath is the authoritative journal's directory inside the host path.
+func (r *Runner) witnessPath() string {
+	return filepath.Join(r.cfg.AuditDir, ledger.WitnessDirName)
+}
+
+// append writes one record to the authoritative witness journal and, once the
+// claim's journal is writable, mirrors the suffix into it. The witness journal is
+// always written first: a crash between the two leaves the mirror an exact
+// prefix of it, which is what a restore checks. Nothing ever reaches the mirror
+// that the witness journal does not hold.
+//
+// The mirror receives the whole suffix rather than only the record just built,
+// because an append that crosses a segment target writes a segment-start record
+// first: the mirror has to follow that boundary too, or its own chain would skip
+// a record and stop being a prefix.
+func (r *Runner) append(kind chain.Kind, epoch int, id *chain.Ident, payload any) (chain.Record, error) {
+	record, err := r.witness.Append(kind, epoch, id, payload)
+	if err != nil {
+		return chain.Record{}, err
+	}
+	if err := r.mirrorSuffix(); err != nil {
+		return chain.Record{}, err
+	}
+	return record, nil
+}
+
+// takeOwnership makes the claim's journal writable and catches it up. It is only
+// called once the claim that journal belongs to is proved, because a restore is
+// decided against the prefix the volume was captured at and mirroring first
+// would overwrite it -- leaving a failed restore unreadable and a passing one
+// uncheckable.
+func (r *Runner) takeOwnership() error {
+	r.mirroring = true
+	if err := r.mirrorSuffix(); err != nil {
+		return err
+	}
+	if err := r.recordClaimRepair(); err != nil {
+		return err
+	}
+	// A repair record is evidence like any other, so the run never ends with a ledger that is
+	// behind the journal it describes.
+	return r.catchUpLedger()
+}
+
+// catchUpLedger materializes the state the witness journal implies at its head. It is a no-op
+// when the ledger already agrees, when there is no journal to replay yet, and when there is no
+// ledger at all: materializing one beside a block marker would break the digest binding the
+// marker holds, and refusing is what brings a missing ledger back, not this.
+func (r *Runner) catchUpLedger() error {
+	if r.witness.Empty() || r.store.Ledger == nil {
+		return nil
+	}
+	head, err := ledger.Replay(r.witness, r.witness.Head().Seq)
+	if err != nil {
+		return err
+	}
+	if head.AuditSeq == r.store.Ledger.AuditSeq {
+		r.state = head
+		return nil
+	}
+	return r.persist(head)
+}
+
+// mirrorSuffix copies every witness record the claim's journal has not seen, and
+// does nothing while the claim's journal is held read-only. It is deliberately not
+// where repairs are recorded: a repair record is itself an append, so recording it
+// from here would recurse.
+//
+// It is idempotent: the claim's head decides where the copy starts, so a run that
+// was interrupted mid-catch-up simply resumes.
+func (r *Runner) mirrorSuffix() error {
+	if !r.mirroring {
+		return nil
+	}
+	for _, record := range r.witness.After(r.claim.Head().Seq) {
+		if err := r.claim.AppendRecord(record); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// prefixProblem reports why the claim's own journal cannot serve as the
+// data-side prefix of the witness journal, or the empty string when it can. The
+// witness journal is authoritative and the claim's journal is its mirror, so a
+// snapshot may leave the claim shorter but never different.
+func (r *Runner) prefixProblem() string {
+	switch {
+	case r.witness.Empty() && r.claim.Empty():
+		return ""
+	case r.witness.Empty():
+		return fmt.Sprintf("the witness journal %s holds no record but the claim's journal %s holds %d: the history the audit proved is gone",
+			r.witnessPath(), r.cfg.DataDir, r.claim.Len())
+	case r.claim.Empty():
+		return fmt.Sprintf("the claim's journal %s holds no record but the witness journal holds %d: the data carries none of the history the audit proved",
+			r.cfg.DataDir, r.witness.Len())
+	}
+	if seq := r.claim.FirstMismatch(r.witness); seq != 0 {
+		return fmt.Sprintf("the claim's journal %s stops matching the witness journal at record %d of %d: the two do not describe one history",
+			r.cfg.DataDir, seq, r.witness.Len())
+	}
+	return ""
+}
+
+// freshStart stops without writing anything. The evidence on disk does not
+// describe one continuous history and this build cannot turn it into a witness
+// journal: repairing it would mean discarding evidence, so the only documented
+// way forward is a new environment.
+func (r *Runner) freshStart(outcome, reason string) error {
+	if outcome == "" {
+		outcome = ledger.OutcomeFail
+	}
+	r.logger.Error("audit stopped", "outcome", outcome, "reason", reason)
+	return &Finding{
+		AuditID: r.newAuditID(outcome, reason),
+		Outcome: outcome,
+		Reason:  reason,
+		Advice:  r.freshStartAdvice(),
+	}
+}
+
+// freshStartAdvice is how an operator starts over when the evidence on disk
+// cannot be turned into one continuous history.
+func (r *Runner) freshStartAdvice() []string {
+	return []string{
+		fmt.Sprintf("this build keeps the authoritative witness journal under %s and will not infer one from %s, a block marker or an archive",
+			r.witnessPath(), ledger.FileName),
+		fmt.Sprintf("start fresh: move %s aside by hand, create the claim's volume again and let the audit record a new baseline",
+			r.cfg.AuditDir),
+		"nothing was deleted or rewritten: the ledger, marker, archives and original backups are exactly as they were",
+	}
 }
 
 // capacity turns a byte-cap refusal into the report an operator acts on,
@@ -286,10 +540,10 @@ func (r *Runner) capacity(err error) error {
 	if !errors.As(err, &refused) {
 		return err
 	}
-	capName, options := r.capacityAdvice(refused.Dir)
+	mount, capName, options := r.capacityAdvice(refused.Dir)
 	return &CapacityStop{
 		Cap:     capName,
-		Dir:     refused.Dir,
+		Dir:     mount,
 		Budget:  refused.Budget,
 		Used:    refused.Used,
 		Need:    refused.Need,
@@ -298,48 +552,81 @@ func (r *Runner) capacity(err error) error {
 	}
 }
 
-// capacityAdvice names the setting that bounds dir and the ways an operator can
-// make room deliberately. The audit itself never reclaims space.
-func (r *Runner) capacityAdvice(dir string) (string, []string) {
-	if dir == r.cfg.AuditDir {
-		return config.EnvMaxAuditBytes, []string{
+// capacityAdvice names the mount dir belongs to, the setting that bounds it and
+// the ways an operator can make room deliberately. The audit itself never
+// reclaims space.
+func (r *Runner) capacityAdvice(dir string) (string, string, []string) {
+	if dir == r.cfg.AuditDir || dir == r.witnessPath() {
+		return r.cfg.AuditDir, config.EnvMaxAuditBytes, []string{
 			"raise " + config.EnvMaxAuditBytes + " in the workload's values and restart",
 			"copy an " + ledger.ArchivePrefix + "<audit id> directory off the host path and then remove it there yourself; it stops counting against the cap once it is gone, and nothing else in the audit removes an archive",
 		}
 	}
-	return config.EnvMaxDataBytes, []string{
+	return r.cfg.DataDir, config.EnvMaxDataBytes, []string{
 		"raise " + config.EnvMaxDataBytes + " in the workload's values and restart",
-		"the log is append-only evidence, so removing part of it by hand breaks the hash chain: the audit offers no way to reclaim its bytes",
+		"the claim's journal is append-only evidence, so removing part of it by hand breaks the hash chain: the audit offers no way to reclaim its bytes",
 	}
 }
 
-// recordRepair turns a torn tail into evidence: the bytes the first append is
-// about to drop are named in the log before they go, so a repair is never a
-// silent truncation. It is a no-op when no tail was interrupted, and it is
-// skipped while the log holds no record at all, because a `repair` record would
+// recordWitnessRepair turns an interrupted append into evidence: the bytes the
+// next append is about to drop are named in the witness journal, and therefore
+// mirrored into the claim's journal, so a repair is never a silent truncation.
+//
+// The two journals are handled separately because they are writable at different
+// times. The witness tail is named before any action appends anything, since the
+// very next append drops it. The claim's tail is only named once the claim's
+// journal is this run's to write: dropping it is a write, and a restore has to
+// keep the bytes it arrived with.
+func (r *Runner) recordWitnessRepair() error {
+	return r.recordRepair(ledger.WitnessDirName, r.witness)
+}
+
+// recordClaimRepair names an interrupted append in the claim's journal, once that
+// journal is this run's to write.
+func (r *Runner) recordClaimRepair() error {
+	return r.recordRepair("claim", r.claim)
+}
+
+// recordRepair names one journal's interrupted append and then drops it. Nothing is
+// recorded while the journal holds no record at all, because a repair record would
 // then be the only record and there is no epoch to attach it to.
-func (r *Runner) recordRepair() error {
-	repair := r.log.Repair()
-	if repair == nil || r.log.Empty() {
+func (r *Runner) recordRepair(journal string, log *chain.Log) error {
+	repair := log.Repair()
+	if repair == nil {
+		return nil
+	}
+	if r.witness.Empty() {
+		r.logger.Warn("interrupted first append is dropped without a repair record: the witness journal holds no record to attach one to",
+			"journal", journal)
 		return nil
 	}
 
 	payload := tornTailRepair{
+		Journal:      journal,
 		Segment:      repair.Segment,
 		DroppedBytes: repair.DroppedBytes,
 		DroppedSeq:   repair.DroppedSeq,
 	}
-	record, err := r.log.Append(chain.KindTornTailRepair, r.log.Head().Epoch, nil, payload)
+	// The truncation is durable before the record that describes it.
+	if err := log.DropRepair(); err != nil {
+		return err
+	}
+	record, err := r.append(chain.KindTornTailRepair, r.witness.Head().Epoch, nil, payload)
 	if err != nil {
 		return err
 	}
-	r.logger.Warn("torn tail recorded", "seq", record.Seq, "segment", payload.Segment,
-		"dropped_bytes", payload.DroppedBytes, "dropped_seq", payload.DroppedSeq)
+	r.logger.Warn("torn tail recorded", "journal", journal, "seq", record.Seq,
+		"segment", payload.Segment, "dropped_bytes", payload.DroppedBytes,
+		"dropped_seq", payload.DroppedSeq)
 	return nil
 }
 
-// tornTailRepair is the payload of a torn-tail-repair record.
+// tornTailRepair is the payload of a torn-tail-repair record. Journal names
+// which of the two journals lost the bytes: a torn witness tail is this process
+// crashing mid-append, while a torn claim tail is a mirror a snapshot captured
+// mid-write, or a mirror whose whole record the witness journal still holds.
 type tornTailRepair struct {
+	Journal      string `json:"journal"`
 	Segment      string `json:"segment"`
 	DroppedBytes int64  `json:"droppedBytes"`
 	DroppedSeq   uint64 `json:"droppedSeq"`
@@ -363,6 +650,13 @@ func (r *Runner) startEpoch(ctx context.Context) error {
 	if problem != nil {
 		return r.refuse(ctx, problem.Outcome, problem.Reason, "", problem.Details)
 	}
+	// Both mounts are empty, so this run owns the claim's journal from its first
+	// record. Taking ownership before the epoch-init keeps the first record on the
+	// host path first, and leaves the claim's mount untouched when the claim cannot
+	// be read.
+	if err := r.takeOwnership(); err != nil {
+		return err
+	}
 
 	payload := ledger.EpochInitPayload{
 		Epoch:             1,
@@ -385,11 +679,11 @@ func (r *Runner) startEpoch(ctx context.Context) error {
 		r.logger.Info("baseline", "note", claim.NoSourceReason)
 	}
 
-	record, err := r.log.Append(chain.KindEpochInit, 1, &payload.PVC, payload)
+	record, err := r.append(chain.KindEpochInit, 1, &payload.PVC, payload)
 	if err != nil {
 		return err
 	}
-	state, err := ledger.Replay(r.log, record.Seq)
+	state, err := ledger.Replay(r.witness, record.Seq)
 	if err != nil {
 		return err
 	}
@@ -403,27 +697,42 @@ func (r *Runner) startEpoch(ctx context.Context) error {
 
 // resumeEpoch continues the current epoch. A claim whose UID the ledger already
 // knows resumes without re-verification; a different UID must be verified
-// against the associations the chain proved.
+// against the associations the chain proved, before its journal is written.
 func (r *Runner) resumeEpoch(ctx context.Context, decision ledger.Decision) error {
-	matches, head, err := r.store.MatchesChain(r.log)
+	matches, head, err := r.store.MatchesJournal(r.witness)
 	switch {
 	case err != nil:
 		return err
 	case !matches:
 		return r.refuse(ctx, ledger.OutcomeFail,
-			fmt.Sprintf("%s does not match the audit log at position %d: the ledger content was changed outside this process",
+			fmt.Sprintf("%s does not match the witness journal at position %d: the ledger content was changed outside this process",
 				ledger.FileName, r.store.Ledger.AuditSeq), "", nil)
 	case head != nil && (head.Epoch != r.store.Ledger.Epoch || head.AuditSeq != r.store.Ledger.AuditSeq):
-		r.logger.Info("resume", "note", "ledger is behind the audit log; replaying the missing records",
+		r.logger.Info("resume", "note", "ledger is behind the witness journal; replaying the missing records",
 			"ledger_seq", r.store.Ledger.AuditSeq, "audit_seq", head.AuditSeq)
 		if err := r.persist(head); err != nil {
 			return err
 		}
 	}
 
+	// The claim is resolved before anything is written about it, and before its own
+	// journal becomes writable: whether this is the claim the ledger describes or a
+	// restore decides whether that journal may be touched at all.
+	claim, problem := restore.ResolveClaim(ctx, r.api, r.cfg.PodNamespace, r.cfg.PVCName)
+	if problem != nil {
+		return r.refuse(ctx, problem.Outcome, problem.Reason, "", problem.Details)
+	}
+
+	if claim.PVCUID != r.state.PVC.UID {
+		return r.reverify(ctx, claim)
+	}
+
+	if err := r.takeOwnership(); err != nil {
+		return err
+	}
 	if decision.ResolvedBlock && r.store.Block != nil {
 		staleAuditID := r.store.Block.AuditID
-		if _, err := r.log.Append(chain.KindBlockCleared, r.state.Epoch, nil,
+		if _, err := r.append(chain.KindBlockCleared, r.state.Epoch, nil,
 			map[string]string{"auditId": staleAuditID}); err != nil {
 			return err
 		}
@@ -434,59 +743,74 @@ func (r *Runner) resumeEpoch(ctx context.Context, decision ledger.Decision) erro
 			"audit_id", staleAuditID)
 	}
 
-	claim, problem := restore.ResolveClaim(ctx, r.api, r.cfg.PodNamespace, r.cfg.PVCName)
-	if problem != nil {
-		return r.refuse(ctx, problem.Outcome, problem.Reason, "", problem.Details)
-	}
-
-	if claim.PVCUID == r.state.PVC.UID {
-		r.logger.Info("resume", "epoch", r.state.Epoch, "claim", r.state.PVC.String(),
-			"note", "same claim uid as the ledger; no re-verification required", "ledger", r.state.Describe())
-		return r.watch(ctx)
-	}
-
-	return r.reverify(ctx, claim)
+	r.logger.Info("resume", "epoch", r.state.Epoch, "claim", r.state.PVC.String(),
+		"note", "same claim uid as the ledger; no re-verification required", "ledger", r.state.Describe())
+	return r.watch(ctx)
 }
 
 // reverify verifies a claim whose UID is new to the ledger, then adopts it as
 // the next epoch. Adopting through an epoch-init record is what keeps the
-// ledger a pure function of the chain: the new claim identity is evidence, not
-// a mutable field.
+// ledger a pure function of the journal: the new claim identity is evidence,
+// not a mutable field.
+//
+// The restore is decided from two independent things: the associations the
+// witness journal proved and re-reads through the API, and the claim's own
+// journal, which serve proved to be an intact prefix of the witness journal
+// before anything was decided. The volume's data was captured at that prefix's
+// last record -- which is why the association the host recorded after the
+// snapshot is expected to be missing from the restored volume, and why that
+// expected absence is not a rollback.
+//
+// Nothing is written to the claim's journal until both hold and the next epoch is
+// durable: mirroring the suffix first would overwrite the prefix the verdict is
+// decided against, and would leave a failed restore unreadable.
 func (r *Runner) reverify(ctx context.Context, claim *restore.Claim) error {
-	result, err := restore.Verify(ctx, r.api, r.state, r.cfg.PodNamespace, r.cfg.PVCName)
+	verification, err := r.pendingVerification(claim)
 	if err != nil {
 		return err
 	}
-	verification := ledger.Verification{
-		AuditID: r.newAuditID(result.Outcome, result.Reason),
-		Outcome: result.Outcome,
-		Reason:  result.Reason,
-		Epoch:   r.state.Epoch,
-	}
-	if result.Source != nil {
-		verification.Volume = result.Source.BackupVolume
-		verification.Backup = result.Source.BackupName
-	}
-
-	record, err := r.log.Append(chain.KindVerification, r.state.Epoch, &r.state.PVC, verification)
-	if err != nil {
-		return err
-	}
-
-	if result.Outcome != ledger.OutcomePass {
-		details := append([]string{}, result.Details...)
+	var details []string
+	if verification == nil {
+		result, err := r.verifyRestore(ctx)
+		if err != nil {
+			return err
+		}
+		details = append([]string(nil), result.Details...)
 		if result.Source != nil {
 			details = append(details, "restore source "+result.Source.Handle)
 		}
-		return r.refuse(ctx, result.Outcome, result.Reason, verification.AuditID, details)
+		if r.taken.ClaimRecords < r.taken.WitnessRecords {
+			details = append(details, r.taken.describe())
+		}
+		prefix := r.taken.prefix(r.claim.Head().Hash)
+		verification = &ledger.Verification{
+			AuditID: r.newAuditID(result.Outcome, result.Reason),
+			Outcome: result.Outcome,
+			Reason:  result.Reason,
+			Epoch:   r.state.Epoch,
+			Claim:   claim.PVCUID,
+			Prefix:  &prefix,
+		}
+		if result.Source != nil {
+			verification.Volume = result.Source.BackupVolume
+			verification.Backup = result.Source.BackupName
+		}
+		// The verdict is durable before anything else, and before a byte reaches the
+		// claim's journal, so the failure paths below never have to undo a write.
+		record, err := r.append(chain.KindVerification, r.state.Epoch, &r.state.PVC, verification)
+		if err != nil {
+			return err
+		}
+		verification.Seq = record.Seq
 	}
 
-	// Catch the materialized ledger up to the verification record before
-	// adopting the new epoch, so both records are in the chain in order.
-	if _, err := ledger.Replay(r.log, record.Seq); err != nil {
-		return err
+	if verification.Outcome != ledger.OutcomePass {
+		return r.refuse(ctx, verification.Outcome, verification.Reason, verification.AuditID, details)
 	}
 
+	// The epoch transition is durable before the mirror moves, so a crash before it
+	// leaves the volume exactly as it arrived: the retry records the same prefix,
+	// reuses this verdict, and never moves the boundary.
 	payload := ledger.EpochInitPayload{
 		Epoch:             r.state.Epoch + 1,
 		Reason:            "restore-verified",
@@ -496,7 +820,7 @@ func (r *Runner) reverify(ctx context.Context, claim *restore.Claim) error {
 		LonghornNamespace: r.cfg.LonghornNamespace,
 		RecurringJob:      r.cfg.RecurringJob,
 		NoRestore:         claim.Source == nil,
-		Verified:          &verification,
+		Verified:          verification,
 	}
 	if claim.Source != nil {
 		payload.Baseline = &ledger.Association{
@@ -514,21 +838,82 @@ func (r *Runner) reverify(ctx context.Context, claim *restore.Claim) error {
 	}
 	payload.Archived = r.state.Archived
 
-	initRecord, err := r.log.Append(chain.KindEpochInit, payload.Epoch, &payload.PVC, payload)
+	initRecord, err := r.append(chain.KindEpochInit, payload.Epoch, &payload.PVC, payload)
 	if err != nil {
 		return err
 	}
-	state, err := ledger.Replay(r.log, initRecord.Seq)
+	state, err := ledger.Replay(r.witness, initRecord.Seq)
 	if err != nil {
 		return err
 	}
 	if err := r.persist(state); err != nil {
 		return err
 	}
-	r.logger.Info("verification", "outcome", result.Outcome, "audit_id", verification.AuditID,
+
+	// Both halves are proved and the epoch that expects this volume is durable, so the
+	// suffix is the transition itself rather than a repair: the volume catches up with
+	// the history the host never stopped recording.
+	if err := r.takeOwnership(); err != nil {
+		return err
+	}
+	r.logger.Info("verification", "outcome", verification.Outcome, "audit_id", verification.AuditID,
 		"epoch", state.Epoch, "claim", state.PVC.String(), "volume", state.Volume,
-		"reason", result.Reason)
+		"reason", verification.Reason, "pre_restore_prefix", prefixOf(verification))
 	return r.watch(ctx)
+}
+
+// verifyRestore decides the restore from the newest evidence the witness journal
+// holds. verify reports against the same state through the same function, so the
+// two commands cannot reach different verdicts.
+func (r *Runner) verifyRestore(ctx context.Context) (restore.Result, error) {
+	current, err := r.currentState()
+	if err != nil {
+		return restore.Result{}, err
+	}
+	return restore.Verify(ctx, r.api, current, r.cfg.PodNamespace, r.cfg.PVCName)
+}
+
+// pendingVerification is the PASS verdict this claim already has, left behind by
+// a crash after the verification record and before the epoch that consumes it.
+// Reusing it is what makes the transition resumable instead of re-decided: the
+// verdict, its audit id and the pre-restore checkpoint it names all stay exactly
+// where the crashed run put them. A record that is not the journal's head, names
+// another epoch, names another claim, or was decided against a different prefix
+// does not match, so a later restore cannot borrow an earlier verdict.
+func (r *Runner) pendingVerification(claim *restore.Claim) (*ledger.Verification, error) {
+	record, found := r.witness.Last(chain.KindVerification)
+	if !found || record.Seq != r.witness.Head().Seq {
+		return nil, nil
+	}
+	var verification ledger.Verification
+	if err := record.PayloadAs(&verification); err != nil {
+		return nil, err
+	}
+	switch {
+	case verification.Outcome != ledger.OutcomePass:
+		return nil, nil
+	case verification.Epoch != r.state.Epoch:
+		return nil, nil
+	case verification.Claim != claim.PVCUID:
+		return nil, nil
+	case verification.Prefix == nil:
+		return nil, nil
+	case verification.Prefix.Records != r.claim.Len():
+		return nil, nil
+	case verification.Prefix.Head != r.claim.Head().Hash:
+		return nil, nil
+	}
+	r.logger.Info("verification", "note", "reusing the verdict a previous run recorded before it stopped",
+		"audit_id", verification.AuditID, "pre_restore_prefix", verification.Prefix.String())
+	return &verification, nil
+}
+
+// prefixOf renders the pre-restore checkpoint a verification names.
+func prefixOf(verification *ledger.Verification) string {
+	if verification.Prefix == nil {
+		return "unrecorded"
+	}
+	return verification.Prefix.String()
 }
 
 // recoverEpoch consumes an authorized archive rename: it records the recovery,
@@ -540,11 +925,17 @@ func (r *Runner) recoverEpoch(ctx context.Context, decision ledger.Decision) err
 	if problem != nil {
 		return r.refuse(ctx, problem.Outcome, problem.Reason, decision.AuditID, problem.Details)
 	}
+	// The rename is the operator saying this epoch is over and the claim in front of
+	// the audit is the one to continue with, which is what makes its journal writable.
+	// The archive keeps the evidence the epoch was ended on.
+	if err := r.takeOwnership(); err != nil {
+		return err
+	}
 
 	archived := decision.ArchivedLedger
 	epoch := archived.Epoch + 1
 
-	recoveryRecord, err := r.log.Append(chain.KindRecovery, archived.Epoch, nil, map[string]any{
+	recoveryRecord, err := r.append(chain.KindRecovery, archived.Epoch, nil, map[string]any{
 		"auditId":      decision.AuditID,
 		"archive":      decision.Archive,
 		"ledgerDigest": decision.ArchivedDigest,
@@ -589,11 +980,11 @@ func (r *Runner) recoverEpoch(ctx context.Context, decision ledger.Decision) err
 		payload.Associations = append(payload.Associations, inherited)
 	}
 
-	initRecord, err := r.log.Append(chain.KindEpochInit, epoch, &payload.PVC, payload)
+	initRecord, err := r.append(chain.KindEpochInit, epoch, &payload.PVC, payload)
 	if err != nil {
 		return err
 	}
-	state, err := ledger.Replay(r.log, initRecord.Seq)
+	state, err := ledger.Replay(r.witness, initRecord.Seq)
 	if err != nil {
 		return err
 	}
@@ -602,7 +993,7 @@ func (r *Runner) recoverEpoch(ctx context.Context, decision ledger.Decision) err
 	}
 	// Journal first: the clearing record precedes the removal, so a crash in
 	// between leaves a marker the next start can settle.
-	if _, err := r.log.Append(chain.KindBlockCleared, epoch, nil,
+	if _, err := r.append(chain.KindBlockCleared, epoch, nil,
 		map[string]string{"auditId": decision.AuditID}); err != nil {
 		return err
 	}
@@ -618,23 +1009,28 @@ func (r *Runner) recoverEpoch(ctx context.Context, decision ledger.Decision) err
 // refuse records a finding and stops. The block marker is written only when a
 // ledger exists, because the archive rename it prints is the only documented
 // way forward -- a finding with nothing to archive is reported without one.
+//
+// It writes to the host path only while the claim's journal is read-only, which
+// is the case whenever the finding is about a restore: the volume keeps the
+// prefix the verdict was reached against, byte for byte, so the failure stays
+// readable and the next attempt is decided on the same evidence.
 func (r *Runner) refuse(ctx context.Context, outcome, reason, auditID string, details []string) error {
 	if outcome == "" {
 		outcome = ledger.OutcomeFail
 	}
 
-	// Materialize the ledger the chain already implies. This invents nothing:
+	// Materialize the ledger the journal already implies. This invents nothing:
 	// it makes the evidence an operator has to archive exist on disk, and the
 	// run still refuses afterwards.
-	if r.store.Ledger == nil && !r.log.Empty() {
-		state, err := ledger.Replay(r.log, r.log.Head().Seq)
+	if r.store.Ledger == nil && !r.witness.Empty() {
+		state, err := ledger.Replay(r.witness, r.witness.Head().Seq)
 		if err != nil {
 			return err
 		}
 		if err := r.persist(state); err != nil {
 			return err
 		}
-		r.logger.Warn("ledger", "note", "ledger was missing; materialized it from the audit log before refusing")
+		r.logger.Warn("ledger", "note", "ledger was missing; materialized it from the witness journal before refusing")
 	}
 	if r.store.Ledger == nil {
 		if auditID == "" {
@@ -647,7 +1043,7 @@ func (r *Runner) refuse(ctx context.Context, outcome, reason, auditID string, de
 	if auditID == "" {
 		auditID = r.newAuditID(outcome, reason)
 	}
-	record, found, err := ledger.BlockRecord(r.log, auditID)
+	record, found, err := ledger.BlockRecord(r.witness, auditID)
 	if err != nil {
 		return err
 	}
@@ -659,11 +1055,11 @@ func (r *Runner) refuse(ctx context.Context, outcome, reason, auditID string, de
 			Reason:  reason,
 			Archive: archive,
 			Digest:  r.store.Digest(),
-			FromSeq: r.log.Head().Seq,
+			FromSeq: r.witness.Head().Seq,
 			Volume:  r.store.Ledger.Volume,
 			Backup:  backupOf(r.store.Ledger),
 		}
-		record, err = r.log.Append(chain.KindBlock, r.store.Ledger.Epoch, &r.store.Ledger.PVC, payload)
+		record, err = r.append(chain.KindBlock, r.store.Ledger.Epoch, &r.store.Ledger.PVC, payload)
 		if err != nil {
 			return err
 		}
@@ -752,7 +1148,7 @@ func (r *Runner) newAuditID(outcome, reason string) string {
 			fmt.Sprint(state.Epoch), state.PVC.Namespace, state.PVC.Name, state.PVC.UID,
 			state.Volume, state.AuditHead)
 	}
-	if head := r.log.Head(); head.Hash != "" {
+	if head := r.witness.Head(); head.Hash != "" {
 		parts = append(parts, fmt.Sprint(head.Seq), head.Hash)
 	}
 	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
