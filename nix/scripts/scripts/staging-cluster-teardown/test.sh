@@ -7,6 +7,10 @@
 # needed and nothing outside a throwaway directory is touched. The stand-ins
 # model what the backup gate has to survive:
 #
+#   - the host's answer to the helper's read-only status query, which decides whether
+#     the run has anything to do at all: a cluster that is gone, a stopped server with
+#     either data directory still there, orphan processes beside a running server, a
+#     helper that cannot answer, and a report this script cannot read;
 #   - the host's own answer to the identity probe: the names it answers to and the
 #     addresses it holds, one of which the context's API server has to be -- plus a
 #     probe that fails outright and answers that carry no name or no address;
@@ -35,7 +39,8 @@
 #     association, absent, blocked by a finding, and recording another volume.
 #
 # Every case asserts the same invariant: unless the gate proved every selected
-# backup, the ssh stand-in never saw a `stop` or a `teardown`.
+# backup -- or the host reported the cluster already gone -- the ssh stand-in never saw
+# a `stop` or a `teardown`.
 #
 # Nothing here needs a cluster, network, Nix, Git, agent-validate or a project
 # formatter or linter. Assertion helpers always return 0 and only count
@@ -668,6 +673,23 @@ set -uo pipefail
 CASE="${STUB_CASE:?}"
 printf '%s\n' "$*" >>"$CASE/ssh.log"
 case " $* " in
+# The teardown asks the helper what is left of the cluster before it asks for a
+# kubeconfig. `fail` stands in for a helper that cannot answer at all -- an older
+# helper, an unsupported subcommand, a host that stops answering -- and
+# host-status.txt answers verbatim anything these cases need to model.
+*" /etc/staging-rke2-helper status "*)
+  if [[ -f "$CASE/host-status" && "$(cat "$CASE/host-status")" == "fail" ]]; then
+    printf 'error: unknown subcommand: status\n' >&2
+    exit 2
+  fi
+  if [[ -f "$CASE/host-status.txt" ]]; then
+    cat "$CASE/host-status.txt"
+    exit 0
+  fi
+  # The default: a cluster that is up, with its data directories, which is what keeps
+  # every other case on the backup gate.
+  printf 'service=active\nprocesses=2\ndata-dir-rke2=present\ndata-dir-longhorn=present\nstate=present\n'
+  ;;
 # The gate asks the host what it calls itself. identity-probe=fail stands in for a
 # host that cannot be asked at all; remote-identity.txt is the answer otherwise.
 *" addr show scope global "*)
@@ -880,6 +902,28 @@ expect_helper_ran() {
   else
     fail_case "$1 (helper order was '${order:-nothing}')"
     sed_show_output
+  fi
+}
+
+# expect_status_queried DESCRIPTION - the host was asked, read-only, what is left of
+# the cluster.
+expect_status_queried() {
+  if grep -qF -- '/etc/staging-rke2-helper status' "$CASE/ssh.log"; then
+    pass "$1"
+  else
+    fail_case "$1 (the host was never asked for its status report)"
+    sed_show_output
+  fi
+}
+
+# expect_no_cluster_call DESCRIPTION - no API call was made, so the run needed neither
+# a kubeconfig nor the cluster.
+expect_no_cluster_call() {
+  if [[ -s "$CASE/kubectl.log" ]]; then
+    fail_case "$1 (kubectl was called: $(head -n 1 "$CASE/kubectl.log"))"
+    sed_show_output
+  else
+    pass "$1"
   fi
 }
 
@@ -1755,6 +1799,130 @@ run_teardown
 expect_rc 1 "address-less node: a node reporting no address is unproven, not a match"
 expect_contains "reports the address(es) 'none'" "address-less node: the report says it reported none"
 expect_helper_never_ran "address-less node: nothing is stopped"
+
+# 31. The host reports the cluster already gone: a successful no-op. Nothing is
+#     stopped, torn down or backed up, and the run needs no kubeconfig at all -- it is
+#     given one that does not exist.
+new_case already-torn-down
+cat >"$CASE/host-status.txt" <<'EOF'
+service=inactive
+processes=0
+data-dir-rke2=absent
+data-dir-longhorn=absent
+state=absent
+EOF
+: >"$CASE/ssh.log"
+RC=0
+PERSONAL_MONOREPO_LOCATION="$WORK" \
+  STAGING_CLUSTER_TEARDOWN_KUBECTL="$CASE/no-such-kubectl" \
+  "$SCRIPT" >"$CASE/out.log" 2>&1 || RC=$?
+tr -d '\033' <"$CASE/out.log" >"$CASE/clean.log"
+expect_rc 0 "already torn down: the run succeeds"
+expect_contains "is already torn down" "already torn down: the report says so"
+expect_contains "nothing was stopped, nothing was backed up and nothing was deleted" \
+  "already torn down: the report says nothing was touched"
+expect_status_queried "already torn down: the host was asked first"
+expect_no_cluster_call "already torn down: the run needed no kubeconfig at all"
+expect_helper_never_ran "already torn down: nothing is stopped or torn down"
+
+# 32. A stopped server with the RKE2 data directory still there: a half-finished
+#     teardown, refused with nothing deleted and the gate never reached.
+new_case stopped-with-rke2-data
+cat >"$CASE/host-status.txt" <<'EOF'
+service=inactive
+processes=0
+data-dir-rke2=present
+data-dir-longhorn=absent
+state=incomplete
+EOF
+run_teardown
+expect_rc 1 "stopped with data left: the run refuses"
+expect_contains "neither running nor confirmed gone" "stopped with data left: the report says why"
+expect_contains "data-dir-rke2=present" "stopped with data left: the report names the directory"
+expect_no_cluster_call "stopped with data left: no kubeconfig and no cluster call"
+expect_helper_never_ran "stopped with data left: nothing is stopped or deleted"
+
+# 33. The same with the Longhorn directory, which holds every replica and volume.
+new_case stopped-with-longhorn-data
+cat >"$CASE/host-status.txt" <<'EOF'
+service=failed
+processes=0
+data-dir-rke2=absent
+data-dir-longhorn=present
+state=incomplete
+EOF
+run_teardown
+expect_rc 1 "stopped with Longhorn data left: the run refuses"
+expect_contains "data-dir-longhorn=present" "stopped with Longhorn data left: the report names the directory"
+expect_no_cluster_call "stopped with Longhorn data left: no kubeconfig and no cluster call"
+expect_helper_never_ran "stopped with Longhorn data left: nothing is stopped or deleted"
+
+# 34. A report that calls the cluster gone while its own facts say otherwise is not
+#     believed: the facts decide, not the state word.
+new_case contradictory-absent
+cat >"$CASE/host-status.txt" <<'EOF'
+service=inactive
+processes=0
+data-dir-rke2=absent
+data-dir-longhorn=present
+state=absent
+EOF
+run_teardown
+expect_rc 1 "contradictory report: a state=absent that its facts contradict is refused"
+expect_contains "data-dir-longhorn=present" "contradictory report: the report names what is left"
+expect_helper_never_ran "contradictory report: nothing is stopped or deleted"
+
+# 35. A running cluster with orphan processes left over from an earlier stop still
+#     goes through the backup gate: the status report only decides whether there is
+#     anything to do, never whether the gate may be skipped.
+new_case running-with-orphans
+cat >"$CASE/host-status.txt" <<'EOF'
+service=active
+processes=3
+data-dir-rke2=present
+data-dir-longhorn=present
+state=present
+EOF
+run_teardown
+expect_rc 0 "running with orphan processes: the gate runs and the teardown completes"
+expect_status_queried "running with orphan processes: the host was asked first"
+expect_contains "is still there" "running with orphan processes: the report says the cluster is there"
+expect_contains "is backed up by RecurringJob longhorn-backup-frequent" \
+  "running with orphan processes: the backup gate ran"
+expect_helper_ran "running with orphan processes: stop, then teardown"
+
+# 36. A helper that cannot answer the status query at all -- one installed before the
+#     subcommand existed, or a host that stopped answering.
+new_case status-helper-failed
+knob host-status fail
+run_teardown
+expect_rc 1 "helper failure: the run refuses rather than guessing"
+expect_contains "status failed on" "helper failure: the report says the query failed"
+expect_contains "unknown subcommand: status" "helper failure: the helper's own error is shown"
+expect_no_cluster_call "helper failure: no kubeconfig and no cluster call"
+expect_helper_never_ran "helper failure: nothing is stopped or deleted"
+
+# 37. Answers this script cannot read: too few lines, and the right shape carrying a
+#     state word it does not know. Neither is ever read as torn down.
+new_case status-short-report
+printf 'state=absent\n' >"$CASE/host-status.txt"
+run_teardown
+expect_rc 1 "short report: an unreadable report is refused"
+expect_contains "did not answer the five key=value lines" "short report: the report says why"
+expect_helper_never_ran "short report: nothing is stopped or deleted"
+
+new_case status-unknown-state-word
+cat >"$CASE/host-status.txt" <<'EOF'
+service=inactive
+processes=0
+data-dir-rke2=absent
+data-dir-longhorn=absent
+state=unclear
+EOF
+run_teardown
+expect_rc 1 "unknown state word: refused"
+expect_contains "reported state='unclear'" "unknown state word: the report quotes it"
+expect_helper_never_ran "unknown state word: nothing is stopped or deleted"
 
 printf '\nstaging-cluster-teardown harness: %d checks, %d failed\n' "$checks" "$failures"
 if [[ "$failures" -ne 0 ]]; then

@@ -769,7 +769,18 @@ anything it runs a fail-closed backup gate over the cluster it is about to
 delete. The contract — what counts as enrolled, what the gate writes, what it
 refuses, and what a pass does not mean — is
 [`scripts/staging-cluster-teardown/README.md`](scripts/staging-cluster-teardown/README.md).
-Five properties matter when changing it:
+
+The gate is not the first thing asked of the host. The helper's read-only
+`status` subcommand runs before it and before a kubeconfig is needed, and its
+answer decides whether the run has anything to do: only a server that is not up,
+no leftover rke2 process and neither data directory present lets the run exit 0
+as "already torn down", and only a server that is up lets it reach the gate. A
+stopped server with data left, an unreadable answer, or a helper predating the
+subcommand ends the run with nothing stopped and nothing deleted. The helper's
+classification is in `nix/mono-flake`'s `staging-rke2.nix`; its own fixture runs
+that exact body against stubs.
+
+Five properties of the gate matter when changing it:
 
 - **The cluster is identified by the machine, not by a name.** The gate's first
   step asks the host at `--target`, over ssh, for the names it answers to and the

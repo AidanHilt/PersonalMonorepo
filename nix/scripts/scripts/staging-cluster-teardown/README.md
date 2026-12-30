@@ -8,8 +8,52 @@ goes with them; only what
 the next `staging-cluster-setup`.
 
 `staging-cluster-teardown --help` is the reference for the flags. This file is
-the contract: what the identity check and the backup gate in front of the
-teardown prove, what they refuse, and what they deliberately do not do.
+the contract: what the status check, the identity check and the backup gate in
+front of the teardown prove, what they refuse, and what they deliberately do not
+do.
+
+## Already torn down: the status check
+
+The first thing asked of the host, over the same ssh command the helper runs
+through, is `staging-rke2-helper status`. It is read-only: it reports the service's
+own state, any process still running out of `/var/lib/rancher/rke2`, and whether
+`/var/lib/rancher/rke2` and `/var/lib/longhorn` exist. It stops no service, kills no
+process and touches no directory. Its answer is exactly five `key=value` lines, in
+this order:
+
+```
+service=<what systemctl is-active reports, or unknown>
+processes=<count, or unreadable>
+data-dir-rke2=<present|absent|unreadable>
+data-dir-longhorn=<present|absent|unreadable>
+state=<absent|present|incomplete>
+```
+
+Only a server that is not up (`inactive` or `failed`), no leftover rke2 process, and
+neither directory present is `absent`. Everything else is either `present` (the
+server is `active`, `reloading`, `activating` or `deactivating`) or `incomplete`.
+
+The run then does one of three things:
+
+- **Nothing left → success.** On `state=absent` the run prints that the cluster is
+already torn down and exits 0 without asking for a kubeconfig or running the backup
+gate: there is nothing to back up and nothing to delete. The facts are checked again
+here, so a report that says `state=absent` while one of them disagrees is refused
+rather than believed.
+- **The server is up → the gate runs, unchanged.** Leftover rke2 processes never make
+a running cluster look gone, and a running cluster still goes through the identity
+check, the backup gate and the teardown described below.
+- **Anything else → refuse.** A stopped server with either data directory still there
+is a half-finished teardown: the run ends non-zero with nothing stopped and nothing
+deleted, and the report names the directory that is left. So does an unreadable
+answer: a state systemd could not report, a `pgrep` that failed instead of finding
+nothing, a path behind a directory this caller cannot search, output that is not
+the five lines above, or a helper that answers `unknown subcommand: status` because
+it was installed before the subcommand existed.
+
+Nothing about this check can make the teardown more destructive: it either skips a
+teardown that has nothing to do, or hands over to the same gate as before, which
+still refuses on everything it refused before.
 
 ## Identity: the context and `--target` are one machine
 
@@ -256,6 +300,10 @@ The gate refuses when:
 - The backup stack itself: the backup plane's Service, Longhorn's backup target
   and credentials, the `restore-scanner` Function with its CSI half, and (on
   staging) `pvc-restore-audit` with its host directory.
+- A `staging-rke2-helper` that carries the `status` subcommand, which means a host
+  rebuilt with `kubernetesAdmin.stagingRke2.enable = true` after that subcommand was
+  added. A helper from before it answers `unknown subcommand: status`, and the run
+  refuses there instead of guessing; rebuild the host and re-run.
 - The `CronJob` Longhorn renders for each enabled `RecurringJob`. A job Longhorn
   has not rendered is a job that backs nothing up, so the gate cannot run it and
   refuses rather than writing the backup itself.
@@ -291,3 +339,15 @@ ever sees a `Snapshot` or `Backup` CR applied, which is the guard that the gate
 clones the job instead of writing one. Every failing case also asserts that the
 helper was never asked to stop or tear down, and the passing cases assert that
 it was asked in that order.
+
+The status check has its own cases: a host reporting nothing left (which must
+succeed with no kubeconfig at all, asserted by running with a `kubectl` path that
+does not exist), a stopped server with either data directory still there, a
+report whose `state=absent` its own facts contradict, a running cluster with
+orphan processes (which still reaches the backup gate), a helper that cannot
+answer, a report of the wrong shape, and a state word the script does not know.
+Every case where the check refuses also asserts that no API call was made and
+that the helper was never asked to stop or tear down. The classification that
+produces those reports is covered on its own by the mono-flake's
+`staging-rke2-helper-status` check, which runs the helper's exact body against
+stub `systemctl`/`pgrep` binaries.

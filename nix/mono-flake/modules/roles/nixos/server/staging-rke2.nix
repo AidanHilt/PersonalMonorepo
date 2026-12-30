@@ -15,7 +15,10 @@
 # script-driven over SSH -- nix/scripts' staging-cluster-setup and
 # staging-cluster-teardown run `sudo /etc/<helper> start|stop|teardown`,
 # because teardown wipes the data directory and the bootstrap manifests have
-# to come back on the next start without a reboot.
+# to come back on the next start without a reboot. The helper's read-only
+# `status` subcommand is what staging-cluster-teardown asks before it needs a
+# kubeconfig: a host rebuilt before that subcommand existed answers it with
+# "unknown subcommand", and the teardown then refuses rather than guessing.
 #
 # The cluster NEVER starts at boot. This host is a shared desktop and gaming
 # machine, so services.rke2's default boot wiring is forced off below and the
@@ -361,6 +364,13 @@ let
                  so the data is never wiped out from under a live process. The
                  staging cluster is ephemeral: this destroys every Longhorn
                  volume and every PVC's data on it.
+      status     Report, read-only, what is left of the cluster as key=value
+                 lines: service=, processes=, data-dir-rke2=,
+                 data-dir-longhorn= and a closing state= of absent (nothing at
+                 all is left), present (the server is up, or on its way up or
+                 down) or incomplete (anything else, including an answer that
+                 could not be read). staging-cluster-teardown asks this before
+                 anything else, so an already torn down host is a no-op.
       kubectl    Run the host's standalone `kubectl` against this node's admin
                  kubeconfig, e.g. `kubectl get nodes`. staging-cluster-setup
                  waits for the node to report Ready through this.
@@ -478,6 +488,81 @@ let
       echo "==> ports 2379/6443/9345 are free and no rke2 processes remain"
     }
 
+    # entry_state PATH - present, absent or unreadable. A path stat cannot answer
+    # for is never absent, and the caller stops on anything but absent.
+    #
+    # rke2-status: begin
+    entry_state() {
+      local parent
+      parent="$(dirname -- "$1")"
+      if [[ -e "$1" ]]; then
+        printf 'present'
+        return 0
+      fi
+      if [[ -d "$parent" ]] && [[ ! -x "$parent" ]]; then
+        printf 'unreadable'
+        return 0
+      fi
+      printf 'absent'
+    }
+
+    # cluster_status SERVICE DATA_DIR LONGHORN_DIR PGREP - what this host still
+    # carries of the cluster, as key=value lines: service=, processes=,
+    # data-dir-rke2=, data-dir-longhorn=, state=. Only a server that is not up, no
+    # leftover rke2 process and neither directory present is state=absent; a server
+    # that is up or on its way up or down is state=present; everything else,
+    # including an answer that could not be read, is state=incomplete.
+    cluster_status() {
+      local service="$1" data_dir="$2" longhorn_dir="$3" pgrep_bin="$4"
+      local service_state="" processes="" pgrep_rc=0 state="incomplete"
+      local rke2_data="" longhorn_data=""
+      local pids="" pid="" count=0
+
+      service_state="$(systemctl is-active "$service" 2>/dev/null || true)"
+      if [[ -z "$service_state" ]]; then
+        service_state="unknown"
+      fi
+
+      # pgrep exits 1 when nothing matched, which is the answer "no leftover".
+      # Anything above that is a pgrep that could not answer, never a zero.
+      pids="$("$pgrep_bin" -f -- "$data_dir" 2>/dev/null)" || pgrep_rc=$?
+      if [[ "$pgrep_rc" -gt 1 ]]; then
+        processes="unreadable"
+      else
+        while IFS= read -r pid; do
+          if [[ -n "$pid" ]]; then
+            count=$((count + 1))
+          fi
+        done <<<"$pids"
+        processes="$count"
+      fi
+
+      rke2_data="$(entry_state "$data_dir")"
+      longhorn_data="$(entry_state "$longhorn_dir")"
+
+      case "$service_state" in
+      active | reloading | activating | deactivating)
+        state="present"
+        ;;
+      inactive | failed)
+        if [[ "$processes" == "0" ]] && [[ "$rke2_data" == "absent" ]] && [[ "$longhorn_data" == "absent" ]]; then
+          state="absent"
+        fi
+        ;;
+      esac
+
+      printf 'service=%s\n' "$service_state"
+      printf 'processes=%s\n' "$processes"
+      printf 'data-dir-rke2=%s\n' "$rke2_data"
+      printf 'data-dir-longhorn=%s\n' "$longhorn_data"
+      printf 'state=%s\n' "$state"
+    }
+    # rke2-status: end
+
+    status_cluster() {
+      cluster_status "$RKE2_SERVICE" "$RKE2_DATA_DIR" "$LONGHORN_DATA_DIR" "$PGREP_BIN"
+    }
+
     start_cluster() {
       # The sweep runs first so a start that follows an unclean stop heals the
       # environment instead of booting into somebody else's etcd and apiserver;
@@ -552,6 +637,9 @@ let
     case "$subcommand" in
     start)
       start_cluster
+      ;;
+    status)
+      status_cluster
       ;;
     stop)
       stop_cluster
@@ -723,7 +811,8 @@ in
     };
 
     # One reviewed entry point for every root operation the cluster's lifecycle
-    # needs: start/stop the server, wipe the data directories, run kubectl.
+    # needs: report what is left of it, start/stop the server, wipe the data
+    # directories, run kubectl.
     # The alternative -- sudo rules for systemctl and rm -- would have to be
     # wildcards over both, and nix/scripts' scripts reach this host as an
     # ordinary user over SSH, where a sudo password cannot even be typed.

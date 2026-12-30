@@ -23,6 +23,14 @@ set -euo pipefail
 # kubeconfig spells it, and the cluster's single node has to agree from its own end
 # (see "Identity" in README.md).
 #
+# BEFORE EITHER, the host is asked -- read-only, through the helper's `status`
+# subcommand -- what is left of the cluster: the service state, any leftover rke2
+# process, and whether /var/lib/rancher/rke2 and /var/lib/longhorn are still there. A
+# cluster that is confirmed gone is a successful no-op, because a second teardown has
+# nothing to back up and nothing to delete. Anything else short of a running cluster
+# -- a stopped server with either directory still present, a leftover process, an
+# unreadable answer -- ends the run with nothing stopped and nothing deleted.
+#
 # THE BACKUP GATE runs next, before anything is stopped. For every bound claim
 # whose volume is enrolled in an enabled `task: backup` RecurringJob it runs that
 # job once, on demand, by cloning the CronJob Longhorn derives from it, and then
@@ -129,7 +137,7 @@ readonly INDEX_IMAGE="${STAGING_CLUSTER_TEARDOWN_INDEX_IMAGE:-rclone/rclone:1.75
 TARGET="$DEFAULT_TARGET"
 KUBE_CONTEXT="$DEFAULT_KUBE_CONTEXT"
 
-args_description "Stop and tear down the staging cluster (single-node RKE2 on big-boi-desktop), deleting its data directories: every Longhorn volume and every PVC's data on it is lost. Every root operation happens through the host's staging-rke2-helper, so nothing privileged runs here. A fail-closed gate runs first: for every bound claim whose volume is enrolled in an enabled task=backup RecurringJob it runs that job once, on demand, by cloning the CronJob Longhorn derives from it, and proves the backup that run produced against the backup target's restore index, the snapshot pair prepared for it and (for the audited claim) the pvc-restore-audit ledger. Any failure, or the 30-minute deadline expiring, stops the run with nothing stopped and nothing deleted."
+args_description "Stop and tear down the staging cluster (single-node RKE2 on big-boi-desktop), deleting its data directories: every Longhorn volume and every PVC's data on it is lost. Every root operation happens through the host's staging-rke2-helper, so nothing privileged runs here. The helper's read-only status subcommand is asked first: a host that reports no running server, no leftover rke2 process and neither data directory is already torn down, so that run succeeds without touching anything. A fail-closed gate runs next: for every bound claim whose volume is enrolled in an enabled task=backup RecurringJob it runs that job once, on demand, by cloning the CronJob Longhorn derives from it, and proves the backup that run produced against the backup target's restore index, the snapshot pair prepared for it and (for the audited claim) the pvc-restore-audit ledger. Any failure, or the 30-minute deadline expiring, stops the run with nothing stopped and nothing deleted."
 args_example "$(basename "$0")"
 args_example "$(basename "$0") --target aidan@192.168.86.40"
 args_value "-t" "--target" TARGET "SSH-TARGET" "user@host of the NixOS machine that carries the cluster (default: $DEFAULT_TARGET)"
@@ -178,6 +186,127 @@ check_target() {
     print_error "the module's sudo rule covers this path only; re-check it with: ssh $TARGET sudo -l"
     return 1
   fi
+}
+
+#--- What the host still carries ---------------------------------------------
+
+# The helper's last status report, once read_helper_status has accepted one.
+HELPER_STATUS_SERVICE=""
+HELPER_STATUS_PROCESSES=""
+HELPER_STATUS_RKE2_DATA=""
+HELPER_STATUS_LONGHORN_DATA=""
+HELPER_STATUS_STATE=""
+
+# CLUSTER_ALREADY_GONE - the host answered that nothing of the cluster is left, so
+# this run has nothing to stop, back up or delete.
+CLUSTER_ALREADY_GONE=false
+
+# refuse_helper_status - the one message every unusable status report gets.
+refuse_helper_status() {
+  print_error "$HELPER_PATH status on $TARGET did not answer the five key=value lines this script reads, so there is no way to tell whether the cluster is already gone"
+  print_error "a helper installed before it gained the status subcommand looks exactly like this: rebuild $TARGET with kubernetesAdmin.stagingRke2.enable = true, then re-run this"
+  print_error "nothing was stopped and nothing was deleted"
+}
+
+# read_helper_status REPORT - accept the helper's read-only status report, or refuse
+# it. The shape is fixed on purpose: five key=value lines in this order, service,
+# processes, data-dir-rke2, data-dir-longhorn, state. A helper this script did not
+# drive, or one that answered something else, is never read as "torn down".
+read_helper_status() {
+  local report="$1"
+  local -a keys=(service processes data-dir-rke2 data-dir-longhorn state)
+  local -a lines=()
+  local index
+
+  mapfile -t lines <<<"$report"
+  if [[ "${#lines[@]}" -ne "${#keys[@]}" ]]; then
+    refuse_helper_status
+    return 1
+  fi
+  for index in "${!keys[@]}"; do
+    if [[ "${lines[index]}" != "${keys[index]}="* ]]; then
+      refuse_helper_status
+      return 1
+    fi
+  done
+
+  HELPER_STATUS_SERVICE="${lines[0]#service=}"
+  HELPER_STATUS_PROCESSES="${lines[1]#processes=}"
+  HELPER_STATUS_RKE2_DATA="${lines[2]#data-dir-rke2=}"
+  HELPER_STATUS_LONGHORN_DATA="${lines[3]#data-dir-longhorn=}"
+  HELPER_STATUS_STATE="${lines[4]#state=}"
+
+  case "$HELPER_STATUS_STATE" in
+  present | absent | incomplete) ;;
+  *)
+    print_error "$HELPER_PATH status on $TARGET reported state='${HELPER_STATUS_STATE}', which this script does not know: nothing was stopped and nothing was deleted"
+    return 1
+    ;;
+  esac
+}
+
+# cluster_is_gone - true only when the reported facts agree that nothing of the
+# cluster is left: a server that is not up, no leftover rke2 process, and neither
+# data directory present. It reads the facts rather than the state word, so a report
+# that contradicts itself is refused instead of believed.
+cluster_is_gone() {
+  case "$HELPER_STATUS_SERVICE" in
+  inactive | failed) ;;
+  *) return 1 ;;
+  esac
+  if [[ "$HELPER_STATUS_PROCESSES" != "0" ]]; then
+    return 1
+  fi
+  if [[ "$HELPER_STATUS_RKE2_DATA" != "absent" ]]; then
+    return 1
+  fi
+  [[ "$HELPER_STATUS_LONGHORN_DATA" == "absent" ]]
+}
+
+# report_leftovers - name what the helper reported and what to do about it. Used
+# only where the classification refused, so nothing has been stopped or deleted.
+report_leftovers() {
+  print_error "the staging cluster on $TARGET is neither running nor confirmed gone, so this refuses to guess: nothing was stopped and nothing was deleted"
+  print_error "$HELPER_PATH status answered service=${HELPER_STATUS_SERVICE} processes=${HELPER_STATUS_PROCESSES} data-dir-rke2=${HELPER_STATUS_RKE2_DATA} data-dir-longhorn=${HELPER_STATUS_LONGHORN_DATA} state=${HELPER_STATUS_STATE}"
+  print_error "a stopped server with either data directory still there is a half-finished teardown: bring the cluster back up with staging-cluster-setup and re-run this, so the backup gate runs before anything is deleted, or delete /var/lib/rancher/rke2 and /var/lib/longhorn on $TARGET by hand if that data is expendable"
+  print_error "a leftover rke2 process, or an answer the helper could not read, is a host to look at: ssh $TARGET sudo journalctl -u rke2-server -n 100"
+}
+
+# check_cluster_state - what the host still carries of the cluster, asked after the
+# host and its helper are known to answer and before a kubeconfig or the backup gate
+# is needed. Only a confirmed-absent cluster skips the gate: anything the helper could
+# not read, and a stopped server with data left, ends the run with nothing touched.
+check_cluster_state() {
+  local report
+
+  if ! report="$(helper_ssh status)"; then
+    print_error "$HELPER_PATH status failed on $TARGET, so there is no way to tell whether the cluster is already gone"
+    print_error "a helper installed before it gained the status subcommand answers 'unknown subcommand: status', which is what this looks like: rebuild $TARGET with kubernetesAdmin.stagingRke2.enable = true, then re-run this"
+    print_error "nothing was stopped and nothing was deleted"
+    return 1
+  fi
+  if ! read_helper_status "$report"; then
+    return 1
+  fi
+
+  if [[ "$HELPER_STATUS_STATE" == "absent" ]]; then
+    if ! cluster_is_gone; then
+      report_leftovers
+      return 1
+    fi
+    print_status "the staging cluster on $TARGET is already torn down: the server is not running, no rke2 process remains, and neither /var/lib/rancher/rke2 nor /var/lib/longhorn is on the host"
+    print_status "nothing was stopped, nothing was backed up and nothing was deleted"
+    CLUSTER_ALREADY_GONE=true
+    return 0
+  fi
+
+  if [[ "$HELPER_STATUS_STATE" != "present" ]]; then
+    report_leftovers
+    return 1
+  fi
+
+  print_status "the staging cluster on $TARGET is still there (server ${HELPER_STATUS_SERVICE}); the backup gate runs before anything is stopped"
+  return 0
 }
 
 print_summary() {
@@ -2340,6 +2469,15 @@ run_backup_gate() {
 print_warning "tearing down $CLUSTER_NAME on $TARGET destroys all of its PVC data (every Longhorn volume)"
 if ! check_target; then
   exit 1
+fi
+
+# Asked before a kubeconfig or the gate is needed: a host the cluster is already gone
+# from has nothing to back up and nothing to delete.
+if ! check_cluster_state; then
+  exit 1
+fi
+if [[ "$CLUSTER_ALREADY_GONE" == true ]]; then
+  exit 0
 fi
 
 if ! run_backup_gate; then
