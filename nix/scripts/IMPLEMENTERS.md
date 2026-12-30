@@ -761,3 +761,40 @@ copy-paste, with the output left in a file the agent can read back.
   either file. More generally, existing scripts may predate current
   conventions — bring a script into compliance when you're already
   touching it, rather than as a drive-by change.
+
+## The staging teardown's backup gate
+
+`staging-cluster-teardown` is not only a helper caller: before it stops
+anything it runs a fail-closed backup gate over the cluster it is about to
+delete. The contract — what counts as enrolled, what the gate writes, what it
+refuses, and what a pass does not mean — is
+[`scripts/staging-cluster-teardown/README.md`](scripts/staging-cluster-teardown/README.md).
+Five properties matter when changing it:
+
+- **The cluster is identified by the machine, not by a name.** The gate's first
+  step asks the host at `--target`, over ssh, for the names it answers to and the
+  addresses it holds; the context's API server host has to be exactly one of those,
+  and the node has to agree from its own end. No name is shortened, given a domain
+  or resolved into another to make a pair match, so the aliases accepted are only
+  the ones the machine reports about itself. See the README's "Identity".
+- **Nothing is stopped before the gate returns 0.** The helper's `stop` and
+  `teardown` are reachable only after it, and every failure path exits without
+  them; the `test.sh` harness asserts exactly that on every failing case.
+- **One 30-minute deadline.** Every wait draws on
+  `remaining_seconds`, so no single step can extend the budget. The harness
+  shortens it with `STAGING_CLUSTER_TEARDOWN_GATE_DEADLINE` and the poll cadence
+  with `STAGING_CLUSTER_TEARDOWN_POLL_INTERVAL`; neither knob changes what is
+  checked.
+- **The gate never infers anything.** It runs each enrolled `RecurringJob`
+  through the `Job` it clones from that job's own `CronJob`, then requires the
+  `Backup` CR that run produced, reading every field it relies on back off the
+  object; an older, a concurrent or another run's backup can never satisfy it.
+  It writes no `Snapshot` or `Backup` CR, and no `RecurringJob` label either: the
+  attribution a backup carries is Longhorn's own.
+- **Its Longhorn and restore-path vocabulary comes from the repository, not from
+  memory**: the enrollment labels from
+  `kubernetes/helm-charts/applications/rclone-bridge/README.md`, the index schema
+  and wrapper labels from `functions/restore-scanner/internal/{restoreindex,
+csireconcile}`, and the ledger shape from
+  `nix/custom-images/images/pvc-restore-audit/internal/ledger`. A field that
+  changes there changes what the gate asserts.
