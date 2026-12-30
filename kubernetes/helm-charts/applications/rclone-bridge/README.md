@@ -36,7 +36,7 @@ that root:
 | --- | --- | --- |
 | data plane `serve s3` | `<remote>:<root>` | SeaweedFS' `seaweedfs-data` bucket -> `<root>/seaweedfs-data` |
 | backup plane `serve s3` | `<remote>:<root>` | `s3://longhorn-backups@local/` -> `<root>/longhorn-backups` |
-| bucket-init Job | `rclone mkdir <remote>:<root>`, then `<root>/<bucket>` per `bucketInit.buckets` entry | the root itself, then one directory per consumer |
+| backup plane's `bucket-init` initContainer | `rclone mkdir <remote>:<root>`, then `<root>/<bucket>` per `bucketInit.buckets` entry | the root itself, then one directory per consumer |
 
 The restore path is unchanged by this: the CSI reconciler still writes `restore-index-<environment>.json` into the
 `longhorn-backups` bucket through the backup plane, so it ends up at `<root>/longhorn-backups/` and two environments can
@@ -56,8 +56,9 @@ Two consequences worth knowing before changing it:
 
 - **Changing the root does not move data.** Objects already in Drive stay where they are; the planes simply stop listing
   them, so from the consumers' side a different root looks like a remote whose buckets are empty, not like a rename.
-  Move them deliberately (`rclone copy`/`move` between the two paths against the remote) or accept the loss, then re-run
-  the release so bucket-init creates the new root and its buckets.
+  Move them deliberately (`rclone copy`/`move` between the two paths against the remote) or accept the loss, then restart
+  the backup plane's pod (`kubectl -n backup rollout restart deploy/rclone-bridge-backup`) so `bucket-init` creates the
+  new root and its buckets.
 - **Direct remote access names the root explicitly.** A human or a tool signing its own requests against Drive addresses
   `<remote>:<root>/<bucket>/...` - e.g. `rclone cat gdrive:staging-cluster/longhorn-backups/<object>`. The S3 consumers
   above do not: they keep using the bare bucket names.
@@ -124,7 +125,9 @@ token only ever lived in the process's memory. Each plane's pod now gets:
 
 A `config-init` initContainer in each plane seeds the working copy only when it is missing or empty
 (`[ ! -s /config/rclone.conf ]`), so an existing copy - and the freshest token in it - is left alone. `RCLONE_CONFIG` still
-points at `/config/rclone.conf`, now the writable copy.
+points at `/config/rclone.conf`, now the writable copy. The backup plane's `bucket-init` initContainer (see "Bucket init")
+seeds that same copy the same way, because its own credentials come from it and it must not depend on which of the two
+init containers the library renders first.
 
 What that buys, and what it does not:
 
@@ -197,7 +200,8 @@ share-manager provides it). The access mode stays RWX at a single replica becaus
 - **Longhorn**: `defaultSettings.backupTarget: s3://longhorn-backups@local/` and
   `defaultSettings.backupTargetCredentialSecret: longhorn-backup-credentials` in the cluster's `configuration-data`
   Longhorn values. The bucket name is the `longhorn-backups` directory inside the backup plane's root (so
-  `<root>/longhorn-backups` in Drive); this chart's bucket-init Job creates it (see "Bucket init" below).
+  `<root>/longhorn-backups` in Drive); the backup plane's `bucket-init` initContainer creates it (see "Bucket init"
+  below).
 - **CNPG**: a `barmanObjectStore` whose endpoint is `http://rclone-bridge-backup.backup.svc.cluster.local:8080` and whose
   `s3Credentials` reference `ACCESS_KEY_ID`/`ACCESS_SECRET_KEY` in `postgres-backup-credentials`.
 - **SeaweedFS**: its remote mount reads `seaweedfs-remote-credentials`, whose `AWS_ENDPOINTS` points at the **data** plane.
@@ -205,29 +209,63 @@ share-manager provides it). The access mode stays RWX at a single replica becaus
 ## Bucket init
 
 A remote's buckets are directories below the environment root (see "The environment root"), and the consumers above expect
-theirs to exist. This chart creates them from a helm hook Job, `<release>-bucket-init`, so neither a human nor a test
-harness has to (`backup-stack-tests` is deliberately consume-only):
+theirs to exist. This chart creates them from a `bucket-init` initContainer on the **backup plane's** Deployment, so
+neither a human nor a test harness has to (`backup-stack-tests` is deliberately consume-only):
 
-- **It talks to the remote directly**, `rclone mkdir <remote>:<root>/<bucket>`, using the same mounted `rclone.conf` and
-  the same pinned rclone image the planes run. It does **not** go through either S3 plane, so it does not depend on a
-  plane being up. That is also why it is a hook Job and not an initContainer: an initContainer on a plane's pod would wait
-  on a Service that pod itself has to answer.
+- **It talks to the remote directly**, `rclone mkdir <remote>:<root>` and then `<remote>:<root>/<bucket>` per
+  `bucketInit.buckets` entry, using the same Vault-synced `rclone.conf` and the same pinned rclone image the planes run.
+  It does **not** go through either S3 plane: running inside the backup plane's own pod, dialing a plane would mean
+  waiting on a Service this pod has to answer.
 - **It creates the environment root first**, then one bucket below it per `bucketInit.buckets` entry, so a bucket can
-  never exist outside what the planes expose. A root it cannot create fails the Job.
-- **It is a `post-install,post-upgrade` helm hook** with `helm.sh/hook-delete-policy: before-hook-creation`, i.e. it
-  re-runs on every upgrade and replaces its previous run. `rclone mkdir` on an existing directory succeeds, so re-running
-  it on a healthy remote is a no-op, and nothing is ever deleted.
-- **It waits for its Secret, but not forever.** `rclone-bridge-config` is synced by Vault, which can lag the chart apply,
-  so the Job polls for `/config/rclone.conf` to appear and be non-empty; after ~100s (10 x 10s) it gives up. A failure - a
-  Secret that never syncs, or an `mkdir` the remote rejects - fails the hook Job, which is meant to be loud: check
-  `kubectl -n backup logs job/rclone-bridge-bucket-init` (the Job is kept until the next upgrade replaces it).
+  never exist outside what the planes expose. A path it cannot create stops it with an error, not a warning.
+- **It runs on every backup pod start.** `rclone mkdir` on an existing directory succeeds, so re-running it is a no-op,
+  and nothing is ever deleted or overwritten.
+- **It is backup-plane only.** The data plane's claim is the one the admission-time restore decision refuses, so making
+  that plane's own start depend on bucket init would be the same deadlock in a smaller loop. The backup plane has no PVC,
+  and this initContainer mounts none either: only the Secret's read-only `rclone.conf` and the plane's writable working
+  copy (see "The config file at runtime").
+
+### Why not a post-sync hook Job
+
+It used to be one (`<release>-bucket-init`, `post-install,post-upgrade`), and that was the bootstrap cycle it could not
+break: the data plane's cache claim is admitted through the fail-closed restore decision, which reads the environment's
+restore index out of the Longhorn bucket through the backup plane - and that bucket did not exist yet, because the Job
+that creates it only runs **after** a sync that succeeds. A release whose claim is refused never reaches its post-sync
+hooks, so the bucket that would unblock it was never created. Deleting the Job was not enough on its own: the ordering
+had to invert, which is what an initContainer does. The buckets are now a precondition of the backup plane starting
+rather than a consequence of the sync finishing.
+
+**The accepted trade is eventual, not atomic, recovery.** Nothing here makes PVC admission wait for the bucket; a claim
+created in the window before `bucket-init` has run is refused exactly as before. What changes is that the window
+closes on its own:
+
+- A failed `bucket-init` fails the backup plane's pod, which kubelet restarts with its own backoff - the retry loop a
+  remote that is briefly unreachable, rate-limited or credential-lagging needs. The pod sits in `Init:CrashLoopBackOff`
+  for as long as that lasts, which is visible in `kubectl -n backup get pods` rather than silent.
+- The refused claim is retried by Argo CD on its own sync retry policy once the sync fails on it. Those retries are what
+  normally pick the claim up as soon as the buckets exist.
+- If the automatic retries have exhausted themselves by then, nothing is broken - the sync simply has to be started
+  again: re-sync (or `argocd app sync rclone-bridge`) after `bucket-init` has succeeded. Nothing is half-created; a
+  retried sync re-applies the same objects.
+
+A `bucket-init` that keeps failing without the pod ever starting is a real failure, not a retry in progress: read it and
+the pod's events, which is where the shell's own `could not create remote path ...` line shows up.
+
+```sh
+kubectl -n backup logs deploy/rclone-bridge-backup -c bucket-init
+kubectl -n backup describe pod -l app.kubernetes.io/name=rclone-bridge | grep -A 5 'Init Containers:'
+```
+
+It reads `rclone.conf` from the plane's writable working copy at `/config/rclone.conf`, seeding that copy from the
+read-only Secret mount at `/config-ro` when it is missing or empty - the same seeding `config-init` does, done in both
+places so valid credentials never depend on which init container the library happens to render first.
 
 Override it in the cluster's `configuration-data` overrides:
 
 ```yaml
 rcloneBridge:
   bucketInit:
-    enabled: true          # false drops the Job from the release
+    enabled: true          # false drops the initContainer from the backup plane
     buckets:               # one bucket per consumer, each below the environment root
       - longhorn-backups
       - cnpg-backups
@@ -501,13 +539,14 @@ Group names are the label values, so renaming one (`standard` -> `daily`) means 
 ### Render check
 
 `bash tests/render.sh` (Helm only, no cluster) asserts the parts of this contract a values or template edit can quietly
-break: both planes serving the environment root and the bucket-init Job creating the root plus its buckets below it, an
-omitted, empty, traversal or multi-component root failing the render (see "The environment root" above), one
-`RecurringJob` per enabled group, each named `longhorn-backup-<group>` in both `metadata.name` and
-`spec.name`, each `task: backup` selecting its own group and running `concurrency: 1`, the chart's default cron and
-retention, a disabled group dropping only its own job, `longhornRecurringJobs.enabled: false` rendering none, and **no
-claim in the render carrying a recurring-job label**. It cannot check what Longhorn does with a claim's labels at
-runtime - the claim-to-volume sync marker is the README's and the claim author's business, not a template's.
+break: both planes serving the environment root, the backup plane creating the root plus its buckets below it and the data
+plane NOT doing so (bucket init is backup-plane only), bucket init rendering nothing at all when `bucketInit.enabled` is
+false, no post-sync hook Job left in the release, an omitted, empty, traversal or multi-component root failing the render
+(see "The environment root" above), one `RecurringJob` per enabled group, each named `longhorn-backup-<group>` in both
+`metadata.name` and `spec.name`, each `task: backup` selecting its own group and running `concurrency: 1`, the chart's
+default cron and retention, a disabled group dropping only its own job, `longhornRecurringJobs.enabled: false` rendering
+none, and **no claim in the render carrying a recurring-job label**. It cannot check what Longhorn does with a claim's
+labels at runtime - the claim-to-volume sync marker is the README's and the claim author's business, not a template's.
 
 ## Runbook notes
 
@@ -530,3 +569,7 @@ runtime - the claim-to-volume sync marker is the README's and the claim author's
   delete a directory whose pod no longer exists - never a live one, which may be holding an un-uploaded object.
 - **A stalled bridge shows up as failed Longhorn/CNPG backups, not as a crash.** Check the plane that consumer uses:
   `kubectl -n backup logs deploy/rclone-bridge-backup`.
+- **A backup plane stuck in `Init:0/2` or `Init:CrashLoopBackOff` is bucket init failing.** `bucket-init` runs before
+  the plane's own container, so a remote it cannot reach holds the whole plane down - by design, since the consumers'
+  buckets have to exist before the plane's answers are useful. Read the init container's log rather than the plane's:
+  `kubectl -n backup logs deploy/rclone-bridge-backup -c bucket-init`. See "Bucket init" for the retry behaviour.

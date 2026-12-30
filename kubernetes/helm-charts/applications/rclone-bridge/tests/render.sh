@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
-# Asserts the rendered environment-root and recurring-job contracts of the rclone-bridge chart, and
-# that the chart labels no claim of its own. Run it as `bash tests/render.sh` from anywhere in the
-# repository.
+# Asserts the rendered environment-root, bucket-init and recurring-job contracts of the rclone-bridge
+# chart, and that the chart labels no claim of its own. Run it as `bash tests/render.sh` from anywhere in
+# the repository.
 #
 # Helm is the only tool it needs. What Longhorn does with a claim's recurring-job labels at runtime
 # is not observable from a template, so nothing here asserts it: see ../README.md, "Opting a volume
@@ -62,6 +62,30 @@ reject() {
   fi
 }
 
+# doc_with writes the YAML documents of a render that carry a fragment to a file, so an assertion can be
+# scoped to one object ("the backup plane's Deployment") instead of to the whole release. Documents are
+# separated by a `---` line; each plane's Deployment is addressed by the SigV4 key only that plane's main
+# container reads.
+doc_with() {
+  local fragment="$1" document="$2" out="$3"
+  awk -v fragment="${fragment}" '
+    function flush() { if (index(buf, fragment) > 0) printf "%s\n", buf }
+    /^---[[:space:]]*$/ { flush(); buf = ""; next }
+    { buf = buf $0 "\n" }
+    END { flush() }
+  ' <"${document}" >"${out}"
+}
+
+# before asserts that one fragment of a document is rendered earlier than another, which is how the
+# script's own ordering contracts (credentials before use, root before its buckets) are pinned.
+before() {
+  local first="$1" second="$2" document="$3" description="$4" text
+  text=$(normalize "${document}")
+  if [[ "${text}" != *"${first}"*"${second}"* ]]; then
+    fail "${description}"
+  fi
+}
+
 require_tool "${helm_bin}"
 
 # The chart's bundled `common` dependency lands in the chart's (gitignored) charts/ directory, which
@@ -93,12 +117,61 @@ if [[ "$(grep -c -- "^ *- gdrive:${root}$" "${defaults_objects}")" -ne 2 ]]; the
 fi
 reject "an unrooted serve argument" "${defaults_objects}" '"gdrive:"'
 
-# The bucket-init Job creates the root itself and one `<root>/<bucket>` per consumer below it, because
-# a bucket outside the root is outside what the planes expose.
-want "the bucket-init Job's root creation" "${defaults_objects}" "root_path=\"gdrive:${root}\""
+# Bucket init is an initContainer of the BACKUP plane and creates the root itself plus one
+# `<root>/<bucket>` per consumer below it, because a bucket outside the root is outside what the planes
+# expose. The data plane must not carry it: its own claim is what the fail-closed restore decision refuses
+# while the Longhorn bucket is missing, so making its start depend on bucket init would re-create the
+# bootstrap cycle the backup-plane placement exists to break.
+backup_doc=${work_dir}/backup-plane.yaml
+data_doc=${work_dir}/data-plane.yaml
+doc_with 'key: authKeyBackupPlane' "${defaults}" "${backup_doc}"
+doc_with 'key: authKeyDataPlane' "${defaults}" "${data_doc}"
+if [[ ! -s "${backup_doc}" || ! -s "${data_doc}" ]]; then
+  fail "the two planes could not be told apart in the render"
+fi
+
+want "the backup plane's bucket-init init container" "${backup_doc}" "- name: bucket-init"
+reject "a data-plane bucket-init init container" "${data_doc}" "- name: bucket-init"
+# The existing config seeding init container is unchanged in both planes; bucket-init re-seeds the same
+# working copy itself, so the pair is correct in either render order.
+want "the data plane's config seeding" "${data_doc}" "- name: config-init"
+want "the backup plane's config seeding" "${backup_doc}" "- name: config-init"
+want "the bucket-init credential seeding" "${backup_doc}" "cp /config-ro/rclone.conf /config/rclone.conf"
+want "the bucket-init credential guard" "${backup_doc}" "no rclone.conf in /config or /config-ro"
+want "the bucket-init remote access against the working copy" "${backup_doc}" "--config /config/rclone.conf"
+# Credentials before use: no rclone call renders ahead of the seed it needs.
+before "cp /config-ro/rclone.conf /config/rclone.conf" "--config /config/rclone.conf" \
+  "a rclone call is rendered before the config is seeded"
+
+want "the bucket-init init container's root creation" "${backup_doc}" "root_path=\"gdrive:${root}\""
 for bucket in longhorn-backups cnpg-backups; do
-  want "the ${bucket} bucket below the environment root" "${defaults_objects}" "gdrive:${root}/${bucket}"
+  want "the ${bucket} bucket below the environment root" "${backup_doc}" "gdrive:${root}/${bucket}"
 done
+before "root_path=\"gdrive:${root}\"" "for path in \"gdrive:${root}/longhorn-backups\"" \
+  "the buckets are created before the environment root they live below"
+
+# No post-sync hook and no Job: bucket init is a pod-start precondition now, and a hook that a failed sync
+# never reaches is exactly what it replaced.
+if [[ "$(grep -c '^kind: Job' "${defaults_objects}")" -ne 0 ]]; then
+  fail "the chart still renders a Job"
+fi
+reject "a helm hook annotation" "${defaults_objects}" 'helm.sh/hook'
+
+# Disabling it removes the container and its mounts from the release, and leaves both planes starting.
+disabled=${work_dir}/bucket-init-disabled.yaml
+disabled_objects=${work_dir}/bucket-init-disabled-objects.yaml
+"${helm_bin}" template rclone-bridge "${chart_dir}" --namespace backup \
+  --set "rcloneBridge.root=${root}" \
+  --set rcloneBridge.bucketInit.enabled=false >"${disabled}"
+strip_comments "${disabled}" >"${disabled_objects}"
+disabled_backup_doc=${work_dir}/backup-plane-disabled.yaml
+doc_with 'key: authKeyBackupPlane' "${disabled_objects}" "${disabled_backup_doc}"
+if [[ ! -s "${disabled_backup_doc}" ]]; then
+  fail "the backup plane does not render with bucket init disabled"
+fi
+reject "the disabled bucket-init init container" "${disabled_backup_doc}" "- name: bucket-init"
+reject "a disabled bucket-init remote path" "${disabled_backup_doc}" "root_path="
+want "the backup plane's config seeding beside it" "${disabled_backup_doc}" "- name: config-init"
 
 # The root is required and has to be a single safe path component: an omitted, empty, traversal or
 # multi-component one has to fail the render rather than serve something plausible, and the chart
@@ -180,4 +253,4 @@ if [[ ${failures} -gt 0 ]]; then
   exit 1
 fi
 
-printf 'the rendered rclone-bridge chart carries its environment-root and recurring-job contracts\n'
+printf 'the rendered rclone-bridge chart carries its environment-root, bucket-init and recurring-job contracts\n'
