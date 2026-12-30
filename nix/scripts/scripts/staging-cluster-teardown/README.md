@@ -162,17 +162,27 @@ The gate refuses when:
   `--from` clone gets — that `CronJob`'s `batch/v1` apiVersion, name and uid — or
   carries no owner, a foreign one, or more than one: it is then not this run's
   Job, and its backups prove nothing about the job;
+- the created `Job` carries `manualSelector: true`, so its pod selector is
+  declared rather than generated from its own identity, or its `jobTemplate`
+  declares that `selector` or the generated pod-template labels itself: the Job's
+  copy of those fields is then the server's, not the template's, and what the run
+  executes cannot be compared with the template at all;
 - the `Job`'s `spec` is not that `jobTemplate`'s once the API server's own
   defaulting is taken into account. The gate fills the defaults the server
-  applies — the job-level ones, the pod and container ones, and the identity it
-  stamps on a Job (its `selector` and the `batch.kubernetes.io/*` labels on its
-  pod template, both derived from the Job's name and uid, which no job template
-  carries) — on both sides before comparing them, so normal defaulting is never
-  drift. Anything else that differs is: a changed image, argument, `parameters`
-  or retention, a field only the Job carries that is not one of those defaults,
-  or a missing field of the template all end the gate. The report names the field
-  and both values, so a default a newer API server adds is a one-line addition to
-  that list rather than a reason to weaken the check;
+  applies — the job-level ones (including `manualSelector: false`), and the pod
+  and container ones — on both sides before comparing them, so normal
+  defaulting is never drift. The identity the server stamps on a Job is not
+  filled in but checked: its `selector` has to be the `controller-uid` label of
+  this Job's own uid, in whichever spelling that server writes it, and nothing
+  else, and the `controller-uid` and `job-name` labels on its pod template have
+  to name this Job's own name and uid. Both are dropped from both sides only
+  once they agree, so a selector or label naming anything else is refused rather
+  than read as generated. Anything else that differs is drift: a changed image,
+  argument, `parameters` or retention, a field only the Job carries that is not
+  one of those defaults, or a missing field of the template, all end the gate.
+  The report names the field and both values, so a default a newer API server
+  adds is a one-line addition to that list rather than a reason to weaken the
+  check;
 - the volume is not `attached` — it never attaches a volume or touches a
   workload, so a claim whose consumer is down has to be brought up (or backed up
   by hand) first;

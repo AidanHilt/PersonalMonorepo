@@ -972,10 +972,22 @@ readonly JOB_OWNER_PROBLEM
 JOB_SPEC_PROBLEM=$(
   cat <<'JQ'
 def strip: walk(if type == "object" then del(.creationTimestamp) else . end);
-# The identity the API server stamps into every Job: a selector and pod-template labels
-# built from the Job's own name and uid. No job template carries them, and they say
-# which pods the Job owns, not what it runs, so both sides drop them.
-def drop_identity:
+# The identity the API server stamps into every Job it admits: pod-template labels built
+# from the Job's own name and uid, and a selector naming the controller-uid label of that
+# uid. No job template carries them, and they say which pods the Job owns rather than
+# what it runs, so both sides drop them -- but only after the Job's own copy has been
+# checked against that identity, so a selector or label naming anything else is refused
+# rather than read as generated.
+def controller_uid_keys: ["batch.kubernetes.io/controller-uid", "controller-uid"];
+def job_name_keys: ["batch.kubernetes.io/job-name", "job-name"];
+def generated_keys: controller_uid_keys + job_name_keys;
+# generated_value KEY NAME UID - the value the API server gives KEY on a Job of this
+# name and uid, or null for a label it never stamps.
+def generated_value($key; $name; $uid):
+  if (controller_uid_keys | index($key)) != null then $uid
+  elif (job_name_keys | index($key)) != null then $name
+  else null end;
+def drop_generated:
   del(.selector)
   | if (.template.metadata.labels // null) == null then .
     else .template.metadata.labels |= del(.["batch.kubernetes.io/controller-uid"],
@@ -997,6 +1009,7 @@ def defaults:
   | .suspend //= false
   | .completionMode //= "NonIndexed"
   | .podReplacementPolicy //= "TerminatingOrFailed"
+  | .manualSelector //= false
   | (.template.spec.restartPolicy) //= "Always"
   | (.template.spec.dnsPolicy) //= "ClusterFirst"
   | (.template.spec.schedulerName) //= "default-scheduler"
@@ -1007,7 +1020,68 @@ def defaults:
       | (.terminationMessagePath) //= "/dev/termination-log"
       | (.terminationMessagePolicy) //= "File"
       | (.imagePullPolicy) //= pull_policy(.image));
-def normalize: strip | drop_identity | defaults;
+def normalize: strip | drop_generated | defaults;
+# selector_problem SELECTOR LABELS NAME UID - the reason the Job's selector is not the
+# one the API server generates for it, or "". With manualSelector=false the server derives
+# it from the Job's own identity: the controller-uid label of this uid, in whichever form
+# that server writes it, and nothing else. A selector naming another uid, another label or
+# matchExpressions would choose the Job's pods by something other than the identity the
+# server stamps, so it is refused rather than read past.
+def selector_problem($selector; $labels; $name; $uid):
+  if ($selector | type) != "object" then
+    "it carries spec.selector \($selector | tojson), want the label selector the API server generates for its own identity"
+  else
+    ($selector.matchLabels // {}) as $match
+    | [ (if ((($selector | keys) - ["matchLabels", "matchExpressions"]) | length) > 0 then
+           "spec.selector carries \(($selector | keys) - ["matchLabels", "matchExpressions"] | tojson), which the API server never generates for a Job"
+         else empty end),
+        (if (($selector.matchExpressions // []) | length) > 0 then
+           "spec.selector carries matchExpressions \($selector.matchExpressions | tojson), which the API server never generates for a Job"
+         else empty end),
+        ([ $match | to_entries[]
+           | (generated_value(.key; $name; $uid)) as $want
+           | select($want == null or $want != .value)
+           | if $want == null then
+               "spec.selector.matchLabels names \(.key)=\(.value | tojson), which the API server never generates for a Job"
+             else
+               "spec.selector.matchLabels names \(.key)=\(.value | tojson), want \($want | tojson)"
+             end ] | first // ""),
+        (if ([ controller_uid_keys[] | select($match[.] == $uid) ] | length) == 0 then
+           "spec.selector names no controller-uid label of this Job's uid \($uid), so it does not select the pods the API server labels for it"
+         else empty end),
+        ([ $match | to_entries[]
+           | select(($labels // {})[.key] != .value)
+           | "spec.selector.matchLabels names \(.key)=\(.value | tojson), which its pod template does not label" ] | first // "") ]
+    | map(select(length > 0)) | first // ""
+  end;
+# label_problem LABELS NAME UID - the reason the Job's generated pod-template labels are
+# not the ones its own name and uid imply, or "". Only the labels the server stamps are
+# checked here; a job template's own labels are compared as usual afterwards.
+def label_problem($labels; $name; $uid):
+  [ generated_keys[] as $key
+    | select(($labels // {}) | has($key))
+    | select($labels[$key] != generated_value($key; $name; $uid))
+    | "its pod template labels \($key)=\($labels[$key] | tojson), want \(generated_value($key; $name; $uid) | tojson) for the Job's own identity" ]
+  | first // "";
+# template_identity_problem TEMPLATE - the reason a job template declaring the identity
+# the API server generates cannot be compared at all, or "". The Job's copy of those
+# fields is the server's, not the template's, so a template carrying one of them is a
+# template whose pods would be selected by something this gate cannot check.
+def template_identity_problem($template):
+  if ($template | type) != "object" then
+    "the CronJob's job template is \($template | tojson), not a job spec"
+  else
+    [ (if ($template | has("selector")) then
+         "the CronJob's job template declares spec.selector \($template.selector | tojson), which the API server generates for each Job rather than copying from the template"
+       else empty end),
+      ([ generated_keys[] as $key
+         | select(($template.template.metadata.labels // {}) | has($key))
+         | $key ] as $keys
+       | if ($keys | length) > 0 then
+           "the CronJob's job template declares the pod-template label(s) \($keys | join(", ")), which the API server stamps for each Job rather than copying from the template"
+         else empty end) ]
+    | map(select(length > 0)) | first // ""
+  end;
 def diffs($template; $job; $path):
   if ($template | type) != ($job | type) then
     "\($path) is \($job | tojson) in the Job, \($template | tojson) in the CronJob's job template"
@@ -1032,10 +1106,27 @@ def diffs($template; $job; $path):
   elif $template != $job then
     "\($path) is \($job | tojson) in the Job, \($template | tojson) in the CronJob's job template"
   else "" end;
-(.spec | normalize) as $job_spec
-| ($template | normalize) as $template_spec
-| if $job_spec == $template_spec then ""
-  else diffs($template_spec; $job_spec; "spec") end
+. as $job
+| ($job.metadata.name // "") as $name
+| ($job.metadata.uid // "") as $uid
+| ($job.spec.template.metadata.labels // {}) as $labels
+| [ (if $uid == "" then
+       "it carries no uid, so the selector and pod-template labels the API server stamps for it cannot be checked"
+     else empty end),
+    (if ($job.spec.manualSelector // false) then
+       "its spec.manualSelector is true, so its pods are selected by a declared selector rather than the identity the API server generates for it"
+     else empty end),
+    template_identity_problem($template),
+    label_problem($labels; $name; $uid),
+    selector_problem($job.spec.selector; $labels; $name; $uid) ]
+| (map(select(length > 0)) | first // "") as $identity_problem
+| if $identity_problem != "" then $identity_problem
+  else
+    ($job.spec | normalize) as $job_spec
+    | ($template | normalize) as $template_spec
+    | if $job_spec == $template_spec then ""
+      else diffs($template_spec; $job_spec; "spec") end
+  end
 JQ
 )
 readonly JOB_SPEC_PROBLEM
@@ -1046,8 +1137,10 @@ readonly JOB_SPEC_PROBLEM
 # jobTemplate spec. The owner reference is kubectl's own marking of a --from clone, so
 # requiring it is what makes the Job provably this run's run of this job. The spec
 # comparison allows only the API server's documented defaulting and the identity it
-# stamps into a Job (its selector and pod-template labels); any other difference is
-# drift and is refused rather than read past.
+# stamps into a Job (its selector and pod-template labels), and that identity is first
+# checked against the Job's own name and uid: a Job selecting or labelling the pods of
+# anything else, or a declared (manualSelector=true) selector, is refused. Any other
+# difference is drift and is refused rather than read past.
 verify_job_template() {
   local document problem
   if ! document="$(kc -n "$LONGHORN_NS" get job "$1" -o json 2>/dev/null)"; then

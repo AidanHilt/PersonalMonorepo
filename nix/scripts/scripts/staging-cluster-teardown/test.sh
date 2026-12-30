@@ -15,8 +15,9 @@
 #     produces, which is the template's spec plus the API server's own defaulting, the
 #     selector and pod-template labels it derives from the Job's name and uid, and the
 #     controller owner reference to the CronJob kubectl stamps on it, and then the
-#     backups that run would produce. A knob breaks the owner reference or the spec so
-#     the gate's refusal can be pinned on exactly that;
+#     backups that run would produce. A knob breaks the owner reference, the spec, or one
+#     fact of the identity the server derives from the Job's own name and uid, so the
+#     gate's refusal can be pinned on exactly that;
 #   - a RecurringJob with no CronJob, and two CronJobs claiming one job;
 #   - a Backup CR that completes, one that fails, one that reports another volume
 #     or another job's RecurringJob label, and a second backup of the same volume
@@ -225,7 +226,8 @@ make_owner_references() {
 # the template's own spec plus the server's defaults, the selector and pod-template
 # labels it derives from the Job's own name and uid (which no job template carries), and
 # the controller owner reference to the CronJob. Then the backups the run it starts
-# produces for every volume that CronJob's RecurringJob selects.
+# produces for every volume that CronJob's RecurringJob selects. The job-template-drift
+# and job-identity knobs break one fact each, so a refusal can be pinned on it.
 begin_job() {
   local name="$1" cronjob="$2" job spec outcome volume created uid owners conditions
   job="$("$JQ" -r --arg n "$cronjob" '
@@ -237,23 +239,55 @@ begin_job() {
   outcome="$(fixture_knob job-outcome complete)"
   owners="$(make_owner_references "$cronjob" "$(fixture_knob job-owner controller)")"
   spec="$("$JQ" -c --arg n "$cronjob" --arg drift "$(fixture_knob job-template-drift none)" \
+    --arg identity "$(fixture_knob job-identity default)" \
     --arg name "$name" --arg uid "$uid" '
     def pull_policy($image):
       ($image | split("/") | last | tostring) as $tail
       | if ($tail | test(":")) and (($tail | split(":") | last) != "latest") then "IfNotPresent"
         else "Always" end;
-    def server_defaults($name; $uid):
+    # The defaults the API server fills into a Job and its pod template, then the identity
+    # it derives from that Job. The observed live shape is a selector naming only the
+    # batch.kubernetes.io/controller-uid label, and pod-template labels carrying both the
+    # batch.kubernetes.io/ and the legacy spellings of controller-uid and job-name.
+    # IDENTITY breaks exactly one of those facts, or substitutes the older server spelling
+    # of the same identity, which a Job of that vintage carries as validly as this one.
+    def server_defaults($name; $uid; $identity):
       .completions //= 1
       | .parallelism //= 1
       | .backoffLimit //= 6
       | .suspend //= false
       | .completionMode //= "NonIndexed"
       | .podReplacementPolicy //= "TerminatingOrFailed"
-      | .selector = { matchLabels: { "batch.kubernetes.io/controller-uid": $uid,
-                                     "batch.kubernetes.io/job-name": $name } }
+      | .manualSelector //= false
+      | .selector = (if $identity == "selector-other-uid" then
+                       { matchLabels: { "batch.kubernetes.io/controller-uid": ($uid + "-elsewhere") } }
+                     elif $identity == "selector-extra-label" then
+                       { matchLabels: { "batch.kubernetes.io/controller-uid": $uid,
+                                        "app.kubernetes.io/name": "longhorn-manager" } }
+                     elif $identity == "selector-expressions" then
+                       { matchLabels: { "batch.kubernetes.io/controller-uid": $uid },
+                         matchExpressions: [ { key: "recurring-job.longhorn.io", operator: "In",
+                                               values: [ "longhorn-backup-frequent" ] } ] }
+                     elif $identity == "legacy" then
+                       { matchLabels: { "controller-uid": $uid } }
+                     else
+                       { matchLabels: { "batch.kubernetes.io/controller-uid": $uid } }
+                     end)
       | .template.metadata.labels = ((.template.metadata.labels // {})
-          + { "batch.kubernetes.io/controller-uid": $uid,
-              "batch.kubernetes.io/job-name": $name })
+          + (if $identity == "legacy" then
+               { "controller-uid": $uid, "job-name": $name }
+             elif $identity == "label-other-uid" then
+               { "batch.kubernetes.io/controller-uid": ($uid + "-elsewhere"),
+                 "controller-uid": ($uid + "-elsewhere"),
+                 "batch.kubernetes.io/job-name": $name, "job-name": $name }
+             elif $identity == "label-other-name" then
+               { "batch.kubernetes.io/controller-uid": $uid, "controller-uid": $uid,
+                 "batch.kubernetes.io/job-name": ($name + "-elsewhere"),
+                 "job-name": ($name + "-elsewhere") }
+             else
+               { "batch.kubernetes.io/controller-uid": $uid, "controller-uid": $uid,
+                 "batch.kubernetes.io/job-name": $name, "job-name": $name }
+             end))
       | (.template.spec.restartPolicy) //= "Always"
       | (.template.spec.dnsPolicy) //= "ClusterFirst"
       | (.template.spec.schedulerName) //= "default-scheduler"
@@ -265,11 +299,15 @@ begin_job() {
           | (.terminationMessagePolicy) //= "File"
           | (.imagePullPolicy) //= pull_policy(.image));
     (.items // [])[] | select(.metadata.name == $n) | .spec.jobTemplate.spec
-    | if $drift == "spec" then . + { backoffLimit: 9 }
-      elif $drift == "pod" then
+    | if $drift == "pod" then
         .template.spec.containers |= map(.image = "longhornio/longhorn-manager:v9.9.9")
       else . end
-    | server_defaults($name; $uid)' "$CASE/cronjobs.json")"
+    | server_defaults($name; $uid; $identity)
+    | if $drift == "spec" then . + { backoffLimit: 9 }
+      elif $drift == "suspend" then . + { suspend: true }
+      elif $drift == "manual-selector" then . + { manualSelector: true }
+      elif $drift == "unknown-field" then . + { activeDeadlineSeconds: 60 }
+      else . end' "$CASE/cronjobs.json")"
   if [[ "$outcome" == "failed" ]]; then
     conditions='[ { "type": "Failed", "status": "True", "reason": "BackoffLimitExceeded",
                     "message": "Job has reached the specified backoff limit" } ]'
@@ -682,7 +720,8 @@ JSON
              "jobTemplate":{"metadata":{"creationTimestamp":null},
                "spec":{"backoffLimit":3,"ttlSecondsAfterFinished":300,
                  "template":{"metadata":{"creationTimestamp":null,
-                     "labels":{"job":"recurring-job-longhorn-backup-frequent"}},
+                     "labels":{"longhorn.io/managed-by":"longhorn-manager",
+                               "recurring-job.longhorn.io":"longhorn-backup-frequent"}},
                    "spec":{"restartPolicy":"Never","dnsPolicy":"ClusterFirst",
                      "schedulerName":"default-scheduler","securityContext":{},
                      "terminationGracePeriodSeconds":30,
@@ -1200,6 +1239,114 @@ expect_rc 1 "drifted pod template: refused"
 expect_contains "spec.template.spec.containers[0].image is" \
   "drifted pod template: the report names the image the Job would run instead"
 expect_helper_never_ran "drifted pod template: nothing is stopped"
+
+# 11c-quater. Fields the API server defaults, as opposed to fields the template declares:
+#      a value only the Job carries that is not one of those defaults is refused by name,
+#      and the identity the server stamps is checked against the Job's own name and uid
+#      instead of being read past.
+new_case job-field-suspend
+knob job-template-drift suspend
+run_teardown
+expect_rc 1 "non-default suspend: refused"
+expect_contains "spec.suspend is true in the Job, false in the CronJob's job template" \
+  "non-default suspend: the report names the field and both values"
+expect_helper_never_ran "non-default suspend: nothing is stopped"
+
+new_case job-field-manual-selector
+knob job-template-drift manual-selector
+run_teardown
+expect_rc 1 "manualSelector=true: refused"
+expect_contains "its spec.manualSelector is true" \
+  "manualSelector=true: the report names the declared selector"
+expect_helper_never_ran "manualSelector=true: nothing is stopped"
+
+new_case job-field-unknown
+knob job-template-drift unknown-field
+run_teardown
+expect_rc 1 "unknown job field: refused"
+expect_contains "spec.activeDeadlineSeconds = 60" \
+  "unknown job field: the report names the field only the Job carries"
+expect_contains "which the job template does not declare and this gate does not know as a server default" \
+  "unknown job field: the report says it is a semantic difference, not a known default"
+expect_helper_never_ran "unknown job field: nothing is stopped"
+
+# 11c-sexies. The selector and pod-template labels the API server generates for a Job:
+#      both are checked against that Job's own name and uid, so a selector naming another
+#      Job's uid, another label or matchExpressions, and a label naming anything else, are
+#      refused. The older server's legacy spelling of the same identity is accepted.
+new_case job-identity-legacy
+knob job-identity legacy
+run_teardown
+expect_rc 0 "legacy identity spelling: the older server's selector and labels are accepted"
+expect_contains "and its job template spec" \
+  "legacy identity spelling: the gate still proves the Job is the template's run"
+expect_helper_ran "legacy identity spelling: stop, then teardown"
+
+new_case job-identity-selector-uid
+knob job-identity selector-other-uid
+run_teardown
+expect_rc 1 "selector naming another uid: refused"
+expect_contains "spec.selector.matchLabels names batch.kubernetes.io/controller-uid=" \
+  "selector naming another uid: the report names the selector label"
+expect_helper_never_ran "selector naming another uid: nothing is stopped"
+
+new_case job-identity-selector-label
+knob job-identity selector-extra-label
+run_teardown
+expect_rc 1 "selector naming another label: refused"
+expect_contains "which the API server never generates for a Job" \
+  "selector naming another label: the report says the label is not a generated one"
+expect_helper_never_ran "selector naming another label: nothing is stopped"
+
+new_case job-identity-selector-expressions
+knob job-identity selector-expressions
+run_teardown
+expect_rc 1 "selector with matchExpressions: refused"
+expect_contains "spec.selector carries matchExpressions" \
+  "selector with matchExpressions: the report names the expressions"
+expect_helper_never_ran "selector with matchExpressions: nothing is stopped"
+
+new_case job-identity-label-uid
+knob job-identity label-other-uid
+run_teardown
+expect_rc 1 "generated label naming another uid: refused"
+expect_contains "its pod template labels batch.kubernetes.io/controller-uid=" \
+  "generated label naming another uid: the report names the label"
+expect_contains "for the Job's own identity" \
+  "generated label naming another uid: the report says what the label should be"
+expect_helper_never_ran "generated label naming another uid: nothing is stopped"
+
+new_case job-identity-label-name
+knob job-identity label-other-name
+run_teardown
+expect_rc 1 "generated label naming another job: refused"
+expect_contains "its pod template labels batch.kubernetes.io/job-name=" \
+  "generated label naming another job: the report names the label"
+expect_helper_never_ran "generated label naming another job: nothing is stopped"
+
+# 11c-septies. A job template that declares the identity the API server generates cannot
+#      be compared: the Job's own copy of those fields is the server's, not the template's.
+new_case job-template-declares-identity
+cat >"$CASE/cronjobs.json" <<'JSON'
+{"items":[{"metadata":{"name":"recurring-job-longhorn-backup-frequent","uid":"uid-cronjob-frequent",
+             "namespace":"longhorn-system","creationTimestamp":"2026-01-01T00:00:00Z",
+             "ownerReferences":[{"apiVersion":"longhorn.io/v1beta2","kind":"RecurringJob",
+                                 "name":"longhorn-backup-frequent","uid":"uid-job-frequent",
+                                 "controller":true,"blockOwnerDeletion":true}]},
+           "spec":{"schedule":"0 */8 * * *","concurrencyPolicy":"Forbid",
+             "jobTemplate":{"spec":{"backoffLimit":3,
+               "template":{"metadata":{"labels":{"recurring-job.longhorn.io":"longhorn-backup-frequent",
+                   "batch.kubernetes.io/job-name":"somewhere-else"}},
+                 "spec":{"restartPolicy":"Never",
+                   "containers":[{"name":"longhorn-recurring-job",
+                     "image":"longhornio/longhorn-manager:v1.7.0",
+                     "args":["backup"]}]}}}}}}]}
+JSON
+run_teardown
+expect_rc 1 "template declaring generated labels: refused"
+expect_contains "the CronJob's job template declares the pod-template label(s) batch.kubernetes.io/job-name" \
+  "template declaring generated labels: the report names the template's own label"
+expect_helper_never_ran "template declaring generated labels: nothing is stopped"
 
 # 11c-bis. The owner reference kubectl stamps on a --from clone: the Job has to carry
 #      exactly the controller reference to this run's CronJob, with its uid. A clone
