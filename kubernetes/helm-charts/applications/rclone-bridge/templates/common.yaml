@@ -1,16 +1,18 @@
 {{- include "bjw-s.common.loader.init" . }}
 
 {{/*
-  The per-plane rclone argument list. `serve s3 <remote>:` and the port are fixed (the Service names/ports are part of the
-  backup stack's contract); everything after that comes from the plane's values block.
+  The per-plane rclone argument list. `serve s3 <remote>:<root>` and the port are fixed (the Service names/ports are part of
+  the backup stack's contract, and the root is the environment's directory in the shared remote - see
+  templates/_helpers.tpl); everything after that comes from the plane's values block.
 */}}
 {{- define "rclone-bridge.args" -}}
   {{- $remote := .root.Values.rcloneBridge.remote }}
+  {{- $root := include "rclone-bridge.root" .root | trim }}
   {{- $plane := .plane }}
   {{- $cacheMode := toString $plane.vfsCacheMode -}}
 - serve
 - s3
-- {{ printf "%s:" $remote | quote }}
+- {{ printf "%s:%s" $remote $root | quote }}
 - --addr=:8080
 - {{ printf "--vfs-cache-mode=%s" $cacheMode | quote }}
   {{- if ne $cacheMode "off" }}

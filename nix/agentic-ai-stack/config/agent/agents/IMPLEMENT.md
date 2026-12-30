@@ -38,6 +38,8 @@ permission:
     "for *": allow,
     "awk *": allow,
     "sed *": allow,
+    "awk *": allow,
+    "yamllint *": allow,
     # Explicitly out of reach for this agent: fetching things directly is
     # never allowed; staging a finished branch onto the user's branch is
     # the main agent's job, after this agent's worktree is done.

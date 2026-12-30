@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
-# Asserts the rendered recurring-job contract of the rclone-bridge chart, and that the chart labels
-# no claim of its own. Run it as `bash tests/render.sh` from anywhere in the repository.
+# Asserts the rendered environment-root and recurring-job contracts of the rclone-bridge chart, and
+# that the chart labels no claim of its own. Run it as `bash tests/render.sh` from anywhere in the
+# repository.
 #
 # Helm is the only tool it needs. What Longhorn does with a claim's recurring-job labels at runtime
 # is not observable from a template, so nothing here asserts it: see ../README.md, "Opting a volume
@@ -75,8 +76,49 @@ fi
 defaults=${work_dir}/defaults.yaml
 defaults_objects=${work_dir}/defaults-objects.yaml
 
-"${helm_bin}" template rclone-bridge "${chart_dir}" --namespace backup >"${defaults}"
+# The chart ships no root, so every render here names one explicitly rather than depending on a
+# value of the chart's own.
+root=render-test
+
+"${helm_bin}" template rclone-bridge "${chart_dir}" --namespace backup \
+  --set "rcloneBridge.root=${root}" >"${defaults}"
 strip_comments "${defaults}" >"${defaults_objects}"
+
+# Both planes serve `<remote>:<root>` and nothing less: the bucket names the consumers dial stay their
+# own (`s3://longhorn-backups@local/` is now `<root>/longhorn-backups` in Drive), and the remote's top
+# level is served to no environment. The rendered argument needs no quoting once a root follows the
+# colon, so this counts the two plane arguments by their whole line.
+if [[ "$(grep -c -- "^ *- gdrive:${root}$" "${defaults_objects}")" -ne 2 ]]; then
+  fail "both planes do not serve the remote rooted at the environment root"
+fi
+reject "an unrooted serve argument" "${defaults_objects}" '"gdrive:"'
+
+# The bucket-init Job creates the root itself and one `<root>/<bucket>` per consumer below it, because
+# a bucket outside the root is outside what the planes expose.
+want "the bucket-init Job's root creation" "${defaults_objects}" "root_path=\"gdrive:${root}\""
+for bucket in longhorn-backups cnpg-backups; do
+  want "the ${bucket} bucket below the environment root" "${defaults_objects}" "gdrive:${root}/${bucket}"
+done
+
+# The root is required and has to be a single safe path component: an omitted, empty, traversal or
+# multi-component one has to fail the render rather than serve something plausible, and the chart
+# ships no value for it at all - a root defaulted in the chart would be one directory shared by every
+# environment. `helm lint` renders these same rootless values and reports the template failure as an
+# info line rather than a lint error, so this script is what pins the requirement down.
+expect_render_failure() {
+  local description="$1"
+  shift
+  if "${helm_bin}" template rclone-bridge "${chart_dir}" --namespace backup "$@" >/dev/null 2>&1; then
+    fail "${description} renders"
+  fi
+}
+
+expect_render_failure "an omitted environment root"
+expect_render_failure "an explicitly empty environment root" --set rcloneBridge.root=
+expect_render_failure "a traversal environment root" --set rcloneBridge.root=..
+expect_render_failure "a nested environment root" --set rcloneBridge.root=env/nested
+expect_render_failure "an escaped environment root" --set rcloneBridge.root=./
+expect_render_failure "a dot-prefixed environment root" --set rcloneBridge.root=.hidden
 
 # One backup job per group, and the job's name derived from the group it serves in both places it
 # appears (`metadata.name` and Longhorn 1.8's required `spec.name`), so a job name can never drift
@@ -110,6 +152,7 @@ want "the frequent retention" "${defaults_objects}" 'retain: 7'
 one_group=${work_dir}/one-group.yaml
 one_group_objects=${work_dir}/one-group-objects.yaml
 "${helm_bin}" template rclone-bridge "${chart_dir}" --namespace backup \
+  --set "rcloneBridge.root=${root}" \
   --set longhornRecurringJobs.groups.frequent.enabled=false >"${one_group}"
 strip_comments "${one_group}" >"${one_group_objects}"
 if [[ "$(grep -c '^kind: RecurringJob' "${one_group}")" -ne 1 ]]; then
@@ -120,6 +163,7 @@ want "the standard job beside it" "${one_group_objects}" 'name: longhorn-backup-
 
 none=${work_dir}/none.yaml
 "${helm_bin}" template rclone-bridge "${chart_dir}" --namespace backup \
+  --set "rcloneBridge.root=${root}" \
   --set longhornRecurringJobs.enabled=false >"${none}"
 if [[ "$(grep -c '^kind: RecurringJob' "${none}")" -ne 0 ]]; then
   fail "disabling the recurring jobs still renders a RecurringJob"
@@ -136,4 +180,4 @@ if [[ ${failures} -gt 0 ]]; then
   exit 1
 fi
 
-printf 'the rendered rclone-bridge chart carries its recurring-job contract\n'
+printf 'the rendered rclone-bridge chart carries its environment-root and recurring-job contracts\n'

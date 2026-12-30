@@ -11,13 +11,20 @@
 # to the pod's local cache", which is unusable for WAL-acknowledgement durability.
 #================================================================================================================================================
 rcloneBridge:
-  # The rclone remote (a section heading in rclone.conf) both planes serve. Bucket names are the remote's top-level
-  # directories, so `s3://longhorn-backups@local/` resolves to the `longhorn-backups` directory in this remote.
+  # The rclone remote (a section heading in rclone.conf) both planes serve. Bucket names are the top-level directories of
+  # this remote's `root` below, so `s3://longhorn-backups@local/` resolves to `<root>/longhorn-backups` in this remote.
   #
   # Only the NAME lives here: rclone.conf is written by the vault-config entry that this Secret is synced from
   # (k8s-resources/vault-config's `rclone-bridge` entry, `data.rclone.conf`), never by this chart, so that section's
   # heading has to match this value.
   remote: gdrive
+  # The environment's OWN root directory inside that remote. Both planes serve `<remote>:<root>` and bucket-init creates
+  # every bucket below it, so the consumers' bucket names stay as they are while each environment's data sits in its own
+  # directory of the ONE shared Drive remote. There is deliberately NO default: a value here would be one root shared by
+  # every environment, so an omitted, empty, traversal (`..`) or multi-component (`a/b`) root fails the render
+  # (templates/_helpers.tpl). Each cluster sets its own in its `configuration-data` - `staging-cluster` uses
+  # `staging-cluster`. Changing it moves nothing: existing objects simply stop being listed - see the README.
+  root: ""
   # Secret (sync'd out of Vault by k8s-resources/vault-config's VaultStaticSecret, never created by this chart) holding:
   #   rclone.conf        - the remote's credentials (OAuth client id/secret + token JSON), mounted read-only at /config-ro
   #                        as the SOURCE for each plane's writable /config working copy (see `persistence` below)
@@ -25,10 +32,10 @@ rcloneBridge:
   #   authKeyBackupPlane - the SigV4 auth-key CSV the backup plane accepts
   configSecret: rclone-bridge-config
   #--------------------------------------------------------------------------------------------------------------------------------------------
-  # Bucket init: the consumers' backup buckets are top-level directories in the remote, so something has to create them.
-  # This release does, from a helm post-install/post-upgrade hook Job (templates/bucket-init.yaml,
-  # `<release>-bucket-init`) that runs `rclone mkdir` for each name below DIRECTLY against the remote (`<remote>:<bucket>`,
-  # never through one of the S3 planes).
+  # Bucket init: the consumers' backup buckets are top-level directories in the environment's root, so something has to
+  # create them. This release does, from a helm post-install/post-upgrade hook Job (templates/bucket-init.yaml,
+  # `<release>-bucket-init`) that runs `rclone mkdir` for the root and for each name below DIRECTLY against the remote
+  # (`<remote>:<root>/<bucket>`, never through one of the S3 planes).
   #
   # A hook Job rather than an initContainer on the planes on purpose: an initContainer would run inside the pod whose own
   # Service has to answer the request, so it could never succeed.
@@ -40,7 +47,7 @@ rcloneBridge:
   bucketInit:
     enabled: true
     # One entry per consumer: Longhorn's `backupTarget` and CNPG's `barmanObjectStore` destinationPath both name a
-    # top-level directory in this remote.
+    # bucket below the environment root.
     buckets:
       - longhorn-backups
       - cnpg-backups

@@ -1,8 +1,8 @@
 # rclone-bridge
 
 Two [rclone `serve s3`](https://rclone.org/commands/rclone_serve_s3/) gateways in front of **one** Google Drive remote, so
-the rest of the cluster can treat Google Drive as an S3 endpoint (SigV4-signed, path-style, bucket = top-level directory in
-the Drive remote).
+the rest of the cluster can treat Google Drive as an S3 endpoint (SigV4-signed, path-style, bucket = directory in the
+environment's own root inside the Drive remote).
 
 It is not a backup system on its own: it is the storage endpoint that Longhorn's `backupTarget`, CNPG's
 `barmanObjectStore` and SeaweedFS's remote mount point at.
@@ -24,6 +24,43 @@ WAL acknowledgement and Longhorn backup completion, which is why those two talk 
 
 Both planes run with a small `--dir-cache-time` (1m data, 5s backup): listings are served from each process's own VFS
 directory cache, so with N replicas the cross-instance staleness window is exactly that value.
+
+## The environment root
+
+One Drive remote is shared by every environment that runs this chart, so nothing is served from the remote's top level:
+`rcloneBridge.root` names this environment's own directory, and both planes serve `<remote>:<root>` (`gdrive:staging-cluster`
+in staging) rather than `<remote>:`. The bucket names the consumers dial do not change - they are interpreted relative to
+that root:
+
+| What | Value | Where it lands in Drive |
+| --- | --- | --- |
+| data plane `serve s3` | `<remote>:<root>` | SeaweedFS' `seaweedfs-data` bucket -> `<root>/seaweedfs-data` |
+| backup plane `serve s3` | `<remote>:<root>` | `s3://longhorn-backups@local/` -> `<root>/longhorn-backups` |
+| bucket-init Job | `rclone mkdir <remote>:<root>`, then `<root>/<bucket>` per `bucketInit.buckets` entry | the root itself, then one directory per consumer |
+
+The restore path is unchanged by this: the CSI reconciler still writes `restore-index-<environment>.json` into the
+`longhorn-backups` bucket through the backup plane, so it ends up at `<root>/longhorn-backups/` and two environments can
+never share an index - the bucket is per root, and `restoreCSI.environment` is per environment.
+
+**`rcloneBridge.root` has to be set per environment.** `values.yaml` carries no value for it: a root defaulted in the
+chart would be one directory shared by every environment, which is what this separation exists to prevent. Each cluster
+sets its own in its `configuration-data` (`staging-cluster` uses `staging-cluster`), and a render that names no root
+fails - an omitted or empty root, and anything that is not a single path component matching
+`[A-Za-z0-9][A-Za-z0-9._-]*` (`templates/_helpers.tpl`). An empty root would expose the shared remote's top level to
+every environment at once, and a `/`, a leading dot or `..` would resolve outside this environment's directory.
+`helm lint` renders the chart with these same rootless values and reports the resulting template failure as an info line
+rather than a lint error, so a clean lint says nothing about whether a root is set; `tests/render.sh` is what asserts the
+failure (see "Render check").
+
+Two consequences worth knowing before changing it:
+
+- **Changing the root does not move data.** Objects already in Drive stay where they are; the planes simply stop listing
+  them, so from the consumers' side a different root looks like a remote whose buckets are empty, not like a rename.
+  Move them deliberately (`rclone copy`/`move` between the two paths against the remote) or accept the loss, then re-run
+  the release so bucket-init creates the new root and its buckets.
+- **Direct remote access names the root explicitly.** A human or a tool signing its own requests against Drive addresses
+  `<remote>:<root>/<bucket>/...` - e.g. `rclone cat gdrive:staging-cluster/longhorn-backups/<object>`. The S3 consumers
+  above do not: they keep using the bare bucket names.
 
 ## Credentials
 
@@ -70,7 +107,7 @@ cluster spec, SeaweedFS' remote mount) - see the entries at the bottom of
 `kubernetes/helm-charts/k8s-resources/vault-config/values.yaml`.
 
 The remote name is set once, in `rcloneBridge.remote` below, and the `[<remote>]` heading of the synced `rclone.conf`
-(written by the `rclone-bridge` vault-config entry) has to match it: the Deployment serves `<remote>:` while the
+(written by the `rclone-bridge` vault-config entry) has to match it: the Deployment serves `<remote>:<root>` while the
 credentials for that remote come from the Secret's config file.
 
 ### The config file at runtime: a read-only source plus a writable working copy
@@ -159,22 +196,24 @@ share-manager provides it). The access mode stays RWX at a single replica becaus
 
 - **Longhorn**: `defaultSettings.backupTarget: s3://longhorn-backups@local/` and
   `defaultSettings.backupTargetCredentialSecret: longhorn-backup-credentials` in the cluster's `configuration-data`
-  Longhorn values. The bucket name is the directory `longhorn-backups` in the Drive remote; this chart's bucket-init Job
-  creates it (see "Bucket init" below).
+  Longhorn values. The bucket name is the `longhorn-backups` directory inside the backup plane's root (so
+  `<root>/longhorn-backups` in Drive); this chart's bucket-init Job creates it (see "Bucket init" below).
 - **CNPG**: a `barmanObjectStore` whose endpoint is `http://rclone-bridge-backup.backup.svc.cluster.local:8080` and whose
   `s3Credentials` reference `ACCESS_KEY_ID`/`ACCESS_SECRET_KEY` in `postgres-backup-credentials`.
 - **SeaweedFS**: its remote mount reads `seaweedfs-remote-credentials`, whose `AWS_ENDPOINTS` points at the **data** plane.
 
 ## Bucket init
 
-A remote's buckets are its top-level directories, and the consumers above expect theirs to exist. This chart creates them
-from a helm hook Job, `<release>-bucket-init`, so neither a human nor a test harness has to (`backup-stack-tests` is
-deliberately consume-only):
+A remote's buckets are directories below the environment root (see "The environment root"), and the consumers above expect
+theirs to exist. This chart creates them from a helm hook Job, `<release>-bucket-init`, so neither a human nor a test
+harness has to (`backup-stack-tests` is deliberately consume-only):
 
-- **It talks to the remote directly**, `rclone mkdir <remote>:<bucket>`, using the same mounted `rclone.conf` and the same
-  pinned rclone image the planes run. It does **not** go through either S3 plane, so it does not depend on a plane being
-  up. That is also why it is a hook Job and not an initContainer: an initContainer on a plane's pod would wait on a Service
-  that pod itself has to answer.
+- **It talks to the remote directly**, `rclone mkdir <remote>:<root>/<bucket>`, using the same mounted `rclone.conf` and
+  the same pinned rclone image the planes run. It does **not** go through either S3 plane, so it does not depend on a
+  plane being up. That is also why it is a hook Job and not an initContainer: an initContainer on a plane's pod would wait
+  on a Service that pod itself has to answer.
+- **It creates the environment root first**, then one bucket below it per `bucketInit.buckets` entry, so a bucket can
+  never exist outside what the planes expose. A root it cannot create fails the Job.
 - **It is a `post-install,post-upgrade` helm hook** with `helm.sh/hook-delete-policy: before-hook-creation`, i.e. it
   re-runs on every upgrade and replaces its previous run. `rclone mkdir` on an existing directory succeeds, so re-running
   it on a healthy remote is a no-op, and nothing is ever deleted.
@@ -189,7 +228,7 @@ Override it in the cluster's `configuration-data` overrides:
 rcloneBridge:
   bucketInit:
     enabled: true          # false drops the Job from the release
-    buckets:               # one top-level directory per consumer here
+    buckets:               # one bucket per consumer, each below the environment root
       - longhorn-backups
       - cnpg-backups
 ```
@@ -334,8 +373,8 @@ kubectl get volumesnapshots,volumesnapshotcontents -A -l restore-csi.miura.io/ma
 kubectl -n miura logs -l serving.knative.dev/service=restore-scanner -c user-container --tail=100 \
   | grep -E 'restore-scanner: (legacy|csi)'
 
-# the index object itself, under the backup target's directory
-rclone --config rclone.conf cat gdrive:longhorn-backups/restore-index-staging-cluster.json | jq .
+# the index object itself, under the backup target's directory (the bucket below this environment's root)
+rclone --config rclone.conf cat gdrive:staging-cluster/longhorn-backups/restore-index-staging-cluster.json | jq .
 ```
 
 The tick's log line names each path and how it ended, e.g. `csi: outcome=completed lease=true index=true claims=N ready=N
@@ -462,7 +501,9 @@ Group names are the label values, so renaming one (`standard` -> `daily`) means 
 ### Render check
 
 `bash tests/render.sh` (Helm only, no cluster) asserts the parts of this contract a values or template edit can quietly
-break: one `RecurringJob` per enabled group, each named `longhorn-backup-<group>` in both `metadata.name` and
+break: both planes serving the environment root and the bucket-init Job creating the root plus its buckets below it, an
+omitted, empty, traversal or multi-component root failing the render (see "The environment root" above), one
+`RecurringJob` per enabled group, each named `longhorn-backup-<group>` in both `metadata.name` and
 `spec.name`, each `task: backup` selecting its own group and running `concurrency: 1`, the chart's default cron and
 retention, a disabled group dropping only its own job, `longhornRecurringJobs.enabled: false` rendering none, and **no
 claim in the render carrying a recurring-job label**. It cannot check what Longhorn does with a claim's labels at
@@ -476,7 +517,9 @@ runtime - the claim-to-volume sync marker is the README's and the claim author's
   dry run first:
 
   ```sh
-  rclone --config rclone.conf delete gdrive:longhorn-backups --min-age 7d --include ".rclone_temp_*" --dry-run
+  rclone --config rclone.conf delete gdrive:staging-cluster/longhorn-backups --min-age 7d --include ".rclone_temp_*" --dry-run
+
+  (Paths are `<remote>:<root>/<bucket>` - see "The environment root", and substitute this cluster's root.)
   ```
 
   This is deliberately **not** automated anywhere: a `.rclone_temp_*` object younger than the longest upload in flight may

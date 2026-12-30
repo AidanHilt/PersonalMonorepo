@@ -94,6 +94,12 @@ miura:
 rclone-bridge:
   enabled: true
   defaultValues: |
+    # This environment's own directory in the shared Drive remote: both planes serve `gdrive:staging-cluster` and every
+    # consumer bucket lives below it, so staging's backups cannot be seen by (or collide with) another environment's.
+    # Changing it does not move the objects already in Drive, it makes them invisible to these planes - see the chart
+    # README, "The environment root".
+    rcloneBridge:
+      root: staging-cluster
     restoreCSI:
       enabled: true
       environment: staging-cluster
