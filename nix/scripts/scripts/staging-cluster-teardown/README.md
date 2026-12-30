@@ -12,6 +12,11 @@ the contract: what the status check, the identity check and the backup gate in
 front of the teardown prove, what they refuse, and what they deliberately do not
 do.
 
+The gate is the default and runs every time. `--skip-backup` is the one way past
+it, and only by asking for it: it skips the backup, the restore index, the
+snapshot pair and the audit ledger, never the status check or the identity
+check, and it never turns a failed gate into a skip. See "Skipping the gate".
+
 ## Already torn down: the status check
 
 The first thing asked of the host, over the same ssh command the helper runs
@@ -40,9 +45,11 @@ already torn down and exits 0 without asking for a kubeconfig or running the bac
 gate: there is nothing to back up and nothing to delete. The facts are checked again
 here, so a report that says `state=absent` while one of them disagrees is refused
 rather than believed.
-- **The server is up → the gate runs, unchanged.** Leftover rke2 processes never make
-a running cluster look gone, and a running cluster still goes through the identity
-check, the backup gate and the teardown described below.
+- **The server is up → the identity check, then the gate.** Leftover rke2 processes
+never make a running cluster look gone, and a running cluster still goes through the
+identity check and the teardown described below. The backup gate runs after the
+identity check unless `--skip-backup` was asked for, which skips the gate and nothing
+before or around it (see "Skipping the gate").
 - **Anything else → refuse.** A stopped server with either data directory still there
 is a half-finished teardown: the run ends non-zero with nothing stopped and nothing
 deleted, and the report names the directory that is left. So does an unreadable
@@ -121,7 +128,8 @@ never stopped, restarted or scaled by this script.
 
 Any failure, unreadable or ambiguous answer, identity drift or expiry of the
 gate's single 30-minute budget ends the run with **nothing stopped and nothing
-deleted**. There is no flag that skips the gate.
+deleted**. The only way past the gate is `--skip-backup`, which has to be asked
+for and is never reached from a failure; see "Skipping the gate".
 
 An index read that returns a document which is not JSON is not an answer. The
 reconciler rewrites `restore-index-<environment>.json` as it records backups, so a
@@ -133,6 +141,39 @@ nothing else: a document that parses but disagrees with this environment or with
 this backup is reported and refused at once, because no later reconciler tick turns
 it into a record of this backup. An unparseable read is never taken as fresh, as
 current or as evidence.
+
+## Skipping the gate: `--skip-backup`
+
+`--skip-backup` is an explicit, deliberate acceptance of data loss, for staging
+data that is disposable. It changes what is proven, not what is checked first:
+
+- **The status check and the identity check still run.** A host reporting a
+  half-finished teardown is refused, and so is a context whose API server or
+  node is not the machine `--target` names. `--skip-backup` skips no part of
+  either.
+- **The gate does not run at all.** No `RecurringJob` is run, no `Job` is
+  cloned, no `Backup` CR is read, and the restore index, the prepared wrapper
+  pair and the `pvc-restore-audit` ledger are never read. Nothing in this mode
+  records a volume as restorable, so no claim on the next cluster can be
+  restored from what this run left behind.
+- **The teardown then proceeds as usual**: the helper's `stop`, then `teardown`,
+  deleting `/var/lib/rancher/rke2` and `/var/lib/longhorn`.
+- **Every PVC's data goes**, including every claim an enabled Longhorn backup
+  job protects — the flag takes the volume out before that job's next tick and
+  does not take one on demand. The run warns about this before it stops
+  anything, and its summary says no backup was taken and no restore readiness
+  was verified.
+- **It is a bare token, and only a bare token.** The flag takes no value: any
+  `--skip-backup=<value>` spelling, `=false` included, is refused with a
+  non-zero exit before the host or the cluster is contacted. A value can only
+  be misread as consent to destroying data, so no spelling of one is accepted
+  and no `=false` is honoured as "do not skip".
+- **It is never a fallback.** A gate that fails is a refusal: nothing is
+  stopped, and the run says so. Reaching the destructive path without a
+  verified backup takes this flag on the command line, never a failed backup.
+
+A cluster the status check reports already gone is still a successful no-op with
+the flag set: there is nothing to back up and nothing to delete either way.
 
 ## What "enrolled" means
 
@@ -286,6 +327,11 @@ The gate refuses when:
 
 ## Prerequisites
 
+Everything below is needed by a default run. `--skip-backup` removes the backup
+stack, the reconciler and the `CronJob` requirements with the gate, and keeps the
+rest: `kubectl`, `jq`, ssh, the identified context and its single node, the host's
+identity answer, and a helper carrying `status`.
+
 - `kubectl` and `jq` (flake runtime dependencies — run this through `nix run`
   or `nix shell` from `nix/scripts`), and ssh to the target host.
 - A kubeconfig context with admin access to the cluster being destroyed, named
@@ -351,3 +397,20 @@ that the helper was never asked to stop or tear down. The classification that
 produces those reports is covered on its own by the mono-flake's
 `staging-rke2-helper-status` check, which runs the helper's exact body against
 stub `systemctl`/`pgrep` binaries.
+
+`--skip-backup` has its own cases: the flag on an enrolled cluster (which reaches
+`stop` and `teardown` with the identity check still made, and with no `Job`
+cloned, no index read, no wrapper pair read and no ledger read), the absence of
+the flag on the same fixtures (which still runs the gate), a context or node that
+is not the target's and a stopped server with data left (both still refused with
+the flag set), and a cluster already gone (still a successful no-op). Those cases
+also assert the warnings and the summary: that the run says no backup was taken
+and no restore readiness was verified, and never says a backup was verified or
+that anything is recoverable.
+
+A valued spelling has its own cases too: `--skip-backup=false`, `--skip-backup=true`,
+an empty `--skip-backup=`, and one of those beside `--target`. Each asserts the
+non-zero refusal and that no ssh session, no API call and no `stop` or `teardown`
+happened at all, which is what makes `=false` a refusal rather than a skip. The bare
+token is also run ahead of `--target`, so the flag's meaning does not depend on
+where it sits on the command line.

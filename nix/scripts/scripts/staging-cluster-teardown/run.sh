@@ -52,6 +52,15 @@ set -euo pipefail
 # What this proves is that a copy of each volume's current contents reached the
 # backup target -- not application consistency, which no script can promise while
 # a database keeps writing.
+#
+# --skip-backup REPLACES THE GATE with an explicit opt-in that says so. The identity
+# check and the host status check still run; the teardown then stops and deletes as
+# usual, but no backup is taken and no restore index, snapshot pair or audit ledger
+# is verified, so every PVC's data -- including every claim an enabled backup job
+# protects -- is destroyed unbacked. It is never a fallback for a gate that failed:
+# a failed backup is a refusal, not a skip. It is also a bare token: every valued
+# spelling, --skip-backup=false included, is refused before parsing, because the
+# shared parser reads a --long=value as the flag being set and drops the value.
 
 # kubectl and jq are flake runtime-dependency placeholders (see
 # nix/scripts/IMPLEMENTERS.md's "Runtime dependencies"): the declarations below
@@ -136,12 +145,37 @@ readonly INDEX_IMAGE="${STAGING_CLUSTER_TEARDOWN_INDEX_IMAGE:-rclone/rclone:1.75
 
 TARGET="$DEFAULT_TARGET"
 KUBE_CONTEXT="$DEFAULT_KUBE_CONTEXT"
+# The gate is the default. --skip-backup is the only way past it, and only by asking
+# for it: nothing here turns a gate failure into one.
+SKIP_BACKUP=false
 
-args_description "Stop and tear down the staging cluster (single-node RKE2 on big-boi-desktop), deleting its data directories: every Longhorn volume and every PVC's data on it is lost. Every root operation happens through the host's staging-rke2-helper, so nothing privileged runs here. The helper's read-only status subcommand is asked first: a host that reports no running server, no leftover rke2 process and neither data directory is already torn down, so that run succeeds without touching anything. A fail-closed gate runs next: for every bound claim whose volume is enrolled in an enabled task=backup RecurringJob it runs that job once, on demand, by cloning the CronJob Longhorn derives from it, and proves the backup that run produced against the backup target's restore index, the snapshot pair prepared for it and (for the audited claim) the pvc-restore-audit ledger. Any failure, or the 30-minute deadline expiring, stops the run with nothing stopped and nothing deleted."
+args_description "Stop and tear down the staging cluster (single-node RKE2 on big-boi-desktop), deleting its data directories: every Longhorn volume and every PVC's data on it is lost. Every root operation happens through the host's staging-rke2-helper, so nothing privileged runs here. The helper's read-only status subcommand is asked first: a host that reports no running server, no leftover rke2 process and neither data directory is already torn down, so that run succeeds without touching anything. A fail-closed gate runs next: for every bound claim whose volume is enrolled in an enabled task=backup RecurringJob it runs that job once, on demand, by cloning the CronJob Longhorn derives from it, and proves the backup that run produced against the backup target's restore index, the snapshot pair prepared for it and (for the audited claim) the pvc-restore-audit ledger. Any failure, or the 30-minute deadline expiring, stops the run with nothing stopped and nothing deleted. With --skip-backup the backup gate does not run at all: the identity and host-status checks still do, and the teardown then deletes every PVC's data, including every claim an enabled backup job protects, without any backup or restore readiness being verified."
 args_example "$(basename "$0")"
 args_example "$(basename "$0") --target aidan@192.168.86.40"
 args_value "-t" "--target" TARGET "SSH-TARGET" "user@host of the NixOS machine that carries the cluster (default: $DEFAULT_TARGET)"
 args_value "-c" "--kube-context" KUBE_CONTEXT "CONTEXT" "kubeconfig context with admin access to the cluster being torn down (default: $DEFAULT_KUBE_CONTEXT, the name staging-cluster-setup writes). Every API call the backup gate makes names it explicitly, so the ambient current context is never used, and its API server and node have to match --target"
+args_flag "" "--skip-backup" SKIP_BACKUP "Stop and delete without taking or verifying a backup first. Every PVC's data, including every claim an enabled Longhorn backup job protects, is destroyed unbacked and nothing recovers it. The identity and host-status checks still run, and a failed backup gate is never turned into a skip. It takes no value: any --skip-backup=<value> spelling, =false included, is refused rather than read as a skip"
+
+# refuse_valued_skip_backup ARG... - --skip-backup is a bare token. A --long=value
+# spelling sets the flag anyway and drops the value, so `--skip-backup=false` arms the
+# bypass too: every valued spelling is refused before parsing.
+refuse_valued_skip_backup() {
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+    --skip-backup=*)
+      print_error "--skip-backup takes no value, so '${arg}' is refused: it is a bare opt-in that skips the backup gate, and '=false' or any other value would skip it all the same"
+      print_error "pass --skip-backup on its own to skip the gate, or leave it out to run it"
+      return 1
+      ;;
+    esac
+  done
+  return 0
+}
+
+if ! refuse_valued_skip_backup "$@"; then
+  exit 2
+fi
 
 args_parse "$@" || {
   rc=$?
@@ -305,6 +339,11 @@ check_cluster_state() {
     return 1
   fi
 
+  if [[ "$SKIP_BACKUP" == true ]]; then
+    print_status "the staging cluster on $TARGET is still there (server ${HELPER_STATUS_SERVICE}); --skip-backup is set, so no backup runs before it is stopped"
+    return 0
+  fi
+
   print_status "the staging cluster on $TARGET is still there (server ${HELPER_STATUS_SERVICE}); the backup gate runs before anything is stopped"
   return 0
 }
@@ -316,7 +355,12 @@ print_summary() {
   echo ""
   print_status "staging cluster torn down on $TARGET"
   echo ""
-  if [[ "${#VERIFIED_BACKUPS[@]}" -gt 0 ]]; then
+  if [[ "$SKIP_BACKUP" == true ]]; then
+    echo "  No backup was taken and no restore readiness was verified: --skip-backup"
+    echo "  skipped the backup gate, so nothing recovers any data deleted with this"
+    echo "  cluster, including claims an enabled Longhorn backup job protects."
+    echo ""
+  elif [[ "${#VERIFIED_BACKUPS[@]}" -gt 0 ]]; then
     echo "  Backed up and verified before the stop, from the live volume:"
     for entry in "${VERIFIED_BACKUPS[@]}"; do
       echo "    $entry"
@@ -463,12 +507,12 @@ api_server_matches_target() {
     return 1
   fi
   if array_has "$host" "${REMOTE_NAMES[@]}"; then
-    print_status "backup gate: ${TARGET} reports '${host}' as a name of its own"
+    print_status "cluster identity: ${TARGET} reports '${host}' as a name of its own"
     return 0
   fi
   if is_ip_literal "$host"; then
     if array_has "$host" "${REMOTE_ADDRS[@]}"; then
-      print_status "backup gate: ${TARGET} holds address ${host}"
+      print_status "cluster identity: ${TARGET} holds address ${host}"
       return 0
     fi
   fi
@@ -591,7 +635,7 @@ verify_cluster_identity() {
   if ! verify_node_identity "$node_json" "$node_name"; then
     return 1
   fi
-  print_status "backup gate: context '${KUBE_CONTEXT}' answers at ${server}, and the node it holds (${node_name}) is the machine ${TARGET} names"
+  print_status "cluster identity: context '${KUBE_CONTEXT}' answers at ${server}, and the node it holds (${node_name}) is the machine ${TARGET} names"
   return 0
 }
 
@@ -2302,6 +2346,22 @@ audit_covers_selection() {
   return 0
 }
 
+# verify_cluster_target - the tools the identity check needs, and the identity check
+# itself: the context's API server and its single node have to be the machine at
+# --target. The backup gate and --skip-backup both ask this, and neither stops a
+# cluster it could not identify.
+verify_cluster_target() {
+  if [[ ! -x "$KUBECTL" ]]; then
+    print_error "kubectl is not runnable at '${KUBECTL}', so the cluster behind --kube-context cannot be identified"
+    return 1
+  fi
+  if [[ ! -x "$JQ" ]]; then
+    print_error "jq is not runnable at '${JQ}'"
+    return 1
+  fi
+  verify_cluster_identity
+}
+
 #--- The gate --------------------------------------------------------------
 
 # verify_identity_unchanged - re-read every selected claim and the backup this gate
@@ -2373,17 +2433,8 @@ run_backup_gate() {
   GATE_STARTED=$SECONDS
   RUN_ID="$(date +%Y%m%d%H%M%S)-${RANDOM}"
 
-  if [[ ! -x "$KUBECTL" ]]; then
-    print_error "backup gate: kubectl is not runnable at '${KUBECTL}', so the cluster's protected volumes cannot be discovered"
-    return 1
-  fi
-  if [[ ! -x "$JQ" ]]; then
-    print_error "backup gate: jq is not runnable at '${JQ}'"
-    return 1
-  fi
-
   print_status "backup gate: ${GATE_DEADLINE}s budget, run ${RUN_ID}"
-  if ! verify_cluster_identity; then
+  if ! verify_cluster_target; then
     return 1
   fi
   if ! collect_cluster_state; then
@@ -2466,6 +2517,20 @@ run_backup_gate() {
   return 0
 }
 
+# run_skip_backup_preflight - everything --skip-backup keeps: the same identity check
+# the gate starts with, and neither a backup nor a proof of one. It reads no restore
+# index, no snapshot pair and no audit ledger, and no gate failure is reachable from
+# here: the flag has to be given, and the identity check still refuses.
+run_skip_backup_preflight() {
+  if ! verify_cluster_target; then
+    return 1
+  fi
+  print_warning "--skip-backup: no backup was taken and no restore readiness was verified for ${CLUSTER_NAME} on ${TARGET}"
+  print_warning "--skip-backup: every PVC's data on ${CLUSTER_NAME} is deleted unbacked, including every claim an enabled Longhorn backup job protects"
+  print_warning "--skip-backup: nothing in this run records a volume in the restore index, prepares a snapshot pair, or has the pvc-restore-audit ledger witness a backup, so no claim on the next cluster can be restored from them"
+  return 0
+}
+
 print_warning "tearing down $CLUSTER_NAME on $TARGET destroys all of its PVC data (every Longhorn volume)"
 if ! check_target; then
   exit 1
@@ -2480,8 +2545,14 @@ if [[ "$CLUSTER_ALREADY_GONE" == true ]]; then
   exit 0
 fi
 
-if ! run_backup_gate; then
+if [[ "$SKIP_BACKUP" == true ]]; then
+  if ! run_skip_backup_preflight; then
+    print_error "the cluster could not be identified, so it was left running: nothing was stopped and nothing was deleted, and --skip-backup does not skip this check"
+    exit 1
+  fi
+elif ! run_backup_gate; then
   print_error "the backup gate did not pass, so the cluster was left running: nothing was stopped and nothing was deleted"
+  print_error "--skip-backup is the only way past the gate, and it has to be asked for: a failed backup is refused, never skipped"
   exit 1
 fi
 

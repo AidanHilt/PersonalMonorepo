@@ -36,11 +36,16 @@
 #   - the prepared VolumeSnapshot/VolumeSnapshotContent pair: consistent and
 #     ready, ambiguous, naming another backup, and never ready;
 #   - the pvc-restore-audit ledger on the host: carrying the witnessed
-#     association, absent, blocked by a finding, and recording another volume.
+#     association, absent, blocked by a finding, and recording another volume;
+#   - the --skip-backup path, which keeps the status and identity checks, never
+#     clones a Job and never reads an index, a pair or a ledger, and still refuses a
+#     cluster it could not identify. Every valued spelling of that flag (=false,
+#     =true, an empty value) is refused before the host is contacted at all.
 #
 # Every case asserts the same invariant: unless the gate proved every selected
-# backup -- or the host reported the cluster already gone -- the ssh stand-in never saw
-# a `stop` or a `teardown`.
+# backup, the run was given --skip-backup and still identified the cluster, or the host
+# reported the cluster already gone, the ssh stand-in never saw a `stop` or a
+# `teardown`.
 #
 # Nothing here needs a cluster, network, Nix, Git, agent-validate or a project
 # formatter or linter. Assertion helpers always return 0 and only count
@@ -905,6 +910,54 @@ expect_helper_ran() {
   fi
 }
 
+# expect_identity_checked DESCRIPTION - the run established which cluster it was
+# talking to: the context's own server was read, and the node behind it compared with
+# the host. This is the check --skip-backup keeps.
+expect_identity_checked() {
+  if grep -q 'args=config view' "$CASE/kubectl.log" && grep -q 'args=get nodes' "$CASE/kubectl.log"; then
+    pass "$1"
+  else
+    fail_case "$1 (the context's server or the cluster's node was never read)"
+    sed_show_output
+  fi
+}
+
+# expect_identity_before_stop DESCRIPTION - the host was asked what it calls itself
+# before the helper was asked to stop, so the machine was settled before anything on
+# it was destroyed.
+expect_identity_before_stop() {
+  local probe_line stop_line
+  probe_line="$(grep -n 'addr show scope global' "$CASE/ssh.log" | head -n 1 | cut -d: -f1)"
+  stop_line="$(grep -n 'helper stop$' "$CASE/ssh.log" | head -n 1 | cut -d: -f1)"
+  if [[ -n "$probe_line" && -n "$stop_line" && "$probe_line" -lt "$stop_line" ]]; then
+    pass "$1"
+  else
+    fail_case "$1 (identity probe line '${probe_line:-none}', stop line '${stop_line:-none}')"
+    sed_show_output
+  fi
+}
+
+# expect_no_backup_api_calls DESCRIPTION - nothing of the backup path was touched:
+# no discovery, no Job cloned, no index pod, no wrapper pair, no ledger. These are the
+# calls --skip-backup is allowed to remove, and the ones the gate cannot pass without.
+expect_no_backup_api_calls() {
+  local pattern found=""
+  for pattern in 'args=get pvc' 'args=get pv' 'args=get volumes.longhorn.io' \
+    'args=get recurringjobs.longhorn.io' 'args=create job ' 'args=get cronjobs' \
+    'args=get backups.longhorn.io' 'args=get jobs' 'args=get volumesnapshots' \
+    'args=get volumesnapshotcontents' 'args=logs' 'args=apply' 'args=label'; do
+    if grep -qF -- "$pattern" "$CASE/kubectl.log"; then
+      found="${found} ${pattern}"
+    fi
+  done
+  if [[ -z "$found" ]]; then
+    pass "$1"
+  else
+    fail_case "$1 (the run called:${found})"
+    sed_show_output
+  fi
+}
+
 # expect_status_queried DESCRIPTION - the host was asked, read-only, what is left of
 # the cluster.
 expect_status_queried() {
@@ -921,6 +974,17 @@ expect_status_queried() {
 expect_no_cluster_call() {
   if [[ -s "$CASE/kubectl.log" ]]; then
     fail_case "$1 (kubectl was called: $(head -n 1 "$CASE/kubectl.log"))"
+    sed_show_output
+  else
+    pass "$1"
+  fi
+}
+
+# expect_host_never_contacted DESCRIPTION - no ssh session was opened at all, so the
+# refusal happened before the host was asked anything.
+expect_host_never_contacted() {
+  if [[ -s "$CASE/ssh.log" ]]; then
+    fail_case "$1 (ssh was called: $(head -n 1 "$CASE/ssh.log"))"
     sed_show_output
   else
     pass "$1"
@@ -1001,6 +1065,12 @@ expect_cronjob_jobs_listed "happy path: the gate's own Job, which carries that s
 expect_no_backup_crs "happy path: the gate writes no Snapshot or Backup CR"
 expect_contains "ledger to witness" "happy path: the audit ledger is waited for"
 expect_helper_ran "happy path: stop, then teardown"
+expect_identity_checked "happy path: the cluster was identified before the gate"
+expect_identity_before_stop "happy path: the identity was settled before anything was stopped"
+expect_contains "Backed up and verified before the stop" \
+  "happy path: the summary names the backup the gate verified"
+expect_not_contains "--skip-backup: no backup was taken" \
+  "happy path: the run never says the gate was skipped"
 
 # 2. One volume per claim, backed up one at a time and each proved on its own.
 new_case multi
@@ -1923,6 +1993,175 @@ run_teardown
 expect_rc 1 "unknown state word: refused"
 expect_contains "reported state='unclear'" "unknown state word: the report quotes it"
 expect_helper_never_ran "unknown state word: nothing is stopped or deleted"
+
+# 38. --skip-backup on a cluster that would otherwise pass the gate: the status and
+#     identity checks still run, the backup path does not run at all, and the summary
+#     says plainly that nothing was backed up or verified.
+new_case skip-backup-explicit
+run_teardown --skip-backup
+expect_rc 0 "skip backup: the flag tears the cluster down without the gate"
+expect_status_queried "skip backup: the host was still asked what it carries"
+expect_identity_checked "skip backup: the context and its node were still identified"
+expect_identity_before_stop "skip backup: the identity was settled before anything was stopped"
+expect_contains "--skip-backup: no backup was taken and no restore readiness was verified" \
+  "skip backup: the warning says what was not done"
+expect_contains "including every claim an enabled Longhorn backup job protects" \
+  "skip backup: the warning names the claims the backup jobs covered"
+expect_contains "No backup was taken and no restore readiness was verified: --skip-backup" \
+  "skip backup: the summary says no backup was taken"
+expect_not_contains "Backed up and verified before the stop" \
+  "skip backup: the summary never claims a verified backup"
+expect_not_contains "Those backups are in the backup target" \
+  "skip backup: the summary implies nothing is restorable"
+expect_not_contains "their prepared snapshots are" \
+  "skip backup: the summary never mentions prepared snapshots"
+expect_not_contains "--skip-backup takes no value" \
+  "skip backup: the bare token is accepted, not refused as a valued spelling"
+expect_no_backup_api_calls "skip backup: no discovery, Job, index, pair or ledger call was made"
+expect_no_backup_crs "skip backup: no Snapshot or Backup CR is written"
+expect_helper_ran "skip backup: stop, then teardown"
+
+# 38a. The same cluster without the flag: the gate still runs, so the flag is the only
+#      thing that removes it.
+new_case skip-backup-absent
+run_teardown
+expect_rc 0 "no flag: the same fixtures pass the gate"
+expect_job_cloned "no flag: the gate still clones the job's CronJob"
+expect_contains "Backed up and verified before the stop" \
+  "no flag: the summary still names the verified backup"
+expect_helper_ran "no flag: stop, then teardown"
+
+# 38b. The flag next to the other options, in either order, is still one plain boolean.
+new_case skip-backup-with-target
+run_teardown --target aidan@big-boi-desktop --skip-backup
+expect_rc 0 "skip backup after --target: the flag parses beside a value option"
+expect_no_backup_api_calls "skip backup after --target: the gate still does not run"
+expect_helper_ran "skip backup after --target: stop, then teardown"
+
+new_case skip-backup-help
+run_teardown --help
+expect_rc 0 "help: --help exits 0"
+expect_contains "--skip-backup" "help: the flag is documented"
+expect_contains "without taking or verifying a backup" \
+  "help: the flag's description says what it removes"
+expect_no_cluster_call "help: help asks no cluster anything"
+expect_helper_never_ran "help: nothing is stopped"
+
+# 39. The checks --skip-backup does not remove: a context pointing at another machine
+#     is refused with nothing stopped, and the backup path is never reached either.
+new_case skip-backup-wrong-server
+context_server_url "https://prod.example:6443"
+run_teardown --skip-backup
+expect_rc 1 "skip backup with a foreign context: still refused"
+expect_contains "those are different machines" \
+  "skip backup with a foreign context: the report says the pair mismatched"
+expect_no_backup_api_calls "skip backup with a foreign context: no backup call is made"
+expect_helper_never_ran "skip backup with a foreign context: nothing is stopped"
+
+new_case skip-backup-wrong-node
+cat >"$CASE/nodes.json" <<'JSON'
+{"items":[{"metadata":{"name":"some-other-node"}}]}
+JSON
+run_teardown --skip-backup
+expect_rc 1 "skip backup with a foreign node: still refused"
+expect_contains "is not the one running on" \
+  "skip backup with a foreign node: the report says the cluster is not the target's"
+expect_no_backup_api_calls "skip backup with a foreign node: no backup call is made"
+expect_helper_never_ran "skip backup with a foreign node: nothing is stopped"
+
+# 40. The host status check is never skipped either: a stopped server with data left is
+#     a half-finished teardown whether or not a backup was asked for.
+new_case skip-backup-partial-host
+cat >"$CASE/host-status.txt" <<'EOF'
+service=inactive
+processes=0
+data-dir-rke2=present
+data-dir-longhorn=absent
+state=incomplete
+EOF
+run_teardown --skip-backup
+expect_rc 1 "skip backup on a partial host: still refused"
+expect_contains "neither running nor confirmed gone" \
+  "skip backup on a partial host: the report says why"
+expect_contains "data-dir-rke2=present" \
+  "skip backup on a partial host: the report names the directory"
+expect_no_cluster_call "skip backup on a partial host: no kubeconfig and no cluster call"
+expect_helper_never_ran "skip backup on a partial host: nothing is stopped or deleted"
+
+# 41. A cluster the host reports already gone stays a successful no-op with the flag
+#     set: there is nothing to back up and nothing to delete either way.
+new_case skip-backup-already-torn-down
+cat >"$CASE/host-status.txt" <<'EOF'
+service=inactive
+processes=0
+data-dir-rke2=absent
+data-dir-longhorn=absent
+state=absent
+EOF
+: >"$CASE/ssh.log"
+RC=0
+PERSONAL_MONOREPO_LOCATION="$WORK" \
+  STAGING_CLUSTER_TEARDOWN_KUBECTL="$CASE/no-such-kubectl" \
+  "$SCRIPT" --skip-backup >"$CASE/out.log" 2>&1 || RC=$?
+tr -d '\033' <"$CASE/out.log" >"$CASE/clean.log"
+expect_rc 0 "skip backup on a gone cluster: the run still succeeds"
+expect_contains "is already torn down" "skip backup on a gone cluster: the report says so"
+expect_status_queried "skip backup on a gone cluster: the host was asked first"
+expect_no_cluster_call "skip backup on a gone cluster: still no kubeconfig needed"
+expect_helper_never_ran "skip backup on a gone cluster: nothing is stopped or torn down"
+
+# 42. --skip-backup is a bare token. The shared parser reads a --long=value spelling as
+#     the flag being set and drops the value, so `--skip-backup=false` would arm the
+#     bypass; every valued spelling is refused before the host is asked anything.
+new_case skip-backup-valued-false
+run_teardown --skip-backup=false
+expect_rc 2 "skip backup=false: refused"
+expect_contains "--skip-backup takes no value" \
+  "skip backup=false: the report says the flag takes no value"
+expect_contains "'--skip-backup=false' is refused" \
+  "skip backup=false: the report quotes the spelling it refused"
+expect_contains "pass --skip-backup on its own to skip the gate" \
+  "skip backup=false: the report says what to do instead"
+expect_host_never_contacted "skip backup=false: the host was never contacted"
+expect_no_cluster_call "skip backup=false: no kubeconfig and no cluster call"
+expect_no_backup_api_calls "skip backup=false: no backup or teardown API call was made"
+expect_helper_never_ran "skip backup=false: nothing is stopped or torn down"
+
+new_case skip-backup-valued-true
+run_teardown --skip-backup=true
+expect_rc 2 "skip backup=true: refused"
+expect_contains "'--skip-backup=true' is refused" \
+  "skip backup=true: the report quotes the spelling it refused"
+expect_host_never_contacted "skip backup=true: the host was never contacted"
+expect_no_cluster_call "skip backup=true: no kubeconfig and no cluster call"
+expect_helper_never_ran "skip backup=true: nothing is stopped or torn down"
+
+new_case skip-backup-valued-empty
+run_teardown --skip-backup=
+expect_rc 2 "skip backup with an empty value: refused"
+expect_contains "'--skip-backup=' is refused" \
+  "skip backup with an empty value: the report quotes the spelling it refused"
+expect_host_never_contacted "skip backup with an empty value: the host was never contacted"
+expect_no_cluster_call "skip backup with an empty value: no kubeconfig and no cluster call"
+expect_helper_never_ran "skip backup with an empty value: nothing is stopped or torn down"
+
+# 42a. A valued spelling is refused beside the other options too, in either order: the
+#      refusal does not depend on the flag being the first argument.
+new_case skip-backup-valued-with-target
+run_teardown --target aidan@big-boi-desktop --skip-backup=false
+expect_rc 2 "skip backup=false after --target: refused"
+expect_contains "'--skip-backup=false' is refused" \
+  "skip backup=false after --target: the report quotes the spelling it refused"
+expect_host_never_contacted "skip backup=false after --target: the host was never contacted"
+expect_no_cluster_call "skip backup=false after --target: no cluster call is made"
+expect_helper_never_ran "skip backup=false after --target: nothing is stopped or torn down"
+
+# 42b. The bare token is still one plain boolean ahead of a value option.
+new_case skip-backup-before-target
+run_teardown --skip-backup --target aidan@big-boi-desktop
+expect_rc 0 "skip backup before --target: the flag parses ahead of a value option"
+expect_no_backup_api_calls "skip backup before --target: the gate still does not run"
+expect_helper_ran "skip backup before --target: stop, then teardown"
 
 printf '\nstaging-cluster-teardown harness: %d checks, %d failed\n' "$checks" "$failures"
 if [[ "$failures" -ne 0 ]]; then

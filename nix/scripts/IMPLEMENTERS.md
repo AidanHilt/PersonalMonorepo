@@ -769,6 +769,13 @@ anything it runs a fail-closed backup gate over the cluster it is about to
 delete. The contract — what counts as enrolled, what the gate writes, what it
 refuses, and what a pass does not mean — is
 [`scripts/staging-cluster-teardown/README.md`](scripts/staging-cluster-teardown/README.md).
+Its one way past the gate is `--skip-backup`, an explicit opt-in that skips the
+backup, the restore index, the wrapper pair and the audit ledger and nothing
+else: the status check and the identity check still run, and a failed gate is
+never converted into a skip. The flag is a bare token on purpose — the shared
+`args-and-help` parser sets a flag whatever value a `--long=value` spelling
+carries, so the script refuses every valued spelling of its own before parsing
+rather than let `--skip-backup=false` read as consent.
 
 The gate is not the first thing asked of the host. The helper's read-only
 `status` subcommand runs before it and before a kubeconfig is needed, and its
@@ -790,7 +797,10 @@ Five properties of the gate matter when changing it:
   the ones the machine reports about itself. See the README's "Identity".
 - **Nothing is stopped before the gate returns 0.** The helper's `stop` and
   `teardown` are reachable only after it, and every failure path exits without
-  them; the `test.sh` harness asserts exactly that on every failing case.
+  them; the `test.sh` harness asserts exactly that on every failing case. With
+  `--skip-backup` the gate is not reached at all, but the status and identity
+  checks before it still are, so that flag removes the backup proof and never
+  the identification of what is being destroyed.
 - **One 30-minute deadline.** Every wait draws on
   `remaining_seconds`, so no single step can extend the budget. The harness
   shortens it with `STAGING_CLUSTER_TEARDOWN_GATE_DEADLINE` and the poll cadence
