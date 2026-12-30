@@ -279,17 +279,21 @@ namespace `miura`, a ClusterRole/ClusterRoleBinding granting `get`/`list`/`watch
 decision by patching the Volume CR's `spec.fromBackup`), `patch` on PVCs, and an initially empty `restore-mappings`
 ConfigMap. The restore implementation itself is not part of this chart.
 
-The two things the scanner touches that a ClusterRole cannot scope are granted as separate, named `Role`s instead:
+The three things the scanner touches that a ClusterRole cannot scope are granted as separate, named `Role`s instead:
 
 | Role | Namespace | Grants |
 | --- | --- | --- |
 | `<release>-restore-scanner-state` | `restoreScanner.namespace` (`miura`) | `get`, `update` on the `restoreScanner.mappingsConfigMap` ConfigMap only |
 | `<release>-restore-scanner-backup-target` | `restoreScanner.longhornNamespace` (`longhorn-system`) | `get` on the `backup-target` `settings.longhorn.io` object only |
+| `<release>-restore-scanner-recurring-jobs` | `restoreScanner.longhornNamespace` (`longhorn-system`) | `get`, `list` on `recurringjobs.longhorn.io` only |
 
 - The state `Role` carries no `create` on purpose: the ConfigMap is this chart's object, and the scanner treats a missing
   one as a wiring error rather than provisioning it.
 - The `backup-target` `Setting` is read-only and only used as a fallback, when a completed `Backup` CR has no
   `status.url` yet and the restore URL has to be composed from the configured backupstore.
+- The `recurringjobs` `Role` is read-only and names no object: that read is how a volume's recurring-job labels are
+  resolved to the job that actually backs it up, so a job list the scanner cannot read is a run it refuses rather than
+  one that silently treats every claim as unbacked (see "Longhorn backup coverage" below).
 - `restoreScanner.longhornNamespace` is a hard contract with the scanner's own `LonghornNamespace` and with
   `longhornRecurringJobs.namespace`; all three name where Longhorn's CRs live.
 - With `restoreCSI.enabled`, a third Role (`<release>-restore-scanner-lease`) grants `get`/`create`/`update` on `leases` in
@@ -360,6 +364,23 @@ per cluster by that chart's own `pvc-auto-restore.enabled` value, which `staging
 the function has been validated against a live staging create yet. It also
 **deletes nothing**: no wrapper is ever removed, adopted, overwritten or pointed somewhere else, and the `Retain` policy is
 what keeps a wrapper's deletion from touching the backup behind it.
+
+**Only a claim an enabled backup job selects gets new history.** A record's whole purpose is to refuse admission of a
+re-created claim until a backup of its previous volume exists, so recording a claim no job backs up would refuse it a
+fresh start for coverage it never had. The run therefore resolves each bound claim's Longhorn `Volume` labels against the
+enabled `task: backup` `RecurringJob`s in `restoreScanner.longhornNamespace` first: a group label or a per-job label counts
+only when it names a job that exists, is enabled and takes backups, the automatic `default` group is never enrollment,
+and a claim whose enrollment cannot be settled — a job or group a label names that resolves to nothing, a volume the
+cluster's `Volume` list does not hold, a volume two claims are bound through, a job list that cannot be read — fails the
+run before anything is written. That is the same reading `nix/scripts`' `staging-cluster-teardown` gate makes, so a claim
+the gate reports as unenrolled is one this run records nothing for.
+
+**No record is ever removed.** History is additive: a claim that stops being enrolled (its label removed, its job
+retired, or the claim re-created on a volume nothing backs up) keeps every generation and reference the index already
+holds, because a later re-creation of that name is still restored from them. Nothing prunes history for a claim that no
+longer exists either, and there is no reset of one claim's history: the index object is per environment, so a
+deliberately fresh start means deleting `restore-index-<environment>.json` from the backup target, which discards the
+history of every claim in that environment.
 
 The credentials are not in this chart. The reconciler signs its own requests against the Longhorn backup target with the same
 key pair Longhorn's `backupTargetCredentialSecret` uses, synced into namespace `miura` as `restore-csi-credentials`
@@ -515,7 +536,10 @@ metadata:
 
 Opting out of backup is also opting out of restore: `restore-scanner` only restores from a completed backup of the
 volume the claim's name previously held, so a volume with no backup history is skipped rather than restored (see
-`functions/restore-scanner/miura.yaml` and the `backup-stack-tests` harness).
+`functions/restore-scanner/miura.yaml` and the `backup-stack-tests` harness). The CSI reconciler goes one step further and
+records no history at all for a claim an enabled backup job does not select, so an unbacked claim is admitted as fresh
+rather than refused; a claim that *is* enrolled is recorded as soon as it is observed, before its first backup completes,
+so recreating it while that backup is still missing is refused instead of provisioned empty.
 
 ### Overriding
 

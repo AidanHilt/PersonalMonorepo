@@ -248,6 +248,21 @@ fi
 reject "an automatic group label" "${defaults_objects}" 'recurring-job-group.longhorn.io/'
 reject "an automatic recurring-job label" "${defaults_objects}" 'recurring-job.longhorn.io/'
 
+# Enrollment reads the RecurringJobs in Longhorn's own namespace to resolve a volume's
+# recurring-job labels to the job that backs it up, so that read is one named,
+# read-only Role there: never a cluster-wide job permission, and nothing that could
+# write a job.
+recurring_doc=${work_dir}/recurring-jobs.yaml
+doc_with 'recurringjobs' "${defaults_objects}" "${recurring_doc}"
+if [[ ! -s "${recurring_doc}" ]]; then
+  fail "the scanner's RecurringJob read rule is missing from the render"
+fi
+want "the RecurringJob read rule's object" "${recurring_doc}" \
+  'kind: Role metadata: name: rclone-bridge-restore-scanner-recurring-jobs namespace: longhorn-system'
+want "the RecurringJob read rule's verbs" "${recurring_doc}" \
+  '- apiGroups: - longhorn.io resources: - recurringjobs verbs: - get - list'
+reject "a write verb on the RecurringJob read rule" "${recurring_doc}" 'patch'
+
 if [[ ${failures} -gt 0 ]]; then
   printf '%d assertion(s) failed\n' "${failures}" >&2
   exit 1

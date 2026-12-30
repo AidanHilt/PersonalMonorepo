@@ -16,16 +16,18 @@ import (
 )
 
 // stagedCluster is one namespace, volume and claim, plus the completed backup of
-// that volume.
+// that volume and the job and volume CR that enrol the claim in it.
 func stagedCluster(t *testing.T) (kubeObjects, dynamicObjects []runtime.Object) {
 	t.Helper()
+
+	dynamicObjects = append([]runtime.Object{
+		testBackupObject(t, testBackupName, testVolume, backupStateCompleted, testTime(3)),
+	}, testEnrollment(t, testVolume)...)
 	return []runtime.Object{
-			testNamespaceObject(testNamespace),
-			testVolumeObject("pv-data", testVolume, testNamespace, "data", testClaimUID),
-			testClaimObject(testNamespace, "data", testClaimUID, "pv-data"),
-		}, []runtime.Object{
-			testBackupObject(t, testBackupName, testVolume, backupStateCompleted, testTime(3)),
-		}
+		testNamespaceObject(testNamespace),
+		testVolumeObject("pv-data", testVolume, testNamespace, "data", testClaimUID),
+		testClaimObject(testNamespace, "data", testClaimUID, "pv-data"),
+	}, dynamicObjects
 }
 
 // heldLease is a lease another run of another pod holds.
@@ -161,6 +163,7 @@ func TestRunWaitsForTheNamespaceBeforePreparingSnapshots(t *testing.T) {
 			testVolumeObject("pv-data", testVolume, testNamespace, "data", testClaimUID),
 			testClaimObject(testNamespace, "data", testClaimUID, "pv-data"),
 		},
+		dynamicObjects: testEnrollment(t, testVolume),
 	})
 	h.presence.present(testVolume, testBackupName)
 
@@ -195,6 +198,7 @@ func TestRunRefusesToWriteAmbiguousHistory(t *testing.T) {
 			testClaimObject("media", "one", "uid-one", "pv-one"),
 			testClaimObject("media", "two", "uid-two", "pv-two"),
 		},
+		dynamicObjects: testEnrollment(t, testVolume),
 	})
 
 	report, err := h.reconciler.Run(context.Background())
@@ -305,6 +309,8 @@ func TestRunRefusesAVolumeTheIndexRecordsForAnotherClaim(t *testing.T) {
 		},
 		dynamicObjects: []runtime.Object{
 			testBackupObject(t, testBackupName, testVolume, backupStateCompleted, testTime(3)),
+			testRecurringJobObject(t, testJob, backupTask, true, testGroup),
+			testLonghornVolumeObject(t, testVolume, testEnrolledVolumeLabels()),
 		},
 	})
 	h.presence.present(testVolume, testBackupName)
@@ -344,6 +350,7 @@ func TestRunKeepsARecreatedClaimsSupersededGeneration(t *testing.T) {
 			testVolumeObject("pv-data", recreatedVolume, testNamespace, "data", testClaimUID),
 			testClaimObject(testNamespace, "data", testClaimUID, "pv-data"),
 		},
+		dynamicObjects: testEnrollment(t, recreatedVolume),
 	})
 
 	report, err := h.reconciler.Run(context.Background())
@@ -425,9 +432,10 @@ func TestRunSkipsWhileAnotherRunHoldsTheLease(t *testing.T) {
 }
 
 func TestRunTakesOverAnExpiredLease(t *testing.T) {
-	kubeObjects, _ := stagedCluster(t)
+	kubeObjects, dynamicObjects := stagedCluster(t)
 	h := newHarness(t, options{
-		kubeObjects: append(kubeObjects, heldLease("pod-b-other", testNow.Add(-10*time.Minute))),
+		kubeObjects:    append(kubeObjects, heldLease("pod-b-other", testNow.Add(-10*time.Minute))),
+		dynamicObjects: dynamicObjects,
 	})
 
 	report, err := h.reconciler.Run(context.Background())

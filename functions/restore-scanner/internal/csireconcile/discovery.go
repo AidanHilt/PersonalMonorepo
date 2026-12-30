@@ -123,6 +123,15 @@ func backupRecordOf(backup *unstructured.Unstructured) backupRecord {
 
 // observe reads the cluster and folds what it saw into one observation per claim.
 //
+// Only a claim an enabled Longhorn backup job selects is observed. A claim nothing
+// backs up has no backup to restore from, so history recorded for it would refuse a
+// later re-creation a fresh start for coverage it never had. Nothing is ever removed
+// on that account: an observation only adds, so every record the index already holds
+// survives an observation that does not mention it, including records of claims no
+// job enrolls any more. A claim whose enrollment the cluster cannot settle fails the
+// run before anything is written, because classifying it either way would be a
+// guess.
+//
 // A failure to read the cluster is returned as an error rather than as an empty
 // observation set: an empty set asserts nothing, but a caller that read nothing
 // cannot tell the two apart, so it must not write an index on the strength of it.
@@ -130,6 +139,10 @@ func (r *Reconciler) observe(
 	ctx context.Context, index restoreindex.Index,
 ) ([]restoreindex.Observation, error) {
 	claims, err := r.discoverClaims(ctx)
+	if err != nil {
+		return nil, err
+	}
+	claims, err = r.enrolledClaims(ctx, claims)
 	if err != nil {
 		return nil, err
 	}

@@ -39,6 +39,10 @@ const (
 	testBackupName = "backup-11111111"
 	// olderBackupName is a completed backup of olderVolume.
 	olderBackupName = "backup-00000000"
+	// testGroup is the recurring-job group the harness's volumes are labelled with.
+	testGroup = "standard"
+	// testJob is the enabled backup RecurringJob that selects testGroup.
+	testJob = "longhorn-backup-standard"
 )
 
 // testNow is the clock every fixture is read at.
@@ -63,11 +67,17 @@ func testTime(hour int) time.Time {
 // testListKinds registers the list kinds the fake dynamic client needs for every
 // resource this package lists.
 func testListKinds() map[schema.GroupVersionResource]string {
-	listKinds := make(map[schema.GroupVersionResource]string, 4)
+	listKinds := make(map[schema.GroupVersionResource]string, 6)
 	for _, version := range []string{"v1beta2", "v1beta1"} {
 		listKinds[schema.GroupVersionResource{
 			Group: longhornGroup, Version: version, Resource: backupsResource,
 		}] = "BackupList"
+		listKinds[schema.GroupVersionResource{
+			Group: longhornGroup, Version: version, Resource: volumesResource,
+		}] = "VolumeList"
+		listKinds[schema.GroupVersionResource{
+			Group: longhornGroup, Version: version, Resource: recurringJobsResource,
+		}] = "RecurringJobList"
 	}
 	listKinds[VolumeSnapshotGVR()] = "VolumeSnapshotList"
 	listKinds[VolumeSnapshotContentGVR()] = "VolumeSnapshotContentList"
@@ -373,6 +383,74 @@ func testBackupObject(t *testing.T, name, volume, state string, createdAt time.T
 		},
 	}}
 	return backup
+}
+
+// testLonghornVolumeObject is one Longhorn Volume CR carrying labels, which are what
+// decide the claim bound through it is backed up.
+func testLonghornVolumeObject(
+	t *testing.T, name string, labels map[string]string,
+) *unstructured.Unstructured {
+	t.Helper()
+
+	volume := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": longhornGroup + "/v1beta2",
+		"kind":       "Volume",
+		"metadata": map[string]any{
+			"name":      name,
+			"namespace": "longhorn-system",
+		},
+	}}
+	if len(labels) == 0 {
+		return volume
+	}
+	if err := unstructured.SetNestedStringMap(volume.Object, labels, "metadata", "labels"); err != nil {
+		t.Fatalf("labelling volume %s: %v", name, err)
+	}
+	return volume
+}
+
+// testRecurringJobObject is one Longhorn RecurringJob CR.
+func testRecurringJobObject(
+	t *testing.T, name, task string, enabled bool, groups ...string,
+) *unstructured.Unstructured {
+	t.Helper()
+
+	job := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": longhornGroup + "/v1beta2",
+		"kind":       "RecurringJob",
+		"metadata": map[string]any{
+			"name":      name,
+			"namespace": "longhorn-system",
+		},
+		"spec": map[string]any{
+			"name":    name,
+			"task":    task,
+			"enabled": enabled,
+		},
+	}}
+	if err := unstructured.SetNestedStringSlice(job.Object, groups, "spec", "groups"); err != nil {
+		t.Fatalf("grouping job %s: %v", name, err)
+	}
+	return job
+}
+
+// testEnrolledVolumeLabels are the labels on a volume a backup job maintains: they
+// name the group that job selects.
+func testEnrolledVolumeLabels() map[string]string {
+	return map[string]string{groupLabelPrefix + "/" + testGroup: labelEnabled}
+}
+
+// testEnrollment is the RecurringJob plus one Volume CR per named volume that a
+// claim bound through those volumes needs before history is recorded for it.
+func testEnrollment(t *testing.T, volumes ...string) []runtime.Object {
+	t.Helper()
+
+	objects := make([]runtime.Object, 0, len(volumes)+1)
+	objects = append(objects, testRecurringJobObject(t, testJob, backupTask, true, testGroup))
+	for _, volume := range volumes {
+		objects = append(objects, testLonghornVolumeObject(t, volume, testEnrolledVolumeLabels()))
+	}
+	return objects
 }
 
 // readyPair is the pair this package would have created for one reference, marked

@@ -9,6 +9,15 @@
 // VolumeSnapshotContent/VolumeSnapshot pairs the index's recorded references are
 // restored through.
 //
+// The index grows only for claims an enabled Longhorn backup RecurringJob selects. A
+// claim no job backs up is not recorded, because it has no backup to restore from and
+// a record of it would refuse a later re-creation a fresh start; an enrolled claim is
+// recorded as soon as it is observed, before its first backup completes, which is what
+// refuses that same re-creation an empty provisioning. Nothing ever removes a record,
+// so a claim that stops being enrolled keeps the history it accumulated, and a
+// deliberately fresh environment needs the index object deleted - a reset that
+// discards every claim's history for the environment, not one claim's.
+//
 // Superseded pairs stay on the cluster and cleanup is deferred. Deleting a wrapper
 // needs a design that proves the backup behind it survives, and a content's
 // deletionPolicy can change between any read of it and the delete that follows, so
