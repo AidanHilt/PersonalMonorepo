@@ -20,7 +20,11 @@ Usage: gen-profile.sh --base <profile.base.json> --out <file> \
                       Used for multi-call tools' libexec directories (e.g.
                       git's libexec/git-core), which nono's tool sandbox
                       denies for exec unless they are reachable through
-                      PATH or listed in executable_dirs.
+                      PATH or listed in executable_dirs. The base profile
+                      must declare its own command_policies.commands
+                      object: nono validates a profile document before it
+                      resolves extends and rejects executable_dirs on one
+                      that has no commands of its own.
   --unix-socket PATH Append PATH to filesystem.unix_socket -- the CONNECT
                       grant -- (repeatable), creating that array if the
                       base profile has none. Used for a per-launch host
@@ -280,6 +284,15 @@ build_profile() {
   ' "$cp_file" >"$allow_vars_file"
 
   if [[ "${#exec_dir_paths[@]}" -gt 0 ]]; then
+    # Step 7: nono validates the document it is handed BEFORE it resolves
+    # `extends`, and rejects command_policies.executable_dirs on one that
+    # declares no command_policies.commands of its own (inherited commands do
+    # not count), so refuse here rather than emit a profile nono will reject.
+    if ! jq -e '((.command_policies.commands | type) == "object") and ((.command_policies.commands | length) > 0)' \
+      "$allow_vars_file" >/dev/null 2>&1; then
+      echo "gen-profile.sh: $base declares no command_policies.commands of its own, so nono would reject the --exec-dir entries (${exec_dir_paths[*]}): declare the profile's deny-only command policy in the profile file itself, as personas/dm/profile.base.json does." >&2
+      return 1
+    fi
     {
       jq -r '(.command_policies.executable_dirs // []) | .[]' "$allow_vars_file"
       printf '%s\n' "${exec_dir_paths[@]}"
@@ -506,6 +519,47 @@ EOF
     echo "self-test FAIL: command_policies.executable_dirs append mismatch: got $exec_dirs_append want $expected_exec_dirs_append" >&2
     fail=1
   fi
+
+  # A deny-only commands entry is a declaration of its own, so --exec-dir is
+  # composed beside it: that is the shape personas/dm/profile.base.json relies
+  # on (its six deny-only commands license the launcher's exec dir).
+  local base_deny_only="$tmp_dir/base-deny-only.json"
+  jq 'del(.command_policies.commands.nix)' "$base" >"$base_deny_only"
+  local out_deny_only="$tmp_dir/out-deny-only.json"
+  GEN_PROFILE_CLOSURE_CMD="bash $fake_closure" build_profile \
+    "$out_deny_only" "$base_deny_only" "http://127.0.0.1:9999/tok" "darwin" \
+    "$tmp_dir/workdir" "" -- -- -- -- \
+    "/nix/store/git-pkg/libexec/git-core" >/dev/null
+
+  local exec_dirs_deny_only
+  exec_dirs_deny_only="$(jq -c '.command_policies.executable_dirs' "$out_deny_only")"
+  if [[ "$exec_dirs_deny_only" != '["/nix/store/git-pkg/libexec/git-core"]' ]]; then
+    echo "self-test FAIL: --exec-dir was not composed beside a deny-only commands declaration: $exec_dirs_deny_only" >&2
+    fail=1
+  fi
+
+  # A profile document with no command_policies.commands of its own (absent, or
+  # an empty object) cannot carry executable_dirs: nono rejects the document
+  # before it resolves extends, so composition refuses instead.
+  local variant
+  for variant in no-commands empty-commands; do
+    case "$variant" in
+    no-commands) jq 'del(.command_policies)' "$base" >"$tmp_dir/base-$variant.json" ;;
+    empty-commands) jq '.command_policies = {"commands": {}}' "$base" >"$tmp_dir/base-$variant.json" ;;
+    esac
+    local out_variant="$tmp_dir/out-$variant.json"
+    if GEN_PROFILE_CLOSURE_CMD="bash $fake_closure" build_profile \
+      "$out_variant" "$tmp_dir/base-$variant.json" "http://127.0.0.1:9999/tok" "darwin" \
+      "$tmp_dir/workdir" "" -- -- -- -- \
+      "/nix/store/git-pkg/libexec/git-core" >/dev/null 2>&1; then
+      echo "self-test FAIL: --exec-dir was accepted for a base profile with no command_policies.commands of its own ($variant)" >&2
+      fail=1
+    fi
+    if [[ -e "$out_variant" ]]; then
+      echo "self-test FAIL: a rejected --exec-dir composition still wrote $out_variant" >&2
+      fail=1
+    fi
+  done
 
   local extends_scalar
   extends_scalar="$(jq -c '.extends' "$out_linux")"

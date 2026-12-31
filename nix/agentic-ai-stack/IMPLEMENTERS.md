@@ -112,7 +112,8 @@ the difference is entirely configuration-layer.
   (just `https://auth.openai.com`, plus `allow_localhost`), and the same
   approval webhook placeholder. Its reductions are what the file does
   NOT add, and they are the point (pinned by the `dm-profile` check, see
-  "Checks" below):
+  "Checks" below); the one thing it does add beyond its own egress is a
+  repeat of the shared base's deny-only command block, explained below:
   - **no `filesystem.unix_socket` at all** (no Nix daemon socket) and
     **no mediated `nix` command policy** — there is nothing for one to
     talk to, and that persona has no business evaluating flakes. The one
@@ -121,15 +122,21 @@ the difference is entirely configuration-layer.
     personas share one extension bundle and so both need picrophone's
     voice socket to be bindable; it is direct-children-only and adds no
     reach beyond `/tmp`, which both profiles already grant read-write;
-  - `command_policies.commands` stays exactly the six deny-only system
-    commands (`update`, `nixos-rebuild`, `darwin-rebuild`,
+  - `command_policies.commands` resolves to exactly the six deny-only
+    system commands (`update`, `nixos-rebuild`, `darwin-rebuild`,
     `home-manager`, `nix-env`, `nix-channel`), all
-    `{"from": {"session": "deny"}}`, inherited from the shared base and
-    not extended. The mere PRESENCE of that block still activates nono's
-    tool sandbox for the whole session (see "Exec gate under command
-    mediation" below) with no per-command policy beyond those denies —
-    deliberate, and the reason `--exec-dir` handling in `start-agent.sh`
-    stays profile-independent;
+    `{"from": {"session": "deny"}}`, declared in the file itself as a
+    verbatim repeat of the shared base's block. Those entries are what
+    nono calls LEGACY BLOCKED commands: they deny direct exec of those
+    binaries and activate command mediation for the resolved profile
+    while adding no per-command sandbox of their own. The repeat is not
+    policy — a deny declared here resolves identically to the same deny
+    inherited (`dm-profile` pins it against the base's block) — it is a
+    LICENCE: nono validates a profile DOCUMENT before it resolves
+    `extends`, so `command_policies.executable_dirs` (the launcher's
+    `--exec-dir` entry for multi-call tools) is only accepted in a file
+    that declares a commands object of its own. That rule is
+    load-bearing here; see "Exec gate under command mediation" below;
   - `groups.include` adds nothing, so `git_config` is absent (a campaign
     folder is not a git repository) while the base's groups stay;
   - `network.allow_domain` adds only the PF2 sites, with **no
@@ -180,6 +187,16 @@ The one rule no resolved JSON exposes is the `allow_vars` append
 (`nono profile show --json` omits `environment` entirely), so
 `profile-inheritance` asserts the rule is still documented in
 `nono profile guide`.
+
+Inheritance never comes to the rescue of a malformed CHILD document: nono
+validates the profile it is handed before it resolves `extends`, so a field
+that is only valid beside a non-empty `command_policies.commands` object has
+to sit beside one IN THAT FILE, and an inherited `commands` object cannot
+satisfy it. That is why `personas/dm/profile.base.json` repeats the shared
+base's six deny-only commands instead of receiving them by inheritance
+alone, and why `gen-profile.sh` refuses (composition step 7 below) to emit
+`command_policies.executable_dirs` into a document that declares no command
+policy of its own.
 
 ### Persona discovery (`personas/`)
 
@@ -255,7 +272,12 @@ profile file and never resolves, merges or renames the inheritance chain, so
 the persona file's `pi-sandbox-common` entry reaches `nono run` verbatim (`--self-test`
 pins that pass-through). The cost is a layout constraint, not a logic one: the
 named base has to sit beside `--out` by the time nono reads the output — see
-"How nono resolves the shared base" above for who puts it there.
+"How nono resolves the shared base" above for who puts it there. The same
+split is why a composed field may have to be judged against the document
+ALONE: nono validates a profile document before it resolves `extends`, so
+`command_policies.executable_dirs` cannot be licensed by an inherited
+`commands` object (see composition step 7 and "Exec gate under command
+mediation" below).
 
 **Composition steps:**
 
@@ -303,9 +325,15 @@ named base has to sit beside `--out` by the time nono reads the output — see
    `command_policies.executable_dirs` array, keeping any entries the base
    profile already lists (in order) ahead of the new ones and passing the
    merged list through the same order-preserving dedupe as step 2, so
-   re-listing an existing entry never duplicates it. The array is created
-   when absent; nothing is written when no `--exec-dir` is given, so a
-   base profile without the field never grows an empty list. These are
+   re-listing an existing entry never duplicates it. Nothing is written
+   when no `--exec-dir` is given. When one IS given, the base profile must
+   declare a non-empty `command_policies.commands` object of its own, or
+   the step FAILS instead of composing: nono validates that document
+   before it resolves `extends` and rejects `executable_dirs` on one with
+   no commands ("invalid command_policies: inactive_non_empty"), so an
+   inherited deny-only `commands` object cannot license the field — the
+   two personas satisfy this with their own mediated `nix` policy (work)
+   and a verbatim repeat of the six deny-only entries (DM). These are
    multi-call tools' libexec directories (`git`'s `libexec/git-core`),
    which nono's tool sandbox denies for exec unless they are listed there
    — see "Exec gate under command mediation" below.
@@ -328,13 +356,12 @@ present in the baseline closure can still run agent-written scripts.
 
 **Exec gate under command mediation (`command_policies.executable_dirs`)**:
 EVERY launch profile resolves with `command_policies.commands` present — the
-shared base carries the six deny-only system commands, which is all the DM
-persona ever has there (it adds no command policy of its own) — so nono's tool
-sandbox is always active for this stack, and that gate builds the
-session's EXECUTE grant from every trusted directory on `PATH` (see nono's
-[Tool Sandbox](https://nono.sh/docs/cli/features/tool-sandbox) docs): a
-binary living outside `PATH` is denied unless it is reachable through
-`PATH`, added to `command_policies.executable_dirs`, or modeled as a
+shared base carries the six deny-only system commands — so nono's tool
+sandbox is always active for this stack. That gate builds the session's
+EXECUTE grant from every trusted directory on `PATH` (see nono's [Tool
+Sandbox](https://nono.sh/docs/cli/features/tool-sandbox) docs): a binary
+living outside `PATH` is denied unless it is reachable through `PATH`,
+added to `command_policies.executable_dirs`, or modeled as a
 command-policy hop of its own. Read grants do NOT satisfy it:
 `nono why --self` reports both paths as read-allowed while exec is still
 refused.
@@ -353,6 +380,23 @@ It must be recomputed per launch, because those store paths churn on
 host, so a missing/relocated `git` degrades to no exec-dir entry rather
 than a broken launch. The mechanism generalizes to any other multi-call
 tool that needs it; nothing else is granted this way today.
+
+**`executable_dirs` needs a `commands` object in the SAME file.** nono
+validates each profile document before it resolves `extends`, and a document
+whose `command_policies` carries any field other than a non-empty `commands`
+is rejected outright: `nono: Profile parse error: invalid command_policies:
+inactive_non_empty: command_policies has no policy-controlled commands but
+contains other command-policy fields`. The resolved profile's inherited
+commands do not count — the check is on the document as written. The work
+persona's file carries the mediated `nix` policy, so it satisfies the rule on
+its own. The DM persona's file repeats the shared base's six deny-only
+commands verbatim for exactly this reason (a deny declared locally resolves
+identically to the same deny inherited), so both personas' launch profiles —
+and the shell profile `shell.sh` derives from `profile.json` by rewriting only
+the webhook URL — carry the launcher's `--exec-dir` entry and pass
+`nono profile validate`. `gen-profile.sh` refuses to compose the entry into a
+document that declares no commands of its own (step 7 above) rather than
+emitting a profile nono would reject at launch.
 
 **Nix daemon access** (work profile only — the DM profile has no daemon
 socket and no mediated `nix` command at all): the daemon socket plus read

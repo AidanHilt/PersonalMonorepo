@@ -73,11 +73,17 @@
         url="http://127.0.0.1:65535/work-profile-check-token"
         stage="$PWD/work/stage"
         profile="$stage/profile.json"
+        # The multi-call tool's libexec directory start-agent.sh passes as
+        # --exec-dir (git's libexec/git-core). It has to exist: nono rejects an
+        # executable_dirs entry that is not a directory.
+        exec_dir="$PWD/work/libexec/git-core"
+        mkdir -p "$exec_dir"
         bash ${../../scripts/gen-profile.sh} \
           --base ${../../personas/work/profile.base.json} \
           --out "$profile" \
           --webhook-url "$url" \
           --workdir "$PWD/work/workdir" \
+          --exec-dir "$exec_dir" \
           --os darwin
 
         # What start-agent.sh puts there before `nono run`: nono resolves
@@ -87,6 +93,16 @@
         companion="$stage/pi-sandbox-common.json"
 
         jq empty "$profile" || fail "generated profile is not valid JSON"
+
+        # The launcher-generated profile has to pass nono's own profile check
+        # before `nono run` ever sees it. nono validates this document BEFORE
+        # it resolves `extends`, which is why the --exec-dir entries have to sit
+        # beside a command_policies.commands object in this same file -- the
+        # work persona's mediated `nix` command is that object.
+        nono --silent profile validate "$profile" ||
+          fail "nono rejected the launcher-generated work profile"
+        jq -e --arg d "$exec_dir" '.command_policies.executable_dirs == [$d]' "$profile" >/dev/null ||
+          fail "the launcher's --exec-dir entry did not reach command_policies.executable_dirs"
 
         resolved="$PWD/work/resolved.json"
         nono --silent profile show --json "$profile" >"$resolved" ||
@@ -180,6 +196,8 @@
           [ "$got" = "deny" ] ||
             fail "command policy '$cmd' session mode is '$got', expected 'deny'"
         done
+        jq -e --arg d "$exec_dir" '.command_policies.executable_dirs == [$d]' "$resolved" >/dev/null ||
+          fail "the resolved work profile lost the launcher's exec dir (expected [$exec_dir])"
 
         # 6. The mediated `nix` command runs with its own scratch HOME,
         #    never the payload's real pi home.
@@ -293,17 +311,53 @@
         webhook_url="http://127.0.0.1:65535/dm-profile-check-token"
         stage="$PWD/work/stage"
         profile="$stage/profile.json"
+        # start-agent.sh passes the same multi-call tool directory for BOTH
+        # personas, so the DM launch is composed with it here too.
+        exec_dir="$PWD/work/libexec/git-core"
+        mkdir -p "$exec_dir"
         bash ${../../scripts/gen-profile.sh} \
           --base ${../../personas/dm/profile.base.json} \
           --out "$profile" \
           --webhook-url "$webhook_url" \
           --workdir "$PWD/work/workdir" \
+          --exec-dir "$exec_dir" \
           --os darwin
 
         cp ${../../personas/shared/common.base.json} "$stage/pi-sandbox-common.json"
         companion="$stage/pi-sandbox-common.json"
 
         jq empty "$profile" || fail "generated profile is not valid JSON"
+
+        # nono validates a profile document BEFORE it resolves `extends`, and
+        # a document carrying command_policies.executable_dirs needs a
+        # command_policies.commands object of its OWN in the same file: the six
+        # deny-only commands this persona inherits from the shared base do not
+        # license it (nono: "invalid command_policies: inactive_non_empty"),
+        # and composing the launcher's --exec-dir without one made every DM
+        # launch die at profile parse. personas/dm/profile.base.json therefore
+        # repeats those six deny-only entries verbatim -- a repetition that
+        # resolves to the same policy -- so the exec dir start-agent.sh passes
+        # survives into this launch profile instead of being dropped.
+        nono --silent profile validate "$profile" ||
+          fail "nono rejected the launcher-generated DM profile"
+        jq -e --arg d "$exec_dir" '.command_policies.executable_dirs == [$d]' "$profile" >/dev/null ||
+          fail "the launcher's --exec-dir entry did not reach the DM launch profile's command_policies.executable_dirs"
+        jq -e '(.command_policies | keys | sort) == ["commands", "executable_dirs"]' "$profile" >/dev/null ||
+          fail "the DM launch profile's command_policies carries a field beyond its deny-only commands and the launcher's executable_dirs"
+        jq -e --slurpfile c "$companion" '.command_policies.commands == $c[0].command_policies.commands' "$profile" >/dev/null ||
+          fail "personas/dm/profile.base.json's own command_policies.commands is not exactly the shared base's six deny-only entries (that repetition exists only to license executable_dirs)"
+
+        # shell.sh derives its session profile as a copy of this run's
+        # profile.json with only the webhook URL rewritten, so the composed
+        # document has to survive that too rather than needing a rule of its
+        # own.
+        shell_profile="$stage/shell-profile.json"
+        jq --arg url "http://127.0.0.1:65535/dm-profile-check-shell-token" \
+          '.network.approval_backends.dialog.url = $url' "$profile" >"$shell_profile"
+        nono --silent profile validate "$shell_profile" ||
+          fail "nono rejected the shell profile shell.sh derives from this run's profile.json"
+        jq -e --arg d "$exec_dir" '.command_policies.executable_dirs == [$d]' "$shell_profile" >/dev/null ||
+          fail "the shell profile shell.sh derives from this run lost the launcher's exec dir"
 
         resolved="$PWD/work/resolved.json"
         nono --silent profile show --json "$profile" >"$resolved" ||
@@ -364,6 +418,13 @@
           [ "$got" = "deny" ] ||
             fail "command policy '$cmd' session mode is '$got', expected 'deny'"
         done
+        # The file-local repetition is inert in the RESOLVED policy: the exec
+        # gate's trusted directory is still the launcher's, and declaring the
+        # commands locally grants nothing the inherited declaration did not.
+        jq -e --arg d "$exec_dir" '.command_policies.executable_dirs == [$d]' "$resolved" >/dev/null ||
+          fail "the resolved DM profile lost the launcher's exec dir (expected [$exec_dir])"
+        jq -e '(.command_policies.entrypoint == null) and (.command_policies.allow_writable_executables == false)' "$resolved" >/dev/null ||
+          fail "the resolved DM profile's command policies gained an entrypoint or a writable-executable allowance"
 
         # 4. Egress is the PF2 reference sites plus the shared base's
         #    model/search/helm/LAN hosts -- and nothing the work persona
