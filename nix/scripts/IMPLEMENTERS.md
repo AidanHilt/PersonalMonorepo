@@ -203,8 +203,10 @@ both colliding paths.
   `/tmp/pi-agent-commands` or `/tmp/pi-agent-messages`. Every harness therefore
   stays runnable by a build user in a sandbox that has no access to another
   user's files.
-  Native Go `_test.go` discovery is **not** implemented: a Go leaf's
-  tests have to be a `test.sh` harness too.
+  Native Go `_test.go` discovery is **not** implemented, so no
+  `<name>-test` check is derived from one: a Go leaf's own `_test.go` files run
+  inside `checks.<name>` itself (the Go package build runs `go test ./...`),
+  and anything beyond them has to be a `test.sh` harness too.
 - **Check dependency graph**: `leaves.<name>` never references a test;
   `checks.<name>-test` may reference `leaves.<name>`; and
   `checks.<system>.agent-validate` references all of them except the
@@ -792,6 +794,51 @@ copy-paste, with the output left in a file the agent can read back.
   coreutils only, no `${PKG_...}`/`${EXE_...}` placeholders), and neither needs
   mono-flake wiring: `modules/roles/universal/personal-development.nix`
   already installs `inputs.scripts.packages.all` on both personal machines.
+
+## kommit's completion notification
+
+`kommit` (`scripts/kommit`) is the other producer of that inbox protocol, so a
+commit run from inside the sandbox tells the agent what happened instead of
+leaving it to poll the repository. Only the pieces that matter when changing
+it:
+
+- **One message per actual invocation, on both outcomes.** `main` publishes
+  after the run returns, so `--help` and every flag-parsing exit publish nothing
+  (they leave through `flag.Parse()` ahead of that point), while a failed or
+  aborted commit publishes a failure message. `--no-notify` is the only
+  user-facing override and suppresses publication entirely.
+- **The message reports what the run did, not what it meant to do.** `run`
+  returns a `runOutcome` whose `committed` field is set only when `runCommit`
+  returned nil, so "nothing to commit", an aborted edit and a commit a hook
+  rejected all publish `Commit: not confirmed` and never claim a commit. A
+  commit followed by a failed push publishes success plus `Push: failed`,
+  because `maybePush` only ever warns; its `pushOutcome` return value exists for
+  this message alone.
+- **Publication is atomic, never replaces a message, and never creates the
+  inbox.** The body is written in full to a hidden `.message.*` file inside the
+  inbox itself, chmod'ed `0644`, then `os.Link`ed onto a unique non-hidden name
+  and the temporary name removed. A link, not a rename, because a rename would
+  replace an existing message instead of stepping past it, and check-and-create
+  stays one atomic step, so a reader never sees a partial message. An occupied
+  header gains an increasing numeric suffix (`.1`, `.2`, ...), bounded by
+  `maxPublishAttempts`, and every failure past the temporary file's creation
+  removes it. A missing or unwritable inbox is only ever a warning naming it,
+  exactly as in `agent-command-run`: kommit never creates the inbox and never
+  changes its mode.
+- **Body content stays bounded and non-sensitive.** It states the outcome, the
+  commit verdict, the push verdict, and the first line of kommit's own error
+  capped at `maxErrorSummaryLen` runes; it never repeats git output verbatim.
+- **The exit status is the run's own.** `exitCode` reads the `runOutcome` that
+  `main` exits on, and `notify` cannot influence it. The inbox side labels every
+  message unauthenticated, so a message is a hint to act on, never
+  authorization.
+- **The inbox directory is a parameter, not an environment lookup.**
+  `notify`/`publishMessage` take it and `main` passes the `messageInboxDir`
+  constant, so a test points them at a `t.TempDir()` without widening the public
+  surface. The tests are native Go tests in `notification_test.go`, which the Go
+  package's own build runs (`go test ./...`) as part of
+  `checks.<system>.kommit`; the `-test` harness mechanism below stays for a
+  leaf's non-Go checks and is not involved here.
 
 ## Gotchas
 

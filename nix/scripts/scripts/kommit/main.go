@@ -28,7 +28,7 @@ func (s *stringSliceFlag) Set(v string) error {
 // cliOptions bundles the parsed command-line flags. It's threaded through
 // run()/runPresetCommit instead of growing a long positional-argument
 // list as new flags (--non-interactive, --description, --body, --breaking,
-// --preset-value) were added.
+// --preset-value, --no-push, --no-notify) were added.
 type cliOptions struct {
 	presetName     string
 	typeFlag       string
@@ -42,6 +42,7 @@ type cliOptions struct {
 	breaking       bool
 	presetValues   stringSliceFlag
 	noPush         bool
+	noNotify       bool
 }
 
 func main() {
@@ -58,6 +59,7 @@ func main() {
 	flag.BoolVar(&opts.breaking, "breaking", false, "mark the commit as a breaking change")
 	flag.Var(&opts.presetValues, "preset-value", "supply a preset placeholder as name=value (repeatable); required for all placeholders in --non-interactive mode")
 	flag.BoolVar(&opts.noPush, "no-push", false, "skip pushing after commit")
+	flag.BoolVar(&opts.noNotify, "no-notify", false, "do not publish a completion message to the Pi message inbox")
 	flag.Usage = showHelp
 	flag.Parse()
 
@@ -65,10 +67,19 @@ func main() {
 		opts.noPush = true
 	}
 
-	if err := run(opts); err != nil {
-		errorf("%v", err)
-		os.Exit(1)
+	outcome := run(opts)
+	if outcome.err != nil {
+		errorf("%v", outcome.err)
 	}
+
+	// One completion message per actual invocation, published after the run so
+	// it can report what really happened. --help and flag-parsing exits return
+	// from flag.Parse() before this point, so neither publishes anything, and
+	// notify warns about its own failures: the exit status below stays the
+	// run's own.
+	notify(messageInboxDir, opts, outcome)
+
+	os.Exit(exitCode(outcome))
 }
 
 // envNoPush treats KOMMIT_NO_PUSH as opting out of the default push
@@ -98,14 +109,20 @@ func parsePresetValues(raw []string) (map[string]string, error) {
 	return values, nil
 }
 
-// run wraps runCommit with the default post-commit push (plan step 4):
-// on a successful commit (nil error from runCommit), it attempts to push
-// unless opted out. A failed or aborted commit never triggers a push.
-func run(opts cliOptions) error {
+// run performs one kommit invocation: runCommit, then the default post-commit
+// push (plan step 4) when that commit phase succeeded, since a failed or
+// aborted commit never triggers a push. The returned outcome is what the run
+// actually did, which is what its completion message reports; outcome.err is
+// what main exits on.
+func run(opts cliOptions) runOutcome {
+	outcome := runOutcome{}
 	if err := runCommit(opts); err != nil {
-		return err
+		outcome.err = err
+		return outcome
 	}
-	return maybePush(opts)
+	outcome.committed = true
+	outcome.push = maybePush(opts)
+	return outcome
 }
 
 func runCommit(opts cliOptions) error {
@@ -368,21 +385,23 @@ func runPresetCommit(cfg *presetsConfig, name string, opts presetRunOptions) err
 // maybePush implements the default post-commit push (plan step 3): a
 // no-op when opted out via --no-push/KOMMIT_NO_PUSH, a skip-with-warning
 // when the current branch has no upstream, and otherwise a best-effort
-// `git push` whose failure is only ever warned about (exit stays 0).
-func maybePush(opts cliOptions) error {
+// `git push` whose failure is only ever warned about (exit stays 0). It
+// returns what it did, for the completion message only.
+func maybePush(opts cliOptions) pushOutcome {
 	if opts.noPush {
-		return nil
+		debugf("push skipped by --no-push/KOMMIT_NO_PUSH")
+		return pushSkippedByFlag
 	}
 	if !hasUpstream() {
 		warnf("no upstream configured for current branch; skipping push")
-		return nil
+		return pushSkippedNoUpstream
 	}
 	if err := pushCurrent(); err != nil {
 		warnf("%v", err)
-		return nil
+		return pushFailed
 	}
 	statusf("pushed")
-	return nil
+	return pushSucceeded
 }
 
 func showHelp() {
@@ -406,6 +425,12 @@ func showHelp() {
 	fmt.Fprintln(os.Stderr, "configured and warning (without failing) if the push itself fails. Use")
 	fmt.Fprintln(os.Stderr, "--no-push or set KOMMIT_NO_PUSH (to anything other than empty/0/false)")
 	fmt.Fprintln(os.Stderr, "to skip pushing.")
+	fmt.Fprintln(os.Stderr, "")
+	fmt.Fprintln(os.Stderr, "When a run finishes, kommit publishes one completion message into the Pi")
+	fmt.Fprintln(os.Stderr, "message inbox (/tmp/pi-agent-messages) saying whether it committed and what the")
+	fmt.Fprintln(os.Stderr, "push did; a warning is all a missing or unwritable inbox causes, and kommit's")
+	fmt.Fprintln(os.Stderr, "own exit status is never affected. --help and flag errors publish nothing.")
+	fmt.Fprintln(os.Stderr, "Use --no-notify to suppress the message.")
 	fmt.Fprintln(os.Stderr, "")
 	fmt.Fprintln(os.Stderr, "OPTIONS:")
 	flag.PrintDefaults()
