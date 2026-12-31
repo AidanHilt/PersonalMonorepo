@@ -29,7 +29,7 @@ TMP_PROFILE="\$(mktemp)"
   $GEN_ARGS_QUOTED
 cp "\$TMP_PROFILE" "$RUN_DIR/profile.json"
 rm -f "\$TMP_PROFILE"
-# The launch profile's $(extends) base resolves relative to the launch
+# The launch profile's extends base resolves relative to the launch
 # profile's own directory, so the shared base sits beside it.
 cp "$COMMON_PROFILE" "$COMMON_PROFILE_DST"
 
@@ -104,7 +104,7 @@ sudo -u pi --preserve-env="$PRESERVE_LIST" -- \\
 
 # Release every live-shared path recorded for this run, now that the session
 # has exited --noninteractive, since this wrapper has no controlling terminal to
-# prompt on. A failure is logged and points at $(nix run .#stop).
+# prompt on. A failure is logged and points at nix run .#stop.
 while IFS= read -r shared_path; do
   [ -n "\$shared_path" ] || continue
   share_release "\$shared_path" --self-run "$SESSION_NAME" --noninteractive || echo "warning: failed to release live share of \$shared_path -- run 'nix run .#stop -- $SESSION_NAME' to finish restoring ownership/ACLs." >&2
