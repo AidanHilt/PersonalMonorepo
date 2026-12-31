@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // messageInboxDir is the message inbox the Pi extension watches: every
@@ -25,6 +26,10 @@ const messageFileMode os.FileMode = 0o644
 // maxPublishAttempts bounds the numeric suffixes one header may gain before
 // publication is given up, so a pathological inbox cannot spin.
 const maxPublishAttempts = 50
+
+// messageTimeLayout is the completion time in a header: UTC, second resolution,
+// and free of ':' so the header is a portable file name everywhere.
+const messageTimeLayout = "2006-01-02T15-04-05Z"
 
 // maxErrorSummaryLen bounds the one line of kommit's own error a message body
 // repeats, so a body stays bounded whatever git printed.
@@ -77,10 +82,11 @@ func exitCode(outcome runOutcome) int {
 }
 
 // completionMessage builds the header and body of the one completion message
-// for outcome. The header describes how the invocation finished, because the
-// file name is what a reader sees first.
-func completionMessage(outcome runOutcome) (header, body string) {
-	header = fmt.Sprintf("kommit-complete-exit-%d", exitCode(outcome))
+// for outcome, completed at at. The header describes how the invocation
+// finished and when, because the file name is what a reader sees first and a
+// name that only names the exit status is reused by every later run.
+func completionMessage(outcome runOutcome, at time.Time) (header, body string) {
+	header = fmt.Sprintf("kommit-complete-exit-%d-%s", exitCode(outcome), at.UTC().Format(messageTimeLayout))
 
 	var b strings.Builder
 	if outcome.committed {
@@ -120,14 +126,15 @@ func errorSummary(err error) string {
 // notify publishes the run's one completion message unless the run opted out
 // with --no-notify. It is best-effort by design: a failure warns, naming the
 // inbox, and never touches what kommit already did or the status it exits with.
-// inboxDir is a parameter rather than a lookup so a test can point it at a
-// throwaway directory; --no-notify stays the only user-facing override.
-func notify(inboxDir string, opts cliOptions, outcome runOutcome) error {
+// inboxDir and at are parameters rather than lookups so a test can point them at
+// a throwaway directory and a fixed completion time; --no-notify stays the only
+// user-facing override.
+func notify(inboxDir string, opts cliOptions, outcome runOutcome, at time.Time) error {
 	if opts.noNotify {
 		debugf("completion notification suppressed by --no-notify")
 		return nil
 	}
-	header, body := completionMessage(outcome)
+	header, body := completionMessage(outcome, at)
 	published, err := publishMessage(inboxDir, header, body)
 	if err != nil {
 		warnf("no completion message published: %v", err)

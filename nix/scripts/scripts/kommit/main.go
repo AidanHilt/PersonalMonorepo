@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 )
 
 //go:embed presets.json
@@ -77,7 +78,7 @@ func main() {
 	// from flag.Parse() before this point, so neither publishes anything, and
 	// notify warns about its own failures: the exit status below stays the
 	// run's own.
-	notify(messageInboxDir, opts, outcome)
+	notify(messageInboxDir, opts, outcome, time.Now())
 
 	os.Exit(exitCode(outcome))
 }

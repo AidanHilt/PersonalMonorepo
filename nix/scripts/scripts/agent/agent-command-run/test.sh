@@ -143,10 +143,20 @@ SCRIPT_FAIL="$CMD_DIR/002-fail.sh"
 OUT_OK="$CMD_DIR/001-ok.out"
 OUT_FAIL="$CMD_DIR/002-fail.out"
 
-# The names the runner must publish under: the header is derived from the result
-# file's stem and the exit status, so these are part of the contract.
-HEADER_OK="$INBOX/command-complete-001-ok-exit-0"
-HEADER_FAIL="$INBOX/command-complete-002-fail-exit-7"
+# The names the runner must publish under: the header names the result file's
+# stem, the exit status, and the UTC completion time to the second, so a rerun
+# never reuses a name a reader already handled. The exact second is the clock's,
+# so these pin the shape; scenario_rerun_gets_a_fresh_name asserts the freshness
+# itself, and PATTERN_HEADER_OK_RERUN also allows the numeric suffix a rerun that
+# lands in the same second gains.
+PATTERN_HEADER_OK='^command-complete-001-ok-exit-0-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}Z$'
+PATTERN_HEADER_FAIL='^command-complete-002-fail-exit-7-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}Z$'
+PATTERN_HEADER_OK_RERUN='^command-complete-001-ok-exit-0-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}Z(\.[0-9]+)?$'
+
+# The completion message each of the first two scenarios published, so a later
+# scenario can prove it survived untouched.
+MESSAGE_OK=""
+MESSAGE_FAIL=""
 
 cleanup() {
   # Everything this harness wrote lives under $ROOT -- both fixture directories
@@ -212,6 +222,42 @@ assert_no_temporary_files() {
   return 0
 }
 
+# Prints the name (not the path) of every published message in the inbox.
+message_names() {
+  local f
+  for f in "$INBOX"/*; do
+    if [[ -f "$f" ]]; then
+      printf '%s\n' "${f##*/}"
+    fi
+  done
+}
+
+# Prints the path of the one published message that is absent from <before> (a
+# snapshot of message_names) and whose name matches <ERE>, failing <label>
+# otherwise. Excluding the messages that already existed is what lets a scenario
+# assert on the message its own run published, not on an earlier one of the same
+# shape.
+only_new_message() {
+  local before="$1" pattern="$2" label="$3"
+  local -a matches=()
+  local f
+  for f in "$INBOX"/*; do
+    [[ -f "$f" ]] || continue
+    if grep -qxF -- "${f##*/}" <<<"$before"; then
+      continue
+    fi
+    if [[ "${f##*/}" =~ $pattern ]]; then
+      matches+=("$f")
+    fi
+  done
+  if [[ ${#matches[@]} -ne 1 ]]; then
+    fail "$label: expected exactly one new message matching /$pattern/, got ${#matches[@]}:"
+    message_files >&2
+    return 0
+  fi
+  printf '%s\n' "${matches[0]}"
+}
+
 run_runner() {
   # run_runner <outfile> <errfile> [args...]: runs the real script with the
   # throwaway handoff directory and inbox on stdout/stderr and prints its exit
@@ -235,8 +281,9 @@ run_runner() {
 # the exact .out path to read, and the .out's own final line is the runner's
 # EXIT STATUS line, so nothing could have been appended after publication.
 scenario_success_publishes_one_message() {
-  local out="$ROOT/success.out" err="$ROOT/success.err" status
+  local out="$ROOT/success.out" err="$ROOT/success.err" status before
 
+  before="$(message_names)"
   mkdir -p "$INBOX"
   status="$(run_runner "$out" "$err" 1 --yes)"
   assert_status "$status" 0 "successful command"
@@ -246,26 +293,28 @@ scenario_success_publishes_one_message() {
   assert_output_contains "$OUT_OK" 'fixture-stdout-line' "successful command: the result file holds the command's output"
 
   assert_message_count 1 "successful command"
-  assert_file_exists "$HEADER_OK" "successful command: the completion message"
+  MESSAGE_OK="$(only_new_message "$before" "$PATTERN_HEADER_OK" 'successful command')"
+  assert_file_exists "$MESSAGE_OK" "successful command: the completion message"
   # The published name must be non-hidden: a reader treats non-hidden regular
   # files as messages, so a dot-prefixed name would be a silent no-op.
-  if [[ "${HEADER_OK##*/}" == .* ]]; then
+  if [[ "${MESSAGE_OK##*/}" == .* ]]; then
     fail "successful command: the message name is hidden"
   fi
-  assert_mode "$HEADER_OK" 644 "successful command: the message is readable"
-  assert_output_contains "$HEADER_OK" "The command completed: $SCRIPT_OK" "successful command: the message names the command script"
-  assert_output_contains "$HEADER_OK" "Result file: $OUT_OK" "successful command: the message names the exact result file"
-  assert_output_contains "$HEADER_OK" 'Exit status: 0' "successful command: the message reports the exit status"
+  assert_mode "$MESSAGE_OK" 644 "successful command: the message is readable"
+  assert_output_contains "$MESSAGE_OK" "The command completed: $SCRIPT_OK" "successful command: the message names the command script"
+  assert_output_contains "$MESSAGE_OK" "Result file: $OUT_OK" "successful command: the message names the exact result file"
+  assert_output_contains "$MESSAGE_OK" 'Exit status: 0' "successful command: the message reports the exit status"
   assert_no_temporary_files "successful command"
-  assert_output_contains "$out" "Completion message published to $HEADER_OK" "successful command: the publication is announced"
+  assert_output_contains "$out" "Completion message published to $MESSAGE_OK" "successful command: the publication is announced"
 }
 
 # A command that fails still completed: its result file is written, its exit
 # status is preserved, and its completion message is published just the same --
 # an agent that only ever heard about successes would wait forever on a failure.
 scenario_failure_still_publishes_and_keeps_status() {
-  local out="$ROOT/failure.out" err="$ROOT/failure.err" status
+  local out="$ROOT/failure.out" err="$ROOT/failure.err" status before
 
+  before="$(message_names)"
   status="$(run_runner "$out" "$err" 2 --yes)"
   assert_status "$status" 7 "failed command"
 
@@ -274,30 +323,61 @@ scenario_failure_still_publishes_and_keeps_status() {
   assert_output_contains "$OUT_FAIL" 'fixture-fail-stderr' "failed command: stderr is captured"
 
   assert_message_count 2 "failed command"
-  assert_file_exists "$HEADER_FAIL" "failed command: the completion message"
-  assert_output_contains "$HEADER_FAIL" "Result file: $OUT_FAIL" "failed command: the message names the exact result file"
-  assert_output_contains "$HEADER_FAIL" 'Exit status: 7' "failed command: the message reports the failing status"
+  MESSAGE_FAIL="$(only_new_message "$before" "$PATTERN_HEADER_FAIL" 'failed command')"
+  assert_file_exists "$MESSAGE_FAIL" "failed command: the completion message"
+  assert_output_contains "$MESSAGE_FAIL" "Result file: $OUT_FAIL" "failed command: the message names the exact result file"
+  assert_output_contains "$MESSAGE_FAIL" 'Exit status: 7' "failed command: the message reports the failing status"
   assert_no_temporary_files "failed command"
 }
 
-# Publishing the same command twice must not replace the first message: the
+# Publishing the same command twice must not replace the first message: an
 # occupied header gains a numeric suffix, and the earlier message survives
 # byte-for-byte. Re-running a suggestion is normal, so losing the first result
 # would be silent data loss.
 scenario_publication_never_overwrites() {
-  local out="$ROOT/rerun.out" err="$ROOT/rerun.err" status
+  local out="$ROOT/rerun.out" err="$ROOT/rerun.err" status before name
   local snapshot="$ROOT/first-message.snapshot"
 
-  cp -- "$HEADER_OK" "$snapshot"
+  cp -- "$MESSAGE_OK" "$snapshot"
 
+  before="$(message_names)"
   status="$(run_runner "$out" "$err" 1 --yes)"
   assert_status "$status" 0 "re-run"
 
   assert_message_count 3 "re-run: one more message, none replaced"
-  assert_contents_equal "$HEADER_OK" "$snapshot" "re-run: the first message survives unchanged"
-  assert_file_exists "$HEADER_OK.1" "re-run: the new message is published under a suffixed name"
-  assert_output_contains "$HEADER_OK.1" "Result file: $OUT_OK" "re-run: the suffixed message is a complete completion message"
+  assert_contents_equal "$MESSAGE_OK" "$snapshot" "re-run: the first message survives unchanged"
+
+  # A re-run that completes in the same second as the first lands on an occupied
+  # header, so the fresh message steps past it with the numeric suffix; in a
+  # later second it gets a name of its own. Either way it is one new message and
+  # the earlier one is untouched.
+  name="$(only_new_message "$before" "$PATTERN_HEADER_OK_RERUN" 're-run')"
+  assert_file_exists "$name" "re-run: the new message"
+  assert_output_contains "$name" "Result file: $OUT_OK" "re-run: the new message is a complete completion message"
   assert_no_temporary_files "re-run"
+}
+
+# The completion time is part of the header, so a re-run of the same command with
+# the same exit status publishes a name of its own instead of one a reader has
+# already handled. Waiting out the second boundary is what makes the fresh name
+# the only possible outcome rather than a coincidence.
+scenario_rerun_gets_a_fresh_name() {
+  local out="$ROOT/fresh.out" err="$ROOT/fresh.err" status before name
+
+  before="$(message_names)"
+  sleep 1
+
+  status="$(run_runner "$out" "$err" 1 --yes)"
+  assert_status "$status" 0 "fresh name: re-run"
+  assert_message_count 4 "fresh name: one more message"
+
+  name="$(only_new_message "$before" "$PATTERN_HEADER_OK" 'fresh name')"
+  assert_file_exists "$name" "fresh name: the new message"
+  if [[ "${name##*/}" == "${MESSAGE_OK##*/}" ]]; then
+    fail "fresh name: the re-run reused the name of the message already published"
+  fi
+  assert_output_contains "$name" "Result file: $OUT_OK" "fresh name: the new message is a complete completion message"
+  assert_no_temporary_files "fresh name"
 }
 
 # Everything that exits before the command runs publishes nothing: a lookup
@@ -306,11 +386,12 @@ scenario_publication_never_overwrites() {
 # `bash -x` returns -- so it is not exercised here, since reaching it needs a
 # terminal to answer "n" on.
 scenario_nothing_published_when_command_does_not_run() {
-  local out="$ROOT/norun.out" err="$ROOT/norun.err" status
+  local out="$ROOT/norun.out" err="$ROOT/norun.err" status before
 
+  before="$(message_count)"
   status="$(run_runner "$out" "$err" 999 --yes)"
   assert_status "$status" 1 "missing command script"
-  assert_message_count 3 "missing command script: nothing published"
+  assert_message_count "$before" "missing command script: nothing published"
   assert_file_absent "$CMD_DIR/999.out" "missing command script: nothing was run"
 
   if { : </dev/tty; } 2>/dev/null; then
@@ -324,7 +405,7 @@ scenario_nothing_published_when_command_does_not_run() {
   if [[ "$status" -eq 0 ]]; then
     fail "no terminal: expected a refusal (non-zero exit), got 0"
   fi
-  assert_message_count 3 "no terminal: nothing published"
+  assert_message_count "$before" "no terminal: nothing published"
   assert_no_temporary_files "no terminal"
 }
 
@@ -366,11 +447,13 @@ scenario_help() {
   assert_output_contains "$out" "$CMD_DIR" "--help: the handoff directory"
   assert_output_contains "$out" 'declined; nothing was run' "--help: the decline case"
   assert_output_contains "$out" 'publishes no message' "--help: nothing is published without a run"
+  assert_output_contains "$out" 'UTC completion time' "--help: the header names the completion time"
 }
 
 scenario_success_publishes_one_message
 scenario_failure_still_publishes_and_keeps_status
 scenario_publication_never_overwrites
+scenario_rerun_gets_a_fresh_name
 scenario_nothing_published_when_command_does_not_run
 scenario_missing_inbox_warns_and_keeps_status
 scenario_help

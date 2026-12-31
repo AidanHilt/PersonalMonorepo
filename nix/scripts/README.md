@@ -62,7 +62,9 @@ there before relying on a script outside the obvious context.
 `kommit` (`scripts/kommit`, the conventional-commit wrapper) publishes one
 completion message per run into the Pi message inbox
 (`/tmp/pi-agent-messages`), the directory the Pi extension watches: the file
-name is the message header and the contents say whether the run committed and
+name is the message header, naming the run's exit status and its UTC completion
+time (`kommit-complete-exit-<status>-<YYYY-MM-DDTHH-MM-SSZ>`) so consecutive
+runs never share a name, and the contents say whether the run committed and
 what the post-commit push did. The inbox belongs to the extension, so a missing
 or unwritable one only produces a warning and never changes kommit's own exit
 status or output; `--no-notify` suppresses the message. See

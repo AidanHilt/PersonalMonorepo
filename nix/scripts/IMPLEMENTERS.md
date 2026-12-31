@@ -802,13 +802,17 @@ copy-paste, with the output left in a file the agent can read back.
   `/tmp/pi-agent-messages`, the directory the Pi extension owns and watches:
   every non-hidden regular file there is one message, its file name is the
   message header and its UTF-8 contents are the body. The header is
-  `command-complete-<stem>-exit-<status>`, where `<stem>` is the result file's
-  name without `.out` and with everything unusable in a shared file name
-  collapsed to `-`; an occupied name gains an increasing numeric suffix
-  (`.1`, `.2`, ...), so a re-run adds a message instead of replacing one. The
-  body says the command completed, repeats its exit status and wall time, and
-  gives the exact result file path to read. Publication is announced on the
-  status lines.
+  `command-complete-<stem>-exit-<status>-<timestamp>`, where `<stem>` is the
+  result file's name without `.out` and with everything unusable in a shared
+  file name collapsed to `-`, and `<timestamp>` is the UTC completion time to
+  the second in `YYYY-MM-DDTHH-MM-SSZ` form (RFC3339 with `:` replaced by `-`,
+  so the header is a portable file name). The timestamp is what makes a rerun of the same
+  suggestion with the same exit status publish a fresh name instead of the name
+  of a message a reader has already handled. An occupied name still gains an
+  increasing numeric suffix (`.1`, `.2`, ...), so a publication in the same
+  second adds a message instead of replacing one. The body says the command
+  completed, repeats its exit status and wall time, and gives the exact result
+  file path to read. Publication is announced on the status lines.
 - **A message is never visible half-written, and never replaces another.** The
   body is written in full to a hidden `/.message.XXXXXXXXXX` temporary file
   inside the inbox itself, chmod'ed `0644` (readable by the pi user whatever
@@ -1017,6 +1021,15 @@ it:
   (they leave through `flag.Parse()` ahead of that point), while a failed or
   aborted commit publishes a failure message. `--no-notify` is the only
   user-facing override and suppresses publication entirely.
+- **The header names the exit status and the completion time.**
+  `completionMessage` builds `kommit-complete-exit-<status>-<timestamp>`, where
+  the timestamp is the run's completion time normalized to UTC and rendered
+  second-resolution with `:` replaced by `-` (`2006-01-02T15-04-05Z`,
+  `messageTimeLayout`), so the header is a portable file name. The time is part
+  of the header because the inbox keeps the headers a session already handled: a
+  run whose message was removed would otherwise republish under a name the
+  reader has already seen. Two runs completing in the same second are the
+  remaining collision, and the numeric suffix below resolves them.
 - **The message reports what the run did, not what it meant to do.** `run`
   returns a `runOutcome` whose `committed` field is set only when `runCommit`
   returned nil, so "nothing to commit", an aborted edit and a commit a hook
@@ -1030,11 +1043,12 @@ it:
   and the temporary name removed. A link, not a rename, because a rename would
   replace an existing message instead of stepping past it, and check-and-create
   stays one atomic step, so a reader never sees a partial message. An occupied
-  header gains an increasing numeric suffix (`.1`, `.2`, ...), bounded by
-  `maxPublishAttempts`, and every failure past the temporary file's creation
-  removes it. A missing or unwritable inbox is only ever a warning naming it,
-  exactly as in `agent-command-run`: kommit never creates the inbox and never
-  changes its mode.
+  header -- now only possible for two runs completing in the same second, or two
+  runs of the same outcome with a pinned clock in a test -- gains an increasing
+  numeric suffix (`.1`, `.2`, ...), bounded by `maxPublishAttempts`, and every
+  failure past the temporary file's creation removes it. A missing or unwritable
+  inbox is only ever a warning naming it, exactly as in `agent-command-run`:
+  kommit never creates the inbox and never changes its mode.
 - **Body content stays bounded and non-sensitive.** It states the outcome, the
   commit verdict, the push verdict, and the first line of kommit's own error
   capped at `maxErrorSummaryLen` runes; it never repeats git output verbatim.
@@ -1042,10 +1056,13 @@ it:
   `main` exits on, and `notify` cannot influence it. The inbox side labels every
   message unauthenticated, so a message is a hint to act on, never
   authorization.
-- **The inbox directory is a parameter, not an environment lookup.**
-  `notify`/`publishMessage` take it and `main` passes the `messageInboxDir`
-  constant, so a test points them at a `t.TempDir()` without widening the public
-  surface. The tests are native Go tests in `notification_test.go`, which the Go
+- **The inbox directory and the completion time are parameters, not lookups.**
+  `notify`/`publishMessage` take the inbox directory and `main` passes the
+  `messageInboxDir` constant, while `notify` and `completionMessage` also take
+  the completion time and `main` passes `time.Now()`; a test therefore points
+  them at a `t.TempDir()` and a fixed instant without widening the public
+  surface or depending on the clock. The tests are native Go tests in
+  `notification_test.go`, which the Go
   package's own build runs (`go test ./...`) as part of
   `checks.<system>.kommit`; the `-test` harness mechanism below stays for a
   leaf's non-Go checks and is not involved here.
