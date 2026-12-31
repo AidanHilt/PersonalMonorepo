@@ -1125,6 +1125,74 @@ Nothing in either file holds a credential: the Codex side is Pi's own
 resolves `$LLAMA_API_KEY` from the sandbox environment at request time
 (see "Credentials" above).
 
+### Message inbox (`message-inbox`)
+
+`config/agent/extensions/message-inbox/` is the receiving half of the
+host→agent handoff described in [README.md](README.md)'s "Message inbox"
+section: the fixed directory `/tmp/pi-agent-messages`, one file per
+message, filename as header, UTF-8 contents as body. It is discovered
+automatically (`extensions/<name>/index.ts`, no settings entry) and is
+wired into the WORK tree only — `config/agent-dm/` does not carry it, so
+a DM session never watches or consumes host messages.
+
+Two files, split by testability rather than by taste:
+
+- `inbox.mjs` — all of the logic, as plain JavaScript with no imports
+  beyond `node:fs`/`node:path`, so the `message-inbox` fixture check can
+  drive it with `node --test` and no TypeScript toolchain.
+- `index.ts` — the Pi wiring only: create an inbox on `session_start`,
+  forward each message to `pi.sendMessage(message, DELIVERY)`, route
+  error reports to `ctx.ui.notify` (or stderr without a UI), and stop
+  the inbox on `session_shutdown`.
+
+Properties that make it correct:
+
+- **The directory is validated, never trusted.** Owner must be the
+  session's own uid, group its own gid (`pi`/`pi`, gid 10001 on both
+  platforms — `users.groups.pi` in nix/mono-flake), mode exactly `2770`,
+  and the entry must not be a symlink. A directory that exists but fails
+  any of those is reported and NOT repaired, and no watcher is started
+  over it; repairing it would mean writing into a directory whose
+  ownership the session does not control.
+- **A missing directory is created `2770` explicitly.** `mkdirSync`'s
+  mode is masked by the umask, so the creation is followed by an
+  unconditional `chmodSync` — otherwise a `0022` umask would silently
+  drop group write and producers could not publish.
+- **Only non-hidden regular files are messages.** Entries come from
+  `readdir` with `withFileTypes`, so hidden temporary files
+  (`.<name>`, the producers' in-progress state), directories, FIFOs and
+  symlinks are all skipped without ever being opened; nothing is read
+  through a symlink, and nothing outside the directory is touched.
+- **Publication is atomic by protocol, and reads are stability-checked
+  anyway.** Producers write a hidden file and `rename` it to a unique
+  non-hidden header, so an observed non-hidden file is complete. As
+  defense against a non-conforming producer, every read is bracketed by
+  `lstat` and abandoned (`ino`/`size`/`mtimeMs` unchanged across the
+  read) if anything moved, leaving the file to the next event instead of
+  delivering a torn body.
+- **One delivery per header.** A header this session has already handed
+  to Pi — or given up on — is never handed over again, so a burst of
+  watch events cannot duplicate a message.
+- **Removal only after delivery.** The file is unlinked after
+  `pi.sendMessage` returned; a rejected send leaves it in place (so the
+  next session can still try) and reports the failure once, and a
+  delivered-but-unremovable file is reported while still counting as
+  handled for this session.
+- **Deliveries are custom messages.** `customType: "message-inbox"`,
+  `display: true`, and content that states the message was written by a
+  `pi`-group producer and is NOT from the human operator, so nothing can
+  be mistaken for authenticated user input. `sendUserMessage` is
+  deliberately unused.
+- **Delivery options are `{ triggerTurn: true, deliverAs: "steer" }`.**
+  Together they start a run when the session is idle and queue the
+  message behind the current turn's tool calls when it is busy.
+
+Limits it does not attempt to hide (also in README.md): delivery is
+best-effort, not a queue. Events missed while no session runs are not
+replayed on the next start beyond the initial scan of whatever is
+present, there is no session routing, and two sessions watching the same
+directory can both receive (and race to remove) the same file.
+
 ## Permission model (Pi-level)
 
 `@gotgenes/pi-permission-system`
@@ -1841,6 +1909,24 @@ Fixtures:
   empty document for a tree with no `Chart.lock`. `helm_seed_repositories`
   (the half that writes, as `pi`) is deliberately NOT exercised — nothing
   here touches `sudo`, a network, host state, or the helm binary.
+- `message-inbox` — the inbox extension (see "Message inbox" above).
+  `inbox.mjs` and `tests/message-inbox.test.mjs` are copied into the build
+  and run under `node --test` against real temporary directories, with the
+  watcher injected so no case depends on the filesystem delivering events:
+  directory validation (uid, gid, the mode bits, symlink and non-directory
+  refusal), owner/group access surviving a `077` umask with nothing granted
+  to others (the setgid bit is asserted only where the build filesystem
+  stores it — the Nix build volume silently drops it),
+  hidden/symlink/non-regular entries ignored and left in place, one delivery
+  per header, removal only after a successful send, a rejected send keeping
+  the file and reporting once, an unremovable file reported (skipped when the
+  build runs as root), a watch event reaching delivery, `stop()` closing the
+  watcher and ending deliveries, and one end-to-end publication through the
+  real `fs.watch` (hidden tempfile then `rename`), which skips where the
+  filesystem delivers no watch events at all.
+  It then asserts `index.ts` still imports that payload, watches
+  `INBOX_DIRECTORY`, delivers with `DELIVERY`, stops on `session_shutdown` and
+  never uses `sendUserMessage`.
 
 - `picrophone-socket-dir` — the launcher half of the voice-socket grant. It
   reads `PICROPHONE_SOCKET_DIR` out of `scripts/start-agent.sh` and asserts

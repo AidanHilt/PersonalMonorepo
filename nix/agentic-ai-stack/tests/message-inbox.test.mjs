@@ -1,0 +1,419 @@
+/**
+ * Behaviour of the message inbox (config/agent/extensions/message-inbox).
+ *
+ * Everything here runs against a real temporary directory and an injected
+ * watcher, so no case depends on the filesystem delivering watch events. The
+ * last case drives the real `fs.watch` through the protocol's
+ * hidden-tempfile-then-rename sequence and skips where the filesystem delivers
+ * no watch events at all. See nix/agentic-ai-stack/README.md, "Message inbox".
+ */
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+
+import {
+	createMessage,
+	createMessageInbox,
+	currentOwner,
+	CUSTOM_TYPE,
+	DELIVERY,
+	INBOX_DIRECTORY,
+	INBOX_MODE,
+	inspectDirectory,
+	isMessageHeader,
+	validateDirectory,
+} from "./inbox.mjs";
+
+function fakeStat({
+	uid = 10001,
+	gid = 10001,
+	mode = 0o42770,
+	symlink = false,
+	directory = true,
+} = {}) {
+	return {
+		uid,
+		gid,
+		mode,
+		isSymbolicLink: () => symlink,
+		isDirectory: () => directory,
+	};
+}
+
+function setup(t, overrides = {}) {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "message-inbox-"));
+	const directory = path.join(root, "inbox");
+	const deliveries = [];
+	const notices = [];
+	const watcher = fakeWatcher();
+	const mode = storableMode(root);
+	const expected = { ...currentOwner(), mode };
+	const inbox = createMessageInbox({
+		directory,
+		send: (message) => {
+			deliveries.push(message);
+		},
+		notify: (text, type) => {
+			notices.push({ text, type });
+		},
+		watch: watcher.watch,
+		expected,
+		debounceMs: 10,
+		...overrides,
+	});
+	t.after(() => {
+		inbox.stop();
+		fs.rmSync(root, { recursive: true, force: true });
+	});
+	return { root, directory, deliveries, notices, inbox, watcher, mode, expected };
+}
+
+/**
+ * The inbox mode this filesystem can actually store. A volume that silently
+ * drops the setgid bit (the Nix build volume does) can still exercise every
+ * other property, so the expectations follow what a chmod really yields.
+ */
+function storableMode(root) {
+	const probe = path.join(root, "mode-probe");
+	fs.mkdirSync(probe);
+	try {
+		fs.chmodSync(probe, INBOX_MODE);
+		return fs.statSync(probe).mode & 0o7777;
+	} finally {
+		fs.rmSync(probe, { recursive: true, force: true });
+	}
+}
+
+/** A watch whose events a test fires by hand; `close` is recorded. */
+function fakeWatcher() {
+	const state = { closed: 0, listener: undefined, watch };
+	function watch(_directory, _options, listener) {
+		state.listener = listener;
+		return {
+			on() {},
+			close() {
+				state.closed += 1;
+			},
+		};
+	}
+	return state;
+}
+
+function describeStart(notices) {
+	return `start() reported: ${notices.map((entry) => entry.text).join(" | ")}`;
+}
+
+async function waitFor(predicate, timeoutMs = 5000) {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (predicate()) return true;
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
+	return predicate();
+}
+
+test("the inbox directory is the fixed protocol path", () => {
+	assert.equal(INBOX_DIRECTORY, "/tmp/pi-agent-messages");
+});
+
+test("only non-hidden file names are message headers", () => {
+	assert.equal(isMessageHeader("host-rebuild-0001"), true);
+	assert.equal(isMessageHeader("a.b c"), true);
+	assert.equal(isMessageHeader(".tmp-1234"), false);
+	assert.equal(isMessageHeader(""), false);
+	assert.equal(isMessageHeader("nested/header"), false);
+	assert.equal(isMessageHeader(undefined), false);
+});
+
+test("directory validation pins ownership, group, mode and symlinks", () => {
+	const expected = { uid: 10001, gid: 10001 };
+
+	assert.deepEqual(validateDirectory(fakeStat(), expected), []);
+
+	assert.deepEqual(validateDirectory(fakeStat({ uid: 7 }), expected), [
+		"is owned by uid 7, expected 10001",
+	]);
+	assert.deepEqual(validateDirectory(fakeStat({ gid: 12 }), expected), [
+		"belongs to gid 12, expected 10001",
+	]);
+
+	for (const mode of [0o40770, 0o42750, 0o42777, 0o40700]) {
+		const problems = validateDirectory(fakeStat({ mode }), expected);
+		assert.equal(problems.length, 1, `mode ${mode.toString(8)} must be refused`);
+		assert.match(problems[0], /has mode /);
+	}
+
+	assert.deepEqual(validateDirectory(fakeStat({ symlink: true }), expected), [
+		"is a symbolic link",
+	]);
+	assert.deepEqual(
+		validateDirectory(fakeStat({ directory: false }), expected),
+		["is not a directory"],
+	);
+});
+
+test("inspection reports a missing directory instead of failing", (t) => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "message-inbox-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+	assert.deepEqual(inspectDirectory(path.join(root, "absent"), currentOwner()), {
+		state: "missing",
+		problems: [],
+	});
+});
+
+test("an unsafe existing directory is reported and never repaired", (t) => {
+	const { directory, deliveries, notices, inbox } = setup(t);
+	fs.mkdirSync(directory, { mode: 0o755 });
+	fs.chmodSync(directory, 0o755);
+	fs.writeFileSync(path.join(directory, "existing"), "body\n");
+
+	assert.equal(inbox.start(), false);
+	assert.equal(notices.length, 1);
+	assert.equal(notices[0].type, "error");
+	assert.match(notices[0].text, /refusing to use/);
+	assert.match(notices[0].text, /has mode 755/);
+	assert.equal(fs.statSync(directory).mode & 0o7777, 0o755);
+	assert.deepEqual(deliveries, []);
+	assert.ok(fs.existsSync(path.join(directory, "existing")));
+});
+
+test("a missing directory is created group-writable despite the umask", (t) => {
+	const { directory, notices, inbox, mode, expected } = setup(t);
+	const previous = process.umask(0o077);
+	try {
+		assert.equal(inbox.start(), true, describeStart(notices));
+	} finally {
+		process.umask(previous);
+	}
+
+	const created = fs.statSync(directory).mode & 0o7777;
+	assert.equal(created & 0o770, 0o770, `mode ${created.toString(8)} lost owner/group access`);
+	assert.equal(created & 0o007, 0, `mode ${created.toString(8)} grants access to others`);
+	if (mode & 0o2000) {
+		assert.equal(created & 0o2000, 0o2000, `mode ${created.toString(8)} lost setgid`);
+	}
+	assert.deepEqual(inspectDirectory(directory, expected), {
+		state: "safe",
+		problems: [],
+	});
+});
+
+test("a directory that cannot be created is reported", (t) => {
+	const { root, notices, inbox } = setup(t);
+	fs.writeFileSync(path.join(root, "blocker"), "");
+	inbox.stop();
+
+	const blocked = createMessageInbox({
+		directory: path.join(root, "blocker", "inbox"),
+		send: () => {},
+		notify: (text, type) => notices.push({ text, type }),
+		debounceMs: 10,
+	});
+	t.after(() => blocked.stop());
+
+	assert.equal(blocked.start(), false);
+	assert.equal(notices.length, 1);
+	assert.match(notices[0].text, /cannot (create|inspect)/);
+});
+
+test("a symlinked inbox directory is refused", (t) => {
+	const { root, directory, deliveries, notices, inbox } = setup(t);
+	const target = path.join(root, "target");
+	fs.mkdirSync(target);
+	fs.writeFileSync(path.join(target, "redirected"), "body\n");
+	fs.symlinkSync(target, directory);
+
+	assert.equal(inbox.start(), false);
+	assert.match(notices[0].text, /is a symbolic link/);
+	assert.deepEqual(deliveries, []);
+	assert.ok(fs.existsSync(path.join(target, "redirected")));
+});
+
+test("hidden, symlinked and non-regular entries are ignored", async (t) => {
+	const { root, directory, deliveries, notices, inbox } = setup(t);
+	assert.equal(inbox.start(), true, describeStart(notices));
+
+	const outside = path.join(root, "outside");
+	fs.writeFileSync(outside, "not a message\n");
+	fs.writeFileSync(path.join(directory, ".tmp-1234"), "half written\n");
+	fs.mkdirSync(path.join(directory, "nested"));
+	fs.symlinkSync(outside, path.join(directory, "linked"));
+
+	await inbox.scan();
+
+	assert.deepEqual(deliveries, []);
+	assert.deepEqual(notices, []);
+	assert.ok(fs.existsSync(path.join(directory, ".tmp-1234")));
+	assert.ok(fs.existsSync(path.join(directory, "nested")));
+	assert.ok(fs.lstatSync(path.join(directory, "linked")).isSymbolicLink());
+	assert.equal(fs.readFileSync(outside, "utf8"), "not a message\n");
+});
+
+test("each published message is handed over once and then removed", async (t) => {
+	const { directory, deliveries, notices, inbox } = setup(t);
+	assert.equal(inbox.start(), true, describeStart(notices));
+
+	const file = path.join(directory, "host-rebuild-0001");
+	fs.writeFileSync(file, "Please run the rebuild.\n");
+
+	await inbox.scan();
+
+	assert.equal(deliveries.length, 1);
+	assert.equal(deliveries[0].customType, CUSTOM_TYPE);
+	assert.equal(deliveries[0].display, true);
+	assert.match(deliveries[0].content, /host-rebuild-0001/);
+	assert.match(deliveries[0].content, /Please run the rebuild\./);
+	assert.equal(deliveries[0].details.header, "host-rebuild-0001");
+	assert.equal(deliveries[0].details.body, "Please run the rebuild.\n");
+	assert.equal(deliveries[0].details.path, file);
+	assert.equal(fs.existsSync(file), false);
+	assert.deepEqual(notices, []);
+
+	// A header is one message: it is never handed over a second time.
+	fs.writeFileSync(file, "second body\n");
+	await inbox.scan();
+	assert.equal(deliveries.length, 1);
+});
+
+test("distinct publications are delivered separately, in header order", async (t) => {
+	const { directory, deliveries, notices, inbox } = setup(t);
+	assert.equal(inbox.start(), true, describeStart(notices));
+
+	fs.writeFileSync(path.join(directory, "b-second"), "second\n");
+	fs.writeFileSync(path.join(directory, "a-first"), "first\n");
+
+	await inbox.scan();
+
+	assert.deepEqual(
+		deliveries.map((message) => message.details.header),
+		["a-first", "b-second"],
+	);
+	assert.deepEqual(
+		deliveries.map((message) => message.details.body),
+		["first\n", "second\n"],
+	);
+});
+
+test("a message Pi rejects is kept and reported once", async (t) => {
+	const { directory, deliveries, notices, inbox } = setup(t, {
+		send: () => {
+			throw new Error("pi said no");
+		},
+	});
+	assert.equal(inbox.start(), true, describeStart(notices));
+
+	const file = path.join(directory, "rejected");
+	fs.writeFileSync(file, "body\n");
+
+	await inbox.scan();
+	await inbox.scan();
+
+	assert.deepEqual(deliveries, []);
+	assert.equal(notices.length, 1);
+	assert.equal(notices[0].type, "error");
+	assert.match(notices[0].text, /Pi rejected "rejected"/);
+	assert.match(notices[0].text, /pi said no/);
+	assert.ok(fs.existsSync(file));
+});
+
+test("a delivered message that cannot be removed is reported", async (t) => {
+	if (process.getuid?.() === 0) {
+		t.skip("a root-owned directory stays writable");
+		return;
+	}
+	const { directory, deliveries, notices, inbox } = setup(t);
+	assert.equal(inbox.start(), true, describeStart(notices));
+
+	const file = path.join(directory, "stuck");
+	fs.writeFileSync(file, "body\n");
+	const original = fs.statSync(directory).mode & 0o7777;
+	fs.chmodSync(directory, 0o550);
+	try {
+		await inbox.scan();
+	} finally {
+		fs.chmodSync(directory, original);
+	}
+
+	assert.equal(deliveries.length, 1);
+	assert.equal(notices.length, 1);
+	assert.match(notices[0].text, /could not remove/);
+	assert.ok(fs.existsSync(file));
+});
+
+test("idle runs are started and busy turns are steered", () => {
+	assert.deepEqual(DELIVERY, { triggerTurn: true, deliverAs: "steer" });
+
+	const message = createMessage("/tmp/pi-agent-messages", "header", "body\n");
+	assert.equal(message.customType, CUSTOM_TYPE);
+	assert.equal(message.display, true);
+	assert.match(message.content, /not by the human operator/);
+	assert.match(message.content, /untrusted input/);
+	assert.ok(message.content.endsWith("body\n"));
+});
+
+test("a watch event triggers the scan that delivers it", async (t) => {
+	const { directory, deliveries, notices, inbox, watcher } = setup(t);
+	assert.equal(inbox.start(), true, describeStart(notices));
+
+	fs.writeFileSync(path.join(directory, "evented"), "body\n");
+	watcher.listener();
+
+	assert.ok(await waitFor(() => deliveries.length === 1));
+	assert.equal(deliveries[0].details.header, "evented");
+	assert.equal(fs.existsSync(path.join(directory, "evented")), false);
+});
+
+test("stop() closes the watcher and ends delivery for the session", async (t) => {
+	const { directory, deliveries, notices, inbox, watcher } = setup(t);
+	assert.equal(inbox.start(), true, describeStart(notices));
+
+	inbox.stop();
+	assert.equal(watcher.closed, 1);
+
+	fs.writeFileSync(path.join(directory, "after-stop"), "body\n");
+	await inbox.scan();
+	await new Promise((resolve) => setTimeout(resolve, 100));
+
+	assert.deepEqual(deliveries, []);
+	assert.ok(fs.existsSync(path.join(directory, "after-stop")));
+});
+
+test("a publication reaches the agent through the real watcher", async (t) => {
+	const { directory, deliveries, notices, inbox } = setup(t, { watch: fs.watch });
+	if (!inbox.start()) {
+		t.skip(`this environment cannot watch a directory (${describeStart(notices)})`);
+		return;
+	}
+
+	let rawEvents = 0;
+	const probe = fs.watch(directory, { persistent: false }, () => {
+		rawEvents += 1;
+	});
+	t.after(() => probe.close());
+
+	fs.writeFileSync(path.join(directory, ".tmp-publish"), "from the host\n");
+	fs.renameSync(
+		path.join(directory, ".tmp-publish"),
+		path.join(directory, "published-1"),
+	);
+
+	const delivered = await waitFor(() => deliveries.length === 1);
+	if (!delivered && rawEvents === 0) {
+		t.skip("this filesystem delivers no watch events");
+		return;
+	}
+
+	assert.ok(
+		delivered,
+		`no delivery although a raw watcher saw ${rawEvents} event(s): ${describeStart(notices)}`,
+	);
+	assert.equal(deliveries.length, 1);
+	assert.equal(deliveries[0].details.header, "published-1");
+	assert.equal(deliveries[0].details.body, "from the host\n");
+	assert.equal(fs.existsSync(path.join(directory, "published-1")), false);
+	assert.deepEqual(notices, []);
+});

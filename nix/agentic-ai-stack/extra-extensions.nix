@@ -722,7 +722,7 @@ let
     // acknowledgment can never fire twice.
 
     /** How long a turn may stay silent before it is acknowledged, in ms. */
-    export const ACK_DELAY_MS = 6000;
+    export const ACK_DELAY_MS = 2000;
 
     /** The preprogrammed acknowledgments, one picked at random per turn. */
     export const ACK_PHRASES = ["Right away sir", "On it.", "Are you sure that's a good idea?", "Engaging thrusters", "One moment please", "Processing request"];

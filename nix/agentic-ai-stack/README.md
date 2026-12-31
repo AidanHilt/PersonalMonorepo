@@ -230,6 +230,65 @@ See [config/agent/README.md](config/agent/README.md) and
 `config/agent/AGENTS.md` (layered onto every run) for the full
 dispatch/validate/stage mechanics.
 
+## Message inbox (`/tmp/pi-agent-messages`)
+
+The inverse direction — HOST to AGENT — is a directory, not a command
+channel. `/tmp/pi-agent-messages` is a shared drop point every work
+session watches:
+
+```
+/tmp/pi-agent-messages/     owner pi, group pi, mode 2770 (setgid)
+  <header>                  one message: the filename IS the header
+                            (mode-agnostic; the UTF-8 contents are the body)
+  .<tmp>                    a producer's in-progress file, never delivered
+```
+
+Protocol: a producer in the `pi` group writes a HIDDEN temporary file in
+that directory and then `rename`s it to a unique non-hidden header. The
+rename is atomic, so an observed non-hidden file is a complete message. A
+producer is anything running as a member of the `pi` group on the host —
+in practice the handoff scripts the user runs, never a process inside the
+sandbox (see "The actual security boundary" below).
+
+Sending one by hand is two commands:
+
+```sh
+printf 'rebuild finished: ok\n' | sudo -u pi tee /tmp/pi-agent-messages/.tmp-$$
+sudo -u pi mv /tmp/pi-agent-messages/.tmp-$$ /tmp/pi-agent-messages/rebuild-finished
+```
+
+What the agent sees is a custom (`message-inbox`) message in its
+transcript, carrying the header, the body, and the file's path. It is
+labeled as written by a `pi`-group producer rather than by the human
+operator, and the agent is told to treat its contents as untrusted input —
+a host message is NOT an authenticated instruction from the user.
+
+Delivery semantics are best-effort, and deliberately not a queue:
+
+- A session that is idle starts a run to handle the message; one that is
+  mid-turn is steered with it after the current turn's tool calls.
+- The file is removed after the message was handed to `pi`, so a file that
+  is still there afterwards was NOT delivered (a rejected send is left in
+  place and reported, and a file that could not be removed is reported too).
+- Nothing is replayed. Events that happen while no session runs are not
+  recovered beyond a start-up scan of whatever is already in the directory,
+  there is no per-session routing, and two sessions watching the directory
+  can both receive (and race to remove) the same file.
+- The directory is validated, not trusted: a session refuses to watch it
+  and reports the reason if ownership, group, mode or symlink status is not
+  exactly as above, rather than repairing a directory it does not control.
+  A missing directory is created `2770` by the first session that starts.
+- Errors (directory rejected, watch failed, message unreadable, send
+  rejected, file unremovable) surface as a Pi notification/error, never
+  silently.
+
+Manual fallback when nothing arrives (extension disabled, directory
+rejected, session predates the extension): read the file yourself and give
+it to the agent directly, e.g. `cat /tmp/pi-agent-messages/<header>`, and
+remove it afterwards. Nothing else depends on the directory, so a message
+that is never picked up is just a file — there is no lost-queue state to
+recover.
+
 ## Approvals over SSH / headless hosts (READ THIS if approvals seem to never show up)
 
 `start-agent.sh` starts a host-side `approval-helper` process
