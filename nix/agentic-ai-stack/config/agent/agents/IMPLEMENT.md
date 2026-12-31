@@ -23,7 +23,6 @@ permission:
     "for *": allow,
     "awk *": allow,
     "sed *": allow,
-    "awk *": allow,
     "yamllint *": allow,
     "for *": allow,
     "curl *": deny
