@@ -279,6 +279,12 @@ Approvals over SSH / headless hosts:
   backend, so a slow answer still resolves (even to a deny, with a logged
   reason) before nono itself gives up waiting.
 
+The approval helper's diagnostics (its stderr) go to a per-launch log file
+(mode 0600, invoking-user-owned; the path is printed at startup and named
+in every startup-failure message). Its STDOUT carries the startup JSON,
+bearer token included, so it is discarded outright and never logged. The
+same log collects the voice launch helper's diagnostics under --voice.
+
 See README.md and IMPLEMENTERS.md for the full writeup.
 EOF
 }
@@ -602,6 +608,7 @@ if [ "$DRY_RUN" = "1" ]; then
     echo "  voice:               off (no host-side launch helper is started; /voice reports an actionable warning)" >&2
   fi
   echo "  CA bundle:           $CA_BUNDLE (parent dir $CA_BUNDLE_DIR read-granted)" >&2
+  echo "  helper log:          ${TMPDIR:-/tmp}/pi-sandbox-helper-$SESSION_NAME.XXXXXX (created by mktemp, mode 0600 -- this launch's approval/voice helper diagnostics; a helper's stdout, which carries the approval helper's bearer token, is discarded and never logged)" >&2
   echo "  extra packages:      ${EXTRA_PKGS:-<none>}" >&2
   echo "  helm (HELM_*):       config=$HELM_CONFIG_HOME cache=$HELM_CACHE_HOME data=$HELM_DATA_HOME (from the profile's environment.set_vars); $HELM_REPOSITORY_CONFIG seeded from $HELM_CHARTS_DIR's Chart.lock files if it doesn't exist yet" >&2
   echo "  exec dirs (command_policies.executable_dirs): ${EXEC_DIRS[*]:-<none>}" >&2
@@ -646,6 +653,9 @@ RUN_DIR="$SESSIONS_ROOT/$SESSION_NAME"
 STATE_DIR="$RUN_DIR/state"
 COMMON_PROFILE_DST="$RUN_DIR/$COMMON_PROFILE_NAME.json"
 NONO_STATE_DIR="$(nono_state_dir)"
+# This launch's host-side helper diagnostics (approval helper, plus the voice
+# launch helper under --voice), shared by the foreground and --detached paths.
+HELPER_LOG="$(helper_log_path "$SESSION_NAME")"
 
 if [ -d "$NONO_STATE_DIR" ]; then
   if nono_any_session_running "$NONO_BIN" "$NONO_STATE_DIR"; then
@@ -1012,19 +1022,23 @@ if [ "$DETACHED_FLAG" != "1" ]; then
     VOICE_LAUNCH_HELPER_BIN="$(resolve_stack_bin PI_STACK_VOICE_LAUNCH_HELPER_BIN voice-launch-helper)"
     VOICE_APP_BUNDLE="$EXTRA_EXT_PATH/node_modules/picrophone-darwin/bin/Picrophone.app"
     VOICE_INFO_FILE="$(mktemp -u)"
+    # Same fd discipline as the approval helper (see lib-common.sh's
+    # start_approval_helper): the TUI owns this terminal, so the helper's own
+    # output goes to this launch's helper log instead.
     "$VOICE_LAUNCH_HELPER_BIN" --info-file "$VOICE_INFO_FILE" --parent-pid "$$" \
-      --app "$VOICE_APP_BUNDLE" --stt-dir "$PICROPHONE_SOCKET_DIR" &
+      --app "$VOICE_APP_BUNDLE" --stt-dir "$PICROPHONE_SOCKET_DIR" \
+      >/dev/null 2>>"$HELPER_LOG" &
     VOICE_HELPER_PID=$!
     for _ in $(seq 1 50); do
       [ -s "$VOICE_INFO_FILE" ] && break
       if ! kill -0 "$VOICE_HELPER_PID" 2>/dev/null; then
-        echo "error: voice launch helper (pid $VOICE_HELPER_PID) exited before writing its startup info file -- see its stderr output above for why. --voice needs the pinned Picrophone.app in $EXTRA_EXT_PATH and a pi-owned $PICROPHONE_SOCKET_DIR." >&2
+        echo "error: voice launch helper (pid $VOICE_HELPER_PID) exited before writing its startup info file -- see $HELPER_LOG for its diagnostics. --voice needs the pinned Picrophone.app in $EXTRA_EXT_PATH and a pi-owned $PICROPHONE_SOCKET_DIR." >&2
         exit 1
       fi
       sleep 0.1
     done
     if [ ! -s "$VOICE_INFO_FILE" ]; then
-      echo "error: voice launch helper never wrote its startup info file -- check its stderr output above." >&2
+      echo "error: voice launch helper never wrote its startup info file -- check $HELPER_LOG." >&2
       exit 1
     fi
     PI_VOICE_LAUNCH_SOCKET="$("$JQ_BIN" -r .socket "$VOICE_INFO_FILE")"
@@ -1039,21 +1053,21 @@ if [ "$DETACHED_FLAG" != "1" ]; then
     echo "==> Voice: Picrophone.app launches through $PI_VOICE_LAUNCH_SOCKET (helper pid $VOICE_HELPER_PID, app $VOICE_APP_BUNDLE)." >&2
   fi
 
-  "$APPROVAL_HELPER_BIN" --ui auto --info-file "$INFO_FILE" --parent-pid "$$" &
-  HELPER_PID=$!
+  echo "==> Approval helper diagnostics: $HELPER_LOG (mode 0600; its stdout -- the startup JSON, bearer token included -- is discarded, never logged)." >&2
+  start_approval_helper "$INFO_FILE" "$HELPER_LOG"
   for _ in $(seq 1 50); do
     [ -s "$INFO_FILE" ] && break
     # The helper exits non-zero when `--ui auto` finds no usable prompter,
     # most commonly over SSH with no tmux. Detect that exit instead of waiting
     # out the poll loop.
     if ! kill -0 "$HELPER_PID" 2>/dev/null; then
-      echo "error: approval helper (pid $HELPER_PID) exited before writing its startup info file -- see its stderr output above for why. Over SSH/headless, it requires tmux: start tmux first (e.g. 'tmux new -s pi'), then run this command from inside that tmux session (so \$TMUX is set)." >&2
+      echo "error: approval helper (pid $HELPER_PID) exited before writing its startup info file -- see $HELPER_LOG for its diagnostics. Over SSH/headless, it requires tmux: start tmux first (e.g. 'tmux new -s pi'), then run this command from inside that tmux session (so \$TMUX is set)." >&2
       exit 1
     fi
     sleep 0.1
   done
   if [ ! -s "$INFO_FILE" ]; then
-    echo "error: approval helper never wrote its startup info file -- check its stderr output above." >&2
+    echo "error: approval helper never wrote its startup info file -- check $HELPER_LOG." >&2
     exit 1
   fi
   WEBHOOK_URL="$("$JQ_BIN" -r .url "$INFO_FILE")"
@@ -1174,19 +1188,27 @@ WRAPPER_SCRIPT="$HELPER_STATE_DIR/wrapper.sh"
 cat >"$WRAPPER_SCRIPT" <<WRAPPER
 #!/usr/bin/env bash
 set -uo pipefail
-"$APPROVAL_HELPER_BIN" --ui auto --info-file "$HELPER_INFO_FILE" --parent-pid "\$\$" &
-HELPER_PID=\$!
+# lib-common.sh is sourced up front so the approval helper is started through
+# its start_approval_helper: the same stdout-discarding, log-appending launch
+# the foreground and shell paths use. This wrapper's own output is collected in
+# $WRAPPER_LOG, which therefore must never receive the helper's startup JSON.
+export PERSONAL_MONOREPO_LOCATION="$PERSONAL_MONOREPO_LOCATION"
+# shellcheck source=lib-common.sh
+# shellcheck disable=SC1091
+source "$STACK_DIR/scripts/lib-common.sh"
+export APPROVAL_HELPER_BIN="$APPROVAL_HELPER_BIN"
+start_approval_helper "$HELPER_INFO_FILE" "$HELPER_LOG"
 for _ in \$(seq 1 50); do
   [ -s "$HELPER_INFO_FILE" ] && break
   if ! kill -0 "\$HELPER_PID" 2>/dev/null; then
-    echo "approval helper exited before writing its startup info file -- see the lines above for why (over SSH/headless, it requires tmux: start tmux first, then run start-agent.sh from inside that session so \\\$TMUX is set)." >&2
+    echo "approval helper exited before writing its startup info file -- see $HELPER_LOG for its diagnostics (over SSH/headless, it requires tmux: start tmux first, then run start-agent.sh from inside that session so \\\$TMUX is set)." >&2
     touch "$WRAPPER_FAIL_MARKER"
     exit 1
   fi
   sleep 0.1
 done
 if [ ! -s "$HELPER_INFO_FILE" ]; then
-  echo "approval helper never wrote its startup info file within the timeout." >&2
+  echo "approval helper never wrote its startup info file within the timeout -- see $HELPER_LOG." >&2
   kill "\$HELPER_PID" 2>/dev/null || true
   touch "$WRAPPER_FAIL_MARKER"
   exit 1
@@ -1203,10 +1225,6 @@ sudo -u pi --preserve-env="$PRESERVE_LIST" -- \\
 # Release every live-shared path recorded for this run, now that the session
 # has exited --noninteractive, since this wrapper has no controlling terminal to
 # prompt on. A failure is logged and points at $(nix run .#stop).
-export PERSONAL_MONOREPO_LOCATION="$PERSONAL_MONOREPO_LOCATION"
-# shellcheck source=lib-common.sh
-# shellcheck disable=SC1091
-source "$STACK_DIR/scripts/lib-common.sh"
 while IFS= read -r shared_path; do
   [ -n "\$shared_path" ] || continue
   share_release "\$shared_path" --self-run "$SESSION_NAME" --noninteractive || echo "warning: failed to release live share of \$shared_path -- run 'nix run .#stop -- $SESSION_NAME' to finish restoring ownership/ACLs." >&2
@@ -1219,7 +1237,7 @@ chmod +x "$WRAPPER_SCRIPT"
 
 # --- 3. Launch the wrapper, detached, and verify the helper came up
 # before this launcher itself returns -----------------------------------
-echo "==> --detached: starting the approval helper as you (logs: $WRAPPER_LOG) and a supervisor as 'pi' (logs: $RUN_DIR/supervisor.log)..." >&2
+echo "==> --detached: starting the approval helper as you (logs: $WRAPPER_LOG, helper diagnostics: $HELPER_LOG) and a supervisor as 'pi' (logs: $RUN_DIR/supervisor.log)..." >&2
 setsid bash "$WRAPPER_SCRIPT" >>"$WRAPPER_LOG" 2>&1 </dev/null &
 WRAPPER_PID=$!
 disown
@@ -1227,14 +1245,14 @@ disown
 for _ in $(seq 1 50); do
   [ -s "$HELPER_INFO_FILE" ] && break
   if [ -e "$WRAPPER_FAIL_MARKER" ] || ! kill -0 "$WRAPPER_PID" 2>/dev/null; then
-    echo "error: approval helper failed to start for the detached session -- see $WRAPPER_LOG for its stderr output. Over SSH/headless, it requires tmux: start tmux first (e.g. 'tmux new -s pi'), then run start-agent.sh from inside that tmux session (so \$TMUX is set)." >&2
+    echo "error: approval helper failed to start for the detached session -- see $WRAPPER_LOG and $HELPER_LOG. Over SSH/headless, it requires tmux: start tmux first (e.g. 'tmux new -s pi'), then run start-agent.sh from inside that tmux session (so \$TMUX is set)." >&2
     exit 1
   fi
   sleep 0.1
 done
 if [ ! -s "$HELPER_INFO_FILE" ]; then
-  echo "error: approval helper never wrote its startup info file within the timeout -- see $WRAPPER_LOG." >&2
+  echo "error: approval helper never wrote its startup info file within the timeout -- see $WRAPPER_LOG and $HELPER_LOG." >&2
   exit 1
 fi
 
-echo "==> Detached session '$SESSION_NAME' starting (supervisor: $RUN_DIR/supervisor.log, approval helper: $WRAPPER_LOG). Use the ps/attach/stop wrappers to interact with it." >&2
+echo "==> Detached session '$SESSION_NAME' starting (supervisor: $RUN_DIR/supervisor.log, approval helper: $WRAPPER_LOG, helper diagnostics: $HELPER_LOG). Use the ps/attach/stop wrappers to interact with it." >&2

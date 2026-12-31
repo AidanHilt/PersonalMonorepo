@@ -96,6 +96,37 @@ resolve_stack_bin() {
   resolve_or_die "$name"
 }
 
+# --- host-side helper startup -------------------------------------------
+#
+# The approval helper and the voice launch helper run OUTSIDE the sandbox as the
+# invoking user, and neither writes to this process's stdout: the approval
+# helper's stdout is its startup JSON, bearer token included, so it is discarded
+# outright and never redirected into a log file. Diagnostics go to a
+# per-launch log instead of the TUI whose terminal the payload owns.
+
+# helper_log_path SESSION_NAME: a fresh, invoking-user-owned (mode 0600) log
+# file for one launch's host-side helpers. Unique per launch, so concurrent
+# sessions never append to each other's log, and never removed afterwards so a
+# failed session's diagnostics can still be read.
+helper_log_path() {
+  local session_name="${1:?helper_log_path requires a SESSION_NAME}"
+  mktemp "${TMPDIR:-/tmp}/pi-sandbox-helper-$session_name.XXXXXX"
+}
+
+# start_approval_helper INFO_FILE LOG_FILE: starts the approval helper in the
+# background as a child of this process and sets the caller's HELPER_PID.
+# Callers still poll INFO_FILE for the webhook URL; LOG_FILE only ever receives
+# the helper's stderr.
+start_approval_helper() {
+  local info_file="${1:?start_approval_helper requires an INFO_FILE}"
+  local log_file="${2:?start_approval_helper requires a LOG_FILE}"
+  # fd 1 carries the startup JSON *and the bearer token*, so it is discarded
+  # rather than logged; fd 2 is the helper's own diagnostics log.
+  "$APPROVAL_HELPER_BIN" --ui auto --info-file "$info_file" --parent-pid "$$" \
+    >/dev/null 2>>"$log_file" &
+  HELPER_PID=$!
+}
+
 # validate_run_name rejects anything that could traverse out of $SESSIONS_ROOT
 # ("..", "/", a leading "-").
 validate_run_name() {

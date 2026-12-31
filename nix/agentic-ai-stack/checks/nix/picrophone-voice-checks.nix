@@ -170,7 +170,7 @@
         voiceConfig = self.packages.${system}.pi-extra-extensions.picrophoneVoiceConfig;
         voiceConfigTest = ../javascript/voice-config.test.mjs;
         wakePhrases = self.packages.${system}.pi-extra-extensions.picrophoneWakePhrases;
-        helper = ../../voice-launch-helper/main.go;
+        helper = ../../helpers/voice-launch-helper/main.go;
         bundle = self.packages.${system}.pi-extra-extensions;
       }
       ''

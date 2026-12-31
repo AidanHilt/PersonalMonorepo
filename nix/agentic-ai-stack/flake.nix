@@ -101,6 +101,45 @@
           )
         );
 
+        # Host-side Go helpers: one directory per stdlib-only module under
+        # helpers/. Discovery is a sorted directory listing, so the package set
+        # never depends on the filesystem, and a directory that is not a Go
+        # module is an evaluation error rather than a silently skipped helper.
+        helperNames = builtins.sort builtins.lessThan (
+          builtins.attrNames (
+            pkgs.lib.filterAttrs (_name: type: type == "directory") (builtins.readDir ./helpers)
+          )
+        );
+
+        # mkHelper NAME: the one build interface every discovered helper goes
+        # through. A helper's package name is its directory name, so a
+        # `nix build .#<helper>` output and the directory cannot drift apart.
+        # Both helpers are stdlib-only (vendorHash = null) and their builds run
+        # their own `go test ./...`.
+        mkHelper =
+          name:
+          let
+            src = ./helpers + "/${name}";
+          in
+          if !(builtins.pathExists (src + "/go.mod")) then
+            throw "helpers/${name} is not a Go helper module: every directory under helpers/ needs a go.mod beside it"
+          else
+            pkgs.buildGoModule {
+              pname = name;
+              version = "0.1.0";
+              inherit src;
+              vendorHash = null;
+
+              doCheck = true;
+              checkPhase = ''
+                runHook preCheck
+                go test ./...
+                runHook postCheck
+              '';
+            };
+
+        helperPackages = pkgs.lib.genAttrs helperNames mkHelper;
+
         fixtureChecks = pkgs.lib.foldl' (
           merged: moduleFile:
           let
@@ -146,37 +185,12 @@
             skillsNixos = skills-nixos;
           };
 
-          approval-helper = pkgs.buildGoModule {
-            pname = "approval-helper";
-            version = "0.1.0";
-            src = ./approval-helper;
-            vendorHash = null;
-
-            doCheck = true;
-            checkPhase = ''
-              runHook preCheck
-              go test ./...
-              runHook postCheck
-            '';
-          };
-
-          # Host-side launcher for picrophone's macOS voice app
-          # (voice-launch-helper/main.go). Started only by a --voice foreground
-          # launch; stdlib-only.
-          voice-launch-helper = pkgs.buildGoModule {
-            pname = "voice-launch-helper";
-            version = "0.1.0";
-            src = ./voice-launch-helper;
-            vendorHash = null;
-
-            doCheck = true;
-            checkPhase = ''
-              runHook preCheck
-              go test ./...
-              runHook postCheck
-            '';
-          };
-        };
+          # Host-side Go helpers, discovered under helpers/: the approval helper
+          # (helpers/approval-helper) and the host-side launcher for
+          # picrophone's macOS voice app (helpers/voice-launch-helper, started
+          # only by a --voice foreground launch).
+        }
+        // helperPackages;
 
         apps = {
           start-agent = mkAppWithDrv {

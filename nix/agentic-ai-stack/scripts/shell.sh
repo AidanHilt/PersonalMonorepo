@@ -68,6 +68,11 @@ Approvals over SSH / headless hosts:
   refuses to start at all -- start tmux first (e.g. `tmux new -s pi`),
   then run this command from inside that tmux session.
 
+The approval helper's diagnostics (its stderr) go to a per-invocation log
+file (mode 0600, invoking-user-owned; the path is printed at startup and
+named in every startup-failure message). Its STDOUT carries the startup
+JSON, bearer token included, so it is discarded outright and never logged.
+
 Environment variables:
   PERSONAL_MONOREPO_LOCATION   Path to the monorepo checkout (required).
   PI_STACK_NONO_BIN, PI_STACK_JQ_BIN, PI_STACK_APPROVAL_HELPER_BIN,
@@ -171,7 +176,10 @@ WORKDIR=""
 SHARED_PATHS=()
 
 JQ_BIN="$(resolve_stack_bin PI_STACK_JQ_BIN jq)"
+# Exported for lib-common.sh's start_approval_helper, which this shell's helper
+# launch goes through.
 APPROVAL_HELPER_BIN="$(resolve_stack_bin PI_STACK_APPROVAL_HELPER_BIN approval-helper)"
+export APPROVAL_HELPER_BIN
 BASH_BIN="$(resolve_stack_bin PI_STACK_BASH_BIN bash)"
 
 EXTRA_PATH="${PI_STACK_EXTRA_PATH:-}"
@@ -199,6 +207,7 @@ if [ "$DRY_RUN" = "1" ]; then
   echo "  workdir:       <recorded in $RUN_DIR/workdir-path by start-agent.sh -- re-shared (not re-copied) with 'pi' on start, released on exit>" >&2
   echo "  shared paths:  <recorded in $RUN_DIR/shared-paths -- all re-shared with 'pi' on start, released on exit>" >&2
   echo "  CA bundle:     $CA_BUNDLE (parent dir $CA_BUNDLE_DIR read-granted; see PI_STACK_CA_BUNDLE below)" >&2
+  echo "  helper log:    ${TMPDIR:-/tmp}/pi-sandbox-helper-$SESSION_NAME.XXXXXX (created by mktemp, mode 0600 -- this shell's approval helper diagnostics; its stdout, which carries the bearer token, is discarded and never logged)" >&2
   echo "  helm (HELM_*): $HELM_CONFIG_HOME / $HELM_CACHE_HOME / $HELM_DATA_HOME (from the run profile's environment.set_vars), plus $HELM_REPOSITORY_CONFIG seeded from $HELM_CHARTS_DIR's Chart.lock files if absent" >&2
   echo "  extra PATH prefix: ${EXTRA_PATH:-<none>}" >&2
   echo >&2
@@ -277,8 +286,12 @@ for shared_path in "${SHARED_PATHS[@]}"; do
 done
 
 # This shell gets its own approval helper, started like start-agent.sh's
-# foreground mode, so --ui auto's tmux fallback can reach your terminal.
+# foreground mode, so --ui auto's tmux fallback can reach your terminal. Its
+# diagnostics go to a per-launch log file rather than the terminal the sandboxed
+# bash owns, and its stdout (the startup JSON, bearer token included) is
+# discarded outright -- see lib-common.sh's start_approval_helper.
 INFO_FILE="$(mktemp -u)"
+HELPER_LOG="$(helper_log_path "$SESSION_NAME")"
 HELPER_PID=""
 # shellcheck disable=SC2329
 stop_helper() {
@@ -294,21 +307,21 @@ stop_helper() {
 }
 trap stop_helper EXIT
 
-"$APPROVAL_HELPER_BIN" --ui auto --info-file "$INFO_FILE" --parent-pid "$$" &
-HELPER_PID=$!
+echo "==> Approval helper diagnostics: $HELPER_LOG (mode 0600; its stdout -- the startup JSON, bearer token included -- is discarded, never logged)." >&2
+start_approval_helper "$INFO_FILE" "$HELPER_LOG"
 for _ in $(seq 1 50); do
   [ -s "$INFO_FILE" ] && break
   # The helper exits non-zero when `--ui auto` finds no usable prompter,
   # most commonly over SSH with no tmux. Detect that exit instead of
   # waiting out the poll loop.
   if ! kill -0 "$HELPER_PID" 2>/dev/null; then
-    echo "error: approval helper (pid $HELPER_PID) exited before writing its startup info file -- see its stderr output above for why. Over SSH/headless, it requires tmux: start tmux first (e.g. 'tmux new -s pi'), then run this command from inside that tmux session (so \$TMUX is set)." >&2
+    echo "error: approval helper (pid $HELPER_PID) exited before writing its startup info file -- see $HELPER_LOG for its diagnostics. Over SSH/headless, it requires tmux: start tmux first (e.g. 'tmux new -s pi'), then run this command from inside that tmux session (so \$TMUX is set)." >&2
     exit 1
   fi
   sleep 0.1
 done
 if [ ! -s "$INFO_FILE" ]; then
-  echo "error: approval helper never wrote its startup info file -- check its stderr output above." >&2
+  echo "error: approval helper never wrote its startup info file -- check $HELPER_LOG." >&2
   exit 1
 fi
 WEBHOOK_URL="$("$JQ_BIN" -r .url "$INFO_FILE")"
