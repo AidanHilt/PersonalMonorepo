@@ -68,6 +68,49 @@ or unwritable one only produces a warning and never changes kommit's own exit
 status or output; `--no-notify` suppresses the message. See
 [IMPLEMENTERS.md](IMPLEMENTERS.md) for what a message may and may not claim.
 
+## One-time: legacy work persona state
+
+The Pi agent hierarchy names a persona's agent config tree
+`/var/lib/pi/.pi/agent-<persona>`, but the work persona predates it and lives in
+`/var/lib/pi/.pi/agent`. `agent-migrate-persona-state` performs the one-time
+host-side step that makes both names refer to the same data. Nothing in
+`nix/agentic-ai-stack` does it for you: the stack carries no migration logic, so
+this is an explicit pre-launch step on a host configured before the rename.
+
+Run it once, by hand, with every session of the stack stopped:
+
+```sh
+nono ps                                 # whatever it lists is still running
+nono stop <name>                        # each name, until `nono ps` is empty
+agent-migrate-persona-state --dry-run   # report the decision, change nothing
+agent-migrate-persona-state             # create the link
+```
+
+It creates exactly one symlink, `/var/lib/pi/.pi/agent-work -> agent`, and only
+when `/var/lib/pi/.pi/agent` is a real directory owned by the `pi` user and
+`agent-work` holds nothing at all. Nothing is copied, moved, merged,
+overwritten or deleted, and pi's own files (`auth.json` included) are never read
+or modified. Running it again is safe: it reports `already migrated` and leaves
+the link as it is. A fresh installation (no `agent/` directory) is a successful
+no-op that creates no link, so no link ever points at nothing.
+
+It refuses, changing neither location, whenever it cannot establish that the
+migration is safe: a session may still be live (any `nono ps` output counts as
+one, and `nono ps` has to be runnable, through `sudo -u pi` when the state dir
+needs it); `agent-work` already exists as a real directory or file, which would
+mean both locations hold state of their own; `agent-work` is a symlink pointing
+somewhere else or dangling; `agent` or `/var/lib/pi/.pi` is a symlink, not a
+directory, or owned by someone other than `pi`. Two trees that both hold state
+are a human decision — the script never guesses which one is authoritative and
+never merges them.
+
+Limitations: this is host tooling for this deployment's fixed state tree, not a
+general-purpose mover. It migrates no other persona, touches no session history
+and no nono state, and its live-session check covers every persona rather than
+just work, because `nono ps` does not report a persona. `--dry-run` never
+escalates, so it reports the file-level decision without evaluating the
+live-session check.
+
 ## Runtime dependencies
 
 A `run.sh`/`lib.sh` can declare a package it needs inline, right where

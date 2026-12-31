@@ -184,20 +184,25 @@ both colliding paths.
   `scripts/agent/agent-plan-create/test.sh`,
   `scripts/agent/agent-slot-cleanup/test.sh`,
   `scripts/agent/agent-command-run/test.sh` and
-  `scripts/app-creator/app-creator-add-postgres-config/test.sh`) build
+  `scripts/app-creator/app-creator-add-postgres-config/test.sh`, plus
+  `scripts/agent/agent-migrate-persona-state/test.sh`) build
   temporary fixture trees with `mktemp -d`, and none of them calls Nix, Git,
   `agent-validate`, or a project formatter/linter: the classify harness only
   calls the classification/emission functions, the plan-create and
   slot-cleanup harnesses run the built script against a fixture agents dir
   and a fixture plan dir, the command-run harness runs the built runner
   against fixture command scripts in a fixture handoff directory and publishes
-  into a fixture inbox, and the app-creator harness runs the built script
+  into a fixture inbox, the migrate-persona-state harness runs the built script
+  against a fixture state tree with a fixture `nono` stub, and the app-creator
+  harness runs the built script
   against a fixture values file below a throwaway
   `PERSONAL_MONOREPO_LOCATION`. Nothing a harness does touches live state: the
   agents dir is redirected with `PI_CODING_AGENT_DIR`, the plan dir with the
-  `AGENT_PLAN_DIR` override both scripts honor, and the command-run harness
+  `AGENT_PLAN_DIR` override both scripts honor, the command-run harness
   redirects the handoff directory with `AGENT_COMMAND_DIR` and the message
-  inbox with `AGENT_MESSAGE_INBOX_DIR`, so the LIVE
+  inbox with `AGENT_MESSAGE_INBOX_DIR`, and the migrate-persona-state harness
+  redirects the pi state tree with `PI_STACK_PI_HOME` and the nono state dir
+  with `PI_STACK_NONO_STATE_ROOT`, so the LIVE
   `/tmp/pi-agent-plans` (0600, owned by whoever dispatched) is never read,
   written, displaced or removed by a build, and neither are the live
   `/tmp/pi-agent-commands` or `/tmp/pi-agent-messages`. Every harness therefore
@@ -816,6 +821,66 @@ copy-paste, with the output left in a file the agent can read back.
   coreutils only, no `${PKG_...}`/`${EXE_...}` placeholders), and neither needs
   mono-flake wiring: `modules/roles/universal/personal-development.nix`
   already installs `inputs.scripts.packages.all` on both personal machines.
+
+## Legacy work persona state migration
+
+`agent-migrate-persona-state` is the ONE place the legacy work agent dir is
+related to the persona hierarchy's naming, and it deliberately lives outside
+`nix/agentic-ai-stack`: the stack names a persona's tree `agent-<persona>`
+(`agent_dir_for` in `scripts/libs/agent-dirs`), `work` predates that and stays
+at `agent/`, and the rename is a host-side once-only step rather than
+launch-time logic. Nothing calls the script automatically, and the stack keeps
+no migration code of its own.
+
+- **It aliases, it never moves.** The only write is one symlink
+  (`/var/lib/pi/.pi/agent-work -> agent`, relative so a relocated tree stays
+  valid), created without `-f`, so a target that appears concurrently is never
+  overwritten. A failed `ln -s` is re-classified rather than forced: the run
+  then succeeds only when what appeared is already the alias itself (a link
+  resolving to the legacy directory), and otherwise refuses naming it. No file
+  inside either directory is read, so
+  `auth.json` and any other credential material is untouched by construction;
+  no owner, group or mode is ever changed.
+- **The decision is one read-only classification** (`classify_state`), reported
+  verbatim by `--dry-run`: `error` (refuse and name the fix), `noop` (fresh
+  installation, or no legacy state), `ok` (already the correct alias,
+  idempotent), `create`. The refusal set is the safety contract — a symlinked,
+  non-directory or foreign-owned `PI_HOME` or legacy dir; a legacy dir whose
+  real path is not `$PI_HOME/agent`; a standard name holding independent state
+  (a real file or directory, never merged with the legacy data — which tree is
+  authoritative is a human decision); a standard name that is a symlink
+  resolving anywhere else or dangling; and a legacy dir that is absent while
+  the standard name exists, so a fresh installation gets no link rather than a
+  link to nothing.
+- **The live-session check is whole-stack, and only runs before a write.** It
+  asks `nono ps` against the shared nono state dir (`nono_state_dir`, honoring
+  the same `PI_STACK_NONO_STATE_ROOT` override the stack uses) and treats ANY
+  output as a live session, mirroring `nono_any_session_running`; `nono ps` does
+  not report a persona, so attributing a session to `work` is impossible and
+  every session blocks the migration. A missing or unusable `nono` (`NONO_BIN`
+  wins, and is never silently skipped for PATH when it is not executable), a
+  failing `nono ps`, or one that cannot be run as the pi user is "cannot
+  establish" and refuses too; the probe runs in place only when the state dir is
+  readable there, and once as the pi user otherwise. `--dry-run` skips the check
+  instead of escalating, which is why its report is the file-level decision only.
+- **One sudo escalation, once, never in a loop.** The state tree belongs to the
+  pi sandbox user while the sanctioned runner is the host user, so the
+  unprivileged `ln -s` is attempted first and only its failure escalates, once,
+  through `sudo -u <pi user>`; the root branch reports instead of re-execing (no
+  second attempt is reachable), and a host without sudo on PATH gets the exact
+  `sudo -u ... ln -s ...` command printed. Same shape as
+  `agent-slot-cleanup`'s removal escalation.
+- **Test-only overrides**, in the style of `AGENT_PLAN_DIR`: `PI_STACK_PI_HOME`
+  (the state tree), `PI_STACK_PI_USER` (the owner it must be attributed to),
+  `PI_STACK_NONO_STATE_ROOT` and `NONO_BIN`. The harness
+  (`scripts/agent/agent-migrate-persona-state/test.sh`) needs all four: a build
+  user cannot create a directory owned by another user, so it points the
+  ownership expectation at its own user while the ownership REFUSAL is still
+  exercised (by expecting a user nothing is owned by). Its `nono` is a fixture
+  stub and every fixture tree is writable by the build user, so the script's
+  one write succeeds unprivileged and the sudo branch is never entered.
+- The one-time pre-launch procedure itself is user-facing and lives in
+  [README.md](README.md#one-time-legacy-work-persona-state).
 
 ## kommit's completion notification
 
