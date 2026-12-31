@@ -107,54 +107,54 @@ for needle in \
   'tts.timedOut();' \
   'tts.stopped();'; do
   grep -Fq "$needle" "$macTs" || {
-    echo "ERROR: extensions/patches/picrophone/patch-tts.sh: the picrophone tts-diagnostics patch did not apply ('$needle' absent)." >&2
+    echo "ERROR: extensions/patches/picrophone/30-tts.sh: the picrophone tts-diagnostics patch did not apply ('$needle' absent)." >&2
     echo "       The extension source changed (version bump?); re-verify the substituteInPlace needles against the new mac.ts." >&2
     exit 1
   }
 done
 
 grep -Fq 'warn?: (message: string) => void;' "$protocolTs" || {
-  echo "ERROR: extensions/patches/picrophone/patch-tts.sh: SpeakOptions still has no warn sink." >&2
+  echo "ERROR: extensions/patches/picrophone/30-tts.sh: SpeakOptions still has no warn sink." >&2
   exit 1
 }
 for provider in "$systemTs" "$qwenTs"; do
   grep -Fq 'warn: opts.warn' "$provider" || {
-    echo "ERROR: extensions/patches/picrophone/patch-tts.sh: $provider does not pass the warn sink to speak()." >&2
+    echo "ERROR: extensions/patches/picrophone/30-tts.sh: $provider does not pass the warn sink to speak()." >&2
     exit 1
   }
 done
 grep -Fq 'ctx.ui.notify("picrophone: " + message, "error")' "$indexTs" || {
-  echo "ERROR: extensions/patches/picrophone/patch-tts.sh: index.ts does not route the tts warning to Pi's UI." >&2
+  echo "ERROR: extensions/patches/picrophone/30-tts.sh: index.ts does not route the tts warning to Pi's UI." >&2
   exit 1
 }
 [ "$(grep -Fc 'warn })' "$indexTs")" = 2 ] || {
-  echo "ERROR: extensions/patches/picrophone/patch-tts.sh: not both speak() calls in index.ts carry the warn sink." >&2
+  echo "ERROR: extensions/patches/picrophone/30-tts.sh: not both speak() calls in index.ts carry the warn sink." >&2
   exit 1
 }
 
 # The synth never runs in the sandbox: speak() builds no command line.
 ! grep -Fq 'args.push("--voice", opts.voiceId);' "$macTs" || {
-  echo "ERROR: extensions/patches/picrophone/patch-tts.sh: mac.ts still builds the tts command line inside the sandbox." >&2
+  echo "ERROR: extensions/patches/picrophone/30-tts.sh: mac.ts still builds the tts command line inside the sandbox." >&2
   exit 1
 }
 
 # startStt() keeps its own `--engine` push: speak()'s command line is the only
 # one this patch removes.
 grep -Fq $'\t\tif (opts.engine) args.push("--engine", opts.engine);' "$macTs" || {
-  echo "ERROR: extensions/patches/picrophone/patch-tts.sh: mac.ts lost startStt()'s --engine push (the tts patch over-matched)." >&2
+  echo "ERROR: extensions/patches/picrophone/30-tts.sh: mac.ts lost startStt()'s --engine push (the tts patch over-matched)." >&2
   exit 1
 }
 
 # Spoken text stays out of the log file, and out of the modules' hands.
 ! grep -Eq 'log\([^)]*text' "$macTs" || {
-  echo "ERROR: extensions/patches/picrophone/patch-tts.sh: mac.ts logs the spoken text." >&2
+  echo "ERROR: extensions/patches/picrophone/30-tts.sh: mac.ts logs the spoken text." >&2
   exit 1
 }
 ! grep -Eq 'log\([^)]*(text|spoken)' "$macDir/tts-playback.mjs" || {
-  echo "ERROR: extensions/patches/picrophone/patch-tts.sh: tts-playback.mjs logs the spoken text." >&2
+  echo "ERROR: extensions/patches/picrophone/30-tts.sh: tts-playback.mjs logs the spoken text." >&2
   exit 1
 }
 ! grep -Fq 'appendFileSync' "$macDir/tts-diagnostics.mjs" || {
-  echo "ERROR: extensions/patches/picrophone/patch-tts.sh: tts-diagnostics.mjs persists to disk." >&2
+  echo "ERROR: extensions/patches/picrophone/30-tts.sh: tts-diagnostics.mjs persists to disk." >&2
   exit 1
 }

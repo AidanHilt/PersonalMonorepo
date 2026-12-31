@@ -26,7 +26,7 @@ for needle in \
   'requestVoiceLaunch({ argv: args.slice(3), log })' \
   'requesting a launch through the voice helper'; do
   grep -Fq "$needle" "$macTs" || {
-    echo "ERROR: extensions/patches/picrophone/patch-mac-launch.sh: the picrophone voice-launch patch did not apply ('$needle' absent)." >&2
+    echo "ERROR: extensions/patches/picrophone/20-mac-launch.sh: the picrophone voice-launch patch did not apply ('$needle' absent)." >&2
     echo "       The extension source changed (version bump?); re-verify the substituteInPlace needles against the new mac.ts." >&2
     exit 1
   }
@@ -34,6 +34,6 @@ done
 
 # The sandbox must never hand an app to LaunchServices itself.
 ! grep -Fq 'spawn("open"' "$macTs" || {
-  echo 'ERROR: extensions/patches/picrophone/patch-mac-launch.sh: mac.ts still spawns open directly (the launch belongs to the host helper).' >&2
+  echo 'ERROR: extensions/patches/picrophone/20-mac-launch.sh: mac.ts still spawns open directly (the launch belongs to the host helper).' >&2
   exit 1
 }

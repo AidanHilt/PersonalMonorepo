@@ -1,6 +1,6 @@
-# @gotgenes/pi-subagents-worktrees' build-time source patch. extra-extensions.nix
-# appends `install` to npmExtensions' installPhase, once node_modules has been
-# copied into $out.
-{
-  install = [ (builtins.readFile ./worktree-force-add.sh) ];
-}
+# @gotgenes/pi-subagents-worktrees' build-time source patch.
+#
+# Its one fragment (10-worktree-force-add.sh) is discovered by ../default.nix
+# and appended to npmExtensions' installPhase, once node_modules has been
+# copied into $out. See ../../README.md ("Build-time patches").
+{ lib }: { }

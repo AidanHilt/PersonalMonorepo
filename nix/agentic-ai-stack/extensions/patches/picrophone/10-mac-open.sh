@@ -64,7 +64,7 @@ for needle in \
   'messageTypeName(obj)' \
   'OPEN_CONNECT_TIMEOUT_MS, log, onMessage, cleanup'; do
   grep -Fq "$needle" "$macTs" || {
-    echo "ERROR: extensions/patches/picrophone/patch-mac-open.sh: the picrophone open-diagnostics patch did not apply ('$needle' absent)." >&2
+    echo "ERROR: extensions/patches/picrophone/10-mac-open.sh: the picrophone open-diagnostics patch did not apply ('$needle' absent)." >&2
     echo "       The extension source changed (version bump?); re-verify the substituteInPlace needles against the new mac.ts." >&2
     exit 1
   }
@@ -72,6 +72,6 @@ done
 
 # Transcripts and audio stay out of the log file.
 ! grep -Fq 'JSON.stringify(obj)' "$macTs" || {
-  echo "ERROR: extensions/patches/picrophone/patch-mac-open.sh: mac.ts still logs whole STT messages (transcripts)." >&2
+  echo "ERROR: extensions/patches/picrophone/10-mac-open.sh: mac.ts still logs whole STT messages (transcripts)." >&2
   exit 1
 }

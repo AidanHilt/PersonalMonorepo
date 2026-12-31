@@ -102,7 +102,7 @@ for needle in \
   'system: { voice: DEFAULT_TTS_VOICE, rate: DEFAULT_TTS_RATE }' \
   'wake: { phrases: DEFAULT_WAKE_PHRASES.slice() }'; do
   grep -Fq "$needle" "$indexTs" || {
-    echo "ERROR: extensions/patches/picrophone/patch-index-voice.sh: the picrophone voice-settings patch did not apply ('$needle' absent)." >&2
+    echo "ERROR: extensions/patches/picrophone/40-index-voice.sh: the picrophone voice-settings patch did not apply ('$needle' absent)." >&2
     echo "       The extension source changed (version bump?); re-verify the substituteInPlace needles against the new index.ts." >&2
     exit 1
   }
@@ -110,24 +110,24 @@ done
 
 # Nothing starts or stops a hum.
 ! grep -Fq 'cues?.hum()' "$indexTs" || {
-  echo "ERROR: extensions/patches/picrophone/patch-index-voice.sh: index.ts still starts the hum." >&2
+  echo "ERROR: extensions/patches/picrophone/40-index-voice.sh: index.ts still starts the hum." >&2
   exit 1
 }
 ! grep -Fq 'humming' "$indexTs" || {
-  echo "ERROR: extensions/patches/picrophone/patch-index-voice.sh: index.ts still tracks the hum." >&2
+  echo "ERROR: extensions/patches/picrophone/40-index-voice.sh: index.ts still tracks the hum." >&2
   exit 1
 }
 
 # The rate and the voice reach the helper, and never a local process.
 grep -Fq 'rate: opts.rate,' "$macTs" || {
-  echo "ERROR: extensions/patches/picrophone/patch-index-voice.sh: mac.ts does not hand the rate to the helper." >&2
+  echo "ERROR: extensions/patches/picrophone/40-index-voice.sh: mac.ts does not hand the rate to the helper." >&2
   exit 1
 }
 grep -Fq 'rate?: number;' "$protocolTs" || {
-  echo "ERROR: extensions/patches/picrophone/patch-index-voice.sh: SpeakOptions still has no rate." >&2
+  echo "ERROR: extensions/patches/picrophone/40-index-voice.sh: SpeakOptions still has no rate." >&2
   exit 1
 }
 grep -Fq 'rate: opts.rate, warn: opts.warn' "$systemTs" || {
-  echo "ERROR: extensions/patches/picrophone/patch-index-voice.sh: system.ts does not pass the rate to speak()." >&2
+  echo "ERROR: extensions/patches/picrophone/40-index-voice.sh: system.ts does not pass the rate to speak()." >&2
   exit 1
 }

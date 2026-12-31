@@ -1334,6 +1334,27 @@ miss:
   source. Note the inserted TypeScript block in `installPhase` is indented
   two spaces deeper than its final position, because Nix strips the phase's
   own indentation from every line of the string.
+- **Patch discovery** — the patches themselves are files under
+  `extensions/patches/<extension>/`, and `extensions/patches/default.nix`
+  discovers BOTH levels from the filesystem: the patch directories (by name)
+  and each directory's `NN-<words>.sh` fragments (by name; the exactly-two-digit
+  prefix is what makes lexicographic order the execution order). Nothing in
+  `extra-extensions.nix` names a directory, a fragment or a module. Each
+  directory is itself a module — a function `{ lib }` returning
+  `{ install ? [ ]; passthru ? { }; }` — and a `<words>.mjs` module file derives
+  its two names from its own file name: the shell variable
+  `<EXTENSION>_<WORDS>` and the passthru export `<extension><Words>`. The
+  assembly assigns every module variable before the directory's first fragment
+  (so a fragment `cp`s its module from a variable and the store path stays a
+  real build input), then the fragments, then the module's own `install` lines.
+  A malformed module, a fragment name outside `NN-<words>.sh`, an unexpected
+  regular file in a patch directory, and a duplicate passthru export (a module
+  re-declaring the name its own module file derives, for instance) are each an
+  evaluation error, never a silent skip or override. The
+  `extension-patch-discovery`, `extension-patch-validation` and
+  `extension-patch-exports` checks pin all of that against fixture trees under
+  `checks/fixtures/` and against the real tree; the phase's own build behaviour
+  is covered by the aggregate building `pi-extra-extensions` itself.
 
 Current patch: `@gotgenes/pi-subagents-worktrees`. Its `cleanupWorktree()`
 stages a subagent worktree with `git add -A`, which respects `.gitignore`;
@@ -1348,12 +1369,12 @@ Further patches cover `picrophone`'s launch and its playback, see "Voice input
 (`picrophone`, macOS only)" below. Their payloads are the
 `picrophoneOpenDiagnostics`, `picrophoneVoiceLaunch`,
 `picrophoneTtsDiagnostics` and `picrophoneTtsPlayback`
-strings in `extra-extensions.nix` rather than `substituteInPlace` blocks: a
-Nix string in a tracked file is what a flake's git source carries, so the same
-phase writes them beside `mac.ts` as `open-diagnostics.mjs`,
-`voice-launch.mjs`, `tts-diagnostics.mjs` and `tts-playback.mjs`. `mac.ts`
-itself only
-gets one-line `substituteInPlace` edits, asserted the same way.
+module texts written beside `mac.ts` as `open-diagnostics.mjs`,
+`voice-launch.mjs`, `tts-diagnostics.mjs` and `tts-playback.mjs` — each a
+committed `.mjs` file in `extensions/patches/picrophone/` rather than a string
+in a `.nix` file, because a flake's git source carries exactly the tracked
+files and their text is what the checks run. `mac.ts` itself only gets
+one-line `substituteInPlace` edits, asserted the same way.
 
 `picrophone`'s dependency tree also has one lockfile-level special case, but it
 belongs to `package-lock.json`, not `installPhase`: 0.10.3 declares an
@@ -1470,7 +1491,7 @@ it. Both modules are pure — mac.ts injects the sinks and the safety bound — 
 is what makes them testable without a process.
 
 **Wake phrases, the system voice, the thinking acknowledgment, and follow-up
-speech.** Four more Nix-written payloads beside `mac.ts` (`wake-phrases.mjs`,
+speech.** Four more module payloads beside `mac.ts` (`wake-phrases.mjs`,
 `voice-config.mjs`, `ack-timer.mjs`, `follow-up-window.mjs`) hold the decision
 logic `index.ts` is patched to call, so each stays pure and runs under
 `node --test` in its own check:
@@ -1811,14 +1832,18 @@ per-launch path) and record the evidence there.
   `trimImmuneDirs`, both in `extra-extensions.nix` (see "Voice input
   (`picrophone`, macOS only)" above). Its two binaries' exec bits are carried
   into the agent dir by `start-agent.sh`'s `seed_bundle_as_pi`.
-- **Patching an extension's source**: add the `substituteInPlace` +
-  `grep -Fq` assertion pair to `extra-extensions.nix`'s `npmExtensions`
-  `installPhase` (see "Extensions build" above). No `npmDepsHash` or
-  lockfile regeneration is involved. A multi-line payload belongs in a Nix
-  string exported from that file (like `picrophoneOpenDiagnostics`,
-  `picrophoneVoiceLaunch` and `picrophoneTtsDiagnostics`), not in a
-  separate repo file: a flake's git source only carries tracked paths, so a
-  new payload file would have to be committed before any build could see it.
+- **Patching an extension's source**: add an `NN-<words>.sh` fragment (the
+  `substituteInPlace` + `grep -Fq` assertion pair, one concern per fragment)
+  under `extensions/patches/<extension>/`, and a `<words>.mjs` file for any
+  multi-line payload it writes beside the upstream source — that file name is
+  also the `$<EXTENSION>_<WORDS>` variable the fragment copies from and the
+  `<extension><Words>` passthru export the flake checks read, so neither name
+  is written by hand (see "Extensions build" above and
+  [extensions/README.md](extensions/README.md)'s "Build-time patches"). A
+  directory without `default.nix` is a malformed module, so a NEW extension to
+  patch also needs one; an existing one does not change. No `npmDepsHash` or
+  lockfile regeneration is involved, and no list is edited: the `NN-` prefix is
+  the fragment's only position and the whole tree is discovered.
 - **Updating pinned skills**: edit `extra-skills.nix` (sources/`enable`
   list) — see README.md's "Agent skills" section.
 - **Adding, splitting or renaming a check**: add (or extend) a module under
@@ -1827,7 +1852,8 @@ per-launch path) and record the evidence there.
   duplicated name is a hard evaluation error, so nothing in `flake.nix` needs
   editing. A JavaScript test program the check runs goes in
   `checks/javascript/` and is `cp`ed into the build by the check; only the
-  payload it tests stays a string in `extra-extensions.nix`.
+  payload it tests stays a committed `.mjs` file under
+  `extensions/patches/<extension>/`, exported through the bundle's passthru.
 - **The `IMPLEMENT` agent definition and worktrees**: `config/agent/
   agents/IMPLEMENT.md` is the base template for the implementation
   subagent. `config/agent/subagents-worktrees.json` opts `IMPLEMENT` and
@@ -1986,6 +2012,7 @@ Current modules:
 | `picrophone-socket-checks.nix` | `picrophone-socket-dir`, `picrophone-socket-acl` |
 | `launcher-checks.nix` | `voice-flag` |
 | `extension-checks.nix` | `picrophone-lockfile`, `picrophone-platform-gating`, `extension-bundle-modes` |
+| `extension-patch-checks.nix` | `extension-patch-discovery`, `extension-patch-validation`, `extension-patch-exports` |
 | `picrophone-host-checks.nix` | `picrophone-open-diagnostics`, `picrophone-tts-diagnostics`, `picrophone-tts-playback`, `picrophone-voice-launch` |
 | `picrophone-voice-checks.nix` | `picrophone-wake-phrases`, `picrophone-ack-timer`, `picrophone-voice-settings`, `picrophone-follow-up-window` |
 
@@ -1996,10 +2023,16 @@ into its build directory: `open-diagnostics.test.mjs`, `voice-launch.test.mjs`,
 `tts-playback.test.mjs`. Each imports the payload module by its bare name
 (`./open-diagnostics.mjs`), which is what the build directory holds; the
 fixture `cp`s the test in and leaves the payload to be written from the
-bundle, from the `extra-extensions.nix` string it pins. `tests/` still holds
+bundle, from the passthru export it pins. `tests/` still holds
 the two harnesses that predate this layout: `message-inbox.test.mjs` (plain
 `.mjs`, run as-is) and `share-cleanup.test.sh`, whose `share-cleanup` fixture
 reproduces the repository layout it derives its own root from.
+
+`checks/fixtures/` holds fixture TREES a check imports at EVAL time, which no
+derivation can create for it: today the patch trees the `extension-patch-*`
+checks run `extensions/patches/default.nix` against (a discoverable one, and the
+malformed ones that must fail evaluation). A fixture tree is source like any
+other, so it is committed and formatted like the rest; nothing else reads it.
 
 Fixtures:
 
@@ -2413,6 +2446,33 @@ Fixtures:
   `seed_bundle_as_pi "..."` call sites in `start-agent.sh`, and that neither
   the launcher nor the extracted function reintroduces `--no-preserve=mode`.
   No `sudo`, `nono`, npm or network.
+- `extension-patch-discovery` — `extensions/patches/default.nix`'s discovery,
+  asserted at EVAL time against a fixture tree (`checks/fixtures/
+  patches-discovery/`, two extension directories): the directories come back in
+  name order, a fragment added to either one runs by its `NN-` prefix with no
+  list edited, the module's own `install` lines run after them, and each
+  `*.mjs` yields the `$<EXTENSION>_<WORDS>` assignment (carrying the module's
+  own store path) plus the `<extension><Words>` passthru export, alongside any
+  export the module declares itself. The derivation is an empty marker.
+- `extension-patch-validation` — the same discovery, over three malformed
+  fixture trees, has to REJECT rather than degrade: a module re-declaring the
+  passthru export its own `*.mjs` derives, a `default.nix` that is a bare
+  attrset instead of the `{ lib }: { ... }` function, and a fragment without
+  the `NN-<words>.sh` shape. Each is checked with `builtins.tryEval` around a
+  `deepSeq` of the discovered phase, so a silent skip or override fails this
+  check. Empty marker derivation.
+- `extension-patch-exports` — the REAL tree, as the bundle consumes it: the two
+  patch directories in their previous order
+  (`pi-subagents-worktrees`, then `picrophone`), the 14 phase lines in exactly
+  the order before discovery (the worktrees fragment, then picrophone's eight
+  module-variable assignments, then its five fragments, matched by one
+  distinctive marker per line), and the complete module-export surface: the
+  aggregator's own `passthru` set is exactly the eight `picrophone*` names, and
+  the built `pi-extra-extensions` carries every one of them as a string (its
+  derivation attributes make an exhaustive enumeration of the attrset
+  meaningless, so the bundle side is checked by name). The phase's build
+  behaviour is the aggregate building `pi-extra-extensions`; this check pins the
+  composition. Empty marker derivation.
 - `share-cleanup` — the standalone `tests/share-cleanup.test.sh` harness over
   `scripts/lib-common.sh`'s macOS live-share ACL traversal. The build lays the
   harness and `lib-common.sh` out in the same relative tree the harness derives

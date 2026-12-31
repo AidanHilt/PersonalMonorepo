@@ -47,25 +47,54 @@ behavioural fix can only be applied by patching the RESOLVED package.
 
 Each `patches/<extension>/` directory owns ONE upstream extension's source
 patches, named after its `package.json` dependency (`picrophone`) or the git
-repo portion of its spec:
+repo portion of its spec. **Nothing lists those directories or their files**:
+`patches/default.nix` discovers both levels from the filesystem, so patching one
+more extension — or adding one more fragment to a patched one — is a matter of
+creating files, never of editing a list.
 
 | File | Purpose |
 |---|---|
-| `default.nix` | `install`: the shell fragments `../extra-extensions.nix` appends to `installPhase`, in order and in one shell. `passthru`: the strings `../extra-extensions.nix` re-exports for the flake checks under `../flake.nix`. |
-| `*.sh` | One shell fragment per patching concern: the `substituteInPlace` edits plus the `grep -Fq` assertion on the patched text. Read into the phase, never executed from this repository, and their `#!/usr/bin/env bash` first line only tells `shfmt` which dialect to parse. |
-| `*.mjs` | A module the fragments write beside the upstream source. A real file, exported for its check through the directory's `default.nix`. |
+| `default.nix` | Required. The directory's module: a function `{ lib }: { install ? [ ]; passthru ? { }; }`. `install` is extra shell lines appended after the directory's fragments; `passthru` is extra name -> string exports for the flake checks. Anything else in the returned attrset, or a non-function, fails evaluation. |
+| `NN-<words>.sh` | One shell fragment per patching concern: the `substituteInPlace` edits plus the `grep -Fq` assertion on the patched text. Read into the phase, never executed from this repository, and their `#!/usr/bin/env bash` first line only tells `shfmt` which dialect to parse. |
+| `<words>.mjs` | A module the fragments write beside the upstream source. A real file, assigned to a shell variable and exported for its check (see the naming rule below). |
 
-A fragment copies the module it installs from a shell variable
-(`$PICROPHONE_OPEN_DIAGNOSTICS`), which the directory's `default.nix` assigns at
-the top of the phase: the store path stays a real build input that way, and the
-shell reads as shell.
+**Ordering.** The phase is assembled, then run, in this order:
 
-To patch another extension: add `patches/<name>/` with a `default.nix` and its
-fragments, and add the directory to the `patches` list in
-`../extra-extensions.nix`. Every fragment must assert the text it patched, so a
-version bump that rewrites the upstream source fails the build loudly instead of
-silently dropping the patch — when bumping a patched extension, re-verify the
-`substituteInPlace` needle against the new source.
+1. patch directories, by name;
+2. within a directory, its `NN-<words>.sh` fragments, by name — which is why
+   the prefix is exactly two digits, so lexicographic and numeric order agree;
+3. the module variables for the whole directory, ahead of its FIRST fragment
+   (see below);
+4. the module's own `install` lines, last.
+
+**Two names from one file name.** A module file's name is its identity:
+`<words>.mjs` in `<extension>/` becomes the shell variable
+`<EXTENSION>_<WORDS>` (every `-` folded to `_`) and the passthru export
+`<extension><Words>`. So `picrophone/follow-up-window.mjs` is
+`$PICROPHONE_FOLLOW_UP_WINDOW` and `picrophoneFollowUpWindow`. A fragment copies
+the module it installs from that variable (`cp "$PICROPHONE_OPEN_DIAGNOSTICS"
+"$macDir/open-diagnostics.mjs"`), which the assembly assigns at the top of the
+phase: the store path stays a real build input that way, and the shell reads as
+shell. Names must be lowercase words joined by `-`; anything else fails
+evaluation rather than landing in the phase under an arbitrary name.
+
+**Fatal mistakes** (all evaluation errors, all pinned by the
+`extension-patch-*` checks under `../../checks/nix/extension-patch-checks.nix`):
+
+- a fragment name outside `NN-<words>.sh`, which would otherwise sort into an
+  arbitrary position;
+- a regular file in a patch directory that is not `default.nix`, `*.sh` or
+  `*.mjs`;
+- a `default.nix` that is not the module function, sets an unknown attribute,
+  or gets an `install`/`passthru` type wrong;
+- two sources producing the same passthru export — a module's own `passthru`
+  re-declaring the name its module file derives, for instance. Discovery never
+  lets one silently replace another.
+
+Every fragment must assert the text it patched, so a version bump that rewrites
+the upstream source fails the build loudly instead of silently dropping the
+patch — when bumping a patched extension, re-verify the `substituteInPlace`
+needle against the new source.
 
 ## `picrophone` (voice) and its win32 placeholder
 

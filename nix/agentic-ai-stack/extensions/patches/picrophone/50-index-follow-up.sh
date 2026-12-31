@@ -68,7 +68,7 @@ for needle in \
   'followUp.close("voice mode stopped");' \
   'replySpoken = false;'; do
   grep -Fq "$needle" "$indexTs" || {
-    echo "ERROR: extensions/patches/picrophone/patch-index-follow-up.sh: the picrophone follow-up window patch did not apply ('$needle' absent)." >&2
+    echo "ERROR: extensions/patches/picrophone/50-index-follow-up.sh: the picrophone follow-up window patch did not apply ('$needle' absent)." >&2
     echo "       The extension source changed (version bump?); re-verify the substituteInPlace needles against the new index.ts." >&2
     exit 1
   }
@@ -77,10 +77,10 @@ done
 # Both places a reply's playback finishes arm the window, and nowhere else
 # does: a turn that only acknowledged one leaves it shut.
 [ "$(grep -Fc 'openFollowUp();' "$indexTs")" = 2 ] || {
-  echo "ERROR: extensions/patches/picrophone/patch-index-follow-up.sh: index.ts does not arm the follow-up window at both reply outcomes." >&2
+  echo "ERROR: extensions/patches/picrophone/50-index-follow-up.sh: index.ts does not arm the follow-up window at both reply outcomes." >&2
   exit 1
 }
 [ "$(grep -Fc 'followUp.close(' "$indexTs")" = 3 ] || {
-  echo "ERROR: extensions/patches/picrophone/patch-index-follow-up.sh: index.ts does not close the follow-up window on a new turn, a barge-in and voice off." >&2
+  echo "ERROR: extensions/patches/picrophone/50-index-follow-up.sh: index.ts does not close the follow-up window on a new turn, a barge-in and voice off." >&2
   exit 1
 }

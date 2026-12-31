@@ -26,17 +26,17 @@ let
 
   # ---- per-extension build-time patches ----------------------------------
   # One directory per upstream extension under extensions/patches/ owns that
-  # extension's source patches: the installPhase shell fragments, the module
-  # sources those fragments write, and the strings the flake checks run. This
-  # file only assembles them, in declaration order.
-  patches = [
-    (import ./extensions/patches/pi-subagents-worktrees)
-    (import ./extensions/patches/picrophone { inherit lib; })
-  ];
+  # extension's source patches: the NN-*.sh install fragments, the .mjs module
+  # sources those fragments write, and the strings the flake checks run. Both
+  # levels -- the directories and each directory's fragments and modules -- are
+  # discovered from the filesystem, so nothing about a patch is listed here;
+  # extensions/patches/default.nix owns the conventions and the validation, and
+  # extensions/README.md documents them.
+  patchSet = import ./extensions/patches { inherit lib; };
 
-  patchInstallPhase = lib.concatStringsSep "\n" (lib.concatMap (p: p.install) patches);
+  patchInstallPhase = lib.concatStringsSep "\n" patchSet.install;
 
-  patchExports = lib.foldl' (acc: p: acc // (p.passthru or { })) { } patches;
+  patchExports = patchSet.passthru;
 
   npmExtensions = pkgs.buildNpmPackage {
     pname = "pi-extra-extensions-node-modules";
