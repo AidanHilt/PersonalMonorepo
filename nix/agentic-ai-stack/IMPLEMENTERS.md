@@ -1821,6 +1821,13 @@ per-launch path) and record the evidence there.
   new payload file would have to be committed before any build could see it.
 - **Updating pinned skills**: edit `extra-skills.nix` (sources/`enable`
   list) — see README.md's "Agent skills" section.
+- **Adding, splitting or renaming a check**: add (or extend) a module under
+  `checks/nix/`, one subject per file and each file under 500 lines, returning
+  an attrset of check name -> derivation. Discovery is automatic and a
+  duplicated name is a hard evaluation error, so nothing in `flake.nix` needs
+  editing. A JavaScript test program the check runs goes in
+  `checks/javascript/` and is `cp`ed into the build by the check; only the
+  payload it tests stays a string in `extra-extensions.nix`.
 - **The `IMPLEMENT` agent definition and worktrees**: `config/agent/
   agents/IMPLEMENT.md` is the base template for the implementation
   subagent. `config/agent/subagents-worktrees.json` opts `IMPLEMENT` and
@@ -1935,10 +1942,64 @@ empty-output marker whose `buildInputs` are every derivation in
 `packages.<system>` (the `nono`/`pi-coding-agent` aliases and the opt-in
 `pi-extra-extensions`/`pi-extra-skills` bundles included), every
 `apps.<system>.<name>.drv` (see the `mkAppWithDrv` note in `flake.nix` —
-flake-utils' own `mkApp` drops the derivation), and every explicit
-fixture check below. A failure anywhere in the flake therefore fails the
-aggregate. There is deliberately no marker-file test discovery here:
-every fixture is named in `flake.nix`'s `fixtureChecks`.
+flake-utils' own `mkApp` drops the derivation), and every check from the
+modules described next. A failure anywhere in the flake therefore fails the
+aggregate.
+
+### Check layout and discovery
+
+`flake.nix` holds the wiring only: `inputs`, the per-system `packages`,
+`apps`, `devShells.default`, and the aggregate. Every check lives in its own
+file under `checks/nix/`, one module per subject, and every JavaScript test
+program those checks run lives under `checks/javascript/` as a standalone
+`.mjs` file rather than an indented string in the flake.
+
+- **Module contract.** Each `checks/nix/*.nix` file is a function of exactly
+  `{ pkgs, pkgsUnstable, self, system }` returning an attrset of check name ->
+  derivation. That argument set is the module's whole dependency surface: no
+  module reaches into the flake's lexical scope, and anything else it needs
+  (a package, the launcher script, `profiles/common.base.json`) it either
+  receives as an argument or references with its own relative path.
+- **Discovery.** `flake.nix` reads the directory with `builtins.readDir` and
+  keeps the regular `.nix` files, sorted with `builtins.lessThan`, so merge
+  order never depends on filesystem order. Nothing names a module anywhere
+  else; adding a check means adding a file here and nowhere else.
+- **Duplicate names are fatal.** The merge `throw`s if two modules produce the
+  same check name, so a copy-pasted module cannot silently shadow a real
+  check. Keep check names globally unique across `checks/nix/`.
+- **Laziness is unchanged.** Each module still returns plain attrsets of
+  thunks, and `aggregate-check` still consumes `builtins.attrValues
+  fixtureChecks`; packages and apps never depend on `checks`, and no check
+  depends on `aggregate-check`, so there is no cycle and nothing is built that
+  the aggregate would not have built before.
+
+Current modules:
+
+| File | Checks |
+| --- | --- |
+| `package-checks.nix` | `approval-helper-tests`, `voice-launch-helper-tests` |
+| `profile-checks.nix` | `gen-profile-self-test`, `work-profile`, `dm-profile` |
+| `profile-inheritance.nix` | `profile-inheritance` |
+| `helm-repositories.nix` | `helm-repositories` |
+| `message-inbox.nix` | `message-inbox` |
+| `share-cleanup.nix` | `share-cleanup` |
+| `picrophone-socket-checks.nix` | `picrophone-socket-dir`, `picrophone-socket-acl` |
+| `launcher-checks.nix` | `voice-flag` |
+| `extension-checks.nix` | `picrophone-lockfile`, `picrophone-platform-gating`, `extension-bundle-modes` |
+| `picrophone-host-checks.nix` | `picrophone-open-diagnostics`, `picrophone-tts-diagnostics`, `picrophone-tts-playback`, `picrophone-voice-launch` |
+| `picrophone-voice-checks.nix` | `picrophone-wake-phrases`, `picrophone-ack-timer`, `picrophone-voice-settings`, `picrophone-follow-up-window` |
+
+`checks/javascript/` holds the test programs a `node --test` fixture copies
+into its build directory: `open-diagnostics.test.mjs`, `voice-launch.test.mjs`,
+`wake-phrases.test.mjs`, `ack-timer.test.mjs`, `follow-up-window.test.mjs`,
+`voice-config.test.mjs`, `tts-diagnostics.test.mjs` and
+`tts-playback.test.mjs`. Each imports the payload module by its bare name
+(`./open-diagnostics.mjs`), which is what the build directory holds; the
+fixture `cp`s the test in and leaves the payload to be written from the
+bundle, from the `extra-extensions.nix` string it pins. `tests/` still holds
+the two harnesses that predate this layout: `message-inbox.test.mjs` (plain
+`.mjs`, run as-is) and `share-cleanup.test.sh`, whose `share-cleanup` fixture
+reproduces the repository layout it derives its own root from.
 
 Fixtures:
 
@@ -2352,12 +2413,25 @@ Fixtures:
   `seed_bundle_as_pi "..."` call sites in `start-agent.sh`, and that neither
   the launcher nor the extracted function reintroduces `--no-preserve=mode`.
   No `sudo`, `nono`, npm or network.
+- `share-cleanup` — the standalone `tests/share-cleanup.test.sh` harness over
+  `scripts/lib-common.sh`'s macOS live-share ACL traversal. The build lays the
+  harness and `lib-common.sh` out in the same relative tree the harness derives
+  its own repository root from (`nix/agentic-ai-stack/{tests,scripts}`), then
+  runs it with `bash`. Its stub binaries are written with
+  `#!/usr/bin/env bash`, which a sandboxed Linux build has no `/usr/bin/env`
+  for, so the check repoints each shebang at its own `bash` on the way in; the
+  harness is invoked through `bash` either way. Everything else it pins — one
+  tree walk per ACL operation, the exact ACEs, batched `chmod`, symlinks and
+  non-directories untouched, `share_release` walking once for both principals
+  — runs with `sudo`, `chmod`, `find` and `uname` replaced, so no host state,
+  no NFSv4 ACLs and no `nono` are touched.
 
-Keep new fixtures in `fixtureChecks`, not in `packages`/`apps`: packages
+Keep new fixtures in a `checks/nix/` module, not in `packages`/`apps`: packages
 and apps must stay lazy and must never depend on `checks`, while
-`aggregate-check` depends only on packages, apps, and the fixtures — no
-self-reference, no cycle. The individual fixtures stay exposed for
-debugging (`nix build .#checks.<system>.gen-profile-self-test`, etc.).
+`aggregate-check` depends only on packages, apps, and the discovered check
+modules — no self-reference, no cycle. A check name may come from exactly one
+module; the merge throws on a duplicate. The individual fixtures stay exposed
+for debugging (`nix build .#checks.<system>.gen-profile-self-test`, etc.).
 
 ## Improvements (not built)
 

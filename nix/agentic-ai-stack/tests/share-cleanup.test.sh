@@ -2,13 +2,14 @@
 # Standalone regression harness for lib-common.sh's macOS live-share ACL
 # traversal (share_darwin_acl, reached through share_grant/share_release).
 #
-# NOT wired into flake.nix yet, so it is not part of any flake check: run it
-# directly,
+# Wired into the flake as the `share-cleanup` check
+# (checks/nix/share-cleanup.nix), which lays this file and scripts/lib-common.sh
+# out in the repository layout REPO_ROOT is derived from and runs it there.
+# Standalone it needs bash, coreutils and findutils; run it directly with
 #
 #   bash nix/agentic-ai-stack/tests/share-cleanup.test.sh
 #
-# from anywhere. Wiring it up needs a runCommand that copies the script next to
-# scripts/lib-common.sh and runs it with bash, coreutils and findutils.
+# from anywhere.
 #
 # What it pins:
 #
