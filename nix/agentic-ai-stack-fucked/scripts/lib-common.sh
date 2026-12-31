@@ -20,9 +20,15 @@
 
 : "${PERSONAL_MONOREPO_LOCATION:?PERSONAL_MONOREPO_LOCATION must point at the monorepo checkout}"
 # Resolved from THIS file's own location, so the aggregator works wherever the
-# scripts tree has been laid out (the share-cleanup check copies it into a
-# fixture tree).
-_lib_common_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/libs"
+# <stack>/scripts tree has been laid out (the share-cleanup and persona-discovery
+# checks copy it into a fixture tree of their own naming).
+_lib_common_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The stack instance this aggregator belongs to -- this file's own directory's
+# parent -- so a harness runs against the tree it was laid out in and the stack
+# directory can be called anything. A flake app wrapper exports the same value
+# ahead of sourcing this file, which wins when there is one.
+: "${PI_STACK_INSTANCE:=$(cd "$_lib_common_dir/.." && pwd)}"
+_lib_common_dir="$_lib_common_dir/libs"
 
 # shellcheck source=libs/stack-paths/lib.sh
 # shellcheck disable=SC1091

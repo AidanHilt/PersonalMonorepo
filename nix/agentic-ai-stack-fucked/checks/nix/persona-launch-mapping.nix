@@ -55,17 +55,19 @@ in
         launcher=${launcherText}
         stack=${../..}
         work="$PWD/work"
-        mkdir -p "$work/home" "$work/tmp" "$work/bin" "$work/repo" "$work/mono/nix"
+        mkdir -p "$work/home" "$work/tmp" "$work/bin" "$work/repo" "$work/mono"
         export HOME="$work/home"
         export TMPDIR="$work/tmp"
 
-        # A stand-in monorepo carrying a COPY of the stack tree, so a synthetic
-        # persona can be added: the launcher reads gen-profile.sh, personas/ and
-        # the personas library from $PERSONAL_MONOREPO_LOCATION.
-        cp -R "$stack" "$work/mono/nix/agentic-ai-stack"
-        stackcopy="$work/mono/nix/agentic-ai-stack"
+        # A COPY of the stack tree under a name of this check's own choosing, so a
+        # synthetic persona can be added: the launcher reads gen-profile.sh,
+        # personas/ and the personas library from the stack instance its wrapper
+        # exported.
+        cp -R "$stack" "$work/stack-copy"
+        stackcopy="$work/stack-copy"
         chmod -R u+w "$stackcopy"
         export PERSONAL_MONOREPO_LOCATION="$work/mono"
+        export PI_STACK_INSTANCE="$stackcopy"
         personas="$stackcopy/personas"
 
         # Stub tool paths: resolve_stack_bin only needs absolute, resolvable

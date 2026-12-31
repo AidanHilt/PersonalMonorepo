@@ -63,14 +63,16 @@ in
         common_profile=${../../personas/shared/common.base.json}
         stack=${../..}
         work="$PWD/work"
-        mkdir -p "$work/home" "$work/tmp" "$work/bin" "$work/repo" "$work/mono/nix"
+        mkdir -p "$work/home" "$work/tmp" "$work/bin" "$work/repo" "$work/mono"
         export HOME="$work/home"
         export TMPDIR="$work/tmp"
 
-        # A stand-in monorepo root: the launcher reads gen-profile.sh, personas/
-        # and the personas library from $PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack.
-        ln -s "$stack" "$work/mono/nix/agentic-ai-stack"
+        # A stand-in monorepo root (everything repository-wide stays
+        # PERSONAL_MONOREPO_LOCATION-relative), and the stack INSTANCE its app
+        # wrapper would export: the stack tree under an arbitrary directory name.
+        ln -s "$stack" "$work/stack-elsewhere"
         export PERSONAL_MONOREPO_LOCATION="$work/mono"
+        export PI_STACK_INSTANCE="$work/stack-elsewhere"
 
         # Stub tool paths: resolve_stack_bin only needs absolute, resolvable
         # paths, and --dry-run invokes none of them.

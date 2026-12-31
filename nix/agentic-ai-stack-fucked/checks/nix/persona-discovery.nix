@@ -36,10 +36,10 @@ let
   libs = ../../scripts/libs;
 in
 {
-  # Discovery and validation, against a fixture hierarchy whose root is
-  # $PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack/personas. Every case that
-  # must be REFUSED is a case that could otherwise silently change which persona
-  # a launch resolves to.
+  # Discovery and validation, against a fixture hierarchy whose root is the stack
+  # instance's personas/ directory -- a tree laid out here under a name of this
+  # check's own choosing. Every case that must be REFUSED is a case that could
+  # otherwise silently change which persona a launch resolves to.
   persona-discovery =
     pkgs.runCommand "persona-discovery-check"
       {
@@ -73,7 +73,7 @@ in
         }
 
         work="$PWD/work"
-        stack="$work/mono/nix/agentic-ai-stack"
+        stack="$work/stack-copy"
         personas="$stack/personas"
         mkdir -p "$personas/shared" "$personas/work/agent" "$personas/dm/agent" "$stack/scripts"
         # The library is sourced from a laid-out scripts tree: lib-common.sh

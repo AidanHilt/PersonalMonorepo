@@ -73,6 +73,9 @@ set -uo pipefail
 # its start_approval_helper: the same stdout-discarding, log-appending launch
 # the foreground and shell paths use.
 export PERSONAL_MONOREPO_LOCATION="$PERSONAL_MONOREPO_LOCATION"
+# The stack instance this launch belongs to, so the aggregator below reads the
+# SAME source tree this launcher did rather than deriving another one.
+export PI_STACK_INSTANCE="$PI_STACK_INSTANCE"
 # shellcheck source=lib-common.sh
 # shellcheck disable=SC1091
 source "$STACK_DIR/scripts/lib-common.sh"

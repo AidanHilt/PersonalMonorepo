@@ -1061,11 +1061,23 @@ dependency-first order ahead of the script body. The layout is
 `scripts/libs/<subject>/lib.sh`, one directory per subject:
 
 - `stack-paths` — `PERSONAL_MONOREPO_LOCATION` (required, checked where it is
-  first read), `STACK_DIR`, and `PERSONAS_DIR` (the ONE root every persona path
-  is derived from — see "Persona discovery" below); `SESSIONS_ROOT=/tmp/pi-sessions`
-  (overridable via
+  first read), `PI_STACK_INSTANCE`, `STACK_DIR`, and `PERSONAS_DIR` (the ONE root
+  every persona path is derived from — see "Persona discovery" below);
+  `SESSIONS_ROOT=/tmp/pi-sessions` (overridable via
   `PI_STACK_SESSIONS_ROOT` — transient, per-session bookkeeping only, see
-  "Per-session state layout" above).
+  "Per-session state layout" above). `PI_STACK_INSTANCE` is the stack INSTANCE
+  these scripts were built from: every app wrapper in `flake.nix` exports it as
+  `self.outPath`, i.e. the flake's own source tree — a read-only store copy for a
+  flake reference — and `lib-common.sh` derives it from its own location for a
+  standalone harness. Nothing in this library names a directory in the
+  repository, so the stack runs under any stack-directory name and from any
+  working directory. `STACK_DIR` IS that instance, and every runtime resource
+  resolves from it: `personas/`, `gen-profile.sh`, and the
+  `nix build <dir>#...` flake references the launcher takes the extension and
+  skill bundles from. Intentional repository-wide paths (the `helm-repos`
+  library's `$PERSONAL_MONOREPO_LOCATION/kubernetes/helm-charts` chart discovery),
+  external persistent state (`/var/lib/pi`, `/tmp/pi-helm`) and host secret
+  locations stay where they are.
 - `personas` — the persona hierarchy: `PERSONAS_DIR`'s layout constants
   (`PERSONA_PROFILE_BASENAME`, `PERSONA_AGENT_SUBDIR`, `PERSONA_RUNTIME_BASENAME`,
   the reserved `PERSONA_SHARED_NAME`), the shared
@@ -1138,6 +1150,47 @@ Where the rest of this document names `scripts/lib-common.sh`'s `<symbol>`, the
 definition lives in the `scripts/libs/<subject>/lib.sh` listed above; the
 aggregator only re-exports it, so the name still resolves for a standalone
 harness.
+
+### The selected stack instance
+
+Every app wrapper exports `PI_STACK_INSTANCE` (`flake.nix`'s `mkStackApp`): the
+flake's own source tree, so exactly the stack directory the app was built from.
+That value is what makes the stack runnable under any stack-directory name — a
+copy installed as `nix/anything-else`, or one invoked through a `github:`/`path:`
+flake reference — instead of the literal `nix/agentic-ai-stack` this stack used
+to read `personas/`, `gen-profile.sh` and its extension/skill bundles from.
+`lib-common.sh` derives the same value from its own location, so a standalone
+harness (and `tests/share-cleanup.test.sh` in any layout) agrees with it.
+
+A launch reads stack-owned resources from that instance and from nothing else:
+`personas/` (the profile hierarchy and every persona's agent config tree),
+`gen-profile.sh`, `lib-common.sh` (the `--detached` wrapper sources it), and the
+`nix build <dir>#...` references the launcher takes the extension/skill bundles
+from. There is NO checkout lookup: nothing searches the repository for a stack
+by directory name or by matching `flake.nix`, so a second stack beside this one —
+under any name, even a byte-identical copy — is never read, and a READ-ONLY store
+copy (which is what a flake reference builds the apps from) runs every launch
+path unchanged. Nothing it reads is ever written, so immutability costs nothing.
+
+Resources that are deliberately repository-wide or host-wide stay as they are
+and are NOT derived from the instance: the `helm-repos` library's
+`$PERSONAL_MONOREPO_LOCATION/kubernetes/helm-charts` chart discovery, the
+persistent Pi state under `/var/lib/pi`, `/tmp/pi-helm`, and the host secret
+locations.
+
+The one tool that rewrites the stack's own source is `update-pi-extensions`
+(`extensions/package-lock.json`, `extensions/git-extensions.nix`,
+`extra-extensions.nix`). It is not part of the launch path, it keeps its own
+checkout-relative behaviour, and it is not covered by any of the above: it does
+NOT follow a renamed stack directory.
+
+`--dry-run` reports the resolved tree on its `stack source:` line.
+`stack-instance-launch`, `stack-instance-detached` and `stack-instance-source`
+(`checks/nix/stack-instance.nix`) pin the resolution against a monorepo that also
+holds two other copies of this stack — the name this stack used to hard-code, and
+a second name, each with a persona of its own — with a read-only instance, a
+working directory outside every copy, the generated `--detached` wrapper, and the
+source-side aggregator laid out in a fixture tree.
 
 ### `scripts/ps.sh` (`nix run .#ps`)
 
@@ -2063,7 +2116,10 @@ per-launch path) and record the evidence there.
   `extensions/package-lock.json`/`git-extensions.nix`; see
   [extensions/README.md](extensions/README.md). It also re-adds the
   picrophone-win32 placeholder the regeneration drops (see "Voice input
-  (`picrophone`, macOS only)" above).
+  (`picrophone`, macOS only)" above). It REWRITES the files in the stack it is
+  run from, so run it from a writable checkout of the stack you mean to update;
+  it is outside the launch path and does not follow a renamed stack directory
+  (see "The selected stack instance" above).
 - **Voice input**: bump `picrophone` in `extensions/package.json` and run the
   same update tooling. macOS-only; Linux discovery is gated by
   `linuxOmittedExtensions` and the signed app bundle is protected by
@@ -2204,11 +2260,11 @@ binary that preflights and builds it. Naming the derivation
 `nix build .#checks.<system>.agent-validate` builds `aggregate-check`, an
 empty-output marker whose `buildInputs` are every derivation in
 `packages.<system>` (the `nono`/`pi-coding-agent` aliases and the opt-in
-`pi-extra-extensions`/`pi-extra-skills` bundles included), every
-`apps.<system>.<name>.drv` (see the `mkAppWithDrv` note in `flake.nix` —
-flake-utils' own `mkApp` drops the derivation), and every check from the
-modules described next. A failure anywhere in the flake therefore fails the
-aggregate.
+`pi-extra-extensions`/`pi-extra-skills` bundles included), every app derivation
+in `flake.nix`'s private `stackApps` (the public `apps.<system>` entries are
+derived from those in `apps`, because `nix flake check` rejects an app carrying
+anything but `type`/`program`), and every check from the modules described
+next. A failure anywhere in the flake therefore fails the aggregate.
 
 ### Check layout and discovery
 
@@ -2257,6 +2313,8 @@ Current modules:
 | `picrophone-host-checks.nix` | `picrophone-open-diagnostics`, `picrophone-tts-diagnostics`, `picrophone-tts-playback`, `picrophone-voice-launch` |
 | `picrophone-voice-checks.nix` | `picrophone-wake-phrases`, `picrophone-ack-timer`, `picrophone-voice-settings`, `picrophone-follow-up-window` |
 | `git-identity-warning.nix` | `git-identity-warning` |
+| `stack-instance.nix` | `stack-instance-launch`, `stack-instance-detached`, `stack-instance-source` |
+| `app-definitions.nix` | `app-definitions` |
 
 `checks/nix/` modules that assert something about a stack SCRIPT's text assemble
 it at eval time (`self.inputs.scripts.lib.assembleScript { ... customLibraryDir
@@ -2414,7 +2472,8 @@ Fixtures:
   through `gen-profile.sh` with the base installed beside each, and runs
   `nono`; no `sudo`, npm, network or host launcher.
 - `persona-discovery` — the hierarchy itself, driven against a fixture tree
-  rooted at `$PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack/personas`: both
+  rooted at a stack instance's `personas/` — a tree laid out under a directory
+  name of the check's own choosing: both
   existing personas are discovered, and their agent dirs are DERIVED from the
   names like every other persona's (`agent-work` and `agent-dm`), so nothing
   about a persona's layout depends on which name it is; the profile file, the
@@ -2795,10 +2854,10 @@ Fixtures:
 - `share-cleanup` — the standalone `tests/share-cleanup.test.sh` harness over
   `scripts/libs/share/lib.sh`'s macOS live-share ACL traversal (reached through
   `share_grant`/`share_release`, which `lib-common.sh` re-exports). The build
-  lays the harness, that aggregator and `scripts/libs/` out in the same relative
-  tree the harness derives
-  its own repository root from (`nix/agentic-ai-stack/{tests,scripts}`), then
-  runs it with `bash`. Its stub binaries are written with
+  lays the harness, that aggregator and `scripts/libs/` out in the
+  `<stack>/{tests,scripts}` tree the harness derives the libraries from — its own
+  location, so nothing here names a directory — then runs it with `bash`. Its
+  stub binaries are written with
   `#!/usr/bin/env bash`, which a sandboxed Linux build has no `/usr/bin/env`
   for, so the check repoints each shebang at its own `bash` on the way in; the
   harness is invoked through `bash` either way. Everything else it pins — one
@@ -2806,6 +2865,39 @@ Fixtures:
   non-directories untouched, `share_release` walking once for both principals
   — runs with `sudo`, `chmod`, `find` and `uname` replaced, so no host state,
   no NFSv4 ACLs and no `nono` are touched.
+- `stack-instance-launch` — which source tree a launch resolves, with two other
+  copies of this stack under a stand-in `$PERSONAL_MONOREPO_LOCATION/nix` — the
+  name this stack used to hard-code, and a second name — each carrying a persona
+  of its own, plus a READ-ONLY copy of the selected tree standing in for the
+  store copy a flake reference builds the apps from. From a working directory
+  outside every copy it drives the real launcher's `--dry-run`: the reported
+  `stack source:` and the profile file, agent config tree and persona list all
+  come from the SELECTED copy; neither other copy's persona appears and nothing
+  under them is written (`find -newer`); `shell.sh --dry-run` resolves its shared
+  nono base from the same tree; and the launcher's `gen-profile.sh`/
+  `pi-extra-extensions`/`pi-extra-skills` references are `$STACK_DIR`-relative
+  with no repository directory named anywhere. No `sudo`, `nono`, npm or network.
+- `stack-instance-detached` — the generated `--detached` wrapper and supervisor
+  (`scripts/libs/launcher-detached/lib.sh`) against a READ-ONLY stack instance
+  under a name the repository does not use, with another copy in the monorepo:
+  the wrapper carries `PI_STACK_INSTANCE` and sources `lib-common.sh` from the
+  instance, the supervisor generates the profile with that instance's
+  `gen-profile.sh`, neither generated half names a repository stack directory,
+  and re-sourcing the aggregator from the wrapper's OWN `export` lines lands on
+  the same `PERSONAS_DIR`. No `sudo`.
+- `stack-instance-source` — the source-side half: the aggregator and its
+  libraries laid out in a fixture tree of this check's own naming (as
+  `tests/share-cleanup.test.sh` does), with a persona-carrying copy in the place
+  a repository search would look. A plain `. lib-common.sh`, with no
+  `PI_STACK_INSTANCE` in the environment, has to resolve `STACK_DIR`,
+  `PERSONAS_DIR` and the discovered personas from THAT tree. No `sudo`.
+- `app-definitions` — the public `apps.<system>` surface `nix flake check`
+  validates: every entry is exactly `{ type = "app"; program = ...; }` (an
+  attached derivation is what makes the check reject every app), the app names
+  are exactly the ones this stack ships, each runs its pinned command, and every
+  app derivation BUILDS (its `program` path is a build input of the check, so it
+  has to exist and be executable). Empty marker derivation; no `sudo`, npm or
+  network.
 
 Keep new fixtures in a `checks/nix/` module, not in `packages`/`apps`: packages
 and apps must stay lazy and must never depend on `checks`, while

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# nix run $PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#shell [-- <name>]
+# nix run .#shell [-- <name>]
 #
 # Built through the flake's assembler: the `#include` lines below are resolved
 # against scripts/libs/ at build time, so this checkout copy is not runnable on
@@ -91,6 +91,10 @@ JSON, bearer token included, so it is discarded outright and never logged.
 
 Environment variables:
   PERSONAL_MONOREPO_LOCATION   Path to the monorepo checkout (required).
+  PI_STACK_INSTANCE            The stack instance this app was built from
+                                (its own source tree), set automatically by
+                                flake.nix's app wrapper; only needed by hand
+                                when running a script directly.
   PI_STACK_NONO_BIN, PI_STACK_JQ_BIN, PI_STACK_APPROVAL_HELPER_BIN,
   PI_STACK_BASH_BIN
                                 Absolute store paths, set automatically by

@@ -137,6 +137,13 @@ Environment variables:
   PI_SANDBOX__SECRET__<NAME>  Same as --secret NAME=VALUE (scanned first;
                                a --secret flag with the same NAME wins).
   PERSONAL_MONOREPO_LOCATION   Path to the monorepo checkout (required).
+  PI_STACK_INSTANCE            The stack instance this app was built from
+                                (its own source tree), set automatically by
+                                flake.nix's app wrapper; personas/,
+                                gen-profile.sh, lib-common.sh and the bundle
+                                builds resolve from it, never from a stack
+                                directory's name. Only needed by hand when
+                                running a script directly.
   PI_STACK_NONO_BIN, PI_STACK_PI_BIN, PI_STACK_JQ_BIN,
   PI_STACK_APPROVAL_HELPER_BIN, PI_STACK_VOICE_LAUNCH_HELPER_BIN
                                Absolute store paths for nono/pi/jq/the

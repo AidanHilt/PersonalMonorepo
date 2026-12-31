@@ -76,6 +76,7 @@ print_dry_run() {
   echo "  nono:                $NONO_BIN" >&2
   echo "  pi:                  $PI_BIN" >&2
   echo "  session name:        $SESSION_NAME" >&2
+  echo "  stack source:        $STACK_DIR (the selected stack instance: this launch's personas, gen-profile.sh, lib-common.sh and bundle builds all resolve from it, whatever the stack directory is called)" >&2
   echo "  profile:             $PROFILE_FLAG" >&2
   echo "  personas discovered: $(printf '%s\n' "$discovered" | awk 'NF {printf "%s ", $0}')[every discovered persona launches; behaviours come from personas/<name>/runtime.json, not from the name]" >&2
   runtime_file="$PERSONAS_DIR/$PROFILE_FLAG/$PERSONA_RUNTIME_BASENAME"

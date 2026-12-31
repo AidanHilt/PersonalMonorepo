@@ -71,13 +71,6 @@
           pkgs.bash-completion
         ];
 
-        mkAppWithDrv =
-          { drv }:
-          flake-utils.lib.mkApp { inherit drv; }
-          // {
-            inherit drv;
-          };
-
         # --- assembled shell apps ------------------------------------------
         # Every shell app is built from the stack's own include libraries under
         # scripts/libs/ (one directory per library, each holding a lib.sh),
@@ -86,15 +79,23 @@
         # the shared shell code lives in one cohesive file per subject instead of
         # being copy-pasted between wrappers. The checkout copies of the scripts
         # are therefore not runnable on their own -- `nix run .#<app>` is the
-        # entry point (the launcher still reads gen-profile.sh, profiles/ and
-        # config/ from the checkout at run time). lib-common.sh sources the same
-        # library set for the standalone harnesses.
+        # entry point (the launcher reads gen-profile.sh, personas/ and the config
+        # trees from the selected stack instance's own source at run time).
+        # lib-common.sh sources the same library set for the standalone harnesses.
         stackLibraryDir = ./scripts/libs;
 
         # mkStackApp NAME PRELUDE RUNTIME-INPUTS SCRIPT: one
         # writeShellApplication whose body is PRELUDE (the store paths the app
         # is built against) followed by SCRIPT's assembled text. Any include
         # typo, cycle or duplicate function definition fails evaluation here.
+        #
+        # Every app exports PI_STACK_INSTANCE -- THIS flake's own source tree, so
+        # exactly the stack directory the app was built from, under whatever name
+        # it happens to be installed. scripts/libs/stack-paths reads every
+        # stack-owned runtime resource from it (personas/, gen-profile.sh,
+        # lib-common.sh, the `nix build <dir>#...` bundle references) and never
+        # looks a checkout up in the repository, so nothing names a stack
+        # directory and no launch depends on the working directory.
         mkStackApp =
           {
             name,
@@ -102,134 +103,23 @@
             runtimeInputs ? [ ],
             script,
           }:
-          mkAppWithDrv {
-            drv = pkgs.writeShellApplication {
-              inherit name runtimeInputs;
-              text =
-                prelude
-                + scripts.lib.assembleScript {
-                  inherit name;
-                  text = builtins.readFile script;
-                  customLibraryDir = stackLibraryDir;
-                };
-            };
-          };
-
-        # Checks live in checks/nix/, one module per subject, each a function of
-        # `checkModuleArgs` returning an attrset of check name -> derivation for
-        # `checks.<system>`. Discovery is a sorted directory listing, so the merge
-        # order never depends on the filesystem, and a name produced by two
-        # modules is an evaluation error rather than a silent last-one-wins.
-        # Adding a check means adding a file there -- nothing here.
-        checkModuleArgs = {
-          inherit
-            pkgs
-            pkgsUnstable
-            self
-            system
-            ;
-        };
-
-        checkModuleFiles = builtins.sort builtins.lessThan (
-          builtins.attrNames (
-            pkgs.lib.filterAttrs (name: type: type == "regular" && pkgs.lib.hasSuffix ".nix" name) (
-              builtins.readDir ./checks/nix
-            )
-          )
-        );
-
-        # Host-side Go helpers: one directory per stdlib-only module under
-        # helpers/. Discovery is a sorted directory listing, so the package set
-        # never depends on the filesystem, and a directory that is not a Go
-        # module is an evaluation error rather than a silently skipped helper.
-        helperNames = builtins.sort builtins.lessThan (
-          builtins.attrNames (
-            pkgs.lib.filterAttrs (_name: type: type == "directory") (builtins.readDir ./helpers)
-          )
-        );
-
-        # mkHelper NAME: the one build interface every discovered helper goes
-        # through. A helper's package name is its directory name, so a
-        # `nix build .#<helper>` output and the directory cannot drift apart.
-        # Both helpers are stdlib-only (vendorHash = null) and their builds run
-        # their own `go test ./...`.
-        mkHelper =
-          name:
-          let
-            src = ./helpers + "/${name}";
-          in
-          if !(builtins.pathExists (src + "/go.mod")) then
-            throw "helpers/${name} is not a Go helper module: every directory under helpers/ needs a go.mod beside it"
-          else
-            pkgs.buildGoModule {
-              pname = name;
-              version = "0.1.0";
-              inherit src;
-              vendorHash = null;
-
-              doCheck = true;
-              checkPhase = ''
-                runHook preCheck
-                go test ./...
-                runHook postCheck
-              '';
-            };
-
-        helperPackages = pkgs.lib.genAttrs helperNames mkHelper;
-
-        fixtureChecks = pkgs.lib.foldl' (
-          merged: moduleFile:
-          let
-            produced = import (./checks/nix + "/${moduleFile}") checkModuleArgs;
-          in
-          pkgs.lib.foldl' (
-            acc: checkName:
-            if acc ? ${checkName} then
-              throw "checks/nix/${moduleFile} redefines the check '${checkName}'; each check name may come from exactly one module"
-            else
-              acc // { ${checkName} = produced.${checkName}; }
-          ) merged (builtins.attrNames produced)
-        ) { } checkModuleFiles;
-
-        aggregateCheck =
-          pkgs.runCommand "aggregate-check"
-            {
-              buildInputs =
-                builtins.attrValues self.packages.${system}
-                ++ map (app: app.drv) (builtins.attrValues self.apps.${system})
-                ++ builtins.attrValues fixtureChecks;
-            }
+          pkgs.writeShellApplication {
+            inherit name runtimeInputs;
+            text = ''
+              export PI_STACK_INSTANCE=${self.outPath}
             ''
-              touch $out
-            '';
-      in
-      {
-        packages = {
-          inherit (pkgsUnstable) nono pi-coding-agent;
-
-          # Standalone, opt-in convenience path for pre-built npm/git extensions
-          # (extra-extensions.nix, extensions/README.md). Not wired into any
-          # profile build; consumed by the launcher at run time.
-          pi-extra-extensions = import ./extra-extensions.nix { inherit pkgs; };
-
-          # The same for the build-time pinned agent skills bundle
-          # (extra-skills.nix).
-          pi-extra-skills = import ./extra-skills.nix {
-            inherit pkgs;
-            agentSkills = agent-skills;
-            skillsGolang = skills-golang;
-            skillsKubernetes = skills-kubernetes;
-            skillsNixos = skills-nixos;
+            + prelude
+            + scripts.lib.assembleScript {
+              inherit name;
+              text = builtins.readFile script;
+              customLibraryDir = stackLibraryDir;
+            };
           };
 
-          # Host-side Go helpers, discovered under helpers/: the approval helper
-          # (helpers/approval-helper) and the host-side launcher for
-          # picrophone's macOS voice app (helpers/voice-launch-helper, started
-          # only by a --voice foreground launch).
-        }
-        // helperPackages;
-
-        apps = {
+        # The stack's app DERIVATIONS, one entry per app: the aggregate below
+        # builds every one of them, and `apps` exposes the same names as public
+        # app definitions derived from these.
+        stackApps = {
           start-agent = mkStackApp {
             name = "start-agent";
             # The share libraries use `setfacl` and `find` on Linux; macOS's
@@ -337,7 +227,8 @@
 
           # nix run .#update-pi-extensions -> refreshes extensions/package-lock.json
           # and fills in unset hashes in extensions/git-extensions.nix.
-          # Requires network access.
+          # Requires network access, and a writable checkout of the stack it edits
+          # (it is not part of the launch path).
           update-pi-extensions = mkStackApp {
             name = "update-pi-extensions";
             runtimeInputs = [
@@ -351,6 +242,126 @@
             script = ./scripts/update-pi-extensions.sh;
           };
         };
+
+        # Checks live in checks/nix/, one module per subject, each a function of
+        # `checkModuleArgs` returning an attrset of check name -> derivation for
+        # `checks.<system>`. Discovery is a sorted directory listing, so the merge
+        # order never depends on the filesystem, and a name produced by two
+        # modules is an evaluation error rather than a silent last-one-wins.
+        # Adding a check means adding a file there -- nothing here.
+        checkModuleArgs = {
+          inherit
+            pkgs
+            pkgsUnstable
+            self
+            system
+            ;
+        };
+
+        checkModuleFiles = builtins.sort builtins.lessThan (
+          builtins.attrNames (
+            pkgs.lib.filterAttrs (name: type: type == "regular" && pkgs.lib.hasSuffix ".nix" name) (
+              builtins.readDir ./checks/nix
+            )
+          )
+        );
+
+        # Host-side Go helpers: one directory per stdlib-only module under
+        # helpers/. Discovery is a sorted directory listing, so the package set
+        # never depends on the filesystem, and a directory that is not a Go
+        # module is an evaluation error rather than a silently skipped helper.
+        helperNames = builtins.sort builtins.lessThan (
+          builtins.attrNames (
+            pkgs.lib.filterAttrs (_name: type: type == "directory") (builtins.readDir ./helpers)
+          )
+        );
+
+        # mkHelper NAME: the one build interface every discovered helper goes
+        # through. A helper's package name is its directory name, so a
+        # `nix build .#<helper>` output and the directory cannot drift apart.
+        # Both helpers are stdlib-only (vendorHash = null) and their builds run
+        # their own `go test ./...`.
+        mkHelper =
+          name:
+          let
+            src = ./helpers + "/${name}";
+          in
+          if !(builtins.pathExists (src + "/go.mod")) then
+            throw "helpers/${name} is not a Go helper module: every directory under helpers/ needs a go.mod beside it"
+          else
+            pkgs.buildGoModule {
+              pname = name;
+              version = "0.1.0";
+              inherit src;
+              vendorHash = null;
+
+              doCheck = true;
+              checkPhase = ''
+                runHook preCheck
+                go test ./...
+                runHook postCheck
+              '';
+            };
+
+        helperPackages = pkgs.lib.genAttrs helperNames mkHelper;
+
+        fixtureChecks = pkgs.lib.foldl' (
+          merged: moduleFile:
+          let
+            produced = import (./checks/nix + "/${moduleFile}") checkModuleArgs;
+          in
+          pkgs.lib.foldl' (
+            acc: checkName:
+            if acc ? ${checkName} then
+              throw "checks/nix/${moduleFile} redefines the check '${checkName}'; each check name may come from exactly one module"
+            else
+              acc // { ${checkName} = produced.${checkName}; }
+          ) merged (builtins.attrNames produced)
+        ) { } checkModuleFiles;
+
+        aggregateCheck =
+          pkgs.runCommand "aggregate-check"
+            {
+              buildInputs =
+                builtins.attrValues self.packages.${system}
+                ++ builtins.attrValues stackApps
+                ++ builtins.attrValues fixtureChecks;
+            }
+            ''
+              touch $out
+            '';
+      in
+      {
+        packages = {
+          inherit (pkgsUnstable) nono pi-coding-agent;
+
+          # Standalone, opt-in convenience path for pre-built npm/git extensions
+          # (extra-extensions.nix, extensions/README.md). Not wired into any
+          # profile build; consumed by the launcher at run time.
+          pi-extra-extensions = import ./extra-extensions.nix { inherit pkgs; };
+
+          # The same for the build-time pinned agent skills bundle
+          # (extra-skills.nix).
+          pi-extra-skills = import ./extra-skills.nix {
+            inherit pkgs;
+            agentSkills = agent-skills;
+            skillsGolang = skills-golang;
+            skillsKubernetes = skills-kubernetes;
+            skillsNixos = skills-nixos;
+          };
+
+          # Host-side Go helpers, discovered under helpers/: the approval helper
+          # (helpers/approval-helper) and the host-side launcher for
+          # picrophone's macOS voice app (helpers/voice-launch-helper, started
+          # only by a --voice foreground launch).
+        }
+        // helperPackages;
+
+        # One public app per entry in `stackApps`, under the same name: flake-utils'
+        # mkApp emits exactly the `type`/`program` pair `nix flake check` accepts,
+        # and the derivation itself stays in `stackApps` -- carrying it here is what
+        # makes `nix flake check` reject every app.
+        apps = builtins.mapAttrs (_name: drv: flake-utils.lib.mkApp { inherit drv; }) stackApps;
 
         checks = fixtureChecks // {
           agent-validate = aggregateCheck;

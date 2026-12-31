@@ -261,6 +261,25 @@ If using OAuth, trigger `pi`'s own `/login` command once inside that
 session instead of a separate login flow — see "Credentials / secrets"
 below.
 
+### Any stack directory name
+
+The apps resolve the stack's own source tree from the flake instance they were
+built from, not from a directory name in the repository, so a copy installed as
+`nix/whatever-you-call-it` runs its own `personas/`, its own `gen-profile.sh` and
+its own extension/skill bundles — and a second stack in one repository is never
+read, even under this stack's own directory name. Nothing is looked up or
+searched for: the instance the apps were built from is the only source of
+stack-owned files, so a read-only store copy of the stack runs a launch exactly
+as a checkout does. `PERSONAL_MONOREPO_LOCATION` still has to point at the
+monorepo checkout (live-share, helm chart discovery and the persistent agent dirs
+under `/var/lib/pi` are repository-wide or host-wide on purpose).
+
+`nix run .#start-agent -- --dry-run` reports the result on its `stack source:`
+line. `update-pi-extensions` is the one exception, and it is not part of a
+launch: it rewrites `extensions/package-lock.json`, `extensions/git-extensions.nix`
+and `extra-extensions.nix` in the stack it is run from, so run it from the
+writable checkout you mean to update.
+
 ## Giving `pi` something to work on
 
 Your current working directory and every `--add`/`--clone` extra are

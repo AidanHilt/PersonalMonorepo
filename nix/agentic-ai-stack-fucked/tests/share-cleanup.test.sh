@@ -5,11 +5,12 @@
 #
 # Wired into the flake as the `share-cleanup` check
 # (checks/nix/share-cleanup.nix), which lays this file, the source-side
-# aggregator scripts/lib-common.sh and scripts/libs/ out in the repository
-# layout REPO_ROOT is derived from and runs it there.
+# aggregator scripts/lib-common.sh and scripts/libs/ out in the
+# <stack>/{tests,scripts} tree this file resolves its own libraries from, and
+# runs it there.
 # Standalone it needs bash, coreutils and findutils; run it directly with
 #
-#   bash nix/agentic-ai-stack/tests/share-cleanup.test.sh
+#   bash <stack>/tests/share-cleanup.test.sh
 #
 # from anywhere.
 #
@@ -35,8 +36,10 @@
 
 set -uo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
-LIB_COMMON="$REPO_ROOT/nix/agentic-ai-stack/scripts/lib-common.sh"
+# The stack's libraries are read from THIS harness's own tree -- the harness sits
+# in <stack>/tests/ beside <stack>/scripts/ -- so the stack directory can be
+# called anything and laid out anywhere.
+LIB_COMMON="$(cd "$(dirname "${BASH_SOURCE[0]}")/../scripts" && pwd)/lib-common.sh"
 
 if [ ! -r "$LIB_COMMON" ]; then
   printf 'share-cleanup: cannot read %s\n' "$LIB_COMMON" >&2

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# nix run $PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#start-agent
+# nix run .#start-agent
 #
 # One launch: flags, per-persona resolution, this session's scratch state and
 # live-share grants, then either the foreground or the --detached path. The
