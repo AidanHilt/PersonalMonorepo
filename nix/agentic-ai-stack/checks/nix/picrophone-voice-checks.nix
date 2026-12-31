@@ -170,7 +170,23 @@
         voiceConfig = self.packages.${system}.pi-extra-extensions.picrophoneVoiceConfig;
         voiceConfigTest = ../javascript/voice-config.test.mjs;
         wakePhrases = self.packages.${system}.pi-extra-extensions.picrophoneWakePhrases;
-        helper = ../../helpers/voice-launch-helper/main.go;
+        # The host helper is one package spread over several files; the greps
+        # below read them as one source, so a declaration moving between them
+        # cannot silently drop out of what they pin.
+        helper = pkgs.writeText "voice-launch-helper-source.go" (
+          let
+            dir = ../../helpers/voice-launch-helper;
+            sources = builtins.sort builtins.lessThan (
+              builtins.attrNames (
+                pkgs.lib.filterAttrs (
+                  name: type:
+                  type == "regular" && pkgs.lib.hasSuffix ".go" name && !(pkgs.lib.hasSuffix "_test.go" name)
+                ) (builtins.readDir dir)
+              )
+            );
+          in
+          builtins.concatStringsSep "\n" (map (name: builtins.readFile (dir + "/${name}")) sources)
+        );
         bundle = self.packages.${system}.pi-extra-extensions;
       }
       ''
