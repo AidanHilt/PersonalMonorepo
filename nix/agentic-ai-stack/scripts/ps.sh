@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
-# nix run $PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#ps
+# nix run .#ps
+#
+# Built through the flake's assembler: the `#include` lines below are resolved
+# against scripts/libs/ at build time, so this checkout copy is not runnable on
+# its own -- use `nix run .#ps`.
 set -euo pipefail
+
+#include stack-paths
+#include session
 
 print_help() {
   cat <<'EOF'
@@ -15,12 +22,16 @@ Flags:
 
 Environment variables:
   PERSONAL_MONOREPO_LOCATION   Path to the monorepo checkout (required).
+  PI_STACK_INSTANCE            The stack instance this app was built from
+                                (its own source tree), set automatically by
+                                flake.nix's app wrapper; only needed by hand
+                                when running a script directly.
   PI_STACK_NONO_BIN            Absolute store path for nono, set
                                 automatically by flake.nix's apps.ps
                                 wrapper. Falls back to 'command -v nono'
                                 (with a warning) if run directly.
   PI_STACK_NONO_STATE_ROOT     Overrides the shared nono state root (see
-                                lib-common.sh's nono_state_dir).
+                                the session library's nono_state_dir).
 EOF
 }
 
@@ -28,11 +39,6 @@ if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
   print_help
   exit 0
 fi
-
-: "${PERSONAL_MONOREPO_LOCATION:?PERSONAL_MONOREPO_LOCATION must point at the monorepo checkout}"
-# shellcheck source=lib-common.sh
-# shellcheck disable=SC1091
-source "$PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack/scripts/lib-common.sh"
 
 NONO_BIN="$(resolve_stack_bin PI_STACK_NONO_BIN nono)"
 STATE_DIR="$(nono_state_dir)"

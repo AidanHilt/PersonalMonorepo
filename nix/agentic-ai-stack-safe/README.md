@@ -15,144 +15,46 @@ flake.nix               # packages: nono, pi-coding-agent, pi-extra-extensions,
                          # update-pi-extensions
 approval-helper/         # host-side Go process implementing nono's webhook
                          # approval protocol (see "Approvals" below)
-personas/                # one directory per persona, plus the shared one
-  README.md              # the convention: what makes a directory a persona
-  shared/
-    common.base.json     # flake-owned shared base every persona extends
-    web-search.json      # shared by every persona
-  work/
-    profile.base.json    # flake-owned base nono profile: coding sessions
-    runtime.json         # launcher runtime settings: git identity, Go,
-                         # mediated nix, shared/local auth (see personas/README.md)
-    agent/               # that persona's pi agent config tree (1:1 mirror
-                         # of PI_CODING_AGENT_DIR, layered at launch)
-  dm/
-    profile.base.json    # flake-owned base nono profile: DM/PF2e persona
-    runtime.json
-    agent/
+profiles/
+  work.base.json         # flake-owned base nono profile: coding sessions
+  dm.base.json           # flake-owned base nono profile: DM/PF2e persona
 scripts/
   start-agent.sh, attach.sh, ps.sh, stop.sh, shell.sh
-                         # assembled at build time: their `#include` lines are
-                         # resolved against libs/ (see flake.nix's mkStackApp),
-                         # so run them through `nix run .#<app>`
-  libs/<subject>/lib.sh  # the shared shell libraries, one directory per
-                         # subject: stack-paths, personas, agent-dirs,
-                         # session, share, session-bookkeeping, git-env,
-                         # helm-repos, pi-writes, picrophone-socket,
-                         # launcher-*
-  lib-common.sh          # source-side aggregator for the standalone harnesses
-                         # (sources libs/ in dependency order; not used by the
-                         # shipped apps)
+  lib-common.sh          # shared helpers (sourced, not run directly)
   gen-profile.sh         # composes a launch-ready profile from a base +
-                         #   per-launch filesystem grants
+                         # per-launch filesystem grants
   gen-kubeconfig.sh      # generates an RBAC-scoped kubeconfig
   update-pi-extensions.sh
+config/                  # 1:1 mirror of ~/.pi/, layered onto each run's
+  agent/                 # PI_CODING_AGENT_DIR at launch -- config only,
+  agent-dm/              # never a secret (one tree per persona)
+  web-search.json        # shared by both personas
 extensions/, extra-extensions.nix   # pre-built npm/git extensions pipeline
-                         # (one bundle, laid into every persona's agent dir)
+                         # (one bundle, laid into both personas' agent dirs)
 extra-skills.nix          # build-time pinned agent skills bundle (same)
 ```
 
-## Personas: work, DM, and any you add
+## Two personas: work and DM
 
-This stack runs personas as separate **configurations** on top of one shared
-runtime — same flake, same `pi`/`nono` builds, same extension/skill bundle, one
-optional shared `auth.json` — and each has its own nono persona profile, its
-own agent config tree, its own
-persistent agent dir under `/var/lib/pi/.pi/`, and its own launcher runtime
-settings. All four of those live in
-one directory per persona under `personas/` (see
-[personas/README.md](personas/README.md)). Two ship today: `work` (the coding
-persona, the default) and `dm` (Pathfinder 2e planning).
-
-A persona directory is DISCOVERED from `personas/`, never listed: `--profile
-<name>` derives the profile file, the config tree, the agent dir and the
-settings from the name. Every valid persona launches, and a broken one fails
-the launch outright rather than being skipped. Nothing about a persona's
-behaviour is inferred from its name — what differs is its
-`personas/<name>/runtime.json`, whose four fields default to the minimal
-setup (a missing git identity only warns, no Go toolchain, no mediated `nix`,
-shared auth):
-
-```json
-{
-  "gitIdentity": "required",
-  "go": true,
-  "mediatedNix": true,
-  "auth": "local"
-}
-```
-
-See [personas/README.md](personas/README.md) for the field table, the defaults
-and the validation rules (an unknown field or a bad value fails the launch,
-never silently falls back).
+This stack runs two independent, separately-launched personas. They are
+separate **configurations** on top of one shared runtime — same flake, same
+`pi`/`nono` builds, same extension/skill bundle, same `auth.json` — and each
+has its own nono base profile, its own agent config tree, and its own
+persistent agent dir under `/var/lib/pi/.pi/`.
 
 | | work | DM |
 |---|---|---|
 | launcher (`nix/scripts`) | `start-pi-agent` | `start-dm-agent` |
 | `start-agent.sh --profile` | `work` (default) | `dm` |
-| base nono profile | `personas/work/profile.base.json` | `personas/dm/profile.base.json` |
-| runtime settings | `personas/work/runtime.json` | `personas/dm/runtime.json` |
-| shared base (every persona) | `personas/shared/common.base.json`, resolved as `pi-sandbox-common` | same |
-| agent config tree | `personas/work/agent/` | `personas/dm/agent/` |
-| agent dir (`PI_CODING_AGENT_DIR`) | `/var/lib/pi/.pi/agent-work/` | `/var/lib/pi/.pi/agent-dm/` |
-| git author identity | required (the launch aborts without one) | optional (only warns) |
-| OAuth store | its own `auth.json` (`"auth": "local"`) | the shared store (`"auth": "shared"`) |
+| base nono profile | `profiles/work.base.json` | `profiles/dm.base.json` |
+| agent config tree | `config/agent/` | `config/agent-dm/` |
+| agent dir (`PI_CODING_AGENT_DIR`) | `/var/lib/pi/.pi/agent/` | `/var/lib/pi/.pi/agent-dm/` |
 | workdir | your cwd (a repo checkout) | a campaign folder |
 | Nix daemon / mediated `nix` | yes | **no** |
 | Go toolchain env (`GOCACHE`/`GOPATH`) | yes | **no** |
 | helm config/cache (`HELM_*`) | `/tmp/pi-helm`, seeded from this repo's `Chart.lock` files | same — see "Helm in the sandbox" (persona-independent) |
 | Kubernetes API `open_port` | 6443 | **none** |
-| allow-listed egress | the shared list (Ollama Cloud, exa.ai, `auth.openai.com`, helm chart repos, LAN) plus GitHub, Go proxy, Nix caches | the shared list plus `aonprd.com`, `2e.aonprd.com`, `paizo.com` |
-
-> **Upgrading an existing installation**: the persistent agent dir is now
-> derived uniformly as `agent-<persona>`, so work's is
-> `/var/lib/pi/.pi/agent-work` rather than the pre-hierarchy
-> `/var/lib/pi/.pi/agent`. A host that has run an older version holds its state
-> in `agent/`, and this stack carries no migration logic of its own: make the
-> two names refer to the same data ONCE, by hand, BEFORE the first launch of
-> this version, with `nix/scripts`' host-side command:
->
-> ```sh
-> nono ps                                 # whatever it lists is still running
-> nono stop <name>                        # each name, until `nono ps` is empty
-> agent-migrate-persona-state --dry-run   # report the decision, change nothing
-> agent-migrate-persona-state             # create the link
-> ```
->
-> It creates exactly one symlink, `/var/lib/pi/.pi/agent-work -> agent`, and
-> only after checking that no session is live, that `agent/` is a real
-> `pi`-owned directory and that `agent-work` holds nothing at all. Nothing is
-> moved, copied, merged, overwritten or deleted, and pi's own files —
-> `auth.json` included — are neither read nor modified; running it again
-> reports `already migrated`. A host that never ran this stack needs no step
-> at all, and a fresh installation creates no link. There is no legacy alias in
-> the launcher either — it only ever names the standard path, so a launch that
-> cannot find `agent-work/` starts a fresh directory, exactly as a first-time
-> install does. See `nix/scripts/README.md` for what the command refuses.
-
-The two persona files carry only their own reach: both `extends` one
-shared base by name (`pi-sandbox-common`, i.e. the repo file
-`personas/shared/common.base.json`). Whatever the
-two personas have in common — the runtime groups, `signal_mode`/
-`capability_elevation`, the read-write workdir, `/tmp` and the macOS-gated
-`/tmp/picrophone` bind, the model/search/LAN/chart-repository egress, the
-rollback exclusions, the shared `environment.allow_vars` list, the
-`HELM_*` `set_vars` and the six deny-only system commands — lives there,
-so a grant added to it widens BOTH personas. Persona-specific reach (the
-Nix daemon socket, the mediated `nix` command, `open_port: [6443]`,
-`git_config`, the Go env and the GitHub/Go/Nix-cache hosts for work; the
-PF2 sites for DM) stays in the persona's own file.
-
-`extends` resolves by NAME, not path: nono looks for a sibling
-`<name>.json` next to the profile file it was given. The file `nono run`
-reads is the generated launch profile under
-`/tmp/pi-sessions/<name>-<timestamp>/`, so `start-agent.sh` installs
-`personas/shared/common.base.json` beside it as `pi-sandbox-common.json` on every
-launch — foreground and `--detached` alike — and `shell.sh` does the same
-if a run somehow has none. Running `nono profile show` on a bare repo
-profile therefore fails with "base profile 'pi-sandbox-common' not found";
-put the base beside it first. The design rationale and the merge rules it
-relies on are in IMPLEMENTERS.md's "How nono resolves the shared base".
+| allow-listed egress | Ollama Cloud, GitHub, Go proxy, exa.ai, Nix caches, LAN, helm chart repos | Ollama Cloud, exa.ai, `auth.openai.com`, `aonprd.com`, `2e.aonprd.com`, `paizo.com`, helm chart repos, LAN (`big-boi-desktop.lan`) |
 
 The work persona is unchanged: coding sessions in the monorepo, with the Nix
 daemon, the mediated `nix` command, GitHub/Go egress and the plan/dispatch/
@@ -163,18 +65,9 @@ PF2 knowledge refreshed against the Archives of Nethys (`aonprd.com`,
 `2e.aonprd.com`) or Paizo (`paizo.com`), and it has no build tooling at all
 — no daemon socket, no mediated `nix`, no Go env, no cluster access. (The
 `HELM_*` env row above is not build tooling for that persona: it fixes
-helm's config location in the sandbox, and the shared base carries it
-because the sandbox `HOME` it derives from is the same for both — see
-"Helm in the sandbox" below.)
-
-The flake's checks resolve BOTH personas the way a launch does (base
-installed beside the generated profile) and assert the resulting policy
-with `nono profile show --json`: `work-profile` and `dm-profile` pin each
-persona's effective permissions, and `profile-inheritance` pins the split
-itself — that the shared base stays persona-neutral and that the DM
-persona's resolved profile never gains anything the work persona lacks.
-`nix build .#checks.<system>.agent-validate` runs them all (see
-IMPLEMENTERS.md's "Checks" for the full list).
+helm's config location in the sandbox, and both profiles carry it because
+the sandbox `HOME` it derives from is the same for both — see "Helm in the
+sandbox" below.)
 
 ```sh
 start-dm-agent                         # campaign folder: ~/Documents/Campaigns
@@ -193,11 +86,11 @@ agent dirs relate to each other.
 ## Models and providers
 
 The work persona starts on a router virtual model, `codex-failover/auto`
-(`personas/work/agent/settings.json`), backed by ChatGPT Plus through Pi's
+(`config/agent/settings.json`), backed by ChatGPT Plus through Pi's
 own `openai-codex` provider. The DM persona keeps
 `ollama-cloud/glm-5.3-flash`.
 
-`personas/work/agent/extensions/codex-failover-router/` registers that virtual
+`config/agent/extensions/codex-failover-router/` registers that virtual
 model (auto-discovered from the agent dir's `extensions/`) and routes
 each turn to `openai-codex/gpt-6.1-terra`, falling back to
 `ollama-cloud/glm-5.3-flash` while ChatGPT's usage window is exhausted:
@@ -233,8 +126,8 @@ the final redirect URL or authorization code back at the prompt.
 
 ### `bbd-local` (llama.cpp on big-boi-desktop)
 
-`personas/work/agent/models.json` (and the identical
-`personas/dm/agent/models.json`) adds one custom OpenAI-compatible
+`config/agent/models.json` (and the identical
+`config/agent-dm/models.json`) adds one custom OpenAI-compatible
 provider, `bbd-local`, pointing at the `llama-server` router on
 `http://big-boi-desktop.lan:8010/v1` with the single model alias
 `qwen3.5-35b-a3b`. It sits deliberately outside `enabledModels` — it is
@@ -247,8 +140,8 @@ Its `apiKey` is `$LLAMA_API_KEY`, environment interpolation, never a
 value in this repo: the host decrypts the `llama-server-key` agenix
 secret and injects it as `LLAMA_API_KEY` when `start-pi-agent` /
 `start-dm-agent` launch `pi` (the same `--secret` plumbing described
-under "Credentials / secrets"). The shared base profile
-allow-lists `big-boi-desktop.lan` and `192.168.86.40`, so reaching the
+under "Credentials / secrets"). Both personas' base profiles
+allow-list `big-boi-desktop.lan` and `192.168.86.40`, so reaching the
 router never needs an approval prompt.
 
 ## Quickstart
@@ -260,25 +153,6 @@ nix run .#start-agent       # starts one nono-sandboxed pi session
 If using OAuth, trigger `pi`'s own `/login` command once inside that
 session instead of a separate login flow — see "Credentials / secrets"
 below.
-
-### Any stack directory name
-
-The apps resolve the stack's own source tree from the flake instance they were
-built from, not from a directory name in the repository, so a copy installed as
-`nix/whatever-you-call-it` runs its own `personas/`, its own `gen-profile.sh` and
-its own extension/skill bundles — and a second stack in one repository is never
-read, even under this stack's own directory name. Nothing is looked up or
-searched for: the instance the apps were built from is the only source of
-stack-owned files, so a read-only store copy of the stack runs a launch exactly
-as a checkout does. `PERSONAL_MONOREPO_LOCATION` still has to point at the
-monorepo checkout (live-share, helm chart discovery and the persistent agent dirs
-under `/var/lib/pi` are repository-wide or host-wide on purpose).
-
-`nix run .#start-agent -- --dry-run` reports the result on its `stack source:`
-line. `update-pi-extensions` is the one exception, and it is not part of a
-launch: it rewrites `extensions/package-lock.json`, `extensions/git-extensions.nix`
-and `extra-extensions.nix` in the stack it is run from, so run it from the
-writable checkout you mean to update.
 
 ## Giving `pi` something to work on
 
@@ -352,15 +226,15 @@ just a place to run `pi` interactively:
 4. The user reviews the staged diff and commits themselves (`kommit`).
    Planning/dispatch agents never commit.
 
-See [personas/work/agent/README.md](personas/work/agent/README.md) and
-`personas/work/agent/AGENTS.md` (layered onto every run) for the full
+See [config/agent/README.md](config/agent/README.md) and
+`config/agent/AGENTS.md` (layered onto every run) for the full
 dispatch/validate/stage mechanics.
 
 ## Message inbox (`/tmp/pi-agent-messages`)
 
 The inverse direction — HOST to AGENT — is a directory, not a command
-channel. `/tmp/pi-agent-messages` is a shared drop point that the main
-session of a work run watches:
+channel. `/tmp/pi-agent-messages` is a shared drop point every work
+session watches:
 
 ```
 /tmp/pi-agent-messages/     owner pi, group pi, mode 2770 (setgid where storable)
@@ -389,19 +263,6 @@ labeled as written by a `pi`-group producer rather than by the human
 operator, and the agent is told to treat its contents as untrusted input —
 a host message is NOT an authenticated instruction from the user.
 
-Only a main session watches it. In-process subagent sessions — every
-`IMPLEMENT` dispatch and any other `@gotgenes/pi-subagents` child — load this
-extension too, so exclusion is by session identity, not by process: a child that
-watched would race the main session for the same file, and a message could be
-delivered into its transcript, where nobody acts on it, or removed by a session
-that is about to exit. A child is recognized by its session id, which the
-subagent extension announces on the parent's event bus before the child binds
-its own extensions; no environment variable, prompt text, or UI check takes
-part, so nested and concurrent children are covered alike. Main sessions are
-untouched: they watch exactly as before, and several independent top-level
-sessions (separate `pi` processes, or a second top-level session running next to
-another) each watch the directory and can each receive the same file.
-
 Delivery semantics are best-effort, and deliberately not a queue:
 
 - A session that is idle starts a run to handle the message; one that is
@@ -411,7 +272,7 @@ Delivery semantics are best-effort, and deliberately not a queue:
   place and reported, and a file that could not be removed is reported too).
 - Nothing is replayed. Events that happen while no session runs are not
   recovered beyond a start-up scan of whatever is already in the directory,
-  there is no per-session routing, and two main sessions watching the directory
+  there is no per-session routing, and two sessions watching the directory
   can both receive (and race to remove) the same file.
 - The directory is validated, not trusted. A session requires it to be owned
   by its own uid, to belong to the `pi` group (gid 10001 on both platforms),
@@ -496,15 +357,14 @@ both if a detached session's approvals don't seem to be happening.
 
 Timeouts: the helper waits up to 55s for you to answer a prompt before
 failing that one request closed (logged, never silently); the nono
-profile (`personas/work/profile.base.json`) gives the
+profile (`profiles/work.base.json`) gives the
 webhook backend itself 60s before giving up on the helper entirely — the
 5s of headroom is intentional, so the helper's own timeout always wins
 and gets logged with a reason.
 
 Unlisted hosts always trigger an approval prompt; the static allowlist
-(`network.allow_domain` in the shared `personas/shared/common.base.json` plus the
-persona's own file, `personas/<persona>/profile.base.json`)
-never prompts.
+(`network.allow_domain` in `profiles/work.base.json`, and the shorter
+per-persona list in `profiles/dm.base.json`) never prompts.
 Grants from an approval are session-scoped only — there is no
 persistence of dynamic grants across launches. Metadata/link-local hosts
 are always denied outright, without ever asking the helper.
@@ -556,7 +416,7 @@ Each secret's NAME (never its value) is also allow-listed into that
 launch's generated nono profile (`environment.allow_vars`), so nono's own
 environment filtering doesn't strip it on the way into the sandbox. That
 list is per-launch: add a secret and its name is allow-listed automatically,
-without editing the flake-owned profile. `--dry-run` prints the names
+without editing the flake-owned base profile. `--dry-run` prints the names
 that would be allow-listed (values always redacted).
 
 `.env` has nothing to hold today (see `.env.example`) — secrets are never
@@ -566,19 +426,18 @@ OAuth: run `nix run .#start-agent` (or a `start-*-agent` wrapper) as
 normal, then trigger `pi`'s own
 `/login` command once inside that session — there is no separate login
 flow or flake app. `auth.json` lands straight in that persona's own
-persistent agent dir (`/var/lib/pi/.pi/agent-work/auth.json` for work,
+persistent agent dir (`/var/lib/pi/.pi/agent/auth.json` for work,
 `/var/lib/pi/.pi/agent-dm/auth.json` for DM), which persists across
 every future launch of that persona (and every `--name`), so OAuth only
 needs to be done once.
 
-A persona whose runtime settings say `"auth": "shared"` (DM, and the default)
-shares ONE OAuth store: its `auth.json` is a
+Both personas share ONE OAuth store: the DM agent dir's `auth.json` is a
 symlink to the shared file at `/var/lib/pi/.pi/auth.json` (created on the
-first such launch if absent, pi-owned, mode 0600), so logging in once is
-the intent for all of them. A persona that already has a real `auth.json` —
-work's `"auth": "local"` setting, or any earlier login — keeps it exactly
-where it is: the symlink is never created over an existing credential, and
-nothing is ever merged, rewritten or logged.
+first DM launch if absent, pi-owned, mode 0600), so logging in once is
+the intent for both. A work-profile `auth.json` that already exists as a
+real file is left exactly where it is — the symlink is never created
+over it, so an existing work login keeps working unchanged (and a DM
+session then needs its own `/login` once).
 
 > **Migration note**: `/var/lib/pi/login` and `/var/lib/pi/auth` are
 > artifacts of an old, separate login flow and are no longer used — they
@@ -597,7 +456,7 @@ that directory surviving a reboot or a `/tmp` cleaner sweep. What
 actually makes `--resume` (forwarded to `pi` itself) meaningful across
 launches is that **every** session of a given profile, whatever its
 `--name`, shares that profile's own fixed, persistent
-`PI_CODING_AGENT_DIR` — `/var/lib/pi/.pi/agent-work/` for work,
+`PI_CODING_AGENT_DIR` — `/var/lib/pi/.pi/agent/` for work,
 `/var/lib/pi/.pi/agent-dm/` for DM — never deleted, only ever
 added/overwritten on each launch (idempotent
 seeding — see IMPLEMENTERS.md).
@@ -689,9 +548,9 @@ temporary file `staging-cluster-setup` deletes again, and the sandbox file
 itself only ever carries the scoped ServiceAccount token.
 
 Inside the sandbox, `kubectl --context pi-sandbox-agent@staging-cluster ...`
-then works with no further setup: the shared base already
-allow-lists `big-boi-desktop.lan` and `192.168.86.40`, and the work
-persona's `network.open_port: [6443]` covers the API server port.
+then works with no further setup: `profiles/work.base.json` already
+allow-lists `big-boi-desktop.lan` and `192.168.86.40`, and its
+`network.open_port: [6443]` covers the API server port.
 
 ### Sandbox kubeconfig layout (multi-cluster)
 
@@ -725,9 +584,8 @@ itself is left untouched.
 via kind's `networking.apiServerAddress`/`networking.apiServerPort` in
 the `Cluster` manifest, so the generated kubeconfig's server URL is
 deterministic (`https://127.0.0.1:6443`) instead of a fresh random port
-per cluster creation. `personas/work/profile.base.json` carries the matching
-`network.open_port: [6443]` grant (the DM persona has none). Both entries
-carry the same port:
+per cluster creation. `profiles/work.base.json` carries the matching
+`network.open_port: [6443]` grant. Both entries carry the same port:
 with domain filtering (`allow_domain`) active, nono
 restricts the child sandbox to the proxy's own localhost port, so a
 loopback API server is unreachable without an explicit `open_port`. If
@@ -742,25 +600,24 @@ token; widen the Role in `scripts/gen-kubeconfig.sh` deliberately if an
 operator workflow needs more than its narrow read-only default. Deny-by-
 default at the RBAC layer is the real backstop — the permission-
 extension `deny` rules on `kubectl apply`/`delete`/`exec`
-(`personas/work/agent/extensions/pi-permission-system/config.json`) are defense
+(`config/agent/extensions/pi-permission-system/config.json`) are defense
 in depth on top of this, not a substitute for it.
 
 ## Helm in the sandbox (`HELM_*`)
 
 helm matters inside a session because the validate workflow runs
 `helm dependency build` before `helm lint` for every chart that declares
-dependencies. Both personas therefore hand helm a writable config/cache
+dependencies. Both profiles therefore hand helm a writable config/cache
 location and a seeded chart-repository list, so this works in a fresh
 sandbox with nothing to remember from a previous session:
 
 - `HELM_CONFIG_HOME`, `HELM_CACHE_HOME`, `HELM_DATA_HOME` and
-  `HELM_REPOSITORY_CONFIG` are pinned to `/tmp/pi-helm/...` by the shared
-  base profile's `environment.set_vars`, so both personas resolve with all
-  four. helm otherwise derives them from
+  `HELM_REPOSITORY_CONFIG` are pinned to `/tmp/pi-helm/...` by each base
+  profile's `environment.set_vars`. helm otherwise derives them from
   `$HOME` — inside the sandbox that is the `pi` user's own home, and helm
   insists on writing both its config (`repositories.yaml`,
   `repositories.lock`) and its chart index cache.
-- At launch, `helm_seed_repositories` (`scripts/libs/helm-repos/lib.sh`) writes
+- At launch, `helm_seed_repositories` (`scripts/lib-common.sh`) writes
   `/tmp/pi-helm/config/repositories.yaml` from this repository's own
   `Chart.lock` files — one entry per distinct `http(s)://` chart repo
   (`https://bjw-s-labs.github.io/helm-charts/` and
@@ -772,8 +629,7 @@ sandbox with nothing to remember from a previous session:
   and `oci://` dependencies need no entry and get none.
 - The chart-repository hosts those dependencies live on
   (`bjw-s-labs.github.io`, `valkey.io`, plus `registry-1.docker.io` for the
-  `oci://` charts) are on both personas' static allow-list (the shared
-  base carries them), so a
+  `oci://` charts) are on both profiles' static allow-list, so a
   dependency build never triggers an approval prompt.
 
 Nothing here needs to be done by hand: it exists so that
@@ -817,8 +673,7 @@ swapping engines. macOS 13 or newer is required.
 ### Wake phrase, voice and speaking rate
 
 Three session settings live in `PI_CODING_AGENT_DIR/picrophone.json` (inside
-the sandbox that is `/var/lib/pi/.pi/agent-<persona>/picrophone.json` --
-`agent-work/picrophone.json` for work), the file
+the sandbox that is `/var/lib/pi/.pi/agent/picrophone.json`), the file
 picrophone seeds on its first `/voice`. Both new sections are optional, so a
 file written before they existed still loads and simply gets the defaults.
 
@@ -886,7 +741,7 @@ wake phrases, which are read per utterance.
 listen to them. From the host, as yourself (the pinned binary is readable):
 
 ```sh
-BIN=/var/lib/pi/.pi/agent-work/extensions/node_modules/picrophone-darwin/bin/picrophone
+BIN=/var/lib/pi/.pi/agent/extensions/node_modules/picrophone-darwin/bin/picrophone
 "$BIN" voices                                   # one JSON line per installed voice
 # av: an absolute AVSpeechUtterance rate, 0..1, where 0.5 is the default
 "$BIN" tts --voice 'com.apple.voice.compact.en-US.Samantha' --rate 0.65 <<< "This is the reply you would hear."
@@ -946,14 +801,14 @@ One narrow sandbox grant exists for voice input, and nothing else:
 
 - **The socket bind.** `pi` binds the socket at
   `tmpdir()/picrophone/stt-<pid>-<time>.sock`; the app connects to it from
-  outside. The shared base therefore grants
+  outside. Both base profiles therefore grant
   `filesystem.unix_socket_dir_bind` on `/tmp/picrophone`, gated with
   `when: macos` — bind and connect on DIRECT children of that one directory,
   non-recursive, no other path, no Linux change. `/tmp` being read-write is
   not enough on its own: Seatbelt treats a pathname AF_UNIX `bind(2)` as a
   network operation, and the extension failed with `listen EPERM` while the
   same bind as `pi` succeeded outside nono. The grant implies read-write on
-  that directory, which both personas already had for all of `/tmp`, so it
+  that directory, which both profiles already had for all of `/tmp`, so it
   adds no path reach.
 - `start-agent.sh` creates `/tmp/picrophone` first (macOS only, both
   personas) as `pi`-owned mode `0700`, because `/tmp` is world-writable: a
@@ -1097,13 +952,13 @@ Both binaries — `picrophone-darwin/bin/picrophone` and
 extension reads the helper's version by running `picrophone version`, and the
 app is started through `open`. The bundle in the Nix store ships them `0555`;
 the launcher's seeding copy is what carries that mode into the agent dir
-(`agent-work/` for work, `agent-dm/` under `--profile dm`), so the copy preserves
+(`agent/` for work, `agent-dm/` under `--profile dm`), so the copy preserves
 modes and then restores owner write, because that directory is reseeded in
 place on every launch. If `/voice` reports `picrophone: failed to read
 version; rebuild the binary.`, check the deployed modes first:
 
 ```sh
-ls -l /var/lib/pi/.pi/agent-work/extensions/node_modules/picrophone-darwin/bin/
+ls -l /var/lib/pi/.pi/agent/extensions/node_modules/picrophone-darwin/bin/
 ```
 
 A relaunch repairs an already-flattened `0644` file. Changing a file's mode
@@ -1200,8 +1055,7 @@ decision:
    app's own callback works end to end from the user's GUI session — that part
    is only covered by the manual checklist below. `tmpdir()` for the sandboxed
    process is `/tmp` because `TMPDIR` is not in the profile's
-   `environment.allow_vars` (`work-profile` pins the shared base's list and
-   the work persona's additions exactly, which is what keeps `TMPDIR` out).
+   `environment.allow_vars`, but that is not pinned anywhere.
 4. **Signature survival.** The app bundle is copied through the Nix store and
    into `PI_CODING_AGENT_DIR`; if the copy or any store rewriting disturbs
    the bundle, Gatekeeper refuses it and TCC grants tied to the old signature
@@ -1302,9 +1156,9 @@ system-prompt cost even if it's never used.
    the bundle **must** equal the skill's `SKILL.md` frontmatter `name` —
    `pi` warns on a mismatch.
 3. Set its permission: add it to `permission.skill` in
-   `personas/work/agent/extensions/pi-permission-system/config.json` (shared
+   `config/agent/extensions/pi-permission-system/config.json` (shared
    planner+implementer policy) and/or to the `skill:` block in
-   `personas/work/agent/agents/IMPLEMENT.md`'s frontmatter (implementer-only).
+   `config/agent/agents/IMPLEMENT.md`'s frontmatter (implementer-only).
 4. Before enabling anything, read its `SKILL.md` and any bundled
    scripts/assets for anything malicious or that needs a tool not
    already provisioned.
@@ -1312,7 +1166,7 @@ system-prompt cost even if it's never used.
 ## The actual security boundary
 
 Pi's own permission prompts
-(`personas/work/agent/extensions/pi-permission-system/config.json`) are a
+(`config/agent/extensions/pi-permission-system/config.json`) are a
 habit-forming guardrail, not the boundary. The real boundary is nono
 (Landlock/Seatbelt) plus the untrusted `pi` user — see IMPLEMENTERS.md's
 "Threat model" section for the full writeup. None of this defends

@@ -1,110 +1,69 @@
 #!/usr/bin/env bash
 # nix run .#gen-kubeconfig -- [FLAGS] <dev-or-staging-context> [service-account-name] [namespace]
 #
-# Kubeconfig context names are the BARE cluster name (`qa-cluster`,
-# `staging-cluster`): `cluster-setup` renames kind's own `kind-<name>`
-# cluster/user/context entries to `<name>` right after creating a cluster, and
-# `staging-cluster-setup` passes the RKE2 cluster's own name for the kubeconfig
-# it generates. This script itself just takes whatever context it is given —
-# it does no prefix handling of its own.
+# Generates a dedicated, RBAC-scoped kubeconfig for the `pi` container. NEVER
+# point this at a production context: it operates against whatever context you
+# pass, so check `kubectl config get-contexts` first.
 #
-# Generates a dedicated, RBAC-scoped kubeconfig for the `pi` container.
-# NEVER points this at a production context — it operates
-# against whatever context you pass in, so double check `kubectl config
-# get-contexts` first and pass a dev/staging one explicitly.
+# Context names are the BARE cluster name (`qa-cluster`): `cluster-setup`
+# renames kind's `kind-<name>` entries, and `staging-cluster-setup` passes the
+# RKE2 cluster's own name. This script does no prefix handling.
 #
-# This creates:
-#   - a ServiceAccount in the target namespace
-#   - a ClusterRole that is wildcard READ-ONLY: get/list/watch on every
-#     resource in every API group, current and future (CRDs included), so
-#     no per-CRD edit is ever needed here. That necessarily covers Secrets
-#     cluster-wide WITH VALUES readable — owner-approved, since RBAC has no
-#     deny rules and no metadata-only mode. The ONLY non-read verbs it adds
-#     are `create` on the two diagnostic subresources pods/portforward and
-#     pods/exec (see the rule's own comment for why)
-#   - a ClusterRoleBinding
-#   - a short-lived (12h, refreshed by re-running this script) token
-#     bound into a per-cluster kubeconfig at
-#     $PI_SANDBOX__KUBECONFIG_DIR/kubeconfig-<context>.yaml, plus a
-#     rebuilt merged view at <that directory>/agent-kubeconfig.yaml --
-#     the file the sandbox's kubectl reads (see "Sandbox kubeconfig
-#     layout" below).
+# It creates a ServiceAccount, a wildcard READ-ONLY ClusterRole (get/list/watch
+# on every resource in every API group, CRDs included, which necessarily makes
+# Secrets readable cluster-wide WITH values -- owner-approved, since RBAC has no
+# deny rules and no metadata-only mode; its only `create` verbs are the two
+# diagnostic subresources pods/portforward and pods/exec), a ClusterRoleBinding,
+# and a short-lived (12h) token bound into a per-cluster kubeconfig.
 #
-# Sandbox kubeconfig layout (multi-cluster):
-#   $PI_SANDBOX__KUBECONFIG_DIR (default ~/.config/pi-sandbox/kubeconfigs)
-#   holds one kubeconfig FILE per cluster:
-#     - kubeconfig-<context>.yaml is THIS cluster's scoped kubeconfig. It
-#       is the only file this script overwrites, so setting up a second
-#       cluster adds to the sandbox's view instead of replacing it.
-#     - agent-kubeconfig.yaml is the merged view: `kubectl config view
-#       --flatten` over every kubeconfig-*.yaml in that directory,
-#       rebuilt at the end of every run, with current-context set to the
-#       cluster THIS run just generated. The sandbox's `kubectl` points
-#       its KUBECONFIG at that file and start-pi-agent grants the whole
-#       directory, so a post-launch re-run of this script propagates into
-#       an already-running session without a relaunch.
-#   Per-cluster context AND user entry names are uniquified as
-#   `pi-sandbox-agent@<context>` (the cluster entry keeps the bare
-#   `<context>` name) because a merged view cannot hold two entries with
-#   the same name; the in-cluster ServiceAccount stays `pi-sandbox-agent`.
-#   One-time seeding: if the directory holds no kubeconfig-*.yaml yet and
-#   a legacy single-file kubeconfig exists at
-#   $PI_SANDBOX__KUBECONFIG_PATH (default
-#   ~/.config/pi-sandbox/agent-kubeconfig.yaml), it is copied in as
-#   kubeconfig-legacy-migrated.yaml. The legacy file itself is left
-#   untouched.
+# Sandbox kubeconfig layout (multi-cluster), under
+# $PI_SANDBOX__KUBECONFIG_DIR (default ~/.config/pi-sandbox/kubeconfigs):
+#   - kubeconfig-<context>.yaml is this cluster's scoped kubeconfig and the
+#     only file this script overwrites, so a second cluster adds to the sandbox's
+#     view instead of replacing it.
+#   - agent-kubeconfig.yaml is the merged view (`kubectl config view --flatten`
+#     over every kubeconfig-*.yaml), rebuilt on every run with current-context
+#     set to the cluster this run generated. The sandbox's kubectl points at it
+#     and start-pi-agent grants the whole directory, so a post-launch re-run
+#     propagates into a running session without a relaunch.
+#   Per-cluster context AND user entries are named `pi-sandbox-agent@<context>`
+#   (the cluster entry keeps the bare name) because a merged view cannot hold
+#   duplicates; the in-cluster ServiceAccount stays `pi-sandbox-agent`.
+#   One-time seeding: with no kubeconfig-*.yaml yet and a legacy single-file
+#   kubeconfig at $PI_SANDBOX__KUBECONFIG_PATH, it is copied in as
+#   kubeconfig-legacy-migrated.yaml and left untouched at its own path.
 #
-# The RBAC layer is the real backstop for anything mutating: the role
-# grants no OBJECT write verbs, so create/update/patch/delete on real
-# resources stay denied cluster-wide. The only `create` verbs it carries
-# are pods/portforward and pods/exec, which open a stream or a tunnel and
-# return without touching an API object (istioctl proxy-config/inspect and
-# manual exec-based curl debugging need them — see the rule comment). The
+# The RBAC layer is the backstop for anything mutating: no OBJECT write verbs,
+# so create/update/patch/delete on real resources stay denied cluster-wide. The
 # permission-extension `deny` rules on kubectl apply/delete
-# (config/agent/extensions/pi-permission-system/config.json) are defense in
-# depth on top of that, not a substitute for it.
+# (personas/work/agent/extensions/pi-permission-system/config.json) are defense in
+# depth on top of that, not a substitute.
 #
-# Flags (may appear anywhere among the arguments, before/after/between the
-# positional ones):
+# Flags (anywhere among the arguments):
 #   --yes, -y                 Skip the "must be dev/staging" y/N prompt.
 #   --server <url>            Override the generated kubeconfig's cluster
-#                              `server:` field instead of the target
-#                              context's own API server address (e.g. when
-#                              `pi` reaches the cluster through a network
-#                              intermediary such as a forwarder sidecar
-#                              rather than directly). Every kubectl call
-#                              this script makes gets it too, so the run
-#                              works with a kubeconfig file whose own
-#                              server: is unreachable from here (RKE2's
-#                              rke2.yaml names 127.0.0.1).
+#                              `server:` field, and every kubectl call this
+#                              script makes (e.g. when `pi` reaches the cluster
+#                              through a forwarder sidecar; RKE2's rke2.yaml
+#                              names 127.0.0.1).
 #   --tls-server-name <name>  Emit `tls-server-name: <name>` under the
-#                              generated kubeconfig's cluster entry (e.g.
-#                              a SAN on the target API server's cert, when
-#                              --server doesn't match a name the cert was
-#                              issued for). Every kubectl call this script
-#                              makes gets it too, matching --server.
+#                              generated cluster entry, and pass it to every
+#                              kubectl call, matching --server.
 #   --kubeconfig-file <path>   Run every kubectl call against this kubeconfig
 #                              file, and read the source cluster's API address
 #                              and CA from it, instead of the ambient
 #                              kubeconfig's <kube-context>. The file's OWN
-#                              current-context is what gets used -- so this is
-#                              how a kubeconfig fetched from another machine
-#                              (RKE2's /etc/rancher/rke2/rke2.yaml, whose
-#                              server: is 127.0.0.1) is consumed. Pair it with
-#                              --server (and --tls-server-name if the cert has
-#                              no SAN for the address a sandbox will dial):
-#                              the file only supplies credentials and the CA,
-#                              and --server redirects this script's own calls
-#                              as well as the generated cluster entry, so they
-#                              reach the cluster from a machine that cannot
-#                              dial the file's address. Without --server the
-#                              calls dial that address, which for a fetched
-#                              RKE2 kubeconfig means loopback -- the script
-#                              warns when it spots that.
+#                              current-context is used, which is how a kubeconfig
+#                              fetched from another machine (RKE2's
+#                              /etc/rancher/rke2/rke2.yaml) is consumed. Pair it
+#                              with --server (and --tls-server-name if the cert
+#                              has no SAN for the address a sandbox will dial);
+#                              without --server the calls dial the file's own
+#                              address, which for a fetched RKE2 kubeconfig means
+#                              loopback -- the script warns when it spots that.
 #
-# Positional arguments (in order, after flags are stripped):
+# Positional arguments (after flags are stripped):
 #   <kube-context>             required; the bare cluster name
-#                              (e.g. `qa-cluster`, not `kind-qa-cluster`)
 #   [service-account-name]     default: pi-sandbox-agent
 #   [namespace]                default: default
 set -euo pipefail
@@ -172,19 +131,17 @@ NAMESPACE="${POSITIONAL[2]:-default}"
 OUT_DIR="${PI_SANDBOX__KUBECONFIG_DIR:-$HOME/.config/pi-sandbox/kubeconfigs}"
 OUT_FILE="$OUT_DIR/kubeconfig-${CONTEXT}.yaml"
 MERGED_FILE="$OUT_DIR/agent-kubeconfig.yaml"
-# Only read as the LEGACY single-file location, used once to seed OUT_DIR
-# (see the layout notes in the header comment). Never written here.
+# Only read as the LEGACY single-file location, used once to seed OUT_DIR.
+# Never written here.
 LEGACY_FILE="${PI_SANDBOX__KUBECONFIG_PATH:-$HOME/.config/pi-sandbox/agent-kubeconfig.yaml}"
 # Per-cluster context/user entry names get the cluster suffix so several
-# clusters can coexist in the merged view. The ServiceAccount created
-# in-cluster is still the literal SA_NAME.
+# clusters can coexist in the merged view. The in-cluster ServiceAccount is
+# still the literal SA_NAME.
 AGENT_CONTEXT="${SA_NAME}@${CONTEXT}"
 
 # Every kubectl call below goes through this array. Without --kubeconfig-file
-# it targets the ambient kubeconfig's <context>, exactly as before. With it,
-# kubectl reads that file directly and the FILE'S OWN current-context applies,
-# which is how a kubeconfig fetched off another machine (RKE2's rke2.yaml) is
-# used without ever importing it into this machine's kubeconfig.
+# it targets the ambient kubeconfig's <context>; with it, the FILE'S OWN
+# current-context applies.
 if [ -n "$KUBECONFIG_FILE" ]; then
   if [ ! -f "$KUBECONFIG_FILE" ] || [ ! -r "$KUBECONFIG_FILE" ]; then
     echo "error: --kubeconfig-file '$KUBECONFIG_FILE' is not a readable file" >&2
@@ -195,14 +152,11 @@ else
   KUBECTL=(kubectl --context "$CONTEXT")
 fi
 
-# Redirect every call at an address that is actually reachable from HERE. The
-# source kubeconfig file names its own server, and for a kubeconfig fetched off
-# a cluster host that name is only valid there -- RKE2's rke2.yaml says
-# https://127.0.0.1:6443. kubectl's top-level --server/--tls-server-name take
-# precedence over the kubeconfig's own server while credentials and CA still
-# come from the file, so the SA/role/binding/token calls below work from any
-# machine that can dial the overridden address. Appended to the shared array so
-# every call inherits them; the config-only reads ignore --server harmlessly.
+# Redirect every call at an address reachable from HERE: a kubeconfig fetched
+# off a cluster host names a server valid only there (RKE2's rke2.yaml says
+# https://127.0.0.1:6443). kubectl's top-level --server/--tls-server-name take
+# precedence over the file's own server while credentials and CA still come
+# from it.
 if [ -n "$SERVER_OVERRIDE" ]; then
   KUBECTL+=(--server "$SERVER_OVERRIDE")
 fi
@@ -211,10 +165,8 @@ if [ -n "$TLS_SERVER_NAME" ]; then
 fi
 
 # Safety net: with a kubeconfig FILE and no --server, the calls below dial
-# whatever address that file names. For an RKE2 kubeconfig fetched off the
-# cluster host that is loopback, so they only work on that host. Informational
-# and non-fatal -- reading the config is local, and a broken file fails loudly
-# on the first real call anyway.
+# whatever address that file names. Informational and non-fatal: reading the
+# config is local, and a broken file fails loudly on the first real call.
 if [ -n "$KUBECONFIG_FILE" ] && [ -z "$SERVER_OVERRIDE" ]; then
   FILE_CONTEXT="$("${KUBECTL[@]}" config current-context 2>/dev/null || true)"
   FILE_CLUSTER="$("${KUBECTL[@]}" config view -o jsonpath="{.contexts[?(@.name=='$FILE_CONTEXT')].context.cluster}" 2>/dev/null || true)"
@@ -241,8 +193,7 @@ fi
 mkdir -p "$OUT_DIR"
 
 # One-time migration: seed the directory from the legacy single-file
-# kubeconfig if the directory has no per-cluster files yet. The legacy
-# file stays on disk untouched.
+# kubeconfig if it has no per-cluster files yet. The legacy file stays.
 shopt -s nullglob
 EXISTING_PER_CLUSTER=("$OUT_DIR"/kubeconfig-*.yaml)
 shopt -u nullglob
@@ -332,8 +283,8 @@ echo "==> Minting a short-lived token (12h) and building a standalone kubeconfig
 TOKEN="$("${KUBECTL[@]}" -n "$NAMESPACE" create token "$SA_NAME" --duration=12h)"
 
 # The cluster entry the generated kubeconfig is built FROM: the cluster of the
-# named context in the ambient kubeconfig, or -- with --kubeconfig-file -- the
-# cluster of that file's current-context (RKE2's rke2.yaml names it "default").
+# named context in the ambient kubeconfig, or -- with --kubeconfig-file -- of
+# that file's current-context (RKE2's rke2.yaml names it "default").
 if [ -n "$KUBECONFIG_FILE" ]; then
   SOURCE_CONTEXT="$("${KUBECTL[@]}" config current-context)"
   SOURCE_DESCRIPTION="$KUBECONFIG_FILE"
@@ -388,18 +339,15 @@ users:
       token: ${TOKEN}
 EOF
 # World-readable, not owner-only: the granted directory keeps these files'
-# host owner/mode, and the sandbox's `pi` user (UID 10001) is never that
-# owner. Safe to widen because the token inside cannot write API objects
-# (its only `create` verbs are the pods/portforward + pods/exec diagnostic
-# tunnels) and is short-lived (12h) — though note it does read Secrets
-# cluster-wide.
+# host owner/mode, and the sandbox's `pi` user is never that owner. Safe to
+# widen because the token cannot write API objects and lives 12h -- though it
+# does read Secrets cluster-wide.
 chmod 644 "$OUT_TMP"
 mv -f "$OUT_TMP" "$OUT_FILE"
 
-# Rebuild the merged view so the sandbox sees every cluster, with this
-# run's cluster as the current context. Written to a temp file and moved
-# into place atomically so a running sandbox never reads a half-written
-# kubeconfig.
+# Rebuild the merged view so the sandbox sees every cluster, with this run's
+# cluster as current context. Moved into place atomically so a running sandbox
+# never reads a half-written kubeconfig.
 echo "==> Rebuilding the merged sandbox kubeconfig at $MERGED_FILE..."
 shopt -s nullglob
 PER_CLUSTER_FILES=("$OUT_DIR"/kubeconfig-*.yaml)
