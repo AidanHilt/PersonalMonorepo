@@ -151,21 +151,27 @@ both colliding paths.
   exercises the real assembled code. The current harnesses
   (`scripts/agent/agent-plan-classify/test.sh`,
   `scripts/agent/agent-plan-create/test.sh`,
-  `scripts/agent/agent-slot-cleanup/test.sh` and
+  `scripts/agent/agent-slot-cleanup/test.sh`,
+  `scripts/agent/agent-command-run/test.sh` and
   `scripts/app-creator/app-creator-add-postgres-config/test.sh`) build
   temporary fixture trees with `mktemp -d`, and none of them calls Nix, Git,
   `agent-validate`, or a project formatter/linter: the classify harness only
   calls the classification/emission functions, the plan-create and
   slot-cleanup harnesses run the built script against a fixture agents dir
-  and a fixture plan dir, and the app-creator harness runs the built script
+  and a fixture plan dir, the command-run harness runs the built runner
+  against fixture command scripts in a fixture handoff directory and publishes
+  into a fixture inbox, and the app-creator harness runs the built script
   against a fixture values file below a throwaway
   `PERSONAL_MONOREPO_LOCATION`. Nothing a harness does touches live state: the
-  agents dir is redirected with `PI_CODING_AGENT_DIR` and the plan dir with
-  the `AGENT_PLAN_DIR` override both scripts honor, so the LIVE
+  agents dir is redirected with `PI_CODING_AGENT_DIR`, the plan dir with the
+  `AGENT_PLAN_DIR` override both scripts honor, and the command-run harness
+  redirects the handoff directory with `AGENT_COMMAND_DIR` and the message
+  inbox with `AGENT_MESSAGE_INBOX_DIR`, so the LIVE
   `/tmp/pi-agent-plans` (0600, owned by whoever dispatched) is never read,
-  written, displaced or removed by a build. Every harness therefore stays
-  runnable by a build user in a sandbox that has no access to another user's
-  files.
+  written, displaced or removed by a build, and neither are the live
+  `/tmp/pi-agent-commands` or `/tmp/pi-agent-messages`. Every harness therefore
+  stays runnable by a build user in a sandbox that has no access to another
+  user's files.
   Native Go `_test.go` discovery is **not** implemented: a Go leaf's
   tests have to be a `test.sh` harness too.
 - **Check dependency graph**: `leaves.<name>` never references a test;
@@ -359,7 +365,19 @@ and
 [`scripts/agent/agent-plan-create/test.sh`](scripts/agent/agent-plan-create/test.sh)
 and
 [`scripts/agent/agent-slot-cleanup/test.sh`](scripts/agent/agent-slot-cleanup/test.sh)
+and
+[`scripts/agent/agent-command-run/test.sh`](scripts/agent/agent-command-run/test.sh)
 for the examples so far.
+
+A **newly added** harness is not covered by the check that a dispatch runs on
+itself. Nix copies a local flake path out of a Git worktree by its tracked
+files only, so an untracked `test.sh` never reaches `builtins.readDir` and
+`hasTest` stays false for that leaf: the check that runs in the dispatch's
+worktree validates the leaf's `run.sh` and skips the harness it just added.
+(The harness is in the dispatch's `agent-validate` artifact `paths` -- that
+discovery is Git-based and does include untracked files -- but nothing builds
+it.) It is covered from the next run after it is staged, or immediately with
+`nix build .#checks.<system>.<name>-test`.
 
 ### Naming conventions
 
@@ -676,6 +694,41 @@ copy-paste, with the output left in a file the agent can read back.
   mode `0644` and readable by the agent, and appends a final
   `EXIT STATUS: <code> (wall time: <n>s)` line. It never edits the command
   script, always runs it with `bash`, and exits with the command's own status.
+- **Completion messages are the producer side of the Pi message inbox.** Once
+  the result file is complete, the runner publishes exactly ONE message into
+  `/tmp/pi-agent-messages`, the directory the Pi extension owns and watches:
+  every non-hidden regular file there is one message, its file name is the
+  message header and its UTF-8 contents are the body. The header is
+  `command-complete-<stem>-exit-<status>`, where `<stem>` is the result file's
+  name without `.out` and with everything unusable in a shared file name
+  collapsed to `-`; an occupied name gains an increasing numeric suffix
+  (`.1`, `.2`, ...), so a re-run adds a message instead of replacing one. The
+  body says the command completed, repeats its exit status and wall time, and
+  gives the exact result file path to read. Publication is announced on the
+  status lines.
+- **A message is never visible half-written, and never replaces another.** The
+  body is written in full to a hidden `/.message.XXXXXXXXXX` temporary file
+  inside the inbox itself, chmod'ed `0644` (readable by the pi user whatever
+  group it is in), then renamed into place with `mv -n` -- so a watcher only
+  ever sees non-hidden complete messages, and an existing message is never
+  overwritten. Every failure past the temporary file's creation removes it, so
+  a broken notification cannot leave an orphan in a watched directory.
+- **Notification is best-effort and never changes the outcome.** The extension
+  creates the inbox; this runner never does. A missing inbox, an unwritable
+  one, a write error or an exhausted suffix space prints a warning naming the
+  inbox, followed by the manual fallback (read the result file directly), and
+  the command's own exit status, review output and confirmation behaviour stay
+  exactly as they were. Nothing is published when the command does not run:
+  declining and every pre-execution failure exit ahead of the publication step.
+  Producers are trusted pi-group members; multiple sessions and missed
+  filesystem watch events are accepted limitations of the protocol, which is
+  why a published file is the whole message and its body is what to act on.
+- **Test-only directory overrides.** `AGENT_COMMAND_DIR` and
+  `AGENT_MESSAGE_INBOX_DIR` replace the two live `/tmp` directories, exactly as
+  `AGENT_PLAN_DIR` does for the plan-create and slot-cleanup harnesses: they
+  exist so `scripts/agent/agent-command-run/test.sh` can point both at a
+  throwaway `mktemp -d` tree, which a build user can read and write and the
+  live directories are not. Nothing else in the runner depends on them.
 - Both are dependency-light leaf scripts in the `agent` group (bash +
   coreutils only, no `${PKG_...}`/`${EXE_...}` placeholders), and neither needs
   mono-flake wiring: `modules/roles/universal/personal-development.nix`

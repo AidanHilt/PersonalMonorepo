@@ -16,12 +16,30 @@ set -euo pipefail
 # script, and it always runs it with bash.
 
 # Shared handoff directory, as created by agent-command-suggest. See that
-# script's header for the full mode matrix.
-readonly COMMAND_DIR="/tmp/pi-agent-commands"
+# script's header for the full mode matrix. AGENT_COMMAND_DIR overrides it for
+# the flake harness only: the live directory is shared machine state a build
+# must neither read nor write.
+readonly COMMAND_DIR="${AGENT_COMMAND_DIR:-/tmp/pi-agent-commands}"
+
+# Message inbox the Pi extension watches: every non-hidden regular file in it is
+# one message, its file name is the message header and its UTF-8 contents are
+# the body. The extension owns the directory (pi-owned, pi group, mode 2770), and
+# producers are trusted pi-group members that only ever add files. Absence is
+# normal -- nothing creates it here -- and only ever downgrades a publication to
+# a warning. AGENT_MESSAGE_INBOX_DIR overrides it for the flake harness only.
+readonly MESSAGE_INBOX_DIR="${AGENT_MESSAGE_INBOX_DIR:-/tmp/pi-agent-messages}"
 
 # Umask for the .out result file: 0644, i.e. world-readable, so the sandboxed
 # agent (a different uid) can read the output back.
 readonly RESULT_UMASK="022"
+
+# Mode of a published completion message: world-readable, so the agent can read
+# it whatever group it happens to belong to.
+readonly MESSAGE_FILE_MODE="0644"
+
+# Numeric suffixes one completion header may gain before publication is given
+# up, so a pathological inbox cannot spin.
+readonly MAX_PUBLISH_ATTEMPTS="50"
 
 # Header marker agent-command-suggest writes into every command script; it is
 # how the description gets back out for the review banner.
@@ -60,6 +78,21 @@ __COMMAND_DIR__/<NNN>-<slug>.out (mode 0644 via umask 022), then appends a
 final line recording the exit status and the wall time. The command script
 itself is never modified, and it is never run with a shell other than bash.
 
+Once that result file is complete, ONE completion message is published into the
+Pi message inbox __MESSAGE_INBOX_DIR__, which the Pi extension watches: every
+non-hidden regular file there is a message, its name is the header and its UTF-8
+contents are the body. The name is derived from the result file and the exit
+status, and the body says the command completed and names the exact result file
+to read. It is written to a hidden temporary file in the inbox and renamed into
+place, so a reader never sees a partial message and an existing message is never
+replaced. Publication is announced on the status lines.
+
+The inbox belongs to the extension -- this script never creates it -- so a
+missing or unwritable inbox only produces a warning naming the manual fallback
+(read the result file directly). Notification never changes the command's own
+exit status, and nothing is published when the command does not run: declining,
+or failing before execution, publishes no message.
+
 Declining (anything but y/yes) prints "declined; nothing was run" and exits 0.
 When an interactive terminal is unavailable, agent-command-run refuses to run
 rather than guessing: pass --yes in that case if the command really should run.
@@ -67,10 +100,12 @@ rather than guessing: pass --yes in that case if the command really should run.
 After running, the .out path and the exit status are printed. agent-command-run
 exits with the command's own status.
 
-Requires only bash and coreutils (grep, cat, tee, date, basename).
+Requires only bash and coreutils (grep, cat, tee, date, basename, mktemp, mv,
+chmod, tr).
 EOF
   )"
-  printf '%s\n' "${help//__COMMAND_DIR__/$COMMAND_DIR}"
+  help="${help//__COMMAND_DIR__/$COMMAND_DIR}"
+  printf '%s\n' "${help//__MESSAGE_INBOX_DIR__/$MESSAGE_INBOX_DIR}"
 }
 
 # Prints the candidate command files matching the argument, one per line.
@@ -164,6 +199,94 @@ read_description() {
   printf '%s\n' "$line"
 }
 
+# Prints the file-name-safe stem of a result file: its name without the .out
+# suffix, with every character that is not readable in a shared file name
+# collapsed to a single '-'.
+completion_stem() {
+  local base="$1" stem=""
+  base="$(basename -- "$base")"
+  base="${base%.out}"
+  stem="$(printf '%s' "$base" | tr -cs 'A-Za-z0-9._-' '-')"
+  stem="${stem#-}"
+  stem="${stem%-}"
+  if [[ -z "$stem" ]]; then
+    stem="command"
+  fi
+  printf '%s\n' "$stem"
+}
+
+# Prints the completion header for <out_file> at <status>, i.e. the name the
+# published message starts from: the file name IS the header a reader sees, so
+# it names the finished command and how it finished.
+completion_header() {
+  local out_file="$1" status="$2"
+  printf 'command-complete-%s-exit-%s\n' "$(completion_stem "$out_file")" "$status"
+}
+
+# Publishes one completion message into MESSAGE_INBOX_DIR: <body> is written in
+# full to a hidden temporary file in the inbox itself, made readable, then
+# renamed onto a unique non-hidden name, so a reader watching the directory
+# never sees a partial message. The rename never replaces an existing message:
+# an occupied header gains an increasing numeric suffix. Returns non-zero after
+# warning when the inbox is missing or anything else fails -- the caller must
+# not let a notification failure change the command's own exit status.
+publish_completion_message() {
+  local header="$1" body="$2" tmp="" dest="" published=""
+  local attempt=0
+
+  if [[ ! -d "$MESSAGE_INBOX_DIR" ]]; then
+    print_warning "No completion message published: the message inbox '$MESSAGE_INBOX_DIR' does not exist (the Pi extension creates it)"
+    return 1
+  fi
+  if [[ ! -w "$MESSAGE_INBOX_DIR" ]]; then
+    print_warning "No completion message published: '$MESSAGE_INBOX_DIR' is not writable by this user"
+    return 1
+  fi
+
+  # The temporary file lives in the inbox itself, so the rename below stays a
+  # same-directory rename, and its leading dot keeps it out of the set of
+  # non-hidden files a reader treats as messages.
+  if ! tmp="$(mktemp "$MESSAGE_INBOX_DIR/.message.XXXXXXXXXX")"; then
+    print_warning "No completion message published: could not create a temporary file in '$MESSAGE_INBOX_DIR'"
+    return 1
+  fi
+
+  # Every failure past this point has to remove the temporary file, so a broken
+  # notification never leaves an orphan behind in a directory others watch.
+  if ! printf '%s\n' "$body" >"$tmp" || ! chmod "$MESSAGE_FILE_MODE" -- "$tmp"; then
+    rm -f -- "$tmp"
+    print_warning "No completion message published: could not write '$tmp'"
+    return 1
+  fi
+
+  for ((attempt = 0; attempt < MAX_PUBLISH_ATTEMPTS; attempt++)); do
+    if [[ "$attempt" -eq 0 ]]; then
+      dest="$MESSAGE_INBOX_DIR/$header"
+    else
+      dest="$MESSAGE_INBOX_DIR/$header.$attempt"
+    fi
+    if [[ -e "$dest" ]]; then
+      continue
+    fi
+    # mv -n refuses to replace an existing file, and a move that happened is
+    # what removed the temporary file: that, not mv's exit status (0 either
+    # way), is the test for whether this name was published.
+    if mv -n -- "$tmp" "$dest" && [[ ! -e "$tmp" ]]; then
+      published="$dest"
+      break
+    fi
+  done
+
+  if [[ -z "$published" ]]; then
+    rm -f -- "$tmp"
+    print_warning "No completion message published: $MAX_PUBLISH_ATTEMPTS names derived from '$header' are already taken in '$MESSAGE_INBOX_DIR'"
+    return 1
+  fi
+
+  print_status "Completion message published to $published"
+  return 0
+}
+
 # Asks the human to confirm. Returns 0 for yes, 1 for a decline, and 2 when
 # there is no interactive terminal to ask on -- an unusable terminal is not a
 # decline, so the caller can tell them apart and refuse instead of silently
@@ -190,6 +313,7 @@ confirm_run() {
 main() {
   local arg="" assume_yes=0 target="" out_file=""
   local started=0 ended=0 duration=0 rc=0 confirm_rc=0
+  local header="" message=""
 
   if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
     show_help
@@ -317,6 +441,22 @@ main() {
 
   print_status "Result written to $out_file"
   print_status "Exit status: $rc"
+
+  # The announcement is strictly after the result file is complete, so a message
+  # only ever says "this file is ready to read". It is best-effort by design: a
+  # failure here warns and names the file to read by hand, and never touches the
+  # command's own exit status.
+  header="$(completion_header "$out_file" "$rc")"
+  message="$(
+    printf 'The command completed: %s\n' "$target"
+    printf 'Exit status: %s (wall time: %ss)\n' "$rc" "$duration"
+    printf 'Result file: %s\n' "$out_file"
+    printf 'Read the result file for the complete output, including the bash trace.\n'
+  )"
+  if ! publish_completion_message "$header" "$message"; then
+    print_status "Manual fallback: read '$out_file' directly."
+  fi
+
   exit "$rc"
 }
 
