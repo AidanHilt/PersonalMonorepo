@@ -1,6 +1,3 @@
-# The launcher's `--help` text. Kept in its own library so the launcher's
-# executable flow stays readable; the prose is the user-facing contract.
-
 # shellcheck disable=SC2329
 print_help() {
   cat <<'EOF'

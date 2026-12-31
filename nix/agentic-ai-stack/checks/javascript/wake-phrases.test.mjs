@@ -53,8 +53,6 @@ test("a transcript captured over our own audio may carry the phrase anywhere", (
   assert.equal(detectWake("jarvis what time is it", ["jarvis"], "anywhere").rest, "what time is it");
   assert.equal(detectWake("jarvisonic", ["jarvis"], "anywhere").heard, false);
   assert.equal(detectWake("nothing here", ["jarvis"], "anywhere").heard, false);
-  // The echo limitation, stated as behaviour: a phrase buried in our own
-  // speech leaves the words after it as the utterance.
   assert.equal(detectWake("the jarvis log is long", ["jarvis"], "anywhere").rest, "log is long");
 });
 

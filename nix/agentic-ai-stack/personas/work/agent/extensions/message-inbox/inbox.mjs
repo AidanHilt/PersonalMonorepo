@@ -82,8 +82,6 @@ export function validateDirectory(stat, expected) {
 	if (stat.gid !== expected.gid) {
 		problems.push(`belongs to gid ${stat.gid}, expected ${expected.gid}`);
 	}
-	// Only the permission bits are compared: setgid is requested on creation but
-	// is not part of the boundary.
 	const mode = stat.mode & MODE_MASK;
 	if ((mode & 0o777) !== INBOX_PERMISSIONS) {
 		problems.push(
@@ -394,8 +392,6 @@ export function createMessageInbox(options = {}) {
 	/** Validates, creates or takes over the directory, then starts watching it. */
 	function start() {
 		if (active) return true;
-		// A subagent child reports nothing: not watching is the correct state, not
-		// a failure, and the directory belongs to the main session that does.
 		if (isChildSession(sessionId)) return false;
 		handled.clear();
 
@@ -418,8 +414,6 @@ export function createMessageInbox(options = {}) {
 				problem = `cannot create ${directory}: ${describe(error)}`;
 			}
 		} else if (inspected.state === "unsafe" && adoptable(directory, expected)) {
-			// The session owns it and nothing is in it, so correcting its group and
-			// mode takes over no content from any other writer.
 			try {
 				adoptDirectory(directory, expected);
 				changed = true;
@@ -490,7 +484,6 @@ export function createMessageInbox(options = {}) {
 			try {
 				watcher.close();
 			} catch {
-				// An already-closed watcher needs no second close.
 			}
 			watcher = null;
 		}

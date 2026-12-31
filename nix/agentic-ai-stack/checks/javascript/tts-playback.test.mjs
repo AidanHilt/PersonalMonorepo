@@ -112,9 +112,6 @@ test("without the helper nothing is spoken and the warning says what to do", () 
 });
 
 test("one authenticated request carries the text and names no executable", () => {
-  // The rate on the request is the configured factor of the engine's
-  // own default: the host helper, not this sandbox, translates it into
-  // the units picrophone's --rate takes.
   const { handle, socket, clock, errors, closes, logs } = harness({
     env: enabled,
     engine: "av",

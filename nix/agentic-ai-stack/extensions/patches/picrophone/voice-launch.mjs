@@ -1,11 +1,3 @@
-// Host-side launch of Picrophone.app for picrophone's voice mode.
-//
-// The sandboxed process cannot start the app: nothing in the session may reach
-// LaunchServices. The launcher instead runs voice-launch-helper as the
-// invoking user, exports that helper's per-session socket and token into the
-// session, and the helper runs /usr/bin/open on the pinned Picrophone.app
-// bundle. There is deliberately no direct `open` fallback: without the helper
-// this module reports what to do instead.
 
 import { EventEmitter } from "node:events";
 import { connect as netConnect } from "node:net";

@@ -1,23 +1,6 @@
 #include stack-paths
 #include pi-writes
 
-# Preparation: everything that lays this persona's agent dir and this session's
-# scratch state down as `pi`, plus the --dry-run report that shows what a launch
-# would do without doing any of it.
-#
-# The seeding invariants are unchanged: never delete the agent dir, only
-# add/overwrite specific paths, `sudo -u pi` for every write under
-# /var/lib/pi, tar-pipe copies for the config trees.
-
-# build_stack_bundle BUNDLE: builds one of the stack's runtime bundles
-# (pi-extra-extensions, pi-extra-skills) from the selected instance and prints its
-# store path. The reference is stack_flake_ref's, never a bare path: see that
-# function for why the `path:` scheme decides whether the answer is the package
-# output or the stack's own source tree.
-#
-# An output that is not the expected bundle is refused rather than seeded. There
-# is deliberately no fallback: a source tree in an agent dir would quietly
-# replace this launch's extensions or skills with repository files.
 # shellcheck disable=SC2329
 build_stack_bundle() {
   local bundle="$1" ref out present=0 missing="" skill_md
@@ -32,12 +15,9 @@ build_stack_bundle() {
   fi
   case "$bundle" in
   pi-extra-extensions)
-    # The one entry every build of this bundle carries and a source tree does
-    # not: the shared, hoisted node_modules (picrophone's app bundle included).
     [ -d "$out/node_modules" ] || missing="node_modules/"
     ;;
   pi-extra-skills)
-    # pi discovers a skill as a directory holding a SKILL.md.
     for skill_md in "$out"/*/SKILL.md; do
       if [ -f "$skill_md" ]; then
         present=1
@@ -58,9 +38,6 @@ build_stack_bundle() {
   printf '%s\n' "$out"
 }
 
-# tar_copy_to_pi SRC DEST: streams SRC (a file or a directory) into DEST as
-# `pi`, through a pipe rather than by granting either user direct filesystem
-# access into the other's trust domain.
 # shellcheck disable=SC2329
 tar_copy_to_pi() {
   local src="$1" dest="$2"
@@ -72,28 +49,15 @@ tar_copy_to_pi() {
   fi
 }
 
-# seed_bundle_as_pi lays a built bundle (pi-extra-extensions, pi-extra-skills)
-# into a pi-owned directory, keeping the source's file modes: the store's exec
-# bits are what make picrophone's helper and Picrophone.app's binary runnable.
 # shellcheck disable=SC2329
 seed_bundle_as_pi() {
   local src="$1" dest="$2"
   sudo -u pi mkdir -p "$dest"
-  # A destination left read-only by an interrupted seed blocks the copy.
   sudo -u pi chmod -R u+w "$dest"
-  # --preserve=mode carries the exec bits onto the copy, and restores them on
-  # a destination file that already exists without them.
   sudo -u pi cp -R --preserve=mode "$src/." "$dest/"
-  # Store modes are read-only and this directory is reseeded in place on every
-  # launch. File modes are not part of a Mach-O code signature.
   sudo -u pi chmod -R u+w "$dest"
 }
 
-# seed_shared_auth_link AGENT_DIR: for a persona whose runtime settings select
-# the shared OAuth store -- points this agent dir's auth.json at
-# $FIXED_PI_HOME/auth.json. An auth.json that already exists in any form
-# (notably a real file from an earlier login) is left untouched: an existing
-# credential is never overwritten, merged, deleted or logged.
 # shellcheck disable=SC2329
 seed_shared_auth_link() {
   local agent_dir="$1" shared="$FIXED_PI_HOME/auth.json"
@@ -111,17 +75,12 @@ seed_shared_auth_link() {
   echo "==> linked $agent_dir/auth.json -> $shared (one OAuth store shared across profiles)." >&2
 }
 
-# print_dry_run: the resolved command, every grant it would make, and every
-# directory it would create. Performs no directory creation, no sudo, no helper
-# start and no nono call -- secrets are named, never shown.
 # shellcheck disable=SC2329
 print_dry_run() {
   local nono_run_line payload_line git_identity_note discovered
   local runtime_file runtime_state go_note nix_note auth_note launch_state workdir_note
   echo "==> --dry-run: no directories created, no helper started, no sudo/nono/setfacl/chmod commands run." >&2
   echo "Resolved (illustrative -- the real webhook URL/profile path are only known once this actually runs):" >&2
-  # A broken persona directory has to fail the report, not print an empty
-  # discovery line: `awk` alone would swallow persona_discover's exit status.
   discovered="$(persona_discover)" || return 1
   echo "  nono:                $NONO_BIN" >&2
   echo "  pi:                  $PI_BIN" >&2

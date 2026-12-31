@@ -1,9 +1,4 @@
 #!/usr/bin/env bash
-# nix run .#shell [-- <name>]
-#
-# Built through the flake's assembler: the `#include` lines below are resolved
-# against scripts/libs/ at build time, so this checkout copy is not runnable on
-# its own -- use `nix run .#shell`.
 set -euo pipefail
 
 #include stack-paths
@@ -178,18 +173,11 @@ RUN_DIR="$(require_run_dir "$NAME")"
 SESSION_NAME="${NAME}-shell"
 RUN_PROFILE="$RUN_DIR/profile.json"
 SHELL_PROFILE="$RUN_DIR/shell-profile.json"
-# The shared nono base both persona profiles extend BY NAME (same constant as
-# start-agent.sh, from the personas library -- `profile-inheritance` check):
-# nono resolves an `extends` entry relative to the extending profile's own
-# directory, so the run profile's copy has to sit beside this shell's own copy
-# too.
 COMMON_PROFILE_DST="$RUN_DIR/$COMMON_PROFILE_NAME.json"
 WORKDIR=""
 SHARED_PATHS=()
 
 JQ_BIN="$(resolve_stack_bin PI_STACK_JQ_BIN jq)"
-# Exported for the session library's start_approval_helper, which this shell's
-# helper launch goes through.
 APPROVAL_HELPER_BIN="$(resolve_stack_bin PI_STACK_APPROVAL_HELPER_BIN approval-helper)"
 export APPROVAL_HELPER_BIN
 BASH_BIN="$(resolve_stack_bin PI_STACK_BASH_BIN bash)"
@@ -233,10 +221,6 @@ if [ "$DRY_RUN" = "1" ]; then
   exit 0
 fi
 
-# Follow the run's own recorded profile. Read after the --dry-run exit,
-# since profile_flag_read is a `sudo -u pi cat`. The persona is gated exactly
-# as a launch gates it (discovery plus usable runtime settings), and the
-# settings decide what this shell prepares -- never a nono permission.
 PROFILE_FLAG="$(profile_flag_read "$RUN_DIR")"
 persona_require_launchable "$PROFILE_FLAG"
 AGENT_DIR="$(agent_dir_for "$PROFILE_FLAG")"
@@ -247,10 +231,6 @@ if persona_mediated_nix_enabled "$PROFILE_FLAG"; then
   sudo -u pi mkdir -p "$NIX_COMMAND_HOME"
 fi
 
-# helm's config/cache/data dirs and the seeded repositories.yaml, repeated
-# here so a /tmp sweep can't leave this shell's helm without a config. No
-# per-persona skip: every persona's profile carries the HELM_* set_vars (they
-# live in the shared base).
 helm_seed_repositories "$HELM_CHARTS_DIR"
 
 if ! sudo -u pi test -f "$RUN_PROFILE"; then
@@ -263,8 +243,6 @@ if nono_session_running "$NONO_BIN" "$STATE_DIR" "$SESSION_NAME"; then
   exit 1
 fi
 
-# Re-share this run's recorded workdir/--add/--clone paths for the shell's
-# lifetime; share_grant is idempotent alongside the run's own main session.
 WORKDIR="$(share_read_workdir_path "$RUN_DIR")"
 if [ -z "$WORKDIR" ]; then
   echo "error: run '$NAME' has no recorded workdir (missing $RUN_DIR/workdir-path) -- start it with start-agent first" >&2
@@ -302,11 +280,6 @@ for shared_path in "${SHARED_PATHS[@]}"; do
   GRANTED_PATHS+=("$shared_path")
 done
 
-# This shell gets its own approval helper, started like start-agent.sh's
-# foreground mode, so --ui auto's tmux fallback can reach your terminal. Its
-# diagnostics go to a per-launch log file rather than the terminal the sandboxed
-# bash owns, and its stdout (the startup JSON, bearer token included) is
-# discarded outright -- see the session library's start_approval_helper.
 INFO_FILE="$(mktemp -u)"
 HELPER_LOG="$(helper_log_path "$SESSION_NAME")"
 HELPER_PID=""
@@ -328,9 +301,6 @@ echo "==> Approval helper diagnostics: $HELPER_LOG (mode 0600; its stdout -- the
 start_approval_helper "$INFO_FILE" "$HELPER_LOG"
 for _ in $(seq 1 50); do
   [ -s "$INFO_FILE" ] && break
-  # The helper exits non-zero when `--ui auto` finds no usable prompter,
-  # most commonly over SSH with no tmux. Detect that exit instead of
-  # waiting out the poll loop.
   if ! kill -0 "$HELPER_PID" 2>/dev/null; then
     echo "error: approval helper (pid $HELPER_PID) exited before writing its startup info file -- see $HELPER_LOG for its diagnostics. Over SSH/headless, it requires tmux: start tmux first (e.g. 'tmux new -s pi'), then run this command from inside that tmux session (so \$TMUX is set)." >&2
     exit 1
@@ -343,26 +313,15 @@ if [ ! -s "$INFO_FILE" ]; then
 fi
 WEBHOOK_URL="$("$JQ_BIN" -r .url "$INFO_FILE")"
 
-# write_as_pi (the pi-writes library) pipes $2's contents into a pi-owned
-# file at $1.
-
-# The run profile's shared base has to sit beside it (and beside this shell's
-# copy). Written only when absent: a run that carries one was launched against
-# that exact copy, so re-writing it from whatever checkout this shell runs from
-# is a fallback for a cleaned-up /tmp directory, not a refresh.
 if ! sudo -u pi test -f "$COMMON_PROFILE_DST"; then
   echo "==> Installing the shared nono base at $COMMON_PROFILE_DST (this run has none; its profile extends it by name)..." >&2
   write_as_pi "$COMMON_PROFILE_DST" "$COMMON_PROFILE"
 fi
 
 RUN_PROFILE_JSON="$(mktemp)"
-# The redirect runs as the invoking user, who owns this mktemp file; only
-# `cat`'s read of the pi-owned $RUN_PROFILE runs as `pi`.
 # shellcheck disable=SC2024
 sudo -u pi cat "$RUN_PROFILE" >"$RUN_PROFILE_JSON"
 
-# bash path fallback (see --help): a bash outside the run's own
-# filesystem.read grants would hit a sandbox exec denial.
 BASH_COVERED=0
 while IFS= read -r read_root; do
   [ -n "$read_root" ] || continue
@@ -380,9 +339,7 @@ fi
 
 echo "==> Generating a per-invocation shell profile (copy of $RUN_PROFILE with only its webhook URL rewritten)..." >&2
 TMP_PROFILE="$(mktemp)"
-# shellcheck disable=SC2016 # $url here is jq's own --arg binding, not a
-# shell expansion -- the single quotes are intentional (same idiom
-# gen-profile.sh already uses for the same substitution).
+# shellcheck disable=SC2016
 "$JQ_BIN" --arg url "$WEBHOOK_URL" \
   '.network.approval_backends.dialog.url = $url' \
   "$RUN_PROFILE_JSON" >"$TMP_PROFILE"
@@ -397,8 +354,6 @@ export NIX_SSL_CERT_FILE="$CA_BUNDLE"
 export NODE_EXTRA_CA_CERTS="$CA_BUNDLE"
 
 echo "==> Starting a bash shell inside nono as 'pi' (session: $SESSION_NAME, nono HOME: $HOME, payload HOME: $PI_USER_HOME)..." >&2
-# A shell session never carries voice: the voice launch helper is tied to the
-# launcher process that started it, so `/voice` reports the relaunch warning.
 NONO_ARGS=(run --profile "$SHELL_PROFILE" --allow-cwd)
 NONO_ARGS+=(--name "$SESSION_NAME" --)
 sudo -u pi --preserve-env="$PRESERVE_LIST" -- \

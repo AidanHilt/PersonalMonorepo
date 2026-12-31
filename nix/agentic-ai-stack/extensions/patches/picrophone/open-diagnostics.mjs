@@ -1,7 +1,3 @@
-// Startup diagnostics for the `open` launch of Picrophone.app. `open`
-// detaches its child and exits at once, so a Launch Services refusal, a
-// spawn failure or an app that never dials back otherwise leaves voice mode
-// on "starting…" with no stated reason.
 
 /** How long Picrophone.app gets to connect back over the voice socket. */
 export const OPEN_CONNECT_TIMEOUT_MS = 30000;

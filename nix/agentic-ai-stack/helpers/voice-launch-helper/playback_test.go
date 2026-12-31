@@ -11,8 +11,6 @@ import (
 	"time"
 )
 
-// gatePlay installs a playback that blocks until its context is cancelled, and
-// reports the cause that cancelled it.
 func (h *harness) gatePlay(t *testing.T) (<-chan struct{}, <-chan error) {
 	t.Helper()
 	started := make(chan struct{})
@@ -27,7 +25,6 @@ func (h *harness) gatePlay(t *testing.T) (<-chan struct{}, <-chan error) {
 	return started, causes
 }
 
-// waitFor returns the next value on ch, or fails the test.
 func waitFor[T any](t *testing.T, ch <-chan T, what string) T {
 	t.Helper()
 	select {
@@ -40,7 +37,6 @@ func waitFor[T any](t *testing.T, ch <-chan T, what string) T {
 	return zero
 }
 
-// One playback keeps the connection open until the audio has played.
 func TestHandleTTSPlaysThroughThePinnedBinary(t *testing.T) {
 	h := newHarness(t, "session-token")
 	const spoken = "the deployment finished at noon"
@@ -68,7 +64,6 @@ func TestHandleTTSPlaysThroughThePinnedBinary(t *testing.T) {
 		t.Fatalf("playback text = %q, want the request's text on stdin", inv.text)
 	}
 
-	// Nothing is answered while the audio is still playing.
 	if err := p.client.SetReadDeadline(time.Now().Add(150 * time.Millisecond)); err != nil {
 		t.Fatalf("setting a read deadline: %v", err)
 	}
@@ -90,7 +85,6 @@ func TestHandleTTSPlaysThroughThePinnedBinary(t *testing.T) {
 	waitFor(t, p.done, "the request to finish")
 }
 
-// A rate the named engine cannot take is dropped and logged.
 func TestHandleTTSDropsARateTheEngineHasNoScaleFor(t *testing.T) {
 	for _, engine := range []string{"qwen", "auto", ""} {
 		t.Run(engineName(engine), func(t *testing.T) {
@@ -212,7 +206,6 @@ func TestHandleTTSRefusesBadRequests(t *testing.T) {
 	}
 }
 
-// A client hang-up is barge-in: the playback is cancelled with it.
 func TestHandleTTSCancelsOnClientDisconnect(t *testing.T) {
 	h := newHarness(t, "session-token")
 	const spoken = "a spoken secret"
@@ -245,7 +238,6 @@ func TestHandleTTSTimesOut(t *testing.T) {
 	}
 }
 
-// A shutdown takes the playback with it instead of leaving a synth running.
 func TestHandleTTSCancelsOnSessionShutdown(t *testing.T) {
 	h := newHarness(t, "session-token")
 	started, causes := h.gatePlay(t)

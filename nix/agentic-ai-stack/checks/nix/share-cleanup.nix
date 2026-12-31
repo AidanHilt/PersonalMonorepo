@@ -1,6 +1,3 @@
-# The lib-common.sh macOS live-share ACL traversal, wired from the standalone
-# harness in tests/.
-
 {
   pkgs,
   pkgsUnstable,
@@ -9,14 +6,6 @@
 }:
 
 {
-  # tests/share-cleanup.test.sh resolves the stack's libraries from its own
-  # location, so the build lays the harness, the source-side aggregator and the
-  # include libraries out in the <stack>/{tests,scripts} tree a checkout has. The
-  # harness writes its stub binaries with
-  # `#!/usr/bin/env bash`, which a sandboxed Linux build has no /usr/bin/env
-  # for, so the copy's shebangs are repointed at this build's bash on the way
-  # in; the harness itself is invoked through `bash` either way.
-  # Nothing reaches host state: the harness replaces sudo, chmod, find and uname.
   share-cleanup =
     pkgs.runCommand "share-cleanup-check"
       {

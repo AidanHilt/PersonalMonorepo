@@ -25,21 +25,16 @@ const (
 )
 
 type server struct {
-	// ctx is the helper's own lifetime: a shutdown cancels every playback.
-	ctx       context.Context
-	app       string
-	ttsBin    string
-	validator *socketValidator
-	token     string
-	logger    *log.Logger
-	// runOpen is the test seam for launching the app.
-	runOpen func(ctx context.Context, argv []string) (string, error)
-	// play is the test seam for a playback.
-	play func(ctx context.Context, inv ttsInvocation) error
-	// ttsTimeout is the test seam for a playback's bound.
+	ctx        context.Context
+	app        string
+	ttsBin     string
+	validator  *socketValidator
+	token      string
+	logger     *log.Logger
+	runOpen    func(ctx context.Context, argv []string) (string, error)
+	play       func(ctx context.Context, inv ttsInvocation) error
 	ttsTimeout func(textBytes int) time.Duration
-	// wg tracks the requests in flight, so a shutdown can wait for them.
-	wg sync.WaitGroup
+	wg         sync.WaitGroup
 }
 
 func newServer(ctx context.Context, app, ttsBin string, validator *socketValidator, token string, logger *log.Logger) *server {
@@ -66,8 +61,6 @@ func (s *server) handle(conn net.Conn) {
 		s.respond(conn, launchResponse{Error: "the request is not valid JSON: " + err.Error()})
 		return
 	}
-	// Never log the request's token, and never let a mismatch reveal how much
-	// of it matched.
 	if subtle.ConstantTimeCompare([]byte(req.Token), []byte(s.token)) != 1 {
 		s.logf("rejected a request with an invalid session token")
 		s.respond(conn, launchResponse{Error: "invalid session token"})
@@ -88,8 +81,6 @@ func (s *server) handle(conn net.Conn) {
 	}
 }
 
-// handleStt serves the launch half: one validated Picrophone.app launch, whose
-// answer reports whether the app was handed to Launch Services.
 func (s *server) handleStt(conn net.Conn, line []byte, args []string) {
 	if len(line) > maxSttRequestBytes {
 		s.logf("rejected a launch request: larger than %d bytes", maxSttRequestBytes)
@@ -124,10 +115,6 @@ func (s *server) handleStt(conn net.Conn, line []byte, args []string) {
 	s.respond(conn, launchResponse{OK: true})
 }
 
-// handleTTS serves the playback half: one authenticated, bounded request whose
-// connection stays open until the audio has played, so its answer carries the
-// real outcome. A client that hangs up, the request's own bound and a helper
-// shutdown each cancel the playback and the process group behind it.
 func (s *server) handleTTS(conn net.Conn, req *ttsRequest) {
 	opts, err := parseTTSRequest(req)
 	if err != nil {
@@ -141,15 +128,10 @@ func (s *server) handleTTS(conn net.Conn, req *ttsRequest) {
 	expire := time.AfterFunc(s.ttsBound(len(opts.text)), func() { cancel(errPlaybackTimeout) })
 	defer expire.Stop()
 
-	// The request's own read deadline has to go: a read that expires during the
-	// watch below would look like a client hang-up. The watch lasts as long as
-	// the audio does.
 	if err := conn.SetReadDeadline(time.Time{}); err != nil {
 		s.logf("error clearing the read deadline: %v", err)
 	}
 
-	// Nothing may follow the request line, so any read result at all is the
-	// client's side closing: a barge-in, an explicit stop or a dead client.
 	go func() {
 		buf := make([]byte, 1)
 		for {
@@ -163,8 +145,6 @@ func (s *server) handleTTS(conn net.Conn, req *ttsRequest) {
 	s.logf("playing %d bytes of speech through the pinned %s binary", len(opts.text), ttsBinaryName)
 	if opts.rate > 0 {
 		if _, ok := nativeRate(opts.engine, opts.rate); !ok {
-			// The rate has nowhere to go, and saying so is what keeps this from
-			// reading as a rate the playback actually used.
 			s.logf("the %s engine has no speaking rate; leaving it at its own default", engineName(opts.engine))
 		}
 	}
@@ -178,7 +158,6 @@ func (s *server) handleTTS(conn net.Conn, req *ttsRequest) {
 	s.respond(conn, launchResponse{OK: true})
 }
 
-// wait blocks until every accepted request has finished, or the bound expires.
 func (s *server) wait(bound time.Duration) {
 	done := make(chan struct{})
 	go func() {
@@ -215,8 +194,6 @@ func (s *server) logf(format string, args ...any) {
 	}
 }
 
-// readRequestLine reads one newline-terminated request, bounded by limit, and
-// nothing after it.
 func readRequestLine(conn net.Conn, limit int) ([]byte, error) {
 	if err := conn.SetReadDeadline(time.Now().Add(requestReadTimeout)); err != nil {
 		return nil, fmt.Errorf("setting a read deadline: %w", err)
@@ -235,8 +212,6 @@ func readRequestLine(conn net.Conn, limit int) ([]byte, error) {
 	return line, nil
 }
 
-// runOpen runs the fixed open(1) with an argv this helper built, and returns
-// a bounded tail of its stderr, where Launch Services states its reason.
 func runOpen(ctx context.Context, argv []string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, openTimeout)
 	defer cancel()

@@ -166,8 +166,6 @@ test("only non-hidden file names are message headers", () => {
 });
 
 test("the expected owner pins the pi group, not the process group", () => {
-	// The group is the deployed `pi` group on both platforms; taking it from the
-	// process's own egid let a macOS session hand the inbox to `wheel`.
 	assert.equal(INBOX_GID, 10001);
 	assert.equal(INBOX_PERMISSIONS, 0o770);
 	assert.equal(INBOX_MODE, 0o2770);
@@ -181,13 +179,11 @@ test("directory validation pins ownership, group, mode and symlinks", () => {
 	const expected = { uid: 10001, gid: 10001 };
 
 	assert.deepEqual(validateDirectory(fakeStat(), expected), []);
-	// Setgid is requested on creation but not part of the boundary.
 	assert.deepEqual(validateDirectory(fakeStat({ mode: 0o40770 }), expected), []);
 
 	assert.deepEqual(validateDirectory(fakeStat({ uid: 7 }), expected), [
 		"is owned by uid 7, expected 10001",
 	]);
-	// gid 0 is `wheel`, the macOS group this check keeps out.
 	assert.deepEqual(validateDirectory(fakeStat({ gid: 0 }), expected), [
 		"belongs to gid 0, expected 10001",
 	]);
@@ -250,7 +246,6 @@ test("an empty directory this session owns is taken over", async (t) => {
 	const taken = fs.statSync(directory).mode & 0o777;
 	assert.equal(taken, INBOX_PERMISSIONS, `mode ${taken.toString(8)}`);
 
-	// Taking it over is not the end of it: it has to be a working inbox.
 	fs.writeFileSync(path.join(directory, "after-takeover"), "body\n");
 	await inbox.scan();
 	assert.equal(deliveries.length, 1);
@@ -363,7 +358,6 @@ test("each published message is handed over once and then removed", async (t) =>
 	assert.equal(fs.existsSync(file), false);
 	assert.deepEqual(notices, []);
 
-	// A header is one message: it is never handed over a second time.
 	fs.writeFileSync(file, "second body\n");
 	await inbox.scan();
 	assert.equal(deliveries.length, 1);
@@ -524,8 +518,6 @@ test("a child is known before its own session_start can run", (t) => {
 	t.after(subscribeChildSessions(bus));
 	const childId = sessionId("child");
 
-	// The publisher emits this on the stack immediately before `bindExtensions()`,
-	// so the registry write must land synchronously within the emit.
 	bus.emit(SUBAGENT_CHILD_SESSION_CREATED, { sessionId: childId });
 	assert.equal(isChildSession(childId), true);
 });
@@ -549,8 +541,6 @@ test("concurrent and nested children are all suppressed", (t) => {
 		sessionId: second,
 		parentSessionId: parentId,
 	});
-	// A nested child is announced on its own parent's bus, which that child's
-	// instance subscribed on; the registry behind it is process-global.
 	childBus.emit(SUBAGENT_CHILD_SESSION_CREATED, {
 		sessionId: grandchild,
 		parentSessionId: first,
@@ -597,8 +587,6 @@ test("disposal forgets a child, and a reload resubscribes on its new bus", (t) =
 	bus.emit(SUBAGENT_CHILD_DISPOSED, { sessionId: childId });
 	assert.equal(isChildSession(childId), false, "a disposed child id is forgotten");
 
-	// `session_shutdown` detaches: a torn-down session must not keep registering
-	// children into the shared registry.
 	off();
 	assert.equal(bus.listeners(SUBAGENT_CHILD_SESSION_CREATED), 0);
 	assert.equal(bus.listeners(SUBAGENT_CHILD_DISPOSED), 0);
@@ -606,7 +594,6 @@ test("disposal forgets a child, and a reload resubscribes on its new bus", (t) =
 	bus.emit(SUBAGENT_CHILD_SESSION_CREATED, { sessionId: afterShutdown });
 	assert.equal(isChildSession(afterShutdown), false);
 
-	// The replacement instance of a reloaded session subscribes on the new bus.
 	const reloadedBus = fakeBus();
 	t.after(subscribeChildSessions(reloadedBus));
 	const afterReload = sessionId("child");

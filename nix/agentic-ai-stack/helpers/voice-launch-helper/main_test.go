@@ -15,8 +15,6 @@ import (
 	"time"
 )
 
-// shortTempDir keeps a temporary directory's path short enough for a Unix
-// socket address.
 func shortTempDir(t *testing.T) string {
 	t.Helper()
 	if dir, err := os.MkdirTemp("/tmp", "vlt-"); err == nil {
@@ -26,8 +24,6 @@ func shortTempDir(t *testing.T) string {
 	return t.TempDir()
 }
 
-// socketFixture binds a real Unix socket named like picrophone's and returns
-// its path.
 func socketFixture(t *testing.T, dir, name string) string {
 	t.Helper()
 	path := filepath.Join(dir, name)
@@ -39,8 +35,6 @@ func socketFixture(t *testing.T, dir, name string) string {
 	return path
 }
 
-// currentAccount names the account running the test, which stands in for the
-// sandboxed `pi` account everywhere an ACL is applied for real.
 func currentAccount(t *testing.T) string {
 	t.Helper()
 	account, err := user.LookupId(strconv.Itoa(os.Getuid()))
@@ -50,14 +44,11 @@ func currentAccount(t *testing.T) string {
 	return account.Username
 }
 
-// fakeAddr is the address fakeConn reports; nothing reads it.
 type fakeAddr struct{}
 
 func (fakeAddr) Network() string { return "fake" }
 func (fakeAddr) String() string  { return "fake" }
 
-// fakeConn is one request/response exchange with no socket behind it, so
-// handle() tests need no accept loop or connect(2).
 type fakeConn struct {
 	in     *bytes.Reader
 	out    bytes.Buffer
@@ -73,8 +64,6 @@ func (c *fakeConn) SetDeadline(time.Time) error      { return nil }
 func (c *fakeConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *fakeConn) SetWriteDeadline(time.Time) error { return nil }
 
-// harness serves one request through a server with app launch and playback
-// stubbed, capturing the argv, the invocation and the logs.
 type harness struct {
 	srv      *server
 	ctx      context.Context
@@ -117,8 +106,6 @@ func (h *harness) sttSocket(t *testing.T, name string) string {
 	return path
 }
 
-// pipe is one request served over a real duplex socket pair, so the client side
-// stays open under the test's control while the helper watches it for a hang-up.
 type pipe struct {
 	client net.Conn
 	sent   chan struct{}
@@ -141,8 +128,6 @@ func (h *harness) servePipe(t *testing.T, request string) *pipe {
 	return p
 }
 
-// readResponse reads one decoded answer, on a deadline so a helper that never
-// answers fails the test instead of hanging it.
 func readResponse(t *testing.T, conn net.Conn) (launchResponse, string) {
 	t.Helper()
 	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
@@ -167,7 +152,6 @@ func readResponse(t *testing.T, conn net.Conn) (launchResponse, string) {
 	return resp, raw.String()
 }
 
-// ttsLine renders one playback request in the shape the extension sends it.
 func ttsLine(t *testing.T, token string, req ttsRequest) string {
 	t.Helper()
 	data, err := json.Marshal(launchRequest{Token: token, TTS: &req})
@@ -177,8 +161,6 @@ func ttsLine(t *testing.T, token string, req ttsRequest) string {
 	return string(data) + "\n"
 }
 
-// do serves one request through handle() and returns both the decoded answer
-// and its raw bytes.
 func (h *harness) do(t *testing.T, request string) (launchResponse, string) {
 	t.Helper()
 	conn := &fakeConn{in: bytes.NewReader([]byte(request))}

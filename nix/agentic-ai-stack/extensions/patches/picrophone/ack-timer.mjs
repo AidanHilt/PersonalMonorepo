@@ -1,9 +1,3 @@
-// One spoken acknowledgment per thinking turn.
-//
-// The timer starts with the turn and fires only if nothing has started
-// speaking by then. A reply that speaks first, a turn that ends, an
-// interruption and leaving voice mode all cancel it, and a fired
-// acknowledgment can never fire twice.
 
 /** How long a turn may stay silent before it is acknowledged, in ms. */
 export const ACK_DELAY_MS = 2000;

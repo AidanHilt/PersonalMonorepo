@@ -9,7 +9,6 @@ import (
 	"time"
 )
 
-// promptChoice is the user's answer to one approval dialog.
 type promptChoice int
 
 const (
@@ -18,13 +17,10 @@ const (
 	choiceAllowSession
 )
 
-// prompter shows one approval dialog. An error return means "fail closed":
-// the caller must treat it as a denial.
 type prompter interface {
 	Prompt(ctx context.Context, info capabilityInfo) (promptChoice, error)
 }
 
-// denyAllPrompter always denies without showing anything.
 type denyAllPrompter struct{}
 
 func (denyAllPrompter) Prompt(context.Context, capabilityInfo) (promptChoice, error) {
@@ -42,7 +38,6 @@ func promptMessage(info capabilityInfo) string {
 	)
 }
 
-// osascriptPrompter shows a native macOS dialog via osascript.
 type osascriptPrompter struct {
 	lookPath func(string) (string, error)
 }
@@ -57,8 +52,6 @@ func (p *osascriptPrompter) Prompt(ctx context.Context, info capabilityInfo) (pr
 	)
 	out, err := exec.CommandContext(ctx, "osascript", "-e", script).Output()
 	if err != nil {
-		// Covers a real failure and a dismissed dialog (osascript exits
-		// non-zero on Cancel): fail closed either way.
 		return choiceDeny, err
 	}
 	return parseButtonOutput(string(out)), nil
@@ -82,8 +75,6 @@ func parseButtonOutput(out string) promptChoice {
 	}
 }
 
-// kdialogPrompter shows a three-option menu via kdialog. kdialog prints the
-// chosen option's tag to stdout and exits non-zero on Cancel.
 type kdialogPrompter struct {
 	lookPath func(string) (string, error)
 }
@@ -101,7 +92,6 @@ func (p *kdialogPrompter) Prompt(ctx context.Context, info capabilityInfo) (prom
 	)
 	out, err := cmd.Output()
 	if err != nil {
-		// kdialog exits non-zero on Cancel/Escape.
 		return choiceDeny, err
 	}
 	switch strings.TrimSpace(string(out)) {
@@ -114,7 +104,6 @@ func (p *kdialogPrompter) Prompt(ctx context.Context, info capabilityInfo) (prom
 	}
 }
 
-// tmuxPrompter asks a y/n/s question via a tmux command-prompt.
 type tmuxPrompter struct {
 	lookPath func(string) (string, error)
 }
@@ -133,8 +122,6 @@ func (p *tmuxPrompter) Prompt(ctx context.Context, info capabilityInfo) (promptC
 	defer func() { _ = os.Remove(answerPath) }()
 
 	prompt := strings.ReplaceAll(promptMessage(info), "\n", " ") + " [y=allow once / n=deny / s=allow session]: "
-	// The template is a tmux command, not a shell line: %1 is the text the
-	// user types. run-shell passes it to a shell that writes answerPath.
 	template := "run-shell \"printf '%s' %1 > " + answerPath + "\""
 	cmd := exec.CommandContext(ctx, "tmux", "command-prompt", "-p", prompt, template)
 	if err := cmd.Run(); err != nil {
@@ -168,9 +155,6 @@ func (p *tmuxPrompter) Prompt(ctx context.Context, info capabilityInfo) (promptC
 	}
 }
 
-// selectPrompter picks a prompter for `--ui` mode m. goos/lookPath/getenv are
-// parameters so tests exercise every branch. The description is logged by the
-// caller. `auto` returns an error rather than falling back to deny-all.
 func selectPrompter(mode, goos string, lookPath func(string) (string, error), getenv func(string) string) (prompter, string, error) {
 	switch mode {
 	case "deny-all":
@@ -182,8 +166,6 @@ func selectPrompter(mode, goos string, lookPath func(string) (string, error), ge
 	case "tmux":
 		return &tmuxPrompter{lookPath: lookPath}, "explicit --ui tmux (requires $TMUX to be set once a prompt is actually shown)", nil
 	case "", "auto":
-		// A dialog cannot reach an SSH client's local display, so over SSH
-		// only tmux is trusted.
 		overSSH := getenv("SSH_CONNECTION") != "" || getenv("SSH_TTY") != ""
 		hasDisplay := getenv("DISPLAY") != "" || getenv("WAYLAND_DISPLAY") != ""
 		inTmux := getenv("TMUX") != ""
@@ -198,8 +180,6 @@ func selectPrompter(mode, goos string, lookPath func(string) (string, error), ge
 				return &kdialogPrompter{lookPath: lookPath}, "auto: kdialog prompter (DISPLAY/WAYLAND_DISPLAY set, not an SSH session)", nil
 			}
 		}
-		// Only trusted when $TMUX is set: a bare tmux on PATH has no server
-		// to send a command-prompt to.
 		if inTmux {
 			if _, err := lookPath("tmux"); err == nil {
 				return &tmuxPrompter{lookPath: lookPath}, "auto: tmux prompter ($TMUX set)", nil

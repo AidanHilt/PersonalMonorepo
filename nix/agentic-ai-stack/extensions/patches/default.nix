@@ -1,24 +1,5 @@
-# Build-time source-patch discovery for the npm/git extensions bundle.
-#
-# One directory per upstream extension under this directory owns that
-# extension's patches, and nothing lists either level:
-#
-#   extensions/patches/<extension>/
-#     default.nix      the module: { lib }: { install ? [ ]; passthru ? { }; }
-#     NN-<words>.sh    one install fragment; names sort into execution order
-#     <words>.mjs      a module a fragment writes, also exported for the checks
-#
-# A .mjs file's name is its identity: <words>.mjs in <extension>/ becomes the
-# shell variable <EXTENSION>_<WORDS> ('-' folded to '_') and the passthru export
-# <extension><Words>. That is what keeps a fragment free to read its module from
-# a variable, so the store path stays a real build input. See ../README.md
-# ("Build-time patches") for the conventions, the ordering rule and the module
-# contract; ../extra-extensions.nix only appends the assembled phase to
-# npmExtensions' installPhase.
 {
   lib,
-  # The patches root. Overridden only by the discovery checks, which run this
-  # module against fixture trees.
   dir ? ./.,
 }:
 let
@@ -43,7 +24,6 @@ let
 
   capitalize = word: lib.toUpper (substring 0 1 word) + substring 1 (stringLength word) word;
 
-  # A name in the two shapes the phase and the checks need it.
   asVariableName = name: lib.toUpper (lib.replaceStrings [ "-" "." ] [ "_" "_" ] name);
 
   asCamelName =
@@ -56,7 +36,6 @@ let
   isFragment = file: lib.hasSuffix ".sh" file;
   isModule = file: lib.hasSuffix ".mjs" file;
 
-  # Execution order: patch directories by name...
   extensionNames = sort builtins.lessThan (
     attrNames (lib.filterAttrs (name: type: type == "directory") (readDir dir))
   );
@@ -73,10 +52,6 @@ let
 
       unexpected = filter (file: !(isFragment file) && !(isModule file) && file != "default.nix") files;
 
-      # ...then each directory's own fragments by name. The two-digit prefix is
-      # the fragment's position, and zero-padded numbers sort numerically as
-      # strings, so the string sort IS execution order. A name outside that
-      # shape would sort somewhere arbitrary, so it fails instead.
       fragmentName =
         file:
         if match "[0-9][0-9]-[a-z0-9]+(-[a-z0-9]+)*[.]sh" file == null then
@@ -106,8 +81,6 @@ let
         text = builtins.readFile (extensionDir + "/${file}");
       }) (filter isModule files);
 
-      # Assigned before any fragment runs, so a fragment reads its module from
-      # the variable rather than from a store path written into its text.
       moduleAssignments = map (
         moduleFile:
         "${asVariableName name}_${asVariableName moduleFile.stem}=\"${
@@ -162,8 +135,6 @@ let
     {
       inherit name;
 
-      # The module variables, then the directory's fragments in order, then
-      # whatever the module itself appends.
       install =
         moduleAssignments
         ++ map (file: builtins.readFile (extensionDir + "/${file}")) fragments
@@ -183,9 +154,6 @@ let
 
   patches = map loadExtension extensionNames;
 
-  # One flat list, so a duplicate export is fatal wherever it comes from: two
-  # module files can only collide through the extension they live in, but a
-  # module's own `passthru` can always re-declare a derived name.
   passthru = lib.foldl' (
     acc: entry:
     if acc ? ${entry.key} then
@@ -195,10 +163,8 @@ let
   ) { } (concatMap (patch: patch.passthru) patches);
 in
 {
-  # The discovered patch directories, in execution order.
   extensions = extensionNames;
 
-  # Every extension's phase lines, in execution order.
   install = concatMap (patch: patch.install) patches;
 
   inherit passthru;

@@ -1,17 +1,3 @@
-// Speech output through the host-side voice helper.
-//
-// The sandboxed process cannot run the synth: the launcher instead runs
-// voice-launch-helper as the invoking user, and the helper runs the pinned
-// Picrophone.app bundle's own `picrophone tts` binary. There is deliberately
-// no direct-spawn fallback: without the helper this module reports what to do
-// instead.
-//
-// The returned handle is driven exactly like the child process speak() used to
-// spawn: the text goes in through stdin, "close" carries status 0 once the
-// audio finished, "error" carries a bounded reason when it did not, and
-// kill() stops the playback. The connection to the helper stays open until
-// the audio has finished, which is what makes "close" mean "played", not
-// "request accepted".
 
 import { EventEmitter } from "node:events";
 import { connect as netConnect } from "node:net";

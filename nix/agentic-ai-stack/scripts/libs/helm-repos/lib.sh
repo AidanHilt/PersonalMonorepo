@@ -1,36 +1,14 @@
 #include stack-paths
 
-# helm chart-repository seeding (HELM_*).
-#
-# helm will not build a chart's dependencies unless every http(s):// repository
-# URL its Chart.lock names has an entry in helm's repositories.yaml, which a
-# fresh sandbox has none of. Rather than a remembered `helm repo add` per chart,
-# the helpers below derive the definitions from the repository's own Chart.lock
-# files, once per session, at launch.
-#
-# helm's config, cache and data dirs plus the repositories.yaml the launcher
-# seeds: helm derives them from $HOME and insists on writing its config and
-# index cache, which the sandbox's pi-owned home cannot usefully hold. Pinned to
-# one fixed, shared pi-owned scratch root under /tmp instead. Both base profiles
-# carry the SAME four values in `environment.set_vars`, injected after nono's
-# allow_vars filtering, so the launcher neither exports nor allow-lists them.
-# NOT overridable via env.
 HELM_HOME_ROOT="/tmp/pi-helm"
 HELM_CONFIG_HOME="$HELM_HOME_ROOT/config"
 HELM_CACHE_HOME="$HELM_HOME_ROOT/cache"
 HELM_DATA_HOME="$HELM_HOME_ROOT/data"
 HELM_REPOSITORY_CONFIG="$HELM_CONFIG_HOME/repositories.yaml"
 
-# This repository's helm charts, scanned at launch for Chart.lock files so
-# helm_seed_repositories can derive the repository definitions those charts
-# need.
 # shellcheck disable=SC2034 # read by the scripts that source this library
 HELM_CHARTS_DIR="$PERSONAL_MONOREPO_LOCATION/kubernetes/helm-charts"
 
-# helm_repository_slug URL: the helm repo NAME used for URL. helm resolves a
-# Chart.lock dependency by URL, never by repo name, so the name only has to be
-# a stable, unique label: every run of non-alphanumeric characters collapsed
-# into one "-".
 # shellcheck disable=SC2329
 helm_repository_slug() {
   local url="${1:?helm_repository_slug requires a URL}"
@@ -43,15 +21,6 @@ helm_repository_slug() {
   printf '%s\n' "$slug"
 }
 
-# helm_repositories_yaml CHARTS_DIR: a complete helm repositories.yaml
-# covering every http(s):// chart repository named by a Chart.lock under
-# CHARTS_DIR. Deduped by URL with trailing slashes normalized, in first-seen
-# order over a path-sorted scan, with a fixed `generated` timestamp so repeated
-# runs are byte-identical.
-#
-# `file://` and `oci://` dependencies are skipped: helm resolves both directly
-# and neither is looked up in repositories.yaml. A missing CHARTS_DIR prints an
-# empty document rather than failing the launch.
 # shellcheck disable=SC2329
 helm_repositories_yaml() {
   local charts_dir="${1:?helm_repositories_yaml requires a CHARTS_DIR}"
@@ -92,11 +61,6 @@ helm_repositories_yaml() {
   done
 }
 
-# helm_seed_repositories CHARTS_DIR: create helm's pi-owned config/cache/data
-# dirs and, if $HELM_REPOSITORY_CONFIG does not exist yet, seed it from
-# helm_repositories_yaml CHARTS_DIR. Idempotent and non-destructive: an existing
-# repositories.yaml -- including one the agent extended with `helm repo add` --
-# is left exactly as it is.
 # shellcheck disable=SC2329
 helm_seed_repositories() {
   local charts_dir="${1:?helm_seed_repositories requires a CHARTS_DIR}"

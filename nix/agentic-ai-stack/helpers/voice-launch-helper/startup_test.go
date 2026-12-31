@@ -26,7 +26,6 @@ func TestRunRequiresAnInfoFile(t *testing.T) {
 	}
 }
 
-// A bad --app is refused before anything is bound.
 func TestRunRefusesAnUnpinnedApp(t *testing.T) {
 	var stdout, stderr strings.Builder
 	err := run([]string{"--app", "/Applications/" + appBundleName, "--info-file", filepath.Join(shortTempDir(t), "info.json")}, &stdout, &stderr)
@@ -35,7 +34,6 @@ func TestRunRefusesAnUnpinnedApp(t *testing.T) {
 	}
 }
 
-// A pinned app without its sibling picrophone CLI stops startup.
 func TestRunRefusesAnUnpinnedTTSBinary(t *testing.T) {
 	store := shortTempDir(t)
 	binDir := filepath.Join(store, "abc-pi-extra-extensions", "node_modules", "picrophone-darwin", "bin")
@@ -74,9 +72,6 @@ func TestNewTokenIsLongAndUnique(t *testing.T) {
 	}
 }
 
-// storeFixture builds a pinned-bundle shape inside a throwaway store root and
-// points storeRootPrefix at it for the duration of the test. The picrophone CLI
-// sits beside the app bundle, as it does in the real output.
 func storeFixture(t *testing.T) string {
 	t.Helper()
 	store := shortTempDir(t)
@@ -100,12 +95,8 @@ func storeFixture(t *testing.T) string {
 	return app
 }
 
-// deadPID is far above the maximum pid any Darwin or Linux kernel hands out,
-// so watchParent sees ESRCH on its first tick and shuts the helper down.
 const deadPID = 1 << 20
 
-// A full startup publishes only the info file, with owner-only modes on
-// everything it creates, and removes the socket directory on shutdown.
 func TestRunPublishesNoSecretAndCleansUp(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("the helper only runs on macOS")
@@ -144,7 +135,6 @@ func TestRunPublishesNoSecretAndCleansUp(t *testing.T) {
 		t.Fatalf("no startup info was published (stderr: %s)", stderr.String())
 	}
 
-	// The published socket sits in an owner-only directory of its own.
 	if filepath.Dir(info.Socket) == socketRoot {
 		t.Fatalf("the socket was bound directly in %s", socketRoot)
 	}
@@ -172,13 +162,11 @@ func TestRunPublishesNoSecretAndCleansUp(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatalf("run returned %v (stderr: %s)", err, stderr.String())
 	}
-	// The whole socket directory goes with the process, on every exit path.
 	if entries, err := os.ReadDir(socketRoot); err != nil {
 		t.Fatalf("listing the socket root: %v", err)
 	} else if len(entries) != 0 {
 		t.Fatalf("the socket directory survived shutdown: %v", entries)
 	}
-	// The token reaches exactly one place: the info file the launcher reads.
 	for name, out := range map[string]string{"stdout": stdout.String(), "stderr": stderr.String()} {
 		if strings.Contains(out, info.Token) {
 			t.Fatalf("%s carries the session token: %q", name, out)
@@ -189,8 +177,6 @@ func TestRunPublishesNoSecretAndCleansUp(t *testing.T) {
 	}
 }
 
-// An ACL that cannot be applied stops the helper before it publishes anything
-// the launcher could turn into a profile grant.
 func TestRunWritesNoInfoFileWhenTheACLCannotBeApplied(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("the helper only runs on macOS")
@@ -227,8 +213,6 @@ func TestRunWritesNoInfoFileWhenTheACLCannotBeApplied(t *testing.T) {
 	}
 }
 
-// An --info-file already at the path is somebody else's; the token is never
-// written into it.
 func TestRunRefusesAnExistingInfoFile(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("the helper only runs on macOS")

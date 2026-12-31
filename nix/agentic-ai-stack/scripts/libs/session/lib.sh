@@ -1,12 +1,5 @@
 #include stack-paths
 
-# Session and process handling: PATH/tool resolution, run names, the single
-# shared nono state dir, the session queries built on `nono ps`, the host CA
-# bundle, and the host-side helper startup every launch path shares.
-
-# stack_bin_path ENV_VAR NAME: the path ENV_VAR supplies for tool NAME exactly
-# as configured, or -- with a warning -- the path NAME has on this shell's
-# PATH. Nothing is resolved here; the two resolvers below decide that.
 # shellcheck disable=SC2329
 stack_bin_path() {
   local env_var="$1" name="$2" value="${!1:-}"
@@ -21,9 +14,6 @@ stack_bin_path() {
   }
 }
 
-# resolve_stack_bin resolves $1's configured path for tool $2 to an absolute,
-# symlink-free path: what a tool that must not be swapped by a later write
-# wants.
 # shellcheck disable=SC2329
 resolve_stack_bin() {
   local path
@@ -31,52 +21,27 @@ resolve_stack_bin() {
   readlink -f "$path"
 }
 
-# resolve_stack_bin_applet is resolve_stack_bin for a multi-call package's
-# applet, and deliberately keeps the configured path unresolved: such a package
-# ships ONE binary plus a symlink per applet named after it (coreutils'
-# bin/cat -> coreutils) and picks the applet from argv[0], so `readlink -f`
-# would run the package binary itself, which is no applet at all.
 # shellcheck disable=SC2329
 resolve_stack_bin_applet() {
   stack_bin_path "$1" "$2" || exit 1
 }
 
-# --- host-side helper startup -------------------------------------------
-#
-# The approval helper and the voice launch helper run OUTSIDE the sandbox as the
-# invoking user, and neither writes to this process's stdout: the approval
-# helper's stdout is its startup JSON, bearer token included, so it is discarded
-# outright and never redirected into a log file. Diagnostics go to a
-# per-launch log instead of the TUI whose terminal the payload owns.
-
-# helper_log_path SESSION_NAME: a fresh, invoking-user-owned (mode 0600) log
-# file for one launch's host-side helpers. Unique per launch, so concurrent
-# sessions never append to each other's log, and never removed afterwards so a
-# failed session's diagnostics can still be read.
 # shellcheck disable=SC2329
 helper_log_path() {
   local session_name="${1:?helper_log_path requires a SESSION_NAME}"
   mktemp "${TMPDIR:-/tmp}/pi-sandbox-helper-$session_name.XXXXXX"
 }
 
-# start_approval_helper INFO_FILE LOG_FILE: starts the approval helper in the
-# background as a child of this process and sets the caller's HELPER_PID.
-# Callers still poll INFO_FILE for the webhook URL; LOG_FILE only ever receives
-# the helper's stderr.
 # shellcheck disable=SC2329
 start_approval_helper() {
   local info_file="${1:?start_approval_helper requires an INFO_FILE}"
   local log_file="${2:?start_approval_helper requires a LOG_FILE}"
-  # fd 1 carries the startup JSON *and the bearer token*, so it is discarded
-  # rather than logged; fd 2 is the helper's own diagnostics log.
   "$APPROVAL_HELPER_BIN" --ui auto --info-file "$info_file" --parent-pid "$$" \
     >/dev/null 2>>"$log_file" &
   # shellcheck disable=SC2034 # read by the launching script, not here
   HELPER_PID=$!
 }
 
-# validate_run_name rejects anything that could traverse out of $SESSIONS_ROOT
-# ("..", "/", a leading "-").
 # shellcheck disable=SC2329
 validate_run_name() {
   local name="$1"
@@ -102,8 +67,6 @@ require_run_dir() {
   printf '%s\n' "$run_dir"
 }
 
-# nono_state_dir: the ONE nono XDG_STATE_HOME every session of this stack
-# shares, so `nono ps`/`nono stop`/the audit log see all of them at once.
 # shellcheck disable=SC2329
 nono_state_dir() {
   case "$(uname -s)" in
@@ -112,8 +75,6 @@ nono_state_dir() {
   esac
 }
 
-# nono_state_wipe_preserving_audit STATE_DIR: clears the shared state dir,
-# keeping its nono/audit subtree (the only part worth keeping).
 # shellcheck disable=SC2329
 nono_state_wipe_preserving_audit() {
   local state_dir="${1:?nono_state_wipe_preserving_audit requires a STATE_DIR}"
@@ -142,16 +103,12 @@ nono_list_live_sessions() {
     awk '{print $2}' | grep -E '^[A-Za-z0-9._-]+$' | grep -v "NAME" || true
 }
 
-# nono_list_live_main_sessions NONO_BIN STATE_DIR: live sessions minus any
-# "<name>-shell" entries, for the no-name auto-select.
 # shellcheck disable=SC2329
 nono_list_live_main_sessions() {
   local nono_bin="$1" state_dir="$2"
   nono_list_live_sessions "$nono_bin" "$state_dir" | grep -v -- '-shell$' || true
 }
 
-# resolve_name_or_auto NAME_ARG NONO_BIN STATE_DIR: NAME_ARG when given
-# (validated), otherwise the single live MAIN session, or a hard error.
 # shellcheck disable=SC2329
 resolve_name_or_auto() {
   local name_arg="$1" nono_bin="$2" state_dir="$3"
@@ -182,10 +139,6 @@ resolve_name_or_auto() {
   esac
 }
 
-# resolve_ca_bundle [MODE]: the host CA bundle the sandbox gets granted (its
-# PARENT DIRECTORY, read-only) and pointed at via SSL_CERT_FILE/
-# NIX_SSL_CERT_FILE/NODE_EXTRA_CA_CERTS. MODE=dry-run skips the `pi`-readability
-# probe, which needs sudo.
 # shellcheck disable=SC2329
 resolve_ca_bundle() {
   local mode="${1:-}" candidate resolved
@@ -212,9 +165,6 @@ resolve_ca_bundle() {
   exit 1
 }
 
-# resolve_shell_env_grants: /etc/profile and /etc/bashrc plus whatever they
-# source, resolved to their real, symlink-free targets, so a sandboxed shell
-# can read the host's shell environment.
 # shellcheck disable=SC2329
 resolve_shell_env_grants() {
   local f real sourced_path

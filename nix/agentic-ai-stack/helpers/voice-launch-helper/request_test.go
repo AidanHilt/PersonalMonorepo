@@ -65,7 +65,6 @@ func TestParseSttArgvBoundsTheArgumentCount(t *testing.T) {
 	}
 }
 
-// The only argv accepted is picrophone's own stt command line.
 func TestOpenArgvPinsTheExecutableAndApp(t *testing.T) {
 	if openBinary != "/usr/bin/open" {
 		t.Fatalf("openBinary = %q, want the fixed /usr/bin/open", openBinary)
@@ -173,7 +172,6 @@ func TestParseTTSRequestRejectsEverythingElse(t *testing.T) {
 	}
 }
 
-// The text travels on stdin only, never in the argv the helper builds.
 func TestTTSArgvPinsTheSubcommandAndKeepsTheTextOffIt(t *testing.T) {
 	if ttsBinaryName != "picrophone" {
 		t.Fatalf("ttsBinaryName = %q, want the fixed picrophone CLI", ttsBinaryName)
@@ -197,8 +195,6 @@ func TestTTSArgvPinsTheSubcommandAndKeepsTheTextOffIt(t *testing.T) {
 	}
 }
 
-// The one rate a request names is a multiple of each engine's own default; the
-// engines do not share a scale.
 func TestTTSArgvSpeaksEachEngineAtItsOwnRate(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -227,7 +223,6 @@ func TestTTSArgvSpeaksEachEngineAtItsOwnRate(t *testing.T) {
 		})
 	}
 
-	// No scale to translate into means no --rate at all.
 	for _, tc := range []struct {
 		name   string
 		engine string
@@ -268,8 +263,6 @@ func TestTTSTimeoutScalesWithTheTextAndStaysBounded(t *testing.T) {
 	}
 }
 
-// readRequestLine must not wait forever on a client that connects and says
-// nothing.
 func TestReadRequestLineTimesOut(t *testing.T) {
 	client, server := net.Pipe()
 	defer client.Close()

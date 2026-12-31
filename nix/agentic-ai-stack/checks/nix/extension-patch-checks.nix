@@ -1,11 +1,3 @@
-# Discovery over extensions/patches: the directory and fragment conventions, the
-# execution order they imply, the two mistakes that must be fatal, and the
-# exports the flake's checks consume.
-#
-# Everything here is asserted at EVAL time against fixture trees under
-# checks/fixtures/ (a patch tree is a directory of directories, so it cannot be
-# built by a derivation) except the last check, which pins the real tree.
-
 {
   pkgs,
   pkgsUnstable,
@@ -16,8 +8,6 @@
 let
   lib = pkgs.lib;
 
-  # A patch directory's discovery is fatal on a malformed tree, so "rejected"
-  # means the evaluation of the discovered phase threw.
   rejects =
     dir:
     let
@@ -28,11 +18,6 @@ let
     !(builtins.tryEval (builtins.deepSeq discovered discovered)).success;
 in
 {
-  # A patched extension is a directory with fragments, and a fragment is a file:
-  # both levels are discovered, so an extension or a fragment added to the tree
-  # needs no central list edited. Also pins the ordering rule (directories by
-  # name, then fragments by their NN- prefix, then the module's own lines) and
-  # the two names a module file's name derives.
   extension-patch-discovery =
     let
       fixture = import ../../extensions/patches {
@@ -40,8 +25,6 @@ in
         dir = ../../checks/fixtures/patches-discovery;
       };
       assignment = builtins.head fixture.install;
-      # A fragment is a file (so it ends in a newline); a module's own install
-      # line is a Nix string (so it need not).
       fragments = map (text: lib.removeSuffix "\n" text) (lib.drop 1 fixture.install);
       expectedFragments = [
         "echo alpha-10-first"
@@ -76,9 +59,6 @@ in
       touch $out
     '';
 
-  # The three malformed trees. Each has to fail evaluation loudly rather than
-  # patch nothing, apply a fragment at an arbitrary position, or let one export
-  # silently replace another.
   extension-patch-validation =
     assert lib.assertMsg (rejects ../../checks/fixtures/patches-duplicate-passthru)
       "extensions/patches: a module re-declaring a passthru export its own module file derives must be an evaluation error, not a silent override";
@@ -90,18 +70,10 @@ in
       touch $out
     '';
 
-  # The real tree, as the bundle consumes it: the same two directories and the
-  # same 13 picrophone phase lines in the same order as before discovery
-  # (assignments, then the five fragments), and the complete set of module
-  # exports, as the aggregator derives them and as the built bundle carries
-  # them. The build half of the contract is the aggregate building
-  # pi-extra-extensions itself, which runs the phase.
   extension-patch-exports =
     let
       discovered = import ../../extensions/patches { inherit lib; };
 
-      # The derivation carries stdenv's own attributes too, so the bundle's
-      # patch exports are checked by name rather than by enumerating it.
       bundle = self.packages.${system}.pi-extra-extensions;
       missingExports = builtins.filter (
         name: !(bundle ? ${name}) || !(builtins.isString bundle.${name})
@@ -117,7 +89,6 @@ in
         "picrophoneWakePhrases"
       ];
 
-      # One distinctive marker per phase line, in the order the phase must run.
       markers = [
         ".agent/validated.json"
         "PICROPHONE_ACK_TIMER=\""

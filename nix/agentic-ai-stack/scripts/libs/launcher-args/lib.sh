@@ -1,15 +1,9 @@
-# The launcher's argument handling: the flag loop, and the two flags whose
-# arguments are prepared host-side before any grant exists (--add, --clone).
-
 # shellcheck disable=SC2329
 add_extra() {
   local kind="$1" value="$2"
   if [ "$kind" = add ]; then ADD_PATHS+=("$value"); else CLONE_PATHS+=("$value"); fi
 }
 
-# validate_secret_name NAME: a --secret NAME has to be a usable environment
-# variable name, checked at parse time -- before any grant or per-run state
-# exists -- rather than failing later at `export`.
 # shellcheck disable=SC2329
 validate_secret_name() {
   local name="$1"
@@ -19,7 +13,6 @@ validate_secret_name() {
   fi
 }
 
-# handle_add PATH: resolves PATH for the live-share grant that happens later.
 # shellcheck disable=SC2329
 handle_add() {
   local p="${1:?--add requires a PATH argument}"
@@ -30,9 +23,6 @@ handle_add() {
   add_extra add "$(realpath "$p")"
 }
 
-# handle_clone URL: clones/fetches on the HOST, so host git credentials and
-# ssh-agent are used rather than anything inside the sandbox, then treats the
-# result exactly like --add.
 # shellcheck disable=SC2329
 handle_clone() {
   local url="${1:?--clone requires a URL argument}" repo_name clones_dir dest
@@ -55,9 +45,6 @@ handle_clone() {
   add_extra clone "$dest"
 }
 
-# parse_args "$@": fills the launcher's flag variables and the --add/--clone/
-# --secret arrays, then returns. Any unrecognized flag is a hard error rather
-# than a silent no-op.
 # shellcheck disable=SC2329
 parse_args() {
   local secret_arg secret_name

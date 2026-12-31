@@ -1,14 +1,3 @@
-# The public `apps.<system>` surface.
-#
-# `nix flake check` accepts exactly `type` and `program` on an app definition and
-# rejects any other attribute ("app 'x' has unsupported attribute 'drv'"), which
-# is what a derivation riding along in `apps` looks like. The derivations live in
-# flake.nix's private `stackApps` -- the aggregate builds every one of them through
-# `builtins.attrValues stackApps` -- and `apps` is derived from that set, so the
-# public surface and the aggregate's build coverage cannot drift apart. Nothing
-# here reaches into the aggregate: a check that did would depend on the derivation
-# that builds it.
-
 {
   pkgs,
   pkgsUnstable,
@@ -19,9 +8,6 @@
 let
   apps = self.apps.${system};
 
-  # Every app the stack ships, by public app name -> the command it runs. Pinned
-  # so an app cannot silently disappear from `apps` (taking its build coverage
-  # with it) or start running a different command.
   expected = {
     attach = "pi-sandbox-attach";
     gen-kubeconfig = "gen-kubeconfig";
@@ -58,8 +44,6 @@ let
 
   problems = builtins.filter (problem: problem != null) (map problemOf names);
 
-  # Interpolating every program path makes each app derivation a build input of
-  # this check, so each of them has to build for it to pass.
   programs = pkgs.lib.concatStringsSep "\n" (map (name: "${name} ${apps.${name}.program}") names);
 in
 {

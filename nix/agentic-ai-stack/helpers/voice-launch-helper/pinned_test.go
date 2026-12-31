@@ -84,7 +84,6 @@ func TestValidateTTSBinaryPinsTheStoreBinary(t *testing.T) {
 		t.Errorf("validateTTSBinary = %q, want the resolved %q", got, realBinary)
 	}
 
-	// Each refusal names the binary, so each fixture sits in its own directory.
 	fixture := func(t *testing.T, dir string, perm os.FileMode) string {
 		t.Helper()
 		if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -94,14 +93,12 @@ func TestValidateTTSBinaryPinsTheStoreBinary(t *testing.T) {
 		if err := os.WriteFile(path, []byte("#!/bin/sh\n"), perm); err != nil {
 			t.Fatalf("creating %s: %v", path, err)
 		}
-		// Explicit, because the process umask clears write bits on create.
 		if err := os.Chmod(path, perm); err != nil {
 			t.Fatalf("setting %s's mode: %v", path, err)
 		}
 		return path
 	}
 
-	// A directory where the binary should be is not the binary either.
 	directoryCase := filepath.Join(binDir, "directory", ttsBinaryName)
 	if err := os.MkdirAll(directoryCase, 0o755); err != nil {
 		t.Fatalf("creating the directory fixture: %v", err)

@@ -1,6 +1,3 @@
-// Command approval-helper implements nono's unsigned webhook v1 approval
-// protocol on a loopback HTTP listener. It runs on the host, never inside the
-// sandbox.
 package main
 
 import (
@@ -30,7 +27,6 @@ func main() {
 	}
 }
 
-// run holds main's logic so a test can drive it with fake stdout/stderr.
 func run(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("approval-helper", flag.ContinueOnError)
 	uiMode := fs.String("ui", "auto", "UI backend: auto|osascript|kdialog|tmux|deny-all")
@@ -42,7 +38,6 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	// Both a selection failure and the chosen prompter log to stderr.
 	logger := log.New(stderr, "approval-helper: ", log.LstdFlags)
 
 	promptUI, uiDesc, err := selectPrompter(*uiMode, runtime.GOOS, exec.LookPath, os.Getenv)

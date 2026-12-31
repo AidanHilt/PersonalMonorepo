@@ -1,9 +1,4 @@
 #!/usr/bin/env bash
-# nix run .#ps
-#
-# Built through the flake's assembler: the `#include` lines below are resolved
-# against scripts/libs/ at build time, so this checkout copy is not runnable on
-# its own -- use `nix run .#ps`.
 set -euo pipefail
 
 #include stack-paths

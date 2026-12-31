@@ -10,8 +10,6 @@ import (
 	"testing"
 )
 
-// The IPC path is owner-only; the sandboxed account gets exactly two entries
-// and nobody gets a group or world bit.
 func TestIPCAccessRulesGrantOnlyTheSandboxedAccount(t *testing.T) {
 	dir := "/tmp/pi-voice-abc"
 	sock := filepath.Join(dir, socketName)
@@ -38,8 +36,6 @@ func TestIPCAccessRulesGrantOnlyTheSandboxedAccount(t *testing.T) {
 		t.Errorf("socket chmod argv = %q", got)
 	}
 
-	// The modes stay owner-only: nothing about 0700/0600 admits a group or
-	// world bit, which is what the ACLs exist instead of.
 	if socketDirPerm != 0o700 {
 		t.Errorf("socketDirPerm = %#o, want 0700", socketDirPerm)
 	}
@@ -51,8 +47,6 @@ func TestIPCAccessRulesGrantOnlyTheSandboxedAccount(t *testing.T) {
 	}
 }
 
-// applyIPCAccess must run the real macOS tools by absolute path, directory
-// first, and re-read each entry.
 func TestApplyIPCAccessRunsTheFixedMacOSCommands(t *testing.T) {
 	dir := "/tmp/pi-voice-abc"
 	sock := filepath.Join(dir, socketName)
@@ -93,7 +87,6 @@ func TestApplyIPCAccessRunsTheFixedMacOSCommands(t *testing.T) {
 	}
 }
 
-// Anything short of both entries actually landing stops startup.
 func TestApplyIPCAccessFailsClosed(t *testing.T) {
 	dir := "/tmp/pi-voice-abc"
 	sock := filepath.Join(dir, socketName)
@@ -178,8 +171,6 @@ func TestACLGranted(t *testing.T) {
 	}
 }
 
-// The real /bin/chmod and /bin/ls: what applyIPCAccess prints is what the
-// helper actually gets. Skipped off macOS, and on a filesystem without ACLs.
 func TestApplyIPCAccessOnRealFiles(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("macOS ACLs and /bin/chmod +a are Darwin-only")
@@ -205,7 +196,6 @@ func TestApplyIPCAccessOnRealFiles(t *testing.T) {
 			t.Fatalf("%s does not list %q: %s", rule.path, rule.entry(), listing)
 		}
 	}
-	// The modes the ACLs complement stay owner-only.
 	if fi, err := os.Lstat(sock); err != nil {
 		t.Fatalf("statting the fixture socket: %v", err)
 	} else if perm := fi.Mode().Perm(); perm != socketPerm {

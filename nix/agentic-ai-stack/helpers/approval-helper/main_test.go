@@ -13,8 +13,6 @@ import (
 	"time"
 )
 
-// fakePrompter is a prompter test double: it counts calls, can block until
-// released (for in-flight dedupe tests), and returns a fixed result.
 type fakePrompter struct {
 	mu      sync.Mutex
 	calls   int
@@ -164,8 +162,6 @@ func TestPromptAndResolve_LogsTimeoutDistinctly(t *testing.T) {
 }
 
 func TestDefaultPromptTimeout_BelowWebhookTimeouts(t *testing.T) {
-	// The profiles set dialog timeout_secs to 60, so the helper must resolve
-	// first and log a reason.
 	if defaultPromptTimeout >= 60*time.Second {
 		t.Fatalf("defaultPromptTimeout = %s, want it below the 60s webhook timeout_secs used by the nono profiles", defaultPromptTimeout)
 	}
@@ -181,7 +177,6 @@ func TestDecide_SessionGrantCachedPerHost(t *testing.T) {
 		t.Fatalf("first decision = %q, want granted_session", d1.Type)
 	}
 
-	// A different port on the same host reuses the session grant.
 	info2 := capabilityInfo{Host: "example.com", Port: 8443}
 	d2 := s.decide(context.Background(), info2)
 	if d2.Type != "granted_session" {
@@ -209,7 +204,6 @@ func TestDecide_DenyCachedThenExpires(t *testing.T) {
 		t.Fatalf("expected 1 prompt call, got %d", fp.callCount())
 	}
 
-	// Still within the deny-cache TTL: no second prompt.
 	d2 := s.decide(context.Background(), info)
 	if d2.Type != "denied" {
 		t.Fatalf("second decision = %q, want denied", d2.Type)
@@ -218,7 +212,6 @@ func TestDecide_DenyCachedThenExpires(t *testing.T) {
 		t.Fatalf("expected deny cache to suppress a second prompt, got %d calls", fp.callCount())
 	}
 
-	// Advance past the TTL: a third call must prompt again.
 	now = now.Add(11 * time.Second)
 	d3 := s.decide(context.Background(), info)
 	if d3.Type != "denied" {
@@ -247,8 +240,6 @@ func TestDecide_InFlightDedupe(t *testing.T) {
 	<-started // the first call is now blocked inside Prompt.
 
 	go func() { result2 <- s.decide(context.Background(), info) }()
-	// Wait for the join signal rather than guessing when goroutine 2 takes
-	// s.mu; only then unblock, so the in-flight entry cannot be cleared first.
 	select {
 	case <-joined:
 	case <-time.After(5 * time.Second):
@@ -287,7 +278,6 @@ func TestDecide_InFlightDedupe_ManyJoiners(t *testing.T) {
 	for i := 0; i < joiners; i++ {
 		go func() { results <- s.decide(context.Background(), info) }()
 	}
-	// Release only once every joiner is waiting on the in-flight prompt.
 	for i := 0; i < joiners; i++ {
 		select {
 		case <-joined:
@@ -403,7 +393,6 @@ func TestSelectPrompter_UnknownModeErrors(t *testing.T) {
 }
 
 func TestSelectPrompter_ExplicitDenyAllNeverErrors(t *testing.T) {
-	// deny-all is only reachable through an explicit opt-in.
 	p, desc, err := selectPrompter("deny-all", "linux", func(string) (string, error) { return "", errors.New("not found") }, func(string) string { return "" })
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)

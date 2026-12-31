@@ -25,12 +25,6 @@ export default function (pi: ExtensionAPI) {
 	let inbox: Inbox | undefined;
 	let unsubscribe: (() => void) | undefined;
 
-	// Only a main session watches the inbox. A subagent child is announced on
-	// its parent's bus before it binds extensions, so this is subscribed for
-	// every session, child sessions included: a child's own children are
-	// announced on that child's bus, and they are equally unentitled to watch.
-	// Subscribed here, not only at `session_start`, so nothing announced between
-	// binding and the first event is missed.
 	function observeChildren(): void {
 		if (unsubscribe !== undefined) return;
 		unsubscribe = subscribeChildSessions(pi.events);

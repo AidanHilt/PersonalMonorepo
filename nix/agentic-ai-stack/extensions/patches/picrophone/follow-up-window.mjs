@@ -1,11 +1,3 @@
-// The window after a reply in which spoken input needs no wake phrase.
-//
-// The mic stays open once a reply has been read aloud, and answering back
-// is the common next utterance, so one minute of ordinary speech is
-// accepted without a wake phrase. Only a reply opens the window: an
-// acknowledgment is not a reply. Every completed reply restarts the
-// minute, and a new turn, a barge-in or leaving voice mode closes it.
-// Outside the window the wake gate is unchanged.
 
 /** How long spoken input needs no wake phrase after a reply, in ms. */
 export const FOLLOW_UP_WINDOW_MS = 60000;
@@ -31,8 +23,6 @@ export function createFollowUpWindow(options = {}) {
 
   let timer = null;
   let expiresAt = 0;
-  // Every arm and every close invalidates the expiry scheduled before it,
-  // so a timer that outlived its own window can never touch the next one.
   let generation = 0;
 
   /**

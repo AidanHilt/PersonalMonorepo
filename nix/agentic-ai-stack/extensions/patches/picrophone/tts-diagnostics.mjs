@@ -1,8 +1,3 @@
-// Playback diagnostics for the `picrophone tts` child. The spoken text travels
-// on stdin, so the exit status, a signal and a bounded stderr tail are the only
-// evidence a synth produced no audio. The text itself is neither logged nor
-// persisted: whatever stderr echoes back is scrubbed against it before it is
-// buffered.
 
 /** Bytes of stderr kept for a warning; the tail carries the reason. */
 export const TTS_STDERR_LIMIT = 2048;

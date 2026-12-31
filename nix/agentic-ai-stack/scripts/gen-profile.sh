@@ -301,14 +301,6 @@ build_profile() {
     else . end
   ' "$cp_file" >"$allow_vars_file"
 
-  # Step 7: nono validates the document it is handed BEFORE it resolves
-  # `extends`, and rejects command_policies.executable_dirs on one that declares
-  # no command_policies.commands of its own (inherited commands do not count).
-  # A persona profile that inherits its commands from the shared base therefore
-  # gets that base's deny-only commands repeated here verbatim -- a deny declared
-  # locally resolves identically to the same deny inherited, so this grants
-  # nothing and merely makes the document self-licensing. Without such a base the
-  # composition fails rather than dropping the exec-dir entries.
   local exec_base="$allow_vars_file"
   if [[ "${#exec_dir_paths[@]}" -gt 0 ]]; then
     if ! jq -e '((.command_policies.commands | type) == "object") and ((.command_policies.commands | length) > 0)' \
@@ -344,9 +336,6 @@ build_profile() {
     cp "$allow_vars_file" "$exec_dirs_profile"
   fi
 
-  # Step 8: filesystem.unix_socket (the CONNECT grant) gains every
-  # --unix-socket path, merged through the same dedupe. Nothing is written when
-  # none is given.
   if [[ "${#unix_socket_paths[@]}" -gt 0 ]]; then
     {
       jq -r '(.filesystem.unix_socket // []) | .[]' "$exec_dirs_profile"
@@ -359,7 +348,6 @@ build_profile() {
     cp "$exec_dirs_profile" "$unix_sockets_profile"
   fi
 
-  # Step 9: validate and write atomically.
   if ! jq empty "$unix_sockets_profile" 2>/dev/null; then
     echo "gen-profile.sh: generated profile is not valid JSON" >&2
     return 1
@@ -428,7 +416,6 @@ EOF
 
   local fail=0
 
-  # --- Linux build: d
   local out_linux="$tmp_dir/out-linux.json"
   GEN_PROFILE_CLOSURE_CMD="bash $fake_closure" build_profile \
     "$out_linux" "$base" "http://127.0.0.1:9999/tok" "linux" \
@@ -475,7 +462,6 @@ EOF
     fail=1
   fi
 
-  # --allow-var names are appended, in order, after the base's own entries.
   local allow_vars
   allow_vars="$(jq -c '.environment.allow_vars' "$out_linux")"
   local expected_allow_vars='["PATH","PI_*","MY_FIRST_SECRET","MY_SECOND_SECRET","MY_THIRD_SECRET"]'
@@ -484,8 +470,6 @@ EOF
     fail=1
   fi
 
-  # --exec-dir paths are merged into command_policies.executable_dirs: created
-  # here (the base fixture has none), duplicate argument deduped.
   local exec_dirs_linux
   exec_dirs_linux="$(jq -c '.command_policies.executable_dirs' "$out_linux")"
   local expected_exec_dirs_linux='["/nix/store/git-pkg/libexec/git-core"]'
@@ -494,7 +478,6 @@ EOF
     fail=1
   fi
 
-  # --- Darwin build
   local out_darwin="$tmp_dir/out-darwin.json"
   GEN_PROFILE_CLOSURE_CMD="bash $fake_closure" build_profile \
     "$out_darwin" "$base" "http://127.0.0.1:9999/tok" "darwin" \
@@ -559,9 +542,6 @@ EOF
     fail=1
   fi
 
-  # A deny-only commands entry is a declaration of its own, so --exec-dir is
-  # composed beside it: that is the shape personas/dm/profile.base.json relies
-  # on (its six deny-only commands license the launcher's exec dir).
   local base_deny_only="$tmp_dir/base-deny-only.json"
   jq 'del(.command_policies.commands.nix)' "$base" >"$base_deny_only"
   local out_deny_only="$tmp_dir/out-deny-only.json"
@@ -577,9 +557,6 @@ EOF
     fail=1
   fi
 
-  # A profile document with no command_policies.commands of its own (absent, or
-  # an empty object) cannot carry executable_dirs: nono rejects the document
-  # before it resolves extends, so composition refuses instead.
   local variant
   for variant in no-commands empty-commands; do
     case "$variant" in
@@ -600,12 +577,6 @@ EOF
     fi
   done
 
-  # The inherited-common-base case: a persona profile that declares no commands
-  # of its own still launches when the shared base it extends carries the
-  # deny-only policy. That policy is repeated into the generated document
-  # verbatim -- a deny declared locally resolves identically to the same deny
-  # inherited -- so the --exec-dir entries are never dropped and nothing is
-  # granted.
   local common_with_denies="$tmp_dir/common-with-denies.json"
   cat >"$common_with_denies" <<'EOF'
 {
@@ -647,8 +618,6 @@ EOF
     fi
   done
 
-  # A shared base that declares no commands of its own either licenses nothing:
-  # refuse, and write no output.
   local common_no_commands="$tmp_dir/common-no-commands.json"
   jq 'del(.command_policies)' "$common_with_denies" >"$common_no_commands"
   COMMON_PROFILE_SRC="$common_no_commands"

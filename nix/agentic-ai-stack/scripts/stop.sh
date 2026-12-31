@@ -1,9 +1,4 @@
 #!/usr/bin/env bash
-# nix run .#stop [-- <name>]
-#
-# Built through the flake's assembler: the `#include` lines below are resolved
-# against scripts/libs/ at build time, so this checkout copy is not runnable on
-# its own -- use `nix run .#stop`.
 set -euo pipefail
 
 #include stack-paths
@@ -123,8 +118,6 @@ if [ ! -d "$RUN_DIR" ]; then
   RUN_DIR=""
 fi
 
-# Refuse if this run's shell session is still open: it shares the same
-# XDG_STATE_HOME, so deleting state here would pull it out from under it.
 SHELL_SESSION_NAME="${NAME}-shell"
 if nono_session_running "$NONO_BIN" "$STATE_DIR" "$SHELL_SESSION_NAME"; then
   echo "error: a shell session ($SHELL_SESSION_NAME) is still open for run $NAME; exit it first" >&2

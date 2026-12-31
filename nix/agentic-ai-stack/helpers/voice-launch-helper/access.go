@@ -13,24 +13,14 @@ import (
 )
 
 const (
-	// chmodBinary and lsBinary are the macOS tools that carry and report ACL
-	// entries. Both are used by absolute path: a PATH lookup could resolve to
-	// a GNU coreutils shim that has no `+a` support.
 	chmodBinary = "/bin/chmod"
 	lsBinary    = "/bin/ls"
 
-	// maxReasonLen bounds every reason this helper writes into a log line or
-	// a response.
 	maxReasonLen = 200
 )
 
-// sttSocketNamePattern is the filename picrophone's mac.ts binds inside the
-// stt directory: stt-<pid>-<timestamp>.sock.
 var sttSocketNamePattern = regexp.MustCompile(`^stt-[0-9]{1,20}-[0-9]{1,20}\.sock$`)
 
-// runCommand runs one fixed binary with an argv this helper built and returns
-// its combined output. A variable only so a test can observe the exact
-// invocation; nothing at run time replaces it.
 var runCommand = func(binary string, argv []string) (string, error) {
 	var out bytes.Buffer
 	cmd := exec.Command(binary, argv...)
@@ -40,27 +30,20 @@ var runCommand = func(binary string, argv []string) (string, error) {
 	return out.String(), err
 }
 
-// ipcAccessRule is one macOS ACL entry the helper applies to its own IPC path:
-// a named account and the single permission it is granted.
 type ipcAccessRule struct {
 	path       string
 	account    string
 	permission string
 }
 
-// entry renders the chmod(1) ACL text, e.g. "user:pi allow search".
 func (r ipcAccessRule) entry() string {
 	return "user:" + r.account + " allow " + r.permission
 }
 
-// chmodArgv is the /bin/chmod invocation that adds this entry.
 func (r ipcAccessRule) chmodArgv() []string {
 	return []string{"+a", r.entry(), r.path}
 }
 
-// ipcAccessRules is the whole filesystem access the sandboxed account gets to
-// this helper's IPC path: traverse the session directory, and the write that
-// connect(2) checks on the socket. Nothing else, for nobody else.
 func ipcAccessRules(dir, sock, account string) []ipcAccessRule {
 	return []ipcAccessRule{
 		{path: dir, account: account, permission: "search"},
@@ -68,11 +51,6 @@ func ipcAccessRules(dir, sock, account string) []ipcAccessRule {
 	}
 }
 
-// applyIPCAccess adds every rule and then re-reads the entries, so a chmod
-// that silently did nothing (an unsupported filesystem, a stripped ACL) stops
-// startup instead of publishing a socket the sandbox could never reach. It
-// runs after bind(2) and before the helper announces the socket, which is what
-// makes the launcher's "info file exists" gate also mean "access is in place".
 func applyIPCAccess(dir, sock, account string) error {
 	rules := ipcAccessRules(dir, sock, account)
 	for _, rule := range rules {
@@ -92,10 +70,6 @@ func applyIPCAccess(dir, sock, account string) error {
 	return nil
 }
 
-// aclGranted reports whether an `ls -lde` listing carries an allow entry for
-// account that includes permission. Entries are listed one per line in shapes
-// like " 0: user:pi allow search"; a deny entry, or the same permission on a
-// different account, is not a grant.
 func aclGranted(listing, account, permission string) bool {
 	needle := "user:" + account + " allow"
 	for _, line := range strings.Split(listing, "\n") {
@@ -114,7 +88,6 @@ func aclGranted(listing, account, permission string) bool {
 	return false
 }
 
-// tail renders a command's output as one bounded, prefixed reason fragment.
 func tail(out string) string {
 	flat := strings.Join(strings.Fields(out), " ")
 	if flat == "" {
@@ -130,9 +103,6 @@ func truncate(s string) string {
 	return s[:maxReasonLen] + "…"
 }
 
-// socketValidator decides whether one requested stt socket path is the socket
-// the sandboxed account just bound: a direct child of the stt directory, with
-// picrophone's own name, pi-owned, and reachable without following a symlink.
 type socketValidator struct {
 	dir     string
 	realDir string
@@ -156,8 +126,6 @@ func newSocketValidator(dir string, piUID uint32) (*socketValidator, error) {
 	return &socketValidator{dir: dir, realDir: realDir, piUID: piUID}, nil
 }
 
-// validate returns the resolved path to connect the app to, or an error
-// naming why the requested path is not this session's stt socket.
 func (v *socketValidator) validate(requested string) (string, error) {
 	if requested == "" {
 		return "", errors.New("the launch request carries no stt socket")

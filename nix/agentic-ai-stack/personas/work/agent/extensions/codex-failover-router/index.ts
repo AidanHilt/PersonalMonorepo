@@ -69,7 +69,6 @@ export default function (pi: ExtensionAPI) {
 				return routeTo((primary ?? fallback) as Model<Api>, level);
 			}
 
-			// Retry of a request the usage window rejected: open a fresh window, answer on the fallback.
 			const errorMessage = request.failed?.message.errorMessage ?? "";
 			if (request.reason === "retry" && fallback && USAGE_LIMIT.test(errorMessage)) {
 				return routeTo(fallback, request.failed?.thinkingLevel ?? level, {
@@ -77,12 +76,10 @@ export default function (pi: ExtensionAPI) {
 				});
 			}
 
-			// An open window means zero contact with the primary provider.
 			if (state && state.fallbackUntil > stamp) {
 				return routeTo((fallback ?? primary) as Model<Api>, level);
 			}
 
-			// Everything outside a user turn stays on the model that answered it.
 			if (request.reason !== "user") {
 				const sticky = request.failed ?? request.previous;
 				if (sticky && sticky.model.provider !== PROVIDER) {
@@ -90,7 +87,6 @@ export default function (pi: ExtensionAPI) {
 				}
 			}
 
-			// First request of a turn, or the probe that follows an expired window.
 			const cleared = state && state.fallbackUntil !== 0 ? { fallbackUntil: 0 } : undefined;
 			return routeTo((primary ?? fallback) as Model<Api>, level, cleared);
 		},

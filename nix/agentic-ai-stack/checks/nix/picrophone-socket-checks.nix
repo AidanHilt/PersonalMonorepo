@@ -1,6 +1,3 @@
-# The two halves of picrophone voice socket preparation: the pi-owned 0700
-# directory the profiles grant bind on, and the invoking-user ACL beside it.
-
 {
   pkgs,
   pkgsUnstable,
@@ -9,9 +6,6 @@
 }:
 
 let
-  # The launcher's BUILD-TIME assembled text: its `#include` directives are only
-  # resolved there, and both checks below read the launcher's own functions and
-  # constants out of the result (see flake.nix's mkStackApp).
   launcherText = pkgs.writeText "start-agent-assembled.sh" (
     self.inputs.scripts.lib.assembleScript {
       name = "start-agent";
@@ -21,11 +15,6 @@ let
   );
 in
 {
-  # picrophone's voice socket needs TWO halves to line up: the profiles
-  # grant bind on direct children of one macOS directory, and the launcher
-  # must have that same directory existing, pi-owned and mode 0700, before
-  # nono starts. Neither profile check runs the launcher, so the cross-check
-  # and the directory preparation are exercised here.
   picrophone-socket-dir =
     pkgs.runCommand "picrophone-socket-dir-check"
       {
@@ -49,10 +38,6 @@ in
           exit 1
         }
 
-        # 1. One directory, one name: the launcher's constant and the shared
-        #    base's grant have to agree. The grant lives in the shared base
-        #    (both personas inherit it); neither persona file may re-declare
-        #    it, which would widen the one place bind is granted.
         sock_dir="$(awk -F'"' '/^PICROPHONE_SOCKET_DIR=/ { print $2; exit }' "$launcher")"
         case "$sock_dir" in
           /*) ;;
@@ -69,15 +54,11 @@ in
             fail "the $name profile re-declares filesystem.unix_socket_dir_bind instead of inheriting the shared base's single macOS-gated grant"
         done
 
-        # 2. The preparation is macOS-gated and runs for whichever persona
-        #    launched, since both share one bundle.
         grep -B3 -F 'prepare_picrophone_socket_dir "$PICROPHONE_SOCKET_DIR"' "$launcher" > gate.txt ||
           fail "start-agent.sh no longer calls prepare_picrophone_socket_dir for \$PICROPHONE_SOCKET_DIR"
         grep -Fq 'Darwin' gate.txt ||
           fail "prepare_picrophone_socket_dir is no longer gated to macOS"
 
-        # 3. The extracted function runs with `sudo -u pi` reduced to the
-        #    command itself (this build user owns every path here).
         awk '/^prepare_picrophone_socket_dir\(\)/ { infn = 1 } infn { print } infn && /^}/ { exit }' "$launcher" > fn.sh
         grep -Fq 'sudo -u pi test -O' fn.sh ||
           fail "the preparation no longer verifies that 'pi' owns the socket directory (a foreign-owned /tmp dir would let its owner reach the socket)"
@@ -89,15 +70,12 @@ in
         }
         . ./fn.sh
 
-        # 4. An absent directory is created, owned by 'pi', mode 0700.
         prepare_picrophone_socket_dir "$PWD/work/tmp/picrophone" ||
           fail "preparing a missing socket directory failed"
         [ -d "$PWD/work/tmp/picrophone" ] || fail "the socket directory was not created"
         [ "$(stat -c '%a' "$PWD/work/tmp/picrophone")" = 700 ] ||
           fail "socket directory mode is $(stat -c '%a' "$PWD/work/tmp/picrophone"), expected 700"
 
-        # 5. A pre-existing loose directory is tightened, and its
-        #    contents (stand-ins for a live socket) are left alone.
         printf 'socket\n' > "$PWD/work/tmp/picrophone/stt-1-2.sock"
         chmod 0755 "$PWD/work/tmp/picrophone"
         prepare_picrophone_socket_dir "$PWD/work/tmp/picrophone" ||
@@ -110,13 +88,6 @@ in
         touch $out
       '';
 
-  # The other half of that directory: Picrophone.app runs OUTSIDE the
-  # sandbox, so the pi-owned 0700 directory also has to let the invoking
-  # user through -- exactly two macOS ACL entries, granted only for a voice
-  # launch, kept across sessions, idempotent, never widened. macOS's own ACL
-  # engine is unavailable to this build, so the launcher's two ACL
-  # primitives (/bin/ls listing, /bin/chmod mutation) are replaced with a
-  # simulated entry list and the launcher's REAL decision logic runs.
   picrophone-socket-acl =
     pkgs.runCommand "picrophone-socket-acl-check"
       {
@@ -147,9 +118,6 @@ in
         : > "$acl_file"
         : > "$acl_ops"
 
-        # Every function the preparation path is made of, extracted from
-        # the launcher by name (so none of them can be dropped without its
-        # extraction coming up empty) and sourced in definition order.
         for fn in \
           picrophone_socket_dir_acl \
           picrophone_socket_dir_acl_list \
@@ -174,10 +142,6 @@ in
         grep -Fq 'sudo -u pi' "$work/acl/picrophone_socket_dir_acl.sh" ||
           fail "ACL mutation no longer runs as 'pi' -- the directory's owner is the only identity that can rewrite its ACL without root"
 
-        # A simulated macOS ACL store: one "<principal> <allow|deny>
-        # <perms>" line per entry, in index order. The listing prints it in
-        # /bin/ls -lde's own " N: ..." shape; the mutation replays the
-        # launcher's own chmod operations against it and records each one.
         picrophone_socket_dir_acl_list() {
           awk '{ printf " %d: %s\n", NR - 1, $0 }' "$acl_file"
         }
@@ -211,9 +175,6 @@ in
           grep -Fc "user:$invoker " "$acl_file" || true
         }
 
-        # 1. A voice launch grants exactly two entries for the invoking
-        #    user -- search on the directory, and write inherited by its
-        #    children -- and leaves another principal's entries alone.
         reset_acl "user:pi allow read" "group:staff deny delete"
         prepare_picrophone_socket_dir "$work/sock" 1 ||
           fail "preparing the socket directory for a voice launch failed"
@@ -227,8 +188,6 @@ in
         grep -Fxq "group:staff deny delete" "$acl_file" || fail "an unrelated deny entry was dropped"
         [ "$(stat -c '%a' "$work/sock")" = 700 ] || fail "the socket directory is no longer mode 0700"
 
-        # 2. A repeat launch changes nothing at all: no duplicate entries
-        #    and no chmod issued.
         : > "$acl_ops"
         prepare_picrophone_socket_dir "$work/sock" 1 ||
           fail "a second voice launch over an already-granted directory failed"
@@ -238,8 +197,6 @@ in
         [ "$(invoker_entries)" = 2 ] ||
           fail "a repeat voice launch duplicated the invoking user's entries ($(invoker_entries))"
 
-        # 3. A stale, wider entry for the invoking user is replaced rather
-        #    than kept alongside the two approved ones.
         reset_acl "user:pi allow read" "user:$invoker allow read,write,file_inherit"
         prepare_picrophone_socket_dir "$work/sock" 1 ||
           fail "replacing a stale entry for the invoking user failed"
@@ -253,8 +210,6 @@ in
           fail "the stale wider entry for $invoker is still present"
         fi
 
-        # 4. A launch WITHOUT --voice neither adds nor removes anything, so
-        #    a concurrent voice session keeps the socket it is serving.
         : > "$acl_ops"
         prepare_picrophone_socket_dir "$work/sock" 0 ||
           fail "a launch without --voice failed on a granted directory"
@@ -273,9 +228,6 @@ in
           fail "a non-voice launch invented ACL entries: $(cat "$acl_ops")"
         fi
 
-        # 5. Another principal's entry reaching the directory or its future
-        #    children is refused and nothing is modified: hard failure for a
-        #    voice launch, warning-and-continue otherwise.
         for unsafe in \
           "user:everyone allow read,search" \
           "user:everyone allow write,file_inherit,only_inherit" \
@@ -301,7 +253,6 @@ in
           fi
         done
 
-        # 6. A deny entry grants nothing, so it is not a conflict.
         reset_acl "user:everyone deny delete"
         prepare_picrophone_socket_dir "$work/sock" 1 ||
           fail "a deny entry for everyone was treated as an unsafe grant"
@@ -310,8 +261,6 @@ in
         [ "$(invoker_entries)" = 2 ] ||
           fail "the voice launch did not grant the two entries alongside a deny entry"
 
-        # 7. A directory that is not pi-owned is left alone, and a symlink at
-        #    that path is never followed.
         before="$(cat "$acl_file")"
         if foreign=1 prepare_picrophone_socket_dir "$work/sock" 1 2>"$work/acl/err"; then
           fail "a voice launch accepted a socket directory that is not owned by 'pi'"
@@ -332,8 +281,6 @@ in
         [ "$(cat "$acl_file")" = "$before" ] ||
           fail "a symlinked socket directory had its ACLs changed"
 
-        # 8. Persistence: no shutdown path -- the release/stop wrappers or
-        #    the shared library they use -- even knows the directory's name.
         [ "$(grep -Fc 'picrophone_socket_dir_acl_apply "' "$launcher")" = 1 ] ||
           fail "the ACL grant is applied from somewhere other than prepare_picrophone_socket_dir"
         for other in "$common" "$stop" "$shell"; do

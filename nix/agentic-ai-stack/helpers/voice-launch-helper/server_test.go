@@ -94,8 +94,6 @@ func TestHandleRefusesUnknownFieldsWrongSocketsAndOversizedRequests(t *testing.T
 	}
 }
 
-// Two concurrent sessions share nothing: neither token nor socket directory
-// authenticates a request in the other.
 func TestConcurrentSessionsShareNoTokenAndNoSocket(t *testing.T) {
 	first := newHarness(t, "first-token")
 	second := newHarness(t, "second-token")
@@ -128,7 +126,6 @@ func TestConcurrentSessionsShareNoTokenAndNoSocket(t *testing.T) {
 		})
 	}
 
-	// Each session still serves its own request.
 	for name, h := range map[string]*harness{"first": first, "second": second} {
 		token := name + "-token"
 		request, err := json.Marshal(launchRequest{Token: token, Argv: []string{"stt", "--socket", h.sttSocket(t, "stt-77-1700000000.sock")}})

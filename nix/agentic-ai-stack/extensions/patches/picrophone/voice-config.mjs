@@ -1,10 +1,3 @@
-// Voice settings resolved from picrophone.json.
-//
-// The config file is validated all-or-nothing by the extension's schema, but
-// this module never trusts that: an older file (written before `tts.system`
-// and `wake` existed), a hand-edited one, and a file the agent rewrote all
-// reach it. Every field is resolved independently, and anything unusable
-// falls back to the default rather than failing the session.
 
 import { resolveWakePhrases, DEFAULT_WAKE_PHRASES } from "./wake-phrases.mjs";
 

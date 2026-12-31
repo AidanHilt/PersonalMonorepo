@@ -1,26 +1,11 @@
 #include session
 #include picrophone-socket
 
-# picrophone's `/voice` host-side launch helper (macOS, --voice only).
-#
-# The sandbox cannot start Picrophone.app, so the helper runs as the invoking
-# user on a private per-session socket and the generated profile gets connect
-# access to exactly that socket. Its token reaches `pi` through the environment
-# only -- never argv, never a log.
-
-# start_voice_helper: starts the helper as a child of this launcher, waits for
-# the helper's startup report, and fills VOICE_HELPER_PID, VOICE_INFO_FILE,
-# PI_VOICE_LAUNCH_SOCKET/PI_VOICE_LAUNCH_TOKEN, the two preserve-env additions
-# and VOICE_GEN_ARGS. Exits non-zero rather than starting a session whose
-# `/voice` could never connect.
 # shellcheck disable=SC2329
 start_voice_helper() {
   local voice_launch_helper_bin voice_app_bundle pid
   voice_launch_helper_bin="$(resolve_stack_bin PI_STACK_VOICE_LAUNCH_HELPER_BIN voice-launch-helper)"
   voice_app_bundle="$EXTRA_EXT_PATH/node_modules/picrophone-darwin/bin/Picrophone.app"
-  # Same fd discipline as the approval helper (see the session library's
-  # start_approval_helper): the TUI owns this terminal, so the helper's own
-  # output goes to this launch's helper log instead.
   VOICE_INFO_FILE="$(mktemp -u)"
   "$voice_launch_helper_bin" --info-file "$VOICE_INFO_FILE" --parent-pid "$$" \
     --app "$voice_app_bundle" --stt-dir "$PICROPHONE_SOCKET_DIR" \

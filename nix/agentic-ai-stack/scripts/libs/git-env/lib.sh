@@ -1,18 +1,5 @@
-# Git environment forwarding into the sandbox.
-#
-# The payload runs with HOME=$PI_USER_HOME, so the invoking user's global git
-# config is invisible there: git refused to operate in a shared directory it
-# does not own, and `git commit` failed with "Author identity unknown". Both are
-# fixed through GIT_CONFIG_* environment pairs (never a written .gitconfig),
-# which is also why every name exported here is tracked for
-# `sudo --preserve-env`.
-
-# GIT_SAFE_DIR_ENV_VARS: every GIT_CONFIG_* name the helpers below export, so
-# callers can fold them into a `sudo --preserve-env=...` list.
 GIT_SAFE_DIR_ENV_VARS=()
 
-# _git_env_var_track VAR: appends VAR to GIT_SAFE_DIR_ENV_VARS unless already
-# listed.
 # shellcheck disable=SC2329
 _git_env_var_track() {
   local var="$1" seen
@@ -23,9 +10,6 @@ _git_env_var_track() {
   GIT_SAFE_DIR_ENV_VARS+=("$var")
 }
 
-# _git_config_env_pair KEY VALUE: exports one GIT_CONFIG_KEY_i/GIT_CONFIG_VALUE_i
-# pair, i being the current GIT_CONFIG_COUNT, bumps the count and tracks every
-# exported name.
 # shellcheck disable=SC2329
 _git_config_env_pair() {
   local key="$1" value="$2" idx="${GIT_CONFIG_COUNT:-0}"
@@ -37,8 +21,6 @@ _git_config_env_pair() {
   _git_env_var_track GIT_CONFIG_COUNT
 }
 
-# git_safe_dir_env PATH...: registers every PATH as a safe.directory, so git
-# accepts directories the sandboxed `pi` user does not own.
 # shellcheck disable=SC2329
 git_safe_dir_env() {
   local path
@@ -50,9 +32,6 @@ git_safe_dir_env() {
   done
 }
 
-# git_author_identity_env REPO_PATH [--optional]: forwards REPO_PATH's effective
-# user.name/user.email. --optional warns instead of aborting when neither can be
-# resolved (the DM persona's campaign folders are not git repositories).
 # shellcheck disable=SC2329
 git_author_identity_env() {
   local repo="${1:?git_author_identity_env requires a REPO_PATH}"

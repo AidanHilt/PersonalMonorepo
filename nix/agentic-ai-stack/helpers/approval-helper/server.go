@@ -12,14 +12,10 @@ import (
 )
 
 const (
-	// defaultPromptTimeout stays below the profiles' dialog timeout_secs
-	// (60s), so the helper always logs a reason before nono gives up.
 	defaultPromptTimeout = 55 * time.Second
 	defaultDenyCacheTTL  = 30 * time.Second
 )
 
-// inflightPrompt lets concurrent requests for the same host:port share one
-// prompt.
 type inflightPrompt struct {
 	done   chan struct{}
 	result decision
@@ -39,8 +35,6 @@ type approvalServer struct {
 	denyExpiry    map[string]time.Time
 	sessionGrants map[string]bool
 
-	// onJoinInFlight is a test-only hook run when a caller joins an in-flight
-	// prompt instead of starting its own.
 	onJoinInFlight func()
 }
 
@@ -64,7 +58,6 @@ func (s *approvalServer) expectedPath() string {
 }
 
 func (s *approvalServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// A 404 logs nothing: this path segment IS the bearer token.
 	if r.URL.Path != s.expectedPath() {
 		w.WriteHeader(http.StatusNotFound)
 		return
@@ -154,8 +147,6 @@ func (s *approvalServer) promptAndResolve(parentCtx context.Context, info capabi
 
 	choice, err := s.prompter.Prompt(ctx, info)
 	if err != nil {
-		// Fail closed. Nothing logged here carries the token: it lives only
-		// in the URL path, which never reaches this method.
 		reason := "approval UI error"
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			reason = "approval UI timed out"

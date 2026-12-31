@@ -5,8 +5,6 @@
     nixpkgs.url = "github:nixos/nixpkgs/nixos-26.05";
     flake-utils.url = "github:numtide/flake-utils";
 
-    # This stack flake -- not nix/mono-flake -- owns provisioning `pi` and
-    # `nono` from plain nixpkgs-unstable.
     nixpkgs-unstable.url = "github:NixOS/nixpkgs/nixos-unstable";
 
     scripts = {
@@ -19,22 +17,16 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
-    # Build-time skill source: samber/cc-skills-golang, skills under skills/.
-    # Not a flake: fetched as plain source, pinned by flake.lock.
     skills-golang = {
       url = "github:samber/cc-skills-golang";
       flake = false;
     };
 
-    # Build-time skill source: LukasNiessen/kubernetes-skill, whose SKILL.md
-    # sits at the repo root rather than under skills/.
     skills-kubernetes = {
       url = "github:LukasNiessen/kubernetes-skill";
       flake = false;
     };
 
-    # Build-time skill source: michalzubkowicz/nixos-management-skill, whose
-    # skill directory is nixos-managing/ one level below the repo root.
     skills-nixos = {
       url = "github:michalzubkowicz/nixos-management-skill";
       flake = false;
@@ -60,8 +52,6 @@
           inherit system;
         };
 
-        # Plain, un-overlaid nixpkgs-unstable. Only `nono` and
-        # `pi-coding-agent` come from here; everything else stays on `nixpkgs`.
         pkgsUnstable = import nixpkgs-unstable {
           inherit system;
         };
@@ -71,31 +61,8 @@
           pkgs.bash-completion
         ];
 
-        # --- assembled shell apps ------------------------------------------
-        # Every shell app is built from the stack's own include libraries under
-        # scripts/libs/ (one directory per library, each holding a lib.sh),
-        # through nix/scripts' exported assembler: a script's `#include <library>`
-        # lines are resolved here, at build time, in dependency-first order, so
-        # the shared shell code lives in one cohesive file per subject instead of
-        # being copy-pasted between wrappers. The checkout copies of the scripts
-        # are therefore not runnable on their own -- `nix run .#<app>` is the
-        # entry point (the launcher reads gen-profile.sh, personas/ and the config
-        # trees from the selected stack instance's own source at run time).
-        # lib-common.sh sources the same library set for the standalone harnesses.
         stackLibraryDir = ./scripts/libs;
 
-        # mkStackApp NAME PRELUDE RUNTIME-INPUTS SCRIPT: one
-        # writeShellApplication whose body is PRELUDE (the store paths the app
-        # is built against) followed by SCRIPT's assembled text. Any include
-        # typo, cycle or duplicate function definition fails evaluation here.
-        #
-        # Every app exports PI_STACK_INSTANCE -- THIS flake's own source tree, so
-        # exactly the stack directory the app was built from, under whatever name
-        # it happens to be installed. scripts/libs/stack-paths reads every
-        # stack-owned runtime resource from it (personas/, gen-profile.sh,
-        # lib-common.sh, the `nix build <dir>#...` bundle references) and never
-        # looks a checkout up in the repository, so nothing names a stack
-        # directory and no launch depends on the working directory.
         mkStackApp =
           {
             name,
@@ -116,14 +83,9 @@
             };
           };
 
-        # The stack's app DERIVATIONS, one entry per app: the aggregate below
-        # builds every one of them, and `apps` exposes the same names as public
-        # app definitions derived from these.
         stackApps = {
           start-agent = mkStackApp {
             name = "start-agent";
-            # The share libraries use `setfacl` and `find` on Linux; macOS's
-            # `chmod +a` equivalent needs no extra package.
             runtimeInputs = [
               pkgs.jq
               pkgs.git
@@ -140,14 +102,6 @@
               export PI_STACK_VOICE_LAUNCH_HELPER_BIN=${
                 self.packages.${system}.voice-launch-helper
               }/bin/voice-launch-helper
-              # The only two executables a persona's launch settings
-              # (personas/<name>/launch.json) may run. Both are pinned here,
-              # by store path, through Nix inputs: `cat` from coreutils and the
-              # keepass retrieval helper from this flake's existing `scripts`
-              # input (the leaf that owns it), so no hash is maintained by hand
-              # and a configuration can never name another binary. `bin/cat` is
-              # a symlink to coreutils' multi-call binary and the launcher runs
-              # it exactly as given, because the applet is chosen from argv[0].
               export PI_STACK_CAT_BIN=${pkgs.coreutils}/bin/cat
               export PI_STACK_KEEPASS_RETRIEVE_SECRET_BIN=${
                 scripts.packages.${system}.keepass-retrieve-secret
@@ -158,8 +112,6 @@
             script = ./scripts/start-agent.sh;
           };
 
-          # nix run .#ps -> scripts/ps.sh: lists every live nono session. Every
-          # session shares ONE nono XDG_STATE_HOME, so this is a single `nono ps`.
           ps = mkStackApp {
             name = "pi-sandbox-ps";
             runtimeInputs = [
@@ -172,8 +124,6 @@
             script = ./scripts/ps.sh;
           };
 
-          # nix run .#attach [-- <name>] -> scripts/attach.sh: attaches to an
-          # existing session. <name> is optional when exactly one MAIN session is live.
           attach = mkStackApp {
             name = "pi-sandbox-attach";
             runtimeInputs = [
@@ -186,14 +136,8 @@
             script = ./scripts/attach.sh;
           };
 
-          # nix run .#stop [-- <name>] -> scripts/stop.sh: stops a run and
-          # releases its live-shared paths. <name> is optional when exactly one
-          # candidate (live session, or leftover crashed-launch bookkeeping)
-          # exists.
           stop = mkStackApp {
             name = "pi-sandbox-stop";
-            # The share library's share_release undoes start-agent.sh's live file
-            # sharing: `setfacl` plus `find` on Linux.
             runtimeInputs = [
               pkgs.jq
               pkgs.coreutils
@@ -208,8 +152,6 @@
 
           shell = mkStackApp {
             name = "pi-sandbox-shell";
-            # The share library's share_grant/share_release re-share this run's
-            # paths and release them: `setfacl` plus `find` on Linux.
             runtimeInputs = [
               pkgs.jq
               pkgs.coreutils
@@ -237,10 +179,6 @@
             script = ./scripts/gen-kubeconfig.sh;
           };
 
-          # nix run .#update-pi-extensions -> refreshes extensions/package-lock.json
-          # and fills in unset hashes in extensions/git-extensions.nix.
-          # Requires network access, and a writable checkout of the stack it edits
-          # (it is not part of the launch path).
           update-pi-extensions = mkStackApp {
             name = "update-pi-extensions";
             runtimeInputs = [
@@ -255,12 +193,6 @@
           };
         };
 
-        # Checks live in checks/nix/, one module per subject, each a function of
-        # `checkModuleArgs` returning an attrset of check name -> derivation for
-        # `checks.<system>`. Discovery is a sorted directory listing, so the merge
-        # order never depends on the filesystem, and a name produced by two
-        # modules is an evaluation error rather than a silent last-one-wins.
-        # Adding a check means adding a file there -- nothing here.
         checkModuleArgs = {
           inherit
             pkgs
@@ -278,21 +210,12 @@
           )
         );
 
-        # Host-side Go helpers: one directory per stdlib-only module under
-        # helpers/. Discovery is a sorted directory listing, so the package set
-        # never depends on the filesystem, and a directory that is not a Go
-        # module is an evaluation error rather than a silently skipped helper.
         helperNames = builtins.sort builtins.lessThan (
           builtins.attrNames (
             pkgs.lib.filterAttrs (_name: type: type == "directory") (builtins.readDir ./helpers)
           )
         );
 
-        # mkHelper NAME: the one build interface every discovered helper goes
-        # through. A helper's package name is its directory name, so a
-        # `nix build .#<helper>` output and the directory cannot drift apart.
-        # Both helpers are stdlib-only (vendorHash = null) and their builds run
-        # their own `go test ./...`.
         mkHelper =
           name:
           let
@@ -347,13 +270,8 @@
         packages = {
           inherit (pkgsUnstable) nono pi-coding-agent;
 
-          # Standalone, opt-in convenience path for pre-built npm/git extensions
-          # (extra-extensions.nix, extensions/README.md). Not wired into any
-          # profile build; consumed by the launcher at run time.
           pi-extra-extensions = import ./extra-extensions.nix { inherit pkgs; };
 
-          # The same for the build-time pinned agent skills bundle
-          # (extra-skills.nix).
           pi-extra-skills = import ./extra-skills.nix {
             inherit pkgs;
             agentSkills = agent-skills;
@@ -362,17 +280,9 @@
             skillsNixos = skills-nixos;
           };
 
-          # Host-side Go helpers, discovered under helpers/: the approval helper
-          # (helpers/approval-helper) and the host-side launcher for
-          # picrophone's macOS voice app (helpers/voice-launch-helper, started
-          # only by a --voice foreground launch).
         }
         // helperPackages;
 
-        # One public app per entry in `stackApps`, under the same name: flake-utils'
-        # mkApp emits exactly the `type`/`program` pair `nix flake check` accepts,
-        # and the derivation itself stays in `stackApps` -- carrying it here is what
-        # makes `nix flake check` reject every app.
         apps = builtins.mapAttrs (_name: drv: flake-utils.lib.mkApp { inherit drv; }) stackApps;
 
         checks = fixtureChecks // {
@@ -380,8 +290,6 @@
         };
 
         devShells.default = pkgs.mkShell {
-          # yq-go (mikefarah/yq) sits alongside jq, chosen over the Python-based
-          # kislyuk/yq to avoid pulling Python into the environment.
           packages = [
             pkgs.nodejs-slim_24
             pkgs.jq

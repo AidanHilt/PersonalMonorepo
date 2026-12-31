@@ -1,5 +1,3 @@
-# lib-common.sh helm chart-repository seeding, exercised hermetically.
-
 {
   pkgs,
   pkgsUnstable,
@@ -8,10 +6,6 @@
 }:
 
 {
-  # lib-common.sh's helm chart-repository seeding, exercised hermetically
-  # against a fixture chart tree: repositories.yaml is pinned byte-for-byte.
-  # Only the pure derivation runs -- not helm_seed_repositories (the part
-  # that writes, as `pi`) -- and nothing touches host state or the network.
   helm-repositories =
     pkgs.runCommand "helm-repositories-check"
       {
@@ -26,8 +20,6 @@
       ''
         set -eu
         export PERSONAL_MONOREPO_LOCATION="$PWD/monorepo"
-        # The whole scripts/ directory is referenced, not just the aggregator: it
-        # resolves the libraries beside itself.
         . ${../../scripts}/lib-common.sh
 
         mkdir -p charts/a charts/b

@@ -1,10 +1,3 @@
-// Wake-phrase detection for spoken utterances.
-//
-// Two match modes exist because the mic also hears our own speech while a
-// reply plays: a fresh utterance has to OPEN with the phrase, while a
-// transcript captured during playback may carry it anywhere (the echo
-// garbles whatever precedes it). Whatever the speaker said after the phrase
-// is the utterance, word for word.
 
 /** Longest wake phrase, in characters. */
 export const WAKE_PHRASE_MAX_CHARS = 40;
@@ -126,7 +119,6 @@ export function detectWake(text, phrases, mode = "start") {
 function phrasePattern(phrase, mode) {
   const words = normalizeWakePhrase(phrase).split(" ").filter(Boolean);
   if (!words.length) return null;
-  // Escape everything a phrase could mean to a regex.
   const escaped = words.map((word) => word.replace(/[.*+?^$()|[\]{}\\]/g, "\\$&"));
   const body = escaped.join("[\\s,]+");
   const end = "(?![\\p{L}\\p{N}])";

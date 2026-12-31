@@ -1,13 +1,3 @@
-# The selected stack instance: the ONE source tree a launch reads from.
-#
-# Every other check drives a single stack tree and takes the instance for
-# granted. This module owns the resolution itself: a monorepo that ALSO holds two
-# other copies of this stack -- one under the name this stack used to hard-code,
-# one under a second name, each carrying a persona of its own -- plus a read-only
-# copy of the selected tree standing in for the store copy a flake reference
-# builds the apps from. A launch must read the instance and nothing else, from
-# any working directory, and the source-side aggregator must agree.
-
 {
   pkgs,
   pkgsUnstable,
@@ -16,9 +6,6 @@
 }:
 
 let
-  # The BUILD-TIME assembled text of the scripts under test: the checkout copies
-  # carry `#include` directives, so they are not runnable on their own (see
-  # flake.nix's mkStackApp), and --dry-run below needs the assembled text.
   assemble =
     name: script:
     self.inputs.scripts.lib.assembleScript {
@@ -35,11 +22,6 @@ let
   commonLib = ../../scripts/lib-common.sh;
 in
 {
-  # A launch resolves its personas, its profile composition and its bundle
-  # references from the instance its app wrapper exported, never from the
-  # repository it happens to be checked out in. The foreground launcher and the
-  # shell wrapper are driven for real through --dry-run, from a working directory
-  # outside every stack copy.
   stack-instance-launch =
     pkgs.runCommand "stack-instance-launch-check"
       {
@@ -71,8 +53,6 @@ in
         export PI_STACK_SESSIONS_ROOT="$work/sessions"
         mkdir -p "$PI_STACK_SESSIONS_ROOT"
 
-        # Stub tool paths: resolve_stack_bin only needs absolute, resolvable
-        # paths, and --dry-run invokes none of them.
         for tool in nono pi jq approval-helper voice-launch-helper bash keepass-retrieve-secret; do
           printf '#!/bin/sh\nexit 1\n' >"$work/bin/$tool"
           chmod +x "$work/bin/$tool"
@@ -87,25 +67,16 @@ in
         printf 'ca\n' >"$work/ca-bundle.pem"
         export PI_STACK_CA_BUNDLE="$work/ca-bundle.pem"
 
-        # add_persona STACK NAME: give STACK a persona NAME that no other copy
-        # has, so reading the wrong copy is visible in a launch's own report.
         add_persona() {
           mkdir -p "$1/personas/$2/agent"
           cp "$stack/personas/work/profile.base.json" "$1/personas/$2/profile.base.json"
           printf '# %s\n' "$2" >"$1/personas/$2/agent/AGENTS.md"
         }
 
-        # strip_launch_settings STACK: drop the shipped work/dm launch settings
-        # from a copy, so every copy here stays interchangeable. They name host
-        # state a build sandbox does not have, and persona-launch-apply owns
-        # what the launcher does with a settings file.
         strip_launch_settings() {
           rm -f "$1/personas/work/launch.json" "$1/personas/dm/launch.json"
         }
 
-        # Two copies in the one place a directory-name guess or a flake.nix search
-        # would look: the name this stack used to hard-code, and a second name.
-        # Both are byte-identical to the instance apart from their own persona.
         for decoy in agentic-ai-stack:legacy-decoy second-stack:neighbour-decoy; do
           cp -R "$stack" "$work/mono/nix/''${decoy%%:*}"
           chmod -R u+w "$work/mono/nix/''${decoy%%:*}"
@@ -113,8 +84,6 @@ in
           add_persona "$work/mono/nix/''${decoy%%:*}" "''${decoy#*:}"
         done
 
-        # The selected instance: this flake's own source tree, READ-ONLY -- what a
-        # flake reference hands the apps.
         instance="$work/instance"
         cp -R "$stack" "$instance"
         chmod -R u+w "$instance"
@@ -122,16 +91,11 @@ in
         chmod -R a-w "$instance"
         export PI_STACK_INSTANCE="$instance"
 
-        # --dry-run still resolves the workdir's git author identity (the work
-        # persona hard-fails without one), so the working directory -- outside
-        # every copy -- is a repository that carries it.
         git -C "$work/elsewhere" init -q
         git -C "$work/elsewhere" config user.name "Stack Instance Check"
         git -C "$work/elsewhere" config user.email "check@example.invalid"
         cd "$work/elsewhere"
 
-        # launch_dry_run ARGS...: the launcher's --dry-run output, which has to
-        # succeed. dry_out, not out: $out is this runCommand's own output path.
         launch_dry_run() {
           local dry_out status
           set +e
@@ -142,11 +106,8 @@ in
           printf '%s\n' "$dry_out"
         }
 
-        # Nothing may write into a copy a launch did not select.
         touch "$work/stamp"
 
-        # 1. The read-only instance is the source tree: personas, profile file and
-        #    agent config tree all come from it, and from no other copy.
         dry_out="$(launch_dry_run --profile work)"
         grep -Fq -- "  stack source:        $instance (" <<<"$dry_out" ||
           fail "the launch did not resolve its source from the selected instance: $dry_out"
@@ -165,9 +126,6 @@ in
           fi
         done
 
-        # 2. The shell wrapper resolves the same tree: its shared nono base has to
-        #    be the instance's, or a shell would run a profile that extends a
-        #    different stack's base.
         mkdir -p "$PI_STACK_SESSIONS_ROOT/instance-run"
         set +e
         dry_out="$(bash "$shell" --dry-run instance-run 2>&1)"
@@ -177,10 +135,6 @@ in
         grep -Fq -- "shared base:   $instance/personas/shared/common.base.json" <<<"$dry_out" ||
           fail "shell.sh did not resolve its runtime resources from the selected instance: $dry_out"
 
-        # 3. No script names a stack directory, and every runtime resource is
-        #    STACK_DIR-relative -- which is the only way any of this works under a
-        #    different name. The bundle builds go through build_stack_bundle (see
-        #    the stack-bundle-reference check for the reference they carry).
         for needle in \
           'GEN_PROFILE_SH="$STACK_DIR/scripts/gen-profile.sh"' \
           'EXTRA_EXT_PATH="$(build_stack_bundle pi-extra-extensions)"' \
@@ -195,7 +149,6 @@ in
           fi
         done
 
-        # 4. None of it touched a stack it did not select.
         for decoy in "$work/mono/nix/agentic-ai-stack" "$work/mono/nix/second-stack"; do
           new_files="$(find "$decoy" -newer "$work/stamp" -print)"
           [ -z "$new_files" ] ||
@@ -205,10 +158,6 @@ in
         touch $out
       '';
 
-  # --detached: the launcher generates a supervisor (run as `pi`) and a wrapper
-  # (run as the invoking user) into the per-session state dir, and the wrapper
-  # sources lib-common.sh in ITS OWN process. Both halves have to stay on the
-  # selected instance.
   stack-instance-detached =
     pkgs.runCommand "stack-instance-detached-check"
       {
@@ -235,16 +184,12 @@ in
         printf '#!/bin/sh\nexit 1\n' >"$work/bin/nono"
         chmod +x "$work/bin/nono"
 
-        # The selected instance, READ-ONLY, under a name the repository does not
-        # use -- and a copy in the monorepo under the name this stack used to
-        # hard-code, so a hard-coded path would be found and would be wrong.
         stackcopy="$work/stack-instance-under-another-name"
         cp -R "$stack" "$stackcopy"
         cp -R "$stack" "$work/mono/nix/agentic-ai-stack"
         chmod -R a-w "$stackcopy"
         export PI_STACK_INSTANCE="$stackcopy"
 
-        # The state the two generators read, as start-agent.sh has it by then.
         . ${launcherDetachedLib}
         STACK_DIR="$stackcopy"
         GEN_PROFILE_SH="$STACK_DIR/scripts/gen-profile.sh"
@@ -277,28 +222,20 @@ in
         write_supervisor_script "$work/supervisor.sh"
         write_wrapper_script "$work/wrapper.sh"
 
-        # 1. The wrapper carries the instance and sources the aggregator from it --
-        #    not from a name it would have to guess.
         grep -Fq -- "export PI_STACK_INSTANCE=\"$stackcopy\"" "$work/wrapper.sh" ||
           fail "the --detached wrapper does not carry the selected stack instance"
         grep -Fq -- "source \"$stackcopy/scripts/lib-common.sh\"" "$work/wrapper.sh" ||
           fail "the --detached wrapper does not source lib-common.sh from the selected instance"
 
-        # 2. The supervisor generates the profile with the selected instance's
-        #    gen-profile.sh, so the detached half cannot drift from the foreground
-        #    half.
         grep -Fq -- "\"$stackcopy/scripts/gen-profile.sh\"" "$work/supervisor.sh" ||
           fail "the --detached supervisor does not use the selected instance's gen-profile.sh"
 
-        # 3. Neither generated half names a stack directory in the repository.
         for script in "$work/wrapper.sh" "$work/supervisor.sh"; do
           if grep -Fq -- 'nix/agentic-ai-stack' "$script"; then
             fail "$(basename "$script") names a stack directory inside the repository"
           fi
         done
 
-        # 4. Re-sourcing the aggregator from the wrapper's OWN exports lands on the
-        #    same persona hierarchy this launcher uses.
         set +e
         wrapper_personas="$(
           eval "$(grep -E '^export (PI_STACK_INSTANCE|PERSONAL_MONOREPO_LOCATION)=' "$work/wrapper.sh")"
@@ -314,10 +251,6 @@ in
         touch $out
       '';
 
-  # The source-side half: a standalone harness lays the aggregator and its
-  # libraries out in a tree of its own naming (as tests/share-cleanup.test.sh
-  # does) and must land on THAT tree, never on a stack directory of the
-  # repository -- with or without one sitting in the monorepo.
   stack-instance-source =
     pkgs.runCommand "stack-instance-source-check"
       {
@@ -343,8 +276,6 @@ in
         export PERSONAL_MONOREPO_LOCATION="$work/mono"
         unset PI_STACK_INSTANCE
 
-        # A stack tree under a name of this harness's choosing, carrying the
-        # aggregator, the libraries and a persona hierarchy.
         tree="$work/laid-out-tree"
         mkdir -p "$tree/scripts" "$tree/personas/shared" "$tree/personas/work/agent"
         cp "$common" "$tree/scripts/lib-common.sh"
@@ -353,16 +284,12 @@ in
         cp "$stack/personas/work/profile.base.json" "$tree/personas/work/"
         printf '# laid out\n' >"$tree/personas/work/agent/AGENTS.md"
 
-        # A copy in the one place a repository search would look, with a persona
-        # of its own: reading it instead of the harness's own tree is observable.
         decoy="$work/mono/nix/agentic-ai-stack"
         cp -R "$tree" "$decoy"
         mkdir -p "$decoy/personas/decoy-only/agent"
         cp "$stack/personas/work/profile.base.json" "$decoy/personas/decoy-only/profile.base.json"
         printf '# decoy\n' >"$decoy/personas/decoy-only/agent/AGENTS.md"
 
-        # resolved_tree: what a plain `. lib-common.sh` (no PI_STACK_INSTANCE in the
-        # environment) derives, as "<stack dir>|<personas dir>|<discovered>".
         resolved_tree="$(
           . "$tree/scripts/lib-common.sh"
           printf '%s|%s|%s\n' "$STACK_DIR" "$PERSONAS_DIR" "$(persona_dirs_present | tr '\n' ' ')"
@@ -374,14 +301,6 @@ in
         touch $out
       '';
 
-  # The bundle references themselves. A store copy of this repository is a Git
-  # work tree with the stack instance inside it, and a schemeless
-  # `<instance>#<attribute>` reference there is resolved THROUGH the repository:
-  # it answers with the instance's source tree (no node_modules, no SKILL.md)
-  # instead of the flake's package output. The launcher's OWN resolution and build
-  # -- extracted from its ASSEMBLED text -- run against a `nix` stub that answers
-  # both reference forms as the host reproduced them, and the source-tree answer
-  # has to be REFUSED rather than seeded.
   stack-bundle-reference =
     pkgs.runCommand "stack-bundle-reference-check"
       {
@@ -408,23 +327,16 @@ in
         export HOME="$work/home"
         export TMPDIR="$work/tmp"
 
-        # A store copy of the monorepo: its root is a Git work tree, and the
-        # selected instance sits inside it under a name of its own and READ-ONLY,
-        # exactly what a flake reference hands the apps.
         store="$work/store/0000000000000000000000000000000000000000-source"
         mkdir -p "$store/nix"
         git -C "$store" init -q
         cp -R "$stack" "$store/nix/stack-under-another-name"
         instance="$store/nix/stack-under-another-name"
         chmod -R a-w "$instance"
-        # What the assembled launcher's stack-paths library derives from
-        # PI_STACK_INSTANCE; both extracted functions read it.
         STACK_DIR="$instance"
         [ -e "$store/node_modules" ] &&
           fail "the fixture source tree carries a node_modules, so its answer could not be told from the bundle's"
 
-        # The two package outputs, one per bundle: what a `path:` reference answers
-        # with and the schemeless one does not.
         ext="$work/bundles/pi-extra-extensions"
         mkdir -p "$ext/node_modules/picrophone-darwin/bin/Picrophone.app/Contents/MacOS"
         printf '{"name":"picrophone-darwin"}\n' >"$ext/node_modules/picrophone-darwin/package.json"
@@ -433,8 +345,6 @@ in
         mkdir -p "$skills/golang-code-style"
         printf '# golang code style\n' >"$skills/golang-code-style/SKILL.md"
 
-        # nix stub: `nix build <ref> ...` answers as the host does for the two
-        # reference forms, and every reference it is asked for is recorded.
         refs="$work/nix-refs.log"
         : >"$refs"
         nix() {
@@ -452,9 +362,6 @@ in
           esac
         }
 
-        # The real functions, out of the assembled launcher: a copy here could
-        # drift, and asserting the text alone could not show what a launch
-        # actually builds.
         for fn in stack_flake_ref build_stack_bundle; do
           awk -v fn="$fn" '
             index($0, fn "()") == 1 { infn = 1 }
@@ -465,7 +372,6 @@ in
           . "$work/$fn.sh"
         done
 
-        # 1. Each bundle resolves to its PACKAGE OUTPUT, never to the source tree.
         [ "$(stack_flake_ref)" = "path:$instance" ] ||
           fail "stack_flake_ref is '$(stack_flake_ref)', expected 'path:$instance'"
         ext_out="$(build_stack_bundle pi-extra-extensions)" ||
@@ -477,9 +383,6 @@ in
         [ "$skills_out" = "$skills" ] ||
           fail "the skills build answered '$skills_out', expected the package output '$skills' (the source tree is '$store')"
 
-        # 2. Every reference a launch builds carries the explicit path: scheme and
-        #    names the SELECTED instance: the scheme is what keeps the answer the
-        #    package output instead of the whole source tree.
         [ -s "$refs" ] || fail "the launcher built no bundle at all"
         while IFS= read -r ref; do
           case "$ref" in
@@ -488,8 +391,6 @@ in
           esac
         done <"$refs"
 
-        # 3. Those outputs are what reaches the agent dir: a source-tree answer
-        #    would leave it with neither the extension tree nor a single skill.
         sudo() {
           while [ "$#" -gt 0 ] && [ "$1" = "-u" ]; do shift 2; done
           "$@"
@@ -510,9 +411,6 @@ in
         [ -f "$work/agent/skills/golang-code-style/SKILL.md" ] ||
           fail "the seeded agent dir carries no golang-code-style skill"
 
-        # 4. The source-tree answer is REFUSED, naming what the output was missing,
-        #    rather than seeded: a bare reference resolves through the repository
-        #    and there is no fallback for what comes back.
         stack_flake_ref() { printf '%s\n' "$instance"; }
         set +e
         refused="$(build_stack_bundle pi-extra-extensions 2>&1)"

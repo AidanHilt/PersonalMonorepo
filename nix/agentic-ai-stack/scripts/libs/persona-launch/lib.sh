@@ -1,64 +1,16 @@
 #include personas
 
-# A persona's launch settings (personas/<name>/launch.json -- schema and
-# semantics in personas/README.md): the launcher arguments this launch starts
-# from, an optional default workdir, and the persona's secret retrieval
-# definitions.
-#
-# The launcher applies them in TWO steps, because its own argument loop knows
-# what the caller asked for only once it has parsed:
-#
-#   launch_settings_argv NAME   BEFORE parsing -- validates the file and builds
-#                               the persona's default arguments in
-#                               LAUNCH_SETTINGS_ARGS, which the launcher parses
-#                               ahead of the caller's (`parse_args
-#                               "${LAUNCH_SETTINGS_ARGS[@]}" "$@"`), so a caller
-#                               flag always wins. The configured workdir is
-#                               validated here but neither created nor resolved.
-#   launch_workdir_default      AFTER parsing -- creates the configured default
-#   launch_secrets_retrieve     workdir when the caller gave no --workdir and
-#                               the configuration asks for creation, and
-#                               retrieves every configured secret the caller
-#                               did not supply, as PI_SANDBOX__SECRET__<NAME>.
-#
-# The schema itself is the personas library's persona_launch_problem, the one
-# copy of it: a file that fails it is refused before anything is retrieved or
-# created. Configuration is data, never code -- values are argv tokens,
-# string-replaced for exactly two placeholders and never eval'd, and only three
-# executables can ever run: jq (to read the file), coreutils' cat and the
-# keepass retrieval helper, all resolved by the launcher to Nix store paths.
-
-# The environment prefix a retrieved value travels under: the launcher's own
-# --secret namespace scan converts it to the bare NAME inside the session, so a
-# value never reaches an argument, a log line or a configuration file.
 # shellcheck disable=SC2034 # read by the launcher that includes this library
 LAUNCH_SECRET_ENV_PREFIX="PI_SANDBOX__SECRET__"
-# Where a retrieval's captured helper stderr is kept: created mode 0600 by
-# mktemp and never swept. A fixed literal, never read from the environment, so
-# a launch always writes the same private files at the one path a user can look
-# in. Their contents may be sensitive, so they are never printed or read back;
-# only a failure names the file.
 # shellcheck disable=SC2034 # read by the launcher that includes this library
 readonly LAUNCH_SECRET_STDERR_DIR="/tmp"
-# Every launcher flag a launch configuration may supply. --profile and
-# --workdir are deliberately absent: the profile decides WHICH persona's
-# configuration supplied these defaults, and a workdir belongs in the workdir
-# section.
 # shellcheck disable=SC2034 # read by the launcher that includes this library
 LAUNCH_SETTINGS_ALLOWED_FLAGS="--add, --clone, --secret, --name, --audit, --voice, --detached, --resume, --dry-run"
 
-# The three binaries this library runs are resolved by the launcher before it
-# calls in (flake.nix's start-agent prelude pins jq, coreutils' cat and the
-# keepass retrieval helper to store paths); these defaults keep a standalone
-# run working.
 : "${JQ_BIN:=jq}"
 : "${CAT_BIN:=cat}"
 : "${KEEPASS_RETRIEVE_BIN:=keepass-retrieve-secret}"
 
-# launch_config_value FILE EXPR WHERE: prints one string field of FILE, at jq
-# EXPR, refusing an embedded newline -- jq -r output is line-based, so a
-# newline inside a configured token would silently split it. WHERE names the
-# field in the refusal.
 # shellcheck disable=SC2329
 launch_config_value() {
   local file="$1" expr="$2" where="$3" value
@@ -73,9 +25,6 @@ launch_config_value() {
   printf '%s\n' "$value"
 }
 
-# launch_config_count FILE EXPR: the array length EXPR (a jq program such as
-# '.flags | length') evaluates to. An absent array is 0 -- jq's length of null --
-# and anything that is not a number is refused rather than used as a count.
 # shellcheck disable=SC2329
 launch_config_count() {
   local file="$1" expr="$2" count
@@ -90,9 +39,6 @@ launch_config_count() {
   printf '%s\n' "$count"
 }
 
-# launch_config_expand VALUE WHERE: substitutes exactly ${HOME} and
-# ${PERSONAL_MONOREPO_LOCATION} in a configured value and refuses any other
-# placeholder-shaped text. Configuration is never shell-evaluated.
 # shellcheck disable=SC2016,SC2329 # the ${...} tokens below are literal
 # patterns -- substituting placeholder text in configured values, never
 # expansions of this shell's own variables at pattern position.
@@ -111,9 +57,6 @@ launch_config_expand() {
   printf '%s\n' "$expanded"
 }
 
-# launch_caller_secret_requested NAME: whether the caller passed --secret for
-# NAME. An explicit caller value wins per NAME: the persona's configured
-# retrieval for that NAME is skipped entirely.
 # shellcheck disable=SC2329
 launch_caller_secret_requested() {
   local name="$1" arg
@@ -126,12 +69,6 @@ launch_caller_secret_requested() {
   return 1
 }
 
-# launch_settings_argv NAME: validates the persona's launch settings and builds
-# its default launcher arguments, in argv order, in LAUNCH_SETTINGS_ARGS. Sets
-# LAUNCH_SETTINGS_FILE, LAUNCH_SETTINGS_SECRETS, LAUNCH_WORKDIR_PATH and
-# LAUNCH_WORKDIR_CREATE. An absent file means no defaults at all, which is
-# valid; a file that fails persona_launch_problem is refused here, before
-# anything is retrieved or created.
 # shellcheck disable=SC2329
 launch_settings_argv() {
   local name="${1:?launch_settings_argv requires a persona name}"
@@ -232,10 +169,6 @@ launch_settings_argv() {
   return 0
 }
 
-# launch_workdir_default: points WORKDIR_FLAG at the configured default when the
-# caller gave no --workdir, creating the directory only when the configuration
-# asks for it. A caller-provided --workdir is never created -- the launcher's
-# own share_path_check requires it to exist and applies to it unchanged.
 # shellcheck disable=SC2329
 launch_workdir_default() {
   local resolved
@@ -255,15 +188,6 @@ launch_workdir_default() {
   echo "==> Using the configured default workdir $resolved" >&2
 }
 
-# launch_secrets_retrieve: runs each configured retrieval the caller did not
-# override and exports its value as PI_SANDBOX__SECRET__<NAME>, which the
-# launcher's own --secret namespace scan then picks up. The value arrives on
-# the helper's stdout and is never written to a file; the helper's own stderr
-# goes to a private mode-0600 file that is kept after success and failure
-# alike. Only the two pinned executables can run: coreutils' cat, and the
-# keepass helper, accepted only from a Nix store path -- the store is immutable
-# and written only by the build daemon, so a writable directory can never stand
-# in for it.
 # shellcheck disable=SC2329
 launch_secrets_retrieve() {
   local name source count i next arg arg_count a value status stderr_file keepass_bin retrieved=0

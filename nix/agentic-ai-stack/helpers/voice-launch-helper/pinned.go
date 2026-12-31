@@ -9,28 +9,15 @@ import (
 )
 
 const (
-	// openBinary is the only executable this helper ever runs. macOS's own
-	// Launch Services front end, never taken from a request.
 	openBinary = "/usr/bin/open"
 
-	// appBundleName is the bundle the pinned pi-extra-extensions output
-	// carries; --app names it inside storeRootPrefix.
 	appBundleName = "Picrophone.app"
 
-	// ttsBinaryName is the picrophone CLI that ships in the same directory as
-	// the app bundle. --app's own directory is where it is looked up, so a
-	// request never names an executable.
 	ttsBinaryName = "picrophone"
 )
 
-// storeRootPrefix constrains --app to the read-only Nix store, so the app can
-// never live somewhere the sandboxed `pi` account could rewrite. A variable
-// only so a test can point it at a fixture; nothing at run time changes it.
 var storeRootPrefix = "/nix/store"
 
-// validateAppBundle resolves --app and refuses anything the sandboxed
-// account could have written: it has to be the named bundle, inside
-// storeRoot, symlink-free, and not group- or other-writable.
 func validateAppBundle(path, storeRoot string) (string, error) {
 	if path == "" {
 		return "", errors.New("--app is required")
@@ -71,8 +58,6 @@ func validateAppBundle(path, storeRoot string) (string, error) {
 	return real, nil
 }
 
-// validateOpenBinary refuses an open(1) that is a symlink or writable by
-// anyone but its owner.
 func validateOpenBinary(path string) error {
 	fi, err := os.Lstat(path)
 	if err != nil {
@@ -90,8 +75,6 @@ func validateOpenBinary(path string) error {
 	return nil
 }
 
-// validateTTSBinary resolves the picrophone CLI beside the pinned app and
-// refuses anything the sandboxed account could have written.
 func validateTTSBinary(path, storeRoot string) (string, error) {
 	if path == "" {
 		return "", errors.New("the picrophone tts binary was not named")
