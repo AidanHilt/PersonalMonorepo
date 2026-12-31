@@ -32,7 +32,7 @@ that looks real enough to paste over by accident.**
 |---|---|
 | `AGENTS.md` | The DM persona's behavioral guidelines (PF2e encounter/mechanics/campaign-assistant framing). Deliberately short — this is a seed, not a procedure document. |
 | `settings.json` | Provider/model/compaction settings. Differs from the work tree's only in the default model (`ollama-cloud/glm-5.3-flash` here, `codex-failover/auto` there) and in having no `enabledModels` scope. |
-| `models.json` | Custom provider catalogue: the `bbd-local` llama.cpp endpoint (`apiKey` is `$LLAMA_API_KEY` interpolation, never a value). |
+| `models.json` | Custom OpenAI-compatible provider catalogue (`apiKey` is environment interpolation, never a value). |
 | `extensions/pi-permission-system/config.json` | The allow/ask/deny policy for `@gotgenes/pi-permission-system`, starting from the work tree's and pruned of its Nix-tooling allows. |
 | `extensions/nono-sandbox/index.ts` | Sandbox-denial detection/guidance — copied unchanged from the work tree (sandbox-denial UX is persona-independent). |
 | `skills/nono-sandbox/SKILL.md` | The same denial-diagnosis skill, copied unchanged. |

@@ -19,7 +19,7 @@ that looks real enough to paste over by accident.**
 |---|---|
 | `AGENTS.md` | Fallback behavioral guidelines, used only if the mounted project has no AGENTS.md of its own. |
 | `settings.json` | Provider/model/compaction settings, including the `codex-failover/auto` default and the `enabledModels` cycling scope. |
-| `models.json` | Custom provider catalogue: the `bbd-local` llama.cpp endpoint (`apiKey` is `$LLAMA_API_KEY` interpolation, never a value). |
+| `models.json` | Custom OpenAI-compatible provider catalogue (`apiKey` is environment interpolation, never a value). |
 | `extensions/codex-failover-router/index.ts` | Virtual model `codex-failover/auto`: Codex primary, automatic Ollama Cloud fallback while the ChatGPT usage window is exhausted. |
 | `extensions/message-inbox/index.ts`, `extensions/message-inbox/inbox.mjs` | Best-effort inbox: publishes every message file appearing in `/tmp/pi-agent-messages` into the session as a `message-inbox` custom message. See the stack README's "Message inbox" for the protocol and IMPLEMENTERS.md for the implementation. |
 | `extensions/pi-permission-system/config.json` | The actual allow/ask/deny policy for `@gotgenes/pi-permission-system`. |
