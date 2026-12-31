@@ -314,6 +314,15 @@ run_create() {
     print_status "docs paths (no checks apply): ${DOCS_FILES[*]}"
   fi
 
+  # JavaScript has no checker here, so a flake-owned .js/.mjs/.cjs path emits no
+  # check of its own -- the enclosing flake's aggregate covers the change. It is
+  # reported for visibility rather than left to look like an unrecognized file
+  # type, and a JavaScript path outside any flake still reaches the
+  # UNKNOWN_PATHS warning above.
+  if [[ ${#FLAKE_OWNED_ASSETS[@]} -gt 0 ]]; then
+    print_status "flake-owned JavaScript (covered by the enclosing flake's agent-validate aggregate): ${FLAKE_OWNED_ASSETS[*]}"
+  fi
+
   if ! any_checks_emitted; then
     print_warning "No recognized file types in --paths; the dispatched agent-validate run will have no checks beyond the artifact write unless the actual changes differ."
   fi

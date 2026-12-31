@@ -560,6 +560,24 @@ scripts:
   is unchanged. Directory overrides are unaffected: `classify_dir`'s `find`
   visits only the check-bearing extensions, so Markdown below a directory is
   neither classified as docs nor reported as unknown.
+- **JavaScript has no check of its own, only an owner.** `.js`, `.mjs` and
+  `.cjs` files classify into `FLAKE_OWNED_ASSETS` when a flake root owns them,
+  and `agent-plan-create` reports them as `flake-owned JavaScript (covered by
+  the enclosing flake's agent-validate aggregate): <list>`. There is no
+  JavaScript profile: nothing in this repo lints or tests JavaScript on its
+  own (there is no node toolchain in `required_tools_for_profiles`), so
+  claiming a `node --test` or eslint check would name a check that never runs.
+  What covers this repo's JavaScript — the `*.test.mjs` suites under
+  `nix/agentic-ai-stack` — is that flake's `checks.<system>.agent-validate`
+  aggregate, which is selected because `record_flake_ownership` runs for every
+  file before the extension `case`: a JavaScript-only change therefore still
+  requires `nix` and still builds the owning flake's aggregate. Outside a flake
+  there is neither an aggregate nor a check, so such a file stays in
+  `UNKNOWN_PATHS` and keeps its warning. Directory overrides behave as for
+  Markdown: `classify_dir`'s `find` visits only the check-bearing extensions,
+  so JavaScript below a directory is neither classified as a flake-owned asset
+  nor reported as unknown (the flake roots under the directory are still
+  discovered by the separate `flake.nix` search).
 - **Terraform-or-OpenTofu.** `.tf` directories are formatted and validated
   by whichever of `terraform` or OpenTofu's `tofu` is on `PATH`:
   `tf_binary` prefers `terraform` and falls back to `tofu` (printing
