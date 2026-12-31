@@ -78,6 +78,43 @@
             inherit drv;
           };
 
+        # --- assembled shell apps ------------------------------------------
+        # Every shell app is built from the stack's own include libraries under
+        # scripts/libs/ (one directory per library, each holding a lib.sh),
+        # through nix/scripts' exported assembler: a script's `#include <library>`
+        # lines are resolved here, at build time, in dependency-first order, so
+        # the shared shell code lives in one cohesive file per subject instead of
+        # being copy-pasted between wrappers. The checkout copies of the scripts
+        # are therefore not runnable on their own -- `nix run .#<app>` is the
+        # entry point (the launcher still reads gen-profile.sh, profiles/ and
+        # config/ from the checkout at run time). lib-common.sh sources the same
+        # library set for the standalone harnesses.
+        stackLibraryDir = ./scripts/libs;
+
+        # mkStackApp NAME PRELUDE RUNTIME-INPUTS SCRIPT: one
+        # writeShellApplication whose body is PRELUDE (the store paths the app
+        # is built against) followed by SCRIPT's assembled text. Any include
+        # typo, cycle or duplicate function definition fails evaluation here.
+        mkStackApp =
+          {
+            name,
+            prelude ? "",
+            runtimeInputs ? [ ],
+            script,
+          }:
+          mkAppWithDrv {
+            drv = pkgs.writeShellApplication {
+              inherit name runtimeInputs;
+              text =
+                prelude
+                + scripts.lib.assembleScript {
+                  inherit name;
+                  text = builtins.readFile script;
+                  customLibraryDir = stackLibraryDir;
+                };
+            };
+          };
+
         # Checks live in checks/nix/, one module per subject, each a function of
         # `checkModuleArgs` returning an attrset of check name -> derivation for
         # `checks.<system>`. Discovery is a sorted directory listing, so the merge
@@ -193,142 +230,125 @@
         // helperPackages;
 
         apps = {
-          start-agent = mkAppWithDrv {
-            # TODO(scripts-lib): migrate to scripts.lib.mkScript (nix/scripts flake) so shared libs/#include can be used
-            drv = pkgs.writeShellApplication {
-              name = "start-agent";
-              # lib-common.sh's share_grant/share_release use `setfacl` and `find`
-              # on Linux; macOS's `chmod +a` equivalent needs no extra package.
-              runtimeInputs = [
-                pkgs.jq
-                pkgs.git
-                self.packages.${system}.approval-helper
-                pkgs.coreutils
-                pkgs.findutils
-              ]
-              ++ pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.acl ];
-              text = ''
-                export PI_STACK_NONO_BIN=${pkgsUnstable.nono}/bin/nono
-                export PI_STACK_PI_BIN=${pkgsUnstable.pi-coding-agent}/bin/pi
-                export PI_STACK_JQ_BIN=${pkgs.jq}/bin/jq
-                export PI_STACK_APPROVAL_HELPER_BIN=${self.packages.${system}.approval-helper}/bin/approval-helper
-                export PI_STACK_VOICE_LAUNCH_HELPER_BIN=${
-                  self.packages.${system}.voice-launch-helper
-                }/bin/voice-launch-helper
-                export PI_STACK_EXTRA_PKGS="${pkgs.lib.concatMapStringsSep " " (p: "${p}") extraPackages}"
-                export PI_STACK_EXTRA_PATH="${pkgs.lib.makeBinPath extraPackages}"
-              ''
-              + builtins.readFile ./scripts/start-agent.sh;
-            };
+          start-agent = mkStackApp {
+            name = "start-agent";
+            # The share libraries use `setfacl` and `find` on Linux; macOS's
+            # `chmod +a` equivalent needs no extra package.
+            runtimeInputs = [
+              pkgs.jq
+              pkgs.git
+              self.packages.${system}.approval-helper
+              pkgs.coreutils
+              pkgs.findutils
+            ]
+            ++ pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.acl ];
+            prelude = ''
+              export PI_STACK_NONO_BIN=${pkgsUnstable.nono}/bin/nono
+              export PI_STACK_PI_BIN=${pkgsUnstable.pi-coding-agent}/bin/pi
+              export PI_STACK_JQ_BIN=${pkgs.jq}/bin/jq
+              export PI_STACK_APPROVAL_HELPER_BIN=${self.packages.${system}.approval-helper}/bin/approval-helper
+              export PI_STACK_VOICE_LAUNCH_HELPER_BIN=${
+                self.packages.${system}.voice-launch-helper
+              }/bin/voice-launch-helper
+              export PI_STACK_EXTRA_PKGS="${pkgs.lib.concatMapStringsSep " " (p: "${p}") extraPackages}"
+              export PI_STACK_EXTRA_PATH="${pkgs.lib.makeBinPath extraPackages}"
+            '';
+            script = ./scripts/start-agent.sh;
           };
 
           # nix run .#ps -> scripts/ps.sh: lists every live nono session. Every
           # session shares ONE nono XDG_STATE_HOME, so this is a single `nono ps`.
-          ps = mkAppWithDrv {
-            drv = pkgs.writeShellApplication {
-              name = "pi-sandbox-ps";
-              runtimeInputs = [
-                pkgs.jq
-                pkgs.coreutils
-              ];
-              text = ''
-                export PI_STACK_NONO_BIN=${pkgsUnstable.nono}/bin/nono
-              ''
-              + builtins.readFile ./scripts/ps.sh;
-            };
+          ps = mkStackApp {
+            name = "pi-sandbox-ps";
+            runtimeInputs = [
+              pkgs.jq
+              pkgs.coreutils
+            ];
+            prelude = ''
+              export PI_STACK_NONO_BIN=${pkgsUnstable.nono}/bin/nono
+            '';
+            script = ./scripts/ps.sh;
           };
 
           # nix run .#attach [-- <name>] -> scripts/attach.sh: attaches to an
           # existing session. <name> is optional when exactly one MAIN session is live.
-          attach = mkAppWithDrv {
-            drv = pkgs.writeShellApplication {
-              name = "pi-sandbox-attach";
-              runtimeInputs = [
-                pkgs.jq
-                pkgs.coreutils
-              ];
-              text = ''
-                export PI_STACK_NONO_BIN=${pkgsUnstable.nono}/bin/nono
-              ''
-              + builtins.readFile ./scripts/attach.sh;
-            };
+          attach = mkStackApp {
+            name = "pi-sandbox-attach";
+            runtimeInputs = [
+              pkgs.jq
+              pkgs.coreutils
+            ];
+            prelude = ''
+              export PI_STACK_NONO_BIN=${pkgsUnstable.nono}/bin/nono
+            '';
+            script = ./scripts/attach.sh;
           };
 
           # nix run .#stop [-- <name>] -> scripts/stop.sh: stops a run and
           # releases its live-shared paths. <name> is optional when exactly one
           # candidate (live session, or leftover crashed-launch bookkeeping)
           # exists.
-          stop = mkAppWithDrv {
-            drv = pkgs.writeShellApplication {
-              name = "pi-sandbox-stop";
-              # lib-common.sh's share_release undoes start-agent.sh's live file
-              # sharing: `setfacl` plus `find` on Linux.
-              runtimeInputs = [
-                pkgs.jq
-                pkgs.coreutils
-                pkgs.findutils
-              ]
-              ++ pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.acl ];
-              text = ''
-                export PI_STACK_NONO_BIN=${pkgsUnstable.nono}/bin/nono
-              ''
-              + builtins.readFile ./scripts/stop.sh;
-            };
+          stop = mkStackApp {
+            name = "pi-sandbox-stop";
+            # The share library's share_release undoes start-agent.sh's live file
+            # sharing: `setfacl` plus `find` on Linux.
+            runtimeInputs = [
+              pkgs.jq
+              pkgs.coreutils
+              pkgs.findutils
+            ]
+            ++ pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.acl ];
+            prelude = ''
+              export PI_STACK_NONO_BIN=${pkgsUnstable.nono}/bin/nono
+            '';
+            script = ./scripts/stop.sh;
           };
 
-          shell = mkAppWithDrv {
-            drv = pkgs.writeShellApplication {
-              name = "pi-sandbox-shell";
-              # lib-common.sh's share_grant/share_release re-share this run's paths
-              # and release them: `setfacl` plus `find` on Linux.
-              runtimeInputs = [
-                pkgs.jq
-                pkgs.coreutils
-                pkgs.findutils
-                self.packages.${system}.approval-helper
-              ]
-              ++ pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.acl ];
-              text = ''
-                export PI_STACK_NONO_BIN=${pkgsUnstable.nono}/bin/nono
-                export PI_STACK_JQ_BIN=${pkgs.jq}/bin/jq
-                export PI_STACK_APPROVAL_HELPER_BIN=${self.packages.${system}.approval-helper}/bin/approval-helper
-                export PI_STACK_BASH_BIN=${pkgs.bashInteractive}/bin/bash
-                export PI_STACK_EXTRA_PKGS="${pkgs.lib.concatMapStringsSep " " (p: "${p}") extraPackages}"
-                export PI_STACK_EXTRA_PATH="${pkgs.lib.makeBinPath extraPackages}"
-              ''
-              + builtins.readFile ./scripts/shell.sh;
-            };
+          shell = mkStackApp {
+            name = "pi-sandbox-shell";
+            # The share library's share_grant/share_release re-share this run's
+            # paths and release them: `setfacl` plus `find` on Linux.
+            runtimeInputs = [
+              pkgs.jq
+              pkgs.coreutils
+              pkgs.findutils
+              self.packages.${system}.approval-helper
+            ]
+            ++ pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.acl ];
+            prelude = ''
+              export PI_STACK_NONO_BIN=${pkgsUnstable.nono}/bin/nono
+              export PI_STACK_JQ_BIN=${pkgs.jq}/bin/jq
+              export PI_STACK_APPROVAL_HELPER_BIN=${self.packages.${system}.approval-helper}/bin/approval-helper
+              export PI_STACK_BASH_BIN=${pkgs.bashInteractive}/bin/bash
+              export PI_STACK_EXTRA_PKGS="${pkgs.lib.concatMapStringsSep " " (p: "${p}") extraPackages}"
+              export PI_STACK_EXTRA_PATH="${pkgs.lib.makeBinPath extraPackages}"
+            '';
+            script = ./scripts/shell.sh;
           };
 
-          gen-kubeconfig = mkAppWithDrv {
-            # TODO(scripts-lib): migrate to scripts.lib.mkScript (nix/scripts flake) so shared libs/#include can be used
-            drv = pkgs.writeShellApplication {
-              name = "gen-kubeconfig";
-              runtimeInputs = [
-                pkgs.kubectl
-                pkgs.jq
-              ];
-              text = builtins.readFile ./scripts/gen-kubeconfig.sh;
-            };
+          gen-kubeconfig = mkStackApp {
+            name = "gen-kubeconfig";
+            runtimeInputs = [
+              pkgs.kubectl
+              pkgs.jq
+            ];
+            script = ./scripts/gen-kubeconfig.sh;
           };
 
           # nix run .#update-pi-extensions -> refreshes extensions/package-lock.json
           # and fills in unset hashes in extensions/git-extensions.nix.
           # Requires network access.
-          update-pi-extensions = mkAppWithDrv {
-            # TODO(scripts-lib): migrate to scripts.lib.mkScript (nix/scripts flake) so shared libs/#include can be used
-            drv = pkgs.writeShellApplication {
-              name = "update-pi-extensions";
-              runtimeInputs = [
-                pkgs.nodejs-slim_24
-                pkgs.nix-prefetch-github
-                pkgs.nix
-                pkgs.gnused
-                pkgs.gnugrep
-                pkgs.prefetch-npm-deps
-              ];
-              text = builtins.readFile ./scripts/update-pi-extensions.sh;
-            };
+          update-pi-extensions = mkStackApp {
+            name = "update-pi-extensions";
+            runtimeInputs = [
+              pkgs.nodejs-slim_24
+              pkgs.nix-prefetch-github
+              pkgs.nix
+              pkgs.gnused
+              pkgs.gnugrep
+              pkgs.prefetch-npm-deps
+            ];
+            script = ./scripts/update-pi-extensions.sh;
           };
         };
 

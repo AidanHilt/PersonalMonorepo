@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Standalone regression harness for lib-common.sh's macOS live-share ACL
-# traversal (share_darwin_acl, reached through share_grant/share_release).
+# Standalone regression harness for the stack's macOS live-share ACL traversal
+# (`share_darwin_acl`, reached through share_grant/share_release in
+# scripts/libs/share/lib.sh).
 #
 # Wired into the flake as the `share-cleanup` check
-# (checks/nix/share-cleanup.nix), which lays this file and scripts/lib-common.sh
-# out in the repository layout REPO_ROOT is derived from and runs it there.
+# (checks/nix/share-cleanup.nix), which lays this file, the source-side
+# aggregator scripts/lib-common.sh and scripts/libs/ out in the repository
+# layout REPO_ROOT is derived from and runs it there.
 # Standalone it needs bash, coreutils and findutils; run it directly with
 #
 #   bash nix/agentic-ai-stack/tests/share-cleanup.test.sh

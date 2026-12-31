@@ -899,37 +899,77 @@ take no session name at all and are unaffected.
 
 ## Session wrappers
 
-### `scripts/lib-common.sh`
+### `scripts/libs/` — the shared shell libraries
 
-A small, `source`d-only helper shared by every script
-(`start-agent.sh`, `ps.sh`, `attach.sh`, `stop.sh`,
-`shell.sh`). Provides `resolve_or_die`/`resolve_stack_bin`,
-`SESSIONS_ROOT=/tmp/pi-sessions` (overridable via
-`PI_STACK_SESSIONS_ROOT` — transient, per-session bookkeeping only, see
-"Per-session state layout" above), `FIXED_AGENT_DIR`/`FIXED_PI_HOME`/
-`FIXED_WEB_SEARCH_FILE` (the work profile's persistent agent dir, their
-shared parent, and the shared web-search config file — see
-"Fixed agent dir" above), `agent_dir_for` (the single authority on
-per-profile agent dirs: `work` -> `FIXED_AGENT_DIR`, `dm` ->
-`$FIXED_PI_HOME/agent-dm`, anything else a hard error rather than a
-silent fall-back to work), `profile_flag_write`/`profile_flag_read`
-(records/reads `RUN_DIR/profile-flag`, the per-run record of which
-profile a session was launched with — `profile_flag_read` falls back to
-`work` when the file is absent so a pre-existing run keeps behaving
-exactly as it did), `PI_USER_HOME` (the `pi` user's actual home,
-`/var/lib/pi`, assigned to the sandboxed process's `HOME` — see
-"Sandbox `HOME` and the Go toolchain env" above), `validate_run_name`
-(anchors a run name to
-`^[A-Za-z0-9._-]+$`, rejecting path traversal), `require_run_dir`,
-`nono_state_dir` (the single, shared nono `XDG_STATE_HOME` — see "Single
-nono state dir" above), `nono_state_wipe_preserving_audit`,
-`nono_any_session_running`, `nono_list_live_sessions`/
-`nono_list_live_main_sessions`, `resolve_name_or_auto` (see "Auto-select"
-above), `resolve_ca_bundle`, `resolve_shell_env_grants` (resolves
-`start-agent.sh`'s `/etc/profile`/`/etc/bashrc`-and-whatever-they-source
-grants to their real, symlink-free targets at launch time — see
-"Launcher" below), `nono_session_running`, and the
-live-file-sharing primitives described below.
+Every stack script is ASSEMBLED at build time: its text carries `#include
+<library>` directives, and `flake.nix`'s `mkStackApp` resolves them through
+`nix/scripts`' exported assembler (`scripts.lib.assembleScript`, with
+`customLibraryDir = ./scripts/libs`), inlining each library once in
+dependency-first order ahead of the script body. The layout is
+`scripts/libs/<subject>/lib.sh`, one directory per subject:
+
+- `stack-paths` — `PERSONAL_MONOREPO_LOCATION` (required, checked where it is
+  first read) and `STACK_DIR`; `SESSIONS_ROOT=/tmp/pi-sessions` (overridable via
+  `PI_STACK_SESSIONS_ROOT` — transient, per-session bookkeeping only, see
+  "Per-session state layout" above).
+- `agent-dirs` — `PI_USER_HOME` (the `pi` user's actual home, `/var/lib/pi`,
+  assigned to the sandboxed process's `HOME` — see "Sandbox `HOME` and the Go
+  toolchain env" above), `NIX_COMMAND_HOME`, `FIXED_AGENT_DIR`/`FIXED_PI_HOME`/
+  `FIXED_WEB_SEARCH_FILE` (the work profile's persistent agent dir, their
+  shared parent, and the shared web-search config file — see "Fixed agent dir"
+  above), and `agent_dir_for` (the single authority on per-profile agent dirs:
+  `work` -> `FIXED_AGENT_DIR`, `dm` -> `$FIXED_PI_HOME/agent-dm`, anything else a
+  hard error rather than a silent fall-back to work).
+- `session` — process and session handling: `resolve_or_die`/`resolve_stack_bin`,
+  `validate_run_name` (anchors a run name to `^[A-Za-z0-9._-]+$`, rejecting path
+  traversal), `require_run_dir`, `nono_state_dir` (the single, shared nono
+  `XDG_STATE_HOME` — see "Single nono state dir" above),
+  `nono_state_wipe_preserving_audit`, `nono_any_session_running`,
+  `nono_list_live_sessions`/`nono_list_live_main_sessions`, `resolve_name_or_auto`
+  (see "Auto-select" above), `nono_session_running`, `resolve_ca_bundle`,
+  `resolve_shell_env_grants` (resolves `/etc/profile`/`/etc/bashrc`-and-whatever-
+  they-source grants to their real, symlink-free targets at launch time), plus
+  the host-side helper startup every launch path shares (`helper_log_path`,
+  `start_approval_helper` — see "Launcher and approval helper" below).
+- `share` — the live-file-sharing primitives (`share_path_check`,
+  `share_grant`, `share_release` and the macOS ACL helpers behind them), see
+  "Live-share ACLs" below.
+- `session-bookkeeping` — `profile_flag_write`/`profile_flag_read`
+  (records/reads `RUN_DIR/profile-flag`, the per-run record of which profile a
+  session was launched with — `profile_flag_read` falls back to `work` when the
+  file is absent so a pre-existing run keeps behaving exactly as it did) and
+  `share_record_paths`/`share_read_paths`/`share_write_workdir_path`/
+  `share_read_workdir_path`.
+- `git-env` — `git_safe_dir_env`/`git_author_identity_env` and the
+  `GIT_CONFIG_*` bookkeeping behind them.
+- `helm-repos` — the `HELM_*` constants and `helm_seed_repositories`/
+  `helm_repositories_yaml`, see "Helm config/cache and chart repositories"
+  above.
+- `pi-writes` — `write_as_pi`.
+- `picrophone-socket` — `PICROPHONE_SOCKET_DIR` and the socket-directory ACL
+  logic, see "Voice input (`picrophone`, macOS only)" below.
+- `launcher-help`, `launcher-args`, `launcher-prepare`, `launcher-voice`,
+  `launcher-detached` — the launcher's own cohesive blocks (`--help` text,
+  argument handling, the `pi`-owned seeding plus the `--dry-run` report, the
+  voice helper launch, and the generated `--detached` supervisor/wrapper).
+
+`scripts/lib-common.sh` remains the SOURCE-SIDE aggregator: it `.`-sources the
+same libraries, in the same dependency order, resolved from its own directory,
+for the standalone harnesses that need them outside an assembled script
+(`tests/share-cleanup.test.sh`, and the checks that exercise one helper in
+isolation). Nothing in the shipped apps sources it — a library's `#include`
+lines are inert when it is sourced, which is why that list has to be the full
+dependency order. It deliberately does NOT source `picrophone-socket`: nothing
+on a shutdown path may so much as know that directory's name.
+
+Because a library is inlined into several apps, each of its functions carries
+`# shellcheck disable=SC2329` ("never invoked") — the app that owns the call
+site is not necessarily the one being built.
+
+Where the rest of this document names `scripts/lib-common.sh`'s `<symbol>`, the
+definition lives in the `scripts/libs/<subject>/lib.sh` listed above; the
+aggregator only re-exports it, so the name still resolves for a standalone
+harness.
 
 ### `scripts/ps.sh` (`nix run .#ps`)
 
@@ -2011,10 +2051,19 @@ Current modules:
 | `share-cleanup.nix` | `share-cleanup` |
 | `picrophone-socket-checks.nix` | `picrophone-socket-dir`, `picrophone-socket-acl` |
 | `launcher-checks.nix` | `voice-flag` |
+| `helpers.nix` | `helpers` |
 | `extension-checks.nix` | `picrophone-lockfile`, `picrophone-platform-gating`, `extension-bundle-modes` |
 | `extension-patch-checks.nix` | `extension-patch-discovery`, `extension-patch-validation`, `extension-patch-exports` |
 | `picrophone-host-checks.nix` | `picrophone-open-diagnostics`, `picrophone-tts-diagnostics`, `picrophone-tts-playback`, `picrophone-voice-launch` |
 | `picrophone-voice-checks.nix` | `picrophone-wake-phrases`, `picrophone-ack-timer`, `picrophone-voice-settings`, `picrophone-follow-up-window` |
+
+`checks/nix/` modules that assert something about a stack SCRIPT's text assemble
+it at eval time (`self.inputs.scripts.lib.assembleScript { ... customLibraryDir
+= ../../scripts/libs; }`) instead of reading the checkout copy: the `#include`
+directives are only resolved there, so a content assertion against the
+unassembled file would either miss the library it is about or match nothing at
+all. Assembling in the check, rather than consuming the built app, keeps the
+check's own `PATH` -- and so `launcher-checks`'s `uname` shims -- in charge.
 
 `checks/javascript/` holds the test programs a `node --test` fixture copies
 into its build directory: `open-diagnostics.test.mjs`, `voice-launch.test.mjs`,
@@ -2026,7 +2075,8 @@ fixture `cp`s the test in and leaves the payload to be written from the
 bundle, from the passthru export it pins. `tests/` still holds
 the two harnesses that predate this layout: `message-inbox.test.mjs` (plain
 `.mjs`, run as-is) and `share-cleanup.test.sh`, whose `share-cleanup` fixture
-reproduces the repository layout it derives its own root from.
+reproduces the repository layout it derives its own root from (the harness, the
+source-side `lib-common.sh` aggregator and `scripts/libs/` beside it).
 
 `checks/fixtures/` holds fixture TREES a check imports at EVAL time, which no
 derivation can create for it: today the patch trees the `extension-patch-*`
@@ -2188,7 +2238,9 @@ Fixtures:
   never uses `sendUserMessage`.
 
 - `picrophone-socket-dir` — the launcher half of the voice-socket grant. It
-  reads `PICROPHONE_SOCKET_DIR` out of `scripts/start-agent.sh` and asserts
+  reads `PICROPHONE_SOCKET_DIR` out of the build-time assembled
+  `start-agent.sh` (the checkout copy's `#include` lines resolved, so the
+  library that defines it is inlined) and asserts
   the shared base grants `filesystem.unix_socket_dir_bind` on exactly that
   path, macOS-gated, and that neither persona file re-declares it (the
   launcher's directory and the sandbox's grant drifting
@@ -2206,7 +2258,8 @@ Fixtures:
   unavailable to the build, so the launcher's two ACL primitives are replaced
   with a simulated entry list (`/bin/ls -lde` output) and a recorder that
   replays `+a`/`-a#` against it; every function of the preparation path is
-  EXTRACTED from `start-agent.sh` by name and the real decision logic runs.
+  EXTRACTED from the assembled `start-agent.sh` by name and the real decision
+  logic runs.
   Covered: a voice launch grants exactly the two entries and leaves other
   principals' entries alone; a repeat launch issues no chmod at all; a stale,
   wider entry for the invoking user is replaced rather than kept; a launch
@@ -2222,16 +2275,20 @@ Fixtures:
   `sudo`, `nono`, `chmod`, `ls` or host launcher is ever executed.
 - `voice-flag` — pins the launcher's `--voice` opt-in and the removal of
   nono's LaunchServices opt-in (see "Voice input (`picrophone`, macOS only)"
-  above). It invokes the REAL `scripts/start-agent.sh` with `--dry-run` (no
+  above). It invokes the REAL launcher with `--dry-run` (no
   sudo, no nono, no helper) against a stub monorepo root, stub `PI_STACK_*_BIN`
   paths and a throwaway git repo, and shims `uname` so BOTH platform branches
-  are covered on either build host: the default launch reports voice off and
+  are covered on either build host. The launcher it runs is the BUILD-TIME
+  assembled text (`scripts.lib.assembleScript` over `scripts/libs/`, assembled
+  in the check rather than through the built app, so the check's own `uname`
+  shims stay ahead of the app's pinned `PATH`): the default launch reports
   puts no `--allow-launch-services` on the resolved nono command line, `--voice`
   reports the host-side helper and still puts nothing on that line, a
   non-Darwin host refuses `--voice` with a macOS-only error before any grant
   work, and `--voice --detached` is refused. It also greps the launcher, the
   shell and the shared library for any trace of `--allow-launch-services`/
-  `launch_services_flag`, greps all three profile files for
+  `launch_services_flag`, greps the shell and the shared libraries for the
+  same, greps all three profile files for
   `allow_launch_services`, and pins the launch wiring at the source level:
   the helper block sits inside the foreground branch, starts with
   `--info-file`/`--parent-pid`, is handed the
@@ -2435,7 +2492,7 @@ Fixtures:
   paths exist in the built `pi-extra-extensions` bundle and are executable
   (`picrophone-darwin` is an os-gated optional dependency, so a Linux bundle
   has neither path); (b) on every platform, the launcher's own
-  `seed_bundle_as_pi` is EXTRACTED from `start-agent.sh` (`awk` over the
+  `seed_bundle_as_pi` is EXTRACTED from the assembled `start-agent.sh` (`awk` over the
   function, plus a `sudo` shim that drops `-u pi`) and run hermetically
   against a store-like source (`0555` binaries, `0444` data, read-only
   directories) over a destination that already carries a `0644` binary from
@@ -2474,8 +2531,10 @@ Fixtures:
   behaviour is the aggregate building `pi-extra-extensions`; this check pins the
   composition. Empty marker derivation.
 - `share-cleanup` — the standalone `tests/share-cleanup.test.sh` harness over
-  `scripts/lib-common.sh`'s macOS live-share ACL traversal. The build lays the
-  harness and `lib-common.sh` out in the same relative tree the harness derives
+  `scripts/libs/share/lib.sh`'s macOS live-share ACL traversal (reached through
+  `share_grant`/`share_release`, which `lib-common.sh` re-exports). The build
+  lays the harness, that aggregator and `scripts/libs/` out in the same relative
+  tree the harness derives
   its own repository root from (`nix/agentic-ai-stack/{tests,scripts}`), then
   runs it with `bash`. Its stub binaries are written with
   `#!/usr/bin/env bash`, which a sandboxed Linux build has no `/usr/bin/env`

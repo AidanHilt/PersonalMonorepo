@@ -11,9 +11,23 @@
 
 let
   helpersDir = ../../helpers;
-  launcher = ../../scripts/start-agent.sh;
-  shellScript = ../../scripts/shell.sh;
-  commonLib = ../../scripts/lib-common.sh;
+  # The BUILD-TIME assembled text (see flake.nix's mkStackApp): the checkout
+  # copies carry `#include` directives, so the launcher's fd/log discipline and
+  # its generated wrapper only exist once assembled.
+  assemble =
+    name: script:
+    self.inputs.scripts.lib.assembleScript {
+      inherit name;
+      text = builtins.readFile script;
+      customLibraryDir = ../../scripts/libs;
+    };
+  launcherSrc = ../../scripts/start-agent.sh;
+  shellSrc = ../../scripts/shell.sh;
+  launcher = pkgs.writeText "start-agent-assembled.sh" (assemble "start-agent" launcherSrc);
+  shellScript = pkgs.writeText "shell-assembled.sh" (assemble "shell" shellSrc);
+  # The one library that starts the approval helper.
+  commonLib = ../../scripts/libs/session/lib.sh;
+  libsDir = ../../scripts/libs;
   flakeFile = ../../flake.nix;
   packageChecks = ./package-checks.nix;
   approvalMain = ../../helpers/approval-helper/main.go;
@@ -53,8 +67,11 @@ in
 
         helpers=${helpersDir}
         launcher=${launcher}
+        launcher_src=${launcherSrc}
         shell_sh=${shellScript}
+        shell_src=${shellSrc}
         common_sh=${commonLib}
+        libs=${libsDir}
         flake=${flakeFile}
         package_checks=${packageChecks}
         approval_main=${approvalMain}
@@ -109,14 +126,12 @@ in
         # stdout, so exactly one place may start it, and that place discards fd 1
         # and logs only fd 2.
         grep -Fq '"$APPROVAL_HELPER_BIN" --ui auto --info-file "$info_file"' "$common_sh" ||
-          fail "lib-common.sh no longer starts the approval helper through one interface"
+          fail "the session library no longer starts the approval helper through one interface"
         grep -Fq '>/dev/null 2>>"$log_file" &' "$common_sh" ||
-          fail "lib-common.sh no longer discards the approval helper's stdout while logging its stderr"
-        for script in "$launcher" "$shell_sh"; do
-          if grep -Fq '"$APPROVAL_HELPER_BIN" --ui auto' "$script"; then
-            fail "$(basename "$script") execs the approval helper directly instead of via lib-common.sh's start_approval_helper"
-          fi
-        done
+          fail "the session library no longer discards the approval helper's stdout while logging its stderr"
+        helper_starts="$(grep -R -h -F '"$APPROVAL_HELPER_BIN" --ui auto' "$libs" "$launcher_src" "$shell_src" | wc -l)"
+        [ "$helper_starts" -eq 1 ] ||
+          fail "the approval helper is started directly in $helper_starts place(s) instead of only through the session library's start_approval_helper"
         for script in "$launcher" "$shell_sh" "$common_sh"; do
           if grep -Eq 'APPROVAL_HELPER_BIN.*\|' "$script"; then
             fail "$(basename "$script") pipes the approval helper's output somewhere"
@@ -161,7 +176,7 @@ in
         # 2. --detached: the generated wrapper starts it through the same
         #    interface, so its stdout can never land in $WRAPPER_LOG (which
         #    collects the wrapper's own output with 2>&1).
-        wrapper_open="$(grep -n -F 'cat >"$WRAPPER_SCRIPT" <<WRAPPER' "$launcher" | cut -d: -f1)"
+        wrapper_open="$(grep -n -F 'cat >"$wrapper_script" <<WRAPPER' "$launcher" | cut -d: -f1)"
         wrapper_helper="$(grep -n -F 'start_approval_helper "$HELPER_INFO_FILE" "$HELPER_LOG"' "$launcher" | cut -d: -f1)"
         wrapper_close="$(grep -n -x -F 'WRAPPER' "$launcher" | tail -1 | cut -d: -f1)"
         [ -n "$wrapper_open" ] && [ -n "$wrapper_helper" ] && [ -n "$wrapper_close" ] ||
@@ -172,7 +187,7 @@ in
         # 3. Shell: the same interface, one call.
         shell_helper_calls="$(grep -c -F 'start_approval_helper "' "$shell_sh" || true)"
         [ "$shell_helper_calls" = "1" ] ||
-          fail "shell.sh no longer starts its own approval helper through lib-common.sh's interface ($shell_helper_calls calls)"
+          fail "shell.sh no longer starts its own approval helper through the session library's interface ($shell_helper_calls calls)"
 
         # The voice launch helper is kept off the TUI too, and off its own log's
         # stdout position, while its diagnostics join the same per-launch log.

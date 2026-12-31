@@ -1,0 +1,238 @@
+# The launcher's `--help` text. Kept in its own library so the launcher's
+# executable flow stays readable; the prose is the user-facing contract.
+
+# shellcheck disable=SC2329
+print_help() {
+  cat <<'EOF'
+Usage: start-agent.sh [FLAGS]
+
+Starts one nono-sandboxed `pi` session as the untrusted `pi` user (nix run
+.#start-agent). See IMPLEMENTERS.md's "Launcher and approval helper"
+section for the full architecture writeup.
+
+Flags:
+  --profile work|dm          Which flake-owned nono profile (and so which
+                             agent config tree, agent dir, and network/
+                             command policy) to use. Default "work":
+                             coding sessions against the monorepo, with
+                             the Nix daemon, GitHub/Go/exa egress and the
+                             mediated `nix` command. "dm": a Pathfinder
+                             2e planning assistant, whose workdir is a
+                             campaign folder, with NO Nix access (no
+                             daemon socket, no mediated `nix`, no Go
+                             toolchain env) and only the PF2 reference
+                             sites allow-listed. The two profiles keep
+                             completely separate PI_CODING_AGENT_DIRs
+                             (see "Idempotent per-run seeding" below) but
+                             share one auth.json and one
+                             extensions/skills bundle.
+  --workdir PATH             Use PATH as this session's live-shared
+                             workdir (nono's own "workdir") instead of
+                             the invoking shell's current directory. Goes
+                             through exactly the same share_path_check
+                             gate as `$(pwd)` does. Used by
+                             nix/scripts' start-dm-agent to point the
+                             session at a campaign folder while nix itself
+                             still runs from the stack flake.
+  --audit                    Pass `--audit-integrity` to `nono run`.
+  --voice                    Enable picrophone's `/voice` for this session
+                             (macOS only, foreground only -- refused
+                             outright on any other OS and with
+                             --detached). DEFAULT OFF. The sandboxed
+                             process cannot start Picrophone.app itself, so
+                             this launch starts a small host-side helper
+                             (`voice-launch-helper`) as YOU, on a private
+                             per-session Unix socket, and the generated
+                             profile is granted connect access to exactly
+                             that socket. `/voice` sends one
+                             token-authenticated request per launch; the
+                             helper runs /usr/bin/open on the pinned
+                             pi-extra-extensions Picrophone.app bundle and
+                             never takes an executable or an app path from
+                             the request.
+                             The sandbox keeps NO LaunchServices access: the
+                             helper, not the sandbox, launches the app, so
+                             `open_urls` brokering is untouched. A voice
+                             launch also grants YOU two PERSISTENT ACL
+                             entries on /tmp/picrophone -- search on the
+                             directory, plus write inherited by (only) the
+                             sockets `pi` binds inside it -- because
+                             Picrophone.app reaches that socket from outside
+                             the sandbox. They survive the session, and a
+                             launch without --voice neither adds nor removes
+                             them; see README.md's "Voice input".
+                             Nothing is recorded per run: `nix run .#shell`
+                             never carries voice, and `/voice` there reports
+                             the actionable warning instead.
+  --detached                 Pass `--detached` to `nono run`: the session
+                             (and its approval helper) outlive this
+                             launcher process -- see "Detached sessions"
+                             below. Use the `attach`/`ps`/`stop` wrappers
+                             to interact with it.
+  --add PATH                 An existing host file or directory, shared
+                             LIVE (not copied) read-write at its real
+                             host path -- see "Live file sharing" below
+                             for what gets refused and how it's torn
+                             down (repeatable).
+  --clone URL                A URL cloned on the HOST (so host git
+                             credentials/ssh-agent are used, not anything
+                             inside the sandbox) and then handled exactly
+                             like --add (repeatable).
+  --secret NAME=VALUE        Inject an already-decrypted secret as an env
+                             var into the `pi` process (repeatable). Never
+                             appears in argv/`ps` -- see "Secrets" below.
+                             The NAME is also allow-listed in the
+                             generated nono profile for this launch (names
+                             only, never values) so nono's own
+                             environment filter doesn't strip it --
+                             inside the session the secret is visible
+                             under its BARE name.
+  --name NAME                Session name ROOT (nono's own `--name` is
+                             actually NAME-<unix-timestamp>, so repeated
+                             launches get distinct nono sessions), and the
+                             per-session /tmp bookkeeping directory name
+                             ($PI_STACK_SESSIONS_ROOT/NAME-<timestamp>/,
+                             default root /tmp/pi-sessions). Default root:
+                             "pi". NOTE: this profile's own shared
+                             PI_CODING_AGENT_DIR (/var/lib/pi/.pi/agent
+                             for work, /var/lib/pi/.pi/agent-dm for dm --
+                             see "Idempotent per-run seeding / --resume"
+                             below) is what
+                             actually makes `--resume` meaningful now --
+                             it is the SAME directory for every --name of
+                             that profile,
+                             not something this flag selects between.
+  --resume                   Forwarded to `pi` itself as `--resume` (pi's
+                             own session picker) -- unrelated to nono's own
+                             session concept. Mutually exclusive with
+                             --name (matches the old container-era
+                             semantics).
+  --dry-run                  Print the resolved `nono run` command (secret
+                             VALUES redacted, names shown) and the paths
+                             that would be live-shared, and the ACL
+                             actions that would be run for them, then
+                             exit. No directories are created, no
+                             approval helper is started, no sudo/nono/
+                             setfacl/chmod commands run.
+  --help, -h                 Show this help and exit.
+
+Environment variables:
+  PI_SANDBOX__SECRET__<NAME>  Same as --secret NAME=VALUE (scanned first;
+                               a --secret flag with the same NAME wins).
+  PERSONAL_MONOREPO_LOCATION   Path to the monorepo checkout (required).
+  PI_STACK_NONO_BIN, PI_STACK_PI_BIN, PI_STACK_JQ_BIN,
+  PI_STACK_APPROVAL_HELPER_BIN, PI_STACK_VOICE_LAUNCH_HELPER_BIN
+                               Absolute store paths for nono/pi/jq/the
+                               approval helper/the voice launch helper, set
+                               automatically by flake.nix's apps.start-agent
+                               wrapper (this
+                               flake provisions nono+pi itself, from
+                               nixpkgs-unstable). Only needed manually if
+                               running this script directly instead of via
+                               'nix run .#start-agent' -- otherwise falls
+                               back to 'command -v' with a warning.
+  PI_STACK_CA_BUNDLE           Explicit override for the host CA bundle
+                               granted (read-only, parent directory) into
+                               the session and exported as SSL_CERT_FILE/
+                               NIX_SSL_CERT_FILE/NODE_EXTRA_CA_CERTS --
+                               see resolve_ca_bundle's own comment above
+                               for the full resolution order (falls back
+                               through NIX_SSL_CERT_FILE, SSL_CERT_FILE,
+                               then the usual system bundle paths).
+  PI_STACK_EXTRA_PKGS,
+  PI_STACK_EXTRA_PATH          Space-separated store paths of flake.nix's
+                               ad-hoc `extraPackages` list (currently just
+                               coreutils) and the corresponding bin/ PATH
+                               (pkgs.lib.makeBinPath), set automatically by
+                               flake.nix's apps.start-agent wrapper. The
+                               packages are read-granted the same way
+                               PI_STACK_PI_BIN is, and the PATH is
+                               prepended onto the sandboxed `pi` process's
+                               PATH. Tolerated unset.
+
+Live file sharing (workdir, --add, --clone):
+  Your current working directory (nono's own "workdir") -- or --workdir
+  PATH, when given -- and every
+  --add/--clone extra are shared LIVE and read-write at their REAL host
+  path -- not copied anywhere -- via ACLs (POSIX ACLs/setfacl on Linux,
+  NFSv4-style ACLs/chmod +a on macOS). A path is refused outright (before anything is granted, for ANY of the paths
+  involved) if it's "/", your entire $HOME, or not owned by you. At
+  shutdown -- this launcher's own exit (foreground), the detached
+  wrapper once the session ends (detached), or `nix run .#stop -- <name>`
+  -- every granted path has `pi`-left-behind file ownership normalized
+  back to you and its ACL entries removed, which requires an interactive
+  `sudo` prompt (unless another still-running session also needs that
+  same path, in which case it's left alone). If a launch is interrupted
+  before that teardown runs (e.g. a crash), run `nix run .#stop --
+  <name>` afterwards to finish restoring ownership/ACLs. A git repo
+  shared this way is also registered as a `safe.directory` for both you
+  and `pi`, and your effective author identity for it (user.name/
+  user.email, resolved from that repo's own config plus your git config)
+  is forwarded into the sandbox -- both via GIT_CONFIG_* env vars, never a
+  written .gitconfig -- since git refuses to operate in a directory it
+  doesn't own by default, and the sandboxed `pi` user's own $HOME means
+  your global git config is not readable there. Under --profile dm that
+  author-identity lookup is best-effort only (a campaign folder is not a
+  git repository): a missing identity warns and the launch continues.
+
+Idempotent per-run seeding / --resume:
+  Every launch re-syncs THIS PROFILE's own persistent agent dir --
+  /var/lib/pi/.pi/agent/ for work, /var/lib/pi/.pi/agent-dm/ for dm --
+  (PI_CODING_AGENT_DIR, the same directory for every --name of that
+  profile) from config/agent/ or config/agent-dm/ respectively, plus the
+  pi-extra-extensions/pi-extra-skills build
+  outputs -- but it only ever ADDS/overwrites those specific files, never
+  deletes that directory first. So anything `pi` itself persists there
+  (its own session history, included) survives across EVERY launch of
+  that profile,
+  whatever --name is given -- that's what makes --resume meaningful.
+  The two profiles never share an agent dir (work's own tree is not
+  touched by a dm launch), but they DO share one auth.json (the dm agent
+  dir's auth.json is a symlink to /var/lib/pi/.pi/auth.json, see
+  IMPLEMENTERS.md) and one extensions/skills bundle.
+  --name only affects the nono session name/this launch's own transient
+  /tmp bookkeeping (its recorded workdir/--add/--clone paths), which are
+  re-shared/merged per --name root as before.
+
+Detached sessions:
+  --detached starts TWO things that outlive this launcher process, both
+  via `setsid`:
+    - the approval helper, run as YOU (the invoking user), not `pi` --
+      this is required so it inherits your $TMUX for its `--ui auto`
+      tmux-prompter fallback (a helper run as `pi` could never reach your
+      tmux server). It fails loudly and non-zero if no usable prompter
+      can be found -- see "Approvals over SSH / headless hosts" below.
+    - a supervisor (runs as `pi`, logging to
+      $PI_STACK_SESSIONS_ROOT/<name>-<timestamp>/supervisor.log, default
+      /tmp/pi-sessions/...) that generates the profile,
+      runs `nono run --detached`, then polls `nono ps` until the session
+      is gone.
+  This launcher process waits briefly to confirm the approval helper
+  actually came up (and prints its log location) before returning --
+  i.e. before "detaching" in the user-visible sense -- and exits non-zero
+  with a clear error if it didn't.
+
+Approvals over SSH / headless hosts:
+  The approval helper's `--ui auto` selection NEVER silently falls back to
+  denying every approval any more. On Linux, it only uses a desktop
+  dialog (kdialog) when DISPLAY/WAYLAND_DISPLAY is set AND you are not in
+  an SSH session; otherwise it only uses tmux, and only if $TMUX is
+  already set (i.e. you are running this command from inside a tmux
+  session). If neither is available, the helper refuses to start at all
+  and prints an actionable error -- start tmux first (e.g.
+  `tmux new -s pi`), then run `start-agent.sh` from inside
+  that tmux session, so approvals show up as a tmux command-prompt
+  (y/n/s) you can answer. The helper's own prompt timeout (55s) is kept
+  below the 60s `timeout_secs` the nono profiles set for the webhook
+  backend, so a slow answer still resolves (even to a deny, with a logged
+  reason) before nono itself gives up waiting.
+
+The approval helper's diagnostics (its stderr) go to a per-launch log file
+(mode 0600, invoking-user-owned; the path is printed at startup and named
+in every startup-failure message). Its STDOUT carries the startup JSON,
+bearer token included, so it is discarded outright and never logged. The
+same log collects the voice launch helper's diagnostics under --voice.
+
+See README.md and IMPLEMENTERS.md for the full writeup.
+EOF
+}

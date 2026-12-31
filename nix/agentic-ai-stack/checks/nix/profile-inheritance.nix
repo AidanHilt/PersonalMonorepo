@@ -28,7 +28,13 @@
           pkgs.jq
           pkgsUnstable.nono
         ];
-        launcher = ../../scripts/start-agent.sh;
+        launcher = pkgs.writeText "start-agent-assembled.sh" (
+          self.inputs.scripts.lib.assembleScript {
+            name = "start-agent";
+            text = builtins.readFile ../../scripts/start-agent.sh;
+            customLibraryDir = ../../scripts/libs;
+          }
+        );
         shell = ../../scripts/shell.sh;
         commonProfile = ../../profiles/common.base.json;
         workProfile = ../../profiles/work.base.json;

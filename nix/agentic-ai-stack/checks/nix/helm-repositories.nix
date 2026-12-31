@@ -26,7 +26,9 @@
       ''
         set -eu
         export PERSONAL_MONOREPO_LOCATION="$PWD/monorepo"
-        . ${../../scripts/lib-common.sh}
+        # The whole scripts/ directory is referenced, not just the aggregator: it
+        # resolves the libraries beside itself.
+        . ${../../scripts}/lib-common.sh
 
         mkdir -p charts/a charts/b
         cat >charts/a/Chart.lock <<'EOF'

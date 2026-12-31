@@ -8,6 +8,18 @@
   system,
 }:
 
+let
+  # The launcher's BUILD-TIME assembled text: its `#include` directives are only
+  # resolved there, and both checks below read the launcher's own functions and
+  # constants out of the result (see flake.nix's mkStackApp).
+  launcherText = pkgs.writeText "start-agent-assembled.sh" (
+    self.inputs.scripts.lib.assembleScript {
+      name = "start-agent";
+      text = builtins.readFile ../../scripts/start-agent.sh;
+      customLibraryDir = ../../scripts/libs;
+    }
+  );
+in
 {
   # picrophone's voice socket needs TWO halves to line up: the profiles
   # grant bind on direct children of one macOS directory, and the launcher
@@ -24,7 +36,7 @@
           pkgs.gnugrep
           pkgs.jq
         ];
-        launcher = ../../scripts/start-agent.sh;
+        launcher = launcherText;
         commonProfile = ../../profiles/common.base.json;
         workProfile = ../../profiles/work.base.json;
         dmProfile = ../../profiles/dm.base.json;
@@ -114,7 +126,7 @@
           pkgs.gawk
           pkgs.gnugrep
         ];
-        launcher = ../../scripts/start-agent.sh;
+        launcher = launcherText;
         common = ../../scripts/lib-common.sh;
         stop = ../../scripts/stop.sh;
         shell = ../../scripts/shell.sh;

@@ -7,6 +7,25 @@
   system,
 }:
 
+let
+  # The launcher's BUILD-TIME assembled text: the checkout copy carries
+  # `#include` directives, so it is not runnable on its own (see flake.nix's
+  # mkStackApp). Assembling it here -- rather than through the built app -- keeps
+  # this check's own PATH, and so its `uname` shims, in charge of which platform
+  # branch runs.
+  assemble =
+    name: script:
+    self.inputs.scripts.lib.assembleScript {
+      inherit name;
+      text = builtins.readFile script;
+      customLibraryDir = ../../scripts/libs;
+    };
+  launcherText = pkgs.writeText "start-agent-assembled.sh" (
+    assemble "start-agent" ../../scripts/start-agent.sh
+  );
+  shellText = pkgs.writeText "shell-assembled.sh" (assemble "shell" ../../scripts/shell.sh);
+  commonLib = ../../scripts/lib-common.sh;
+in
 {
   # --voice is the launcher's ONLY path to picrophone's voice input: the
   # sandbox gets NO LaunchServices access, the host-side helper launches the
@@ -33,9 +52,9 @@
           exit 1
         }
 
-        launcher=${../../scripts/start-agent.sh}
-        shell_sh=${../../scripts/shell.sh}
-        common_sh=${../../scripts/lib-common.sh}
+        launcher=${launcherText}
+        shell_sh=${shellText}
+        common_sh=${commonLib}
         work_profile=${../../profiles/work.base.json}
         dm_profile=${../../profiles/dm.base.json}
         common_profile=${../../profiles/common.base.json}
@@ -45,8 +64,8 @@
         export HOME="$work/home"
         export TMPDIR="$work/tmp"
 
-        # A stand-in monorepo root: the launcher sources lib-common.sh from
-        # $PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack/scripts.
+        # A stand-in monorepo root: the launcher reads gen-profile.sh, profiles/
+        # and config/ from $PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack.
         ln -s "$stack" "$work/mono/nix/agentic-ai-stack"
         export PERSONAL_MONOREPO_LOCATION="$work/mono"
 

@@ -113,7 +113,15 @@
           exit 1
         }
 
-        launcher=${../../scripts/start-agent.sh}
+        launcher=${
+          pkgs.writeText "start-agent-assembled.sh" (
+            self.inputs.scripts.lib.assembleScript {
+              name = "start-agent";
+              text = builtins.readFile ../../scripts/start-agent.sh;
+              customLibraryDir = ../../scripts/libs;
+            }
+          )
+        }
 
         # 1. Both bundles are seeded through the mode-preserving function,
         #    and nothing copies with --no-preserve=mode again.

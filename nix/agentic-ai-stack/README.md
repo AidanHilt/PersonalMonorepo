@@ -21,9 +21,18 @@ profiles/
   dm.base.json           # flake-owned base nono profile: DM/PF2e persona
 scripts/
   start-agent.sh, attach.sh, ps.sh, stop.sh, shell.sh
-  lib-common.sh          # shared helpers (sourced, not run directly)
+                         # assembled at build time: their `#include` lines are
+                         # resolved against libs/ (see flake.nix's mkStackApp),
+                         # so run them through `nix run .#<app>`
+  libs/<subject>/lib.sh  # the shared shell libraries, one directory per
+                         # subject: stack-paths, agent-dirs, session, share,
+                         # session-bookkeeping, git-env, helm-repos, pi-writes,
+                         # picrophone-socket, launcher-*
+  lib-common.sh          # source-side aggregator for the standalone harnesses
+                         # (sources libs/ in dependency order; not used by the
+                         # shipped apps)
   gen-profile.sh         # composes a launch-ready profile from a base +
-                         # per-launch filesystem grants
+                         #   per-launch filesystem grants
   gen-kubeconfig.sh      # generates an RBAC-scoped kubeconfig
   update-pi-extensions.sh
 config/                  # 1:1 mirror of ~/.pi/, layered onto each run's
@@ -668,7 +677,7 @@ sandbox with nothing to remember from a previous session:
   `$HOME` — inside the sandbox that is the `pi` user's own home, and helm
   insists on writing both its config (`repositories.yaml`,
   `repositories.lock`) and its chart index cache.
-- At launch, `helm_seed_repositories` (`scripts/lib-common.sh`) writes
+- At launch, `helm_seed_repositories` (`scripts/libs/helm-repos/lib.sh`) writes
   `/tmp/pi-helm/config/repositories.yaml` from this repository's own
   `Chart.lock` files — one entry per distinct `http(s)://` chart repo
   (`https://bjw-s-labs.github.io/helm-charts/` and

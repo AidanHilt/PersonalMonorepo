@@ -233,7 +233,9 @@
         #     live in the shared base: persona-independent, and both
         #     personas carry them.
         export PERSONAL_MONOREPO_LOCATION="$PWD/monorepo"
-        . ${../../scripts/lib-common.sh}
+        # The whole scripts/ directory is referenced, not just the aggregator: it
+        # resolves the libraries beside itself.
+        . ${../../scripts}/lib-common.sh
         for helm_var in HELM_CONFIG_HOME HELM_CACHE_HOME HELM_DATA_HOME HELM_REPOSITORY_CONFIG; do
           want="''${!helm_var}"
           [ -n "$want" ] || fail "lib-common.sh does not define $helm_var"

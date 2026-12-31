@@ -1,6 +1,19 @@
 #!/usr/bin/env bash
 # nix run $PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#shell [-- <name>]
+#
+# Built through the flake's assembler: the `#include` lines below are resolved
+# against scripts/libs/ at build time, so this checkout copy is not runnable on
+# its own -- use `nix run .#shell`.
 set -euo pipefail
+
+#include stack-paths
+#include agent-dirs
+#include session
+#include share
+#include session-bookkeeping
+#include git-env
+#include helm-repos
+#include pi-writes
 
 print_help() {
   cat <<'EOF'
@@ -89,8 +102,8 @@ Environment variables:
                                 the shell session and exported as
                                 SSL_CERT_FILE/NIX_SSL_CERT_FILE/
                                 NODE_EXTRA_CA_CERTS -- see
-                                lib-common.sh's resolve_ca_bundle for the
-                                full resolution order.
+                                the session library's resolve_ca_bundle for
+                                the full resolution order.
   PI_STACK_EXTRA_PATH            bin/ PATH for flake.nix's ad-hoc
                                 `extraPackages` list (currently just
                                 coreutils), set automatically by
@@ -141,11 +154,6 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-: "${PERSONAL_MONOREPO_LOCATION:?PERSONAL_MONOREPO_LOCATION must point at the monorepo checkout}"
-# shellcheck source=lib-common.sh
-# shellcheck disable=SC1091
-source "$PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack/scripts/lib-common.sh"
-
 NONO_BIN="$(resolve_stack_bin PI_STACK_NONO_BIN nono)"
 STATE_DIR="$(nono_state_dir)"
 
@@ -167,8 +175,6 @@ SHELL_PROFILE="$RUN_DIR/shell-profile.json"
 # start-agent.sh, `profile-inheritance` check): nono resolves an `extends` entry
 # relative to the extending profile's own directory, so the run profile's copy
 # has to sit beside this shell's own copy too.
-# shellcheck disable=SC2153 # STACK_DIR is set by the lib-common.sh source above,
-# not a misspelling of STATE_DIR.
 COMMON_PROFILE="$STACK_DIR/profiles/common.base.json"
 COMMON_PROFILE_NAME="pi-sandbox-common"
 COMMON_PROFILE_DST="$RUN_DIR/$COMMON_PROFILE_NAME.json"
@@ -176,8 +182,8 @@ WORKDIR=""
 SHARED_PATHS=()
 
 JQ_BIN="$(resolve_stack_bin PI_STACK_JQ_BIN jq)"
-# Exported for lib-common.sh's start_approval_helper, which this shell's helper
-# launch goes through.
+# Exported for the session library's start_approval_helper, which this shell's
+# helper launch goes through.
 APPROVAL_HELPER_BIN="$(resolve_stack_bin PI_STACK_APPROVAL_HELPER_BIN approval-helper)"
 export APPROVAL_HELPER_BIN
 BASH_BIN="$(resolve_stack_bin PI_STACK_BASH_BIN bash)"
@@ -289,7 +295,7 @@ done
 # foreground mode, so --ui auto's tmux fallback can reach your terminal. Its
 # diagnostics go to a per-launch log file rather than the terminal the sandboxed
 # bash owns, and its stdout (the startup JSON, bearer token included) is
-# discarded outright -- see lib-common.sh's start_approval_helper.
+# discarded outright -- see the session library's start_approval_helper.
 INFO_FILE="$(mktemp -u)"
 HELPER_LOG="$(helper_log_path "$SESSION_NAME")"
 HELPER_PID=""
@@ -326,12 +332,8 @@ if [ ! -s "$INFO_FILE" ]; then
 fi
 WEBHOOK_URL="$("$JQ_BIN" -r .url "$INFO_FILE")"
 
-# write_as_pi pipes $2's contents into a pi-owned file at $1, mirroring
-# start-agent.sh's helper of the same name.
-write_as_pi() {
-  # shellcheck disable=SC2024
-  sudo -u pi tee "$1" <"$2" >/dev/null
-}
+# write_as_pi (the pi-writes library) pipes $2's contents into a pi-owned
+# file at $1.
 
 # The run profile's shared base has to sit beside it (and beside this shell's
 # copy). Written only when absent: a run that carries one was launched against

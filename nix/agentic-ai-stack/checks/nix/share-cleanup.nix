@@ -10,11 +10,12 @@
 
 {
   # tests/share-cleanup.test.sh derives the repository root from its own
-  # location, so the build lays the harness and lib-common.sh out in the same
-  # relative tree they occupy in the repository. The harness writes its stub
-  # binaries with `#!/usr/bin/env bash`, which a sandboxed Linux build has no
-  # /usr/bin/env for, so the copy's shebangs are repointed at this build's bash
-  # on the way in; the harness itself is invoked through `bash` either way.
+  # location, so the build lays the harness, the source-side aggregator and the
+  # include libraries out in the same relative tree they occupy in the
+  # repository. The harness writes its stub binaries with
+  # `#!/usr/bin/env bash`, which a sandboxed Linux build has no /usr/bin/env
+  # for, so the copy's shebangs are repointed at this build's bash on the way
+  # in; the harness itself is invoked through `bash` either way.
   # Nothing reaches host state: the harness replaces sudo, chmod, find and uname.
   share-cleanup =
     pkgs.runCommand "share-cleanup-check"
@@ -28,6 +29,7 @@
         ];
         harness = ../../tests/share-cleanup.test.sh;
         libCommon = ../../scripts/lib-common.sh;
+        libs = ../../scripts/libs;
       }
       ''
         set -eu
@@ -38,6 +40,7 @@
           { print }
         ' "$harness" > "$root/tests/share-cleanup.test.sh"
         cp "$libCommon" "$root/scripts/lib-common.sh"
+        cp -R "$libs" "$root/scripts/libs"
         bash "$root/tests/share-cleanup.test.sh"
         touch $out
       '';

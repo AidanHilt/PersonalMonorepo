@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 # nix run $PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#stop [-- <name>]
+#
+# Built through the flake's assembler: the `#include` lines below are resolved
+# against scripts/libs/ at build time, so this checkout copy is not runnable on
+# its own -- use `nix run .#stop`.
 set -euo pipefail
+
+#include stack-paths
+#include session
+#include share
+#include session-bookkeeping
 
 print_help() {
   cat <<'EOF'
@@ -45,7 +54,7 @@ Environment variables:
                                 wrapper. Falls back to 'command -v nono'
                                 (with a warning) if run directly.
   PI_STACK_NONO_STATE_ROOT     Overrides the shared nono state root (see
-                                lib-common.sh's nono_state_dir).
+                                the session library's nono_state_dir).
 EOF
 }
 
@@ -59,11 +68,6 @@ if [ -n "${2:-}" ]; then
   echo "error: unexpected extra argument: $2 (name already given: $NAME)" >&2
   exit 1
 fi
-
-: "${PERSONAL_MONOREPO_LOCATION:?PERSONAL_MONOREPO_LOCATION must point at the monorepo checkout}"
-# shellcheck source=lib-common.sh
-# shellcheck disable=SC1091
-source "$PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack/scripts/lib-common.sh"
 
 NONO_BIN="$(resolve_stack_bin PI_STACK_NONO_BIN nono)"
 STATE_DIR="$(nono_state_dir)"
