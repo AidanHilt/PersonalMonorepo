@@ -35,10 +35,17 @@
             customLibraryDir = ../../scripts/libs;
           }
         );
-        shell = ../../scripts/shell.sh;
-        commonProfile = ../../profiles/common.base.json;
-        workProfile = ../../profiles/work.base.json;
-        dmProfile = ../../profiles/dm.base.json;
+        shell = pkgs.writeText "shell-assembled.sh" (
+          self.inputs.scripts.lib.assembleScript {
+            name = "shell";
+            text = builtins.readFile ../../scripts/shell.sh;
+            customLibraryDir = ../../scripts/libs;
+          }
+        );
+        personasDir = ../../personas;
+        commonProfile = ../../personas/shared/common.base.json;
+        workProfile = ../../personas/work/profile.base.json;
+        dmProfile = ../../personas/dm/profile.base.json;
       }
       ''
         set -eu
@@ -58,31 +65,41 @@
         #    BY NAME (nono resolves such an entry relative to the extending
         #    profile's own directory, as <name>.json; profile names allow
         #    alphanumerics and hyphens only), and both scripts that write a
-        #    launch profile agree on that name and source path.
+        #    launch profile take that name and the shared base's path from
+        #    ONE place -- the personas library -- rather than keeping copies.
         want_name='pi-sandbox-common'
         for script in "$launcher" "$shell"; do
-          grep -Fq "COMMON_PROFILE_NAME=\"$want_name\"" "$script" ||
-            fail "$(basename "$script") does not define COMMON_PROFILE_NAME=$want_name (the name both persona profiles extend)"
-          grep -Fq 'COMMON_PROFILE="$STACK_DIR/profiles/common.base.json"' "$script" ||
-            fail "$(basename "$script") does not read the shared base from profiles/common.base.json"
+          [ "$(grep -c -F "COMMON_PROFILE_NAME=\"$want_name\"" "$script")" = 1 ] ||
+            fail "$(basename "$script") does not define COMMON_PROFILE_NAME=$want_name exactly once (the name both persona profiles extend)"
+          [ "$(grep -c -F 'COMMON_PROFILE="$SHARED_PERSONA_DIR/common.base.json"' "$script")" = 1 ] ||
+            fail "$(basename "$script") does not read the shared base from the reserved shared persona directory, exactly once"
+          grep -Fq 'PERSONAS_DIR="$STACK_DIR/personas"' "$script" ||
+            fail "$(basename "$script") does not derive the persona hierarchy from personas/ under the stack directory"
         done
-        for pair in "work:$workProfile" "dm:$dmProfile"; do
-          persona="''${pair%%:*}"
-          file="''${pair#*:}"
-          [ "$(jq -c '.extends' "$file")" = "[\"$want_name\"]" ] ||
-            fail "profiles/$persona.base.json does not extend exactly [\"$want_name\"]"
+        for persona in work dm; do
+          # The hierarchy's shape is asserted inside ONE copy of personas/: a
+          # file copied into the store on its own keeps only its own basename,
+          # so personas/<name>/profile.base.json is only visible from the
+          # directory.
+          [ -f "$personasDir/$persona/profile.base.json" ] ||
+            fail "personas/$persona/profile.base.json is missing (nono resolution and the launcher's discovery have to agree on that path)"
+          [ "$(jq -c '.extends' "$personasDir/$persona/profile.base.json")" = "[\"$want_name\"]" ] ||
+            fail "personas/$persona/profile.base.json does not extend exactly [\"$want_name\"]"
+        done
+        for file in "$commonProfile" "$personasDir/shared/web-search.json"; do
+          [ -f "$file" ] || fail "the reserved shared persona directory is missing $(basename "$file")"
         done
         [ "$(jq -r '.extends' "$commonProfile")" = "default" ] ||
-          fail "profiles/common.base.json no longer extends nono's built-in 'default' profile"
+          fail "personas/shared/common.base.json no longer extends nono's built-in 'default' profile"
 
         # 2. The shared base is persona-NEUTRAL: no persona-only reach, no
         #    token-bearing block, and no socket connect grant (a grant here
         #    widens BOTH personas).
         jq -e '(.filesystem.unix_socket == null) and (.network.open_port == null) and (.network.approval_backends == null) and (.environment.set_vars.HOME == null)' "$commonProfile" >/dev/null ||
-          fail "profiles/common.base.json carries persona-only reach or a token-bearing block (it is the base BOTH personas resolve)"
+          fail "personas/shared/common.base.json carries persona-only reach or a token-bearing block (it is the base BOTH personas resolve)"
         for host in github.com proxy.golang.org nix-community.cachix.org aonprd.com paizo.com; do
           jq -e --arg h "$host" '(.network.allow_domain // []) | index($h) == null' "$commonProfile" >/dev/null ||
-            fail "profiles/common.base.json allow-lists the persona-only host $host"
+            fail "personas/shared/common.base.json allow-lists the persona-only host $host"
         done
         for file in "$workProfile" "$dmProfile"; do
           jq -e '.filesystem.unix_socket_dir_bind == null' "$file" >/dev/null ||
@@ -113,7 +130,7 @@
           fail "shell.sh no longer checks for the shared base before starting a shell session"
 
         # 5. The one inheritance rule no resolved JSON can show:
-        #    profiles/common.base.json carries the shared
+        #    personas/shared/common.base.json carries the shared
         #    environment.allow_vars list, which only works because nono
         #    APPENDS a child's allow_vars to its bases' (and merges set_vars
         #    as a map). `nono profile show` omits environment entirely, so

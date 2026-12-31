@@ -55,17 +55,17 @@ in
         launcher=${launcherText}
         shell_sh=${shellText}
         common_sh=${commonLib}
-        work_profile=${../../profiles/work.base.json}
-        dm_profile=${../../profiles/dm.base.json}
-        common_profile=${../../profiles/common.base.json}
+        work_profile=${../../personas/work/profile.base.json}
+        dm_profile=${../../personas/dm/profile.base.json}
+        common_profile=${../../personas/shared/common.base.json}
         stack=${../..}
         work="$PWD/work"
         mkdir -p "$work/home" "$work/tmp" "$work/bin" "$work/repo" "$work/mono/nix"
         export HOME="$work/home"
         export TMPDIR="$work/tmp"
 
-        # A stand-in monorepo root: the launcher reads gen-profile.sh, profiles/
-        # and config/ from $PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack.
+        # A stand-in monorepo root: the launcher reads gen-profile.sh, personas/
+        # and the personas library from $PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack.
         ln -s "$stack" "$work/mono/nix/agentic-ai-stack"
         export PERSONAL_MONOREPO_LOCATION="$work/mono"
 

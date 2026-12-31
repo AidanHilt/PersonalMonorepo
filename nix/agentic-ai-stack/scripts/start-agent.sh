@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # nix run $PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#start-agent
 #
-# One launch: flags, per-profile resolution, this session's scratch state and
+# One launch: flags, per-persona resolution, this session's scratch state and
 # live-share grants, then either the foreground or the --detached path. The
 # cohesive blocks it is built from live under scripts/libs/ and are resolved by
 # the flake's assembler (scripts.lib.assembleScript, customLibraryDir set to
@@ -11,6 +11,7 @@
 set -euo pipefail
 
 #include stack-paths
+#include personas
 #include agent-dirs
 #include session
 #include share
@@ -26,20 +27,18 @@ set -euo pipefail
 #include launcher-detached
 
 GEN_PROFILE_SH="$STACK_DIR/scripts/gen-profile.sh"
-# BASE_PROFILE/CONFIG_AGENT_DIR/AGENT_DIR are per-profile and resolved together
-# from PROFILE_FLAG in the case block after argument parsing.
-CONFIG_WEB_SEARCH="$STACK_DIR/config/web-search.json"
-# The shared base both persona profiles extend BY NAME. nono resolves an
-# `extends` entry that is not a built-in profile relative to the extending
-# profile's own directory, so the launch profile needs a copy of
-# profiles/common.base.json beside it under exactly this name. Kept in sync with
-# shell.sh's own copy of these two constants (`profile-inheritance` check).
-COMMON_PROFILE="$STACK_DIR/profiles/common.base.json"
-COMMON_PROFILE_NAME="pi-sandbox-common"
+# BASE_PROFILE/CONFIG_AGENT_DIR/AGENT_DIR are per-persona and resolved together
+# from PROFILE_FLAG by the personas library after argument parsing -- there is no
+# per-persona case list here. The shared nono base both persona profiles extend
+# BY NAME, the web-search config every persona gets, and the name that base is
+# installed as all come from that library too: nono resolves an `extends` entry
+# that is not a built-in profile relative to the extending profile's own
+# directory, so the launch profile needs a copy of the shared base beside it
+# under exactly COMMON_PROFILE_NAME.
 GO_CACHE_DIR="/var/lib/pi/Library/Caches"
 GO_PATH_DIR="$FIXED_PI_HOME/go"
 
-PROFILE_FLAG="work"
+PROFILE_FLAG="$DEFAULT_PERSONA"
 AUDIT_FLAG=0
 DETACHED_FLAG=0
 # The voice opt-in: macOS only, foreground only, DEFAULT OFF. It starts the
@@ -56,20 +55,14 @@ SECRET_ARGS=() # "NAME=VALUE" pairs from --secret, applied after the namespace s
 
 parse_args "$@"
 
-case "$PROFILE_FLAG" in
-work)
-  BASE_PROFILE="$STACK_DIR/profiles/work.base.json"
-  CONFIG_AGENT_DIR="$STACK_DIR/config/agent"
-  ;;
-dm)
-  BASE_PROFILE="$STACK_DIR/profiles/dm.base.json"
-  CONFIG_AGENT_DIR="$STACK_DIR/config/agent-dm"
-  ;;
-*)
-  echo "error: --profile only supports 'work' and 'dm' (got: $PROFILE_FLAG)" >&2
-  exit 1
-  ;;
-esac
+# The persona is resolved by discovery, never by a case list: `work` and `dm`
+# launch, any other discovered persona is recognised and refused (its runtime
+# behaviour is not defined), and an unknown name fails naming what WAS
+# discovered. AGENT_DIR comes from agent_dir_for's own mapping (`work` keeps
+# agent/, every other persona is agent-<persona>).
+persona_require_supported "$PROFILE_FLAG"
+BASE_PROFILE="$(persona_profile_for "$PROFILE_FLAG")"
+CONFIG_AGENT_DIR="$(persona_config_dir_for "$PROFILE_FLAG")"
 AGENT_DIR="$(agent_dir_for "$PROFILE_FLAG")"
 
 # Voice is a macOS mechanism and its helper must share this launcher's
@@ -279,8 +272,8 @@ done
 # lists a path that was not actually granted.
 share_record_paths "$RUN_DIR" "${SHARE_PATHS[@]}"
 share_write_workdir_path "$RUN_DIR" "$WORKDIR"
-# The profile flag is recorded alongside the paths so shell.sh resolves the
-# SAME per-profile agent dir instead of assuming work.
+# The persona flag is recorded alongside the paths so shell.sh resolves the
+# SAME persona's agent dir instead of assuming work.
 profile_flag_write "$RUN_DIR" "$PROFILE_FLAG"
 
 echo "    building pi-extra-extensions/pi-extra-skills..." >&2

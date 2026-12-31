@@ -15,19 +15,28 @@ flake.nix               # packages: nono, pi-coding-agent, pi-extra-extensions,
                          # update-pi-extensions
 approval-helper/         # host-side Go process implementing nono's webhook
                          # approval protocol (see "Approvals" below)
-profiles/
-  common.base.json       # flake-owned shared base both personas extend
-  work.base.json         # flake-owned base nono profile: coding sessions
-  dm.base.json           # flake-owned base nono profile: DM/PF2e persona
+personas/                # one directory per persona, plus the shared one
+  README.md              # the convention: what makes a directory a persona
+  shared/
+    common.base.json     # flake-owned shared base every persona extends
+    web-search.json      # shared by every persona
+  work/
+    profile.base.json    # flake-owned base nono profile: coding sessions
+    agent/               # that persona's pi agent config tree (1:1 mirror
+                         # of PI_CODING_AGENT_DIR, layered at launch)
+  dm/
+    profile.base.json    # flake-owned base nono profile: DM/PF2e persona
+    agent/
 scripts/
   start-agent.sh, attach.sh, ps.sh, stop.sh, shell.sh
                          # assembled at build time: their `#include` lines are
                          # resolved against libs/ (see flake.nix's mkStackApp),
                          # so run them through `nix run .#<app>`
   libs/<subject>/lib.sh  # the shared shell libraries, one directory per
-                         # subject: stack-paths, agent-dirs, session, share,
-                         # session-bookkeeping, git-env, helm-repos, pi-writes,
-                         # picrophone-socket, launcher-*
+                         # subject: stack-paths, personas, agent-dirs,
+                         # session, share, session-bookkeeping, git-env,
+                         # helm-repos, pi-writes, picrophone-socket,
+                         # launcher-*
   lib-common.sh          # source-side aggregator for the standalone harnesses
                          # (sources libs/ in dependency order; not used by the
                          # shipped apps)
@@ -35,12 +44,8 @@ scripts/
                          #   per-launch filesystem grants
   gen-kubeconfig.sh      # generates an RBAC-scoped kubeconfig
   update-pi-extensions.sh
-config/                  # 1:1 mirror of ~/.pi/, layered onto each run's
-  agent/                 # PI_CODING_AGENT_DIR at launch -- config only,
-  agent-dm/              # never a secret (one tree per persona)
-  web-search.json        # shared by both personas
 extensions/, extra-extensions.nix   # pre-built npm/git extensions pipeline
-                         # (one bundle, laid into both personas' agent dirs)
+                         # (one bundle, laid into every persona's agent dir)
 extra-skills.nix          # build-time pinned agent skills bundle (same)
 ```
 
@@ -50,15 +55,24 @@ This stack runs two independent, separately-launched personas. They are
 separate **configurations** on top of one shared runtime — same flake, same
 `pi`/`nono` builds, same extension/skill bundle, same `auth.json` — and each
 has its own nono persona profile, its own agent config tree, and its own
-persistent agent dir under `/var/lib/pi/.pi/`.
+persistent agent dir under `/var/lib/pi/.pi/`. All three of those live in
+one directory per persona under `personas/` (see
+[personas/README.md](personas/README.md)).
+
+A persona directory is DISCOVERED from `personas/`, never listed: `--profile
+<name>` derives the profile file, the config tree and the agent dir from the
+name. Only `work` and `dm` are launchable, because only their runtime
+behaviour is defined; any other persona directory is recognised and refused
+with a message naming it, and a broken one fails the launch outright rather
+than being skipped.
 
 | | work | DM |
 |---|---|---|
 | launcher (`nix/scripts`) | `start-pi-agent` | `start-dm-agent` |
 | `start-agent.sh --profile` | `work` (default) | `dm` |
-| base nono profile | `profiles/work.base.json` | `profiles/dm.base.json` |
-| shared base (both personas) | `profiles/common.base.json`, resolved as `pi-sandbox-common` | same |
-| agent config tree | `config/agent/` | `config/agent-dm/` |
+| base nono profile | `personas/work/profile.base.json` | `personas/dm/profile.base.json` |
+| shared base (every persona) | `personas/shared/common.base.json`, resolved as `pi-sandbox-common` | same |
+| agent config tree | `personas/work/agent/` | `personas/dm/agent/` |
 | agent dir (`PI_CODING_AGENT_DIR`) | `/var/lib/pi/.pi/agent/` | `/var/lib/pi/.pi/agent-dm/` |
 | workdir | your cwd (a repo checkout) | a campaign folder |
 | Nix daemon / mediated `nix` | yes | **no** |
@@ -69,7 +83,7 @@ persistent agent dir under `/var/lib/pi/.pi/`.
 
 The two persona files carry only their own reach: both `extends` one
 shared base by name (`pi-sandbox-common`, i.e. the repo file
-`profiles/common.base.json`). Whatever the
+`personas/shared/common.base.json`). Whatever the
 two personas have in common — the runtime groups, `signal_mode`/
 `capability_elevation`, the read-write workdir, `/tmp` and the macOS-gated
 `/tmp/picrophone` bind, the model/search/LAN/chart-repository egress, the
@@ -84,7 +98,7 @@ PF2 sites for DM) stays in the persona's own file.
 `<name>.json` next to the profile file it was given. The file `nono run`
 reads is the generated launch profile under
 `/tmp/pi-sessions/<name>-<timestamp>/`, so `start-agent.sh` installs
-`profiles/common.base.json` beside it as `pi-sandbox-common.json` on every
+`personas/shared/common.base.json` beside it as `pi-sandbox-common.json` on every
 launch — foreground and `--detached` alike — and `shell.sh` does the same
 if a run somehow has none. Running `nono profile show` on a bare repo
 profile therefore fails with "base profile 'pi-sandbox-common' not found";
@@ -130,11 +144,11 @@ agent dirs relate to each other.
 ## Models and providers
 
 The work persona starts on a router virtual model, `codex-failover/auto`
-(`config/agent/settings.json`), backed by ChatGPT Plus through Pi's
+(`personas/work/agent/settings.json`), backed by ChatGPT Plus through Pi's
 own `openai-codex` provider. The DM persona keeps
 `ollama-cloud/glm-5.3-flash`.
 
-`config/agent/extensions/codex-failover-router/` registers that virtual
+`personas/work/agent/extensions/codex-failover-router/` registers that virtual
 model (auto-discovered from the agent dir's `extensions/`) and routes
 each turn to `openai-codex/gpt-6.1-terra`, falling back to
 `ollama-cloud/glm-5.3-flash` while ChatGPT's usage window is exhausted:
@@ -170,8 +184,8 @@ the final redirect URL or authorization code back at the prompt.
 
 ### `bbd-local` (llama.cpp on big-boi-desktop)
 
-`config/agent/models.json` (and the identical
-`config/agent-dm/models.json`) adds one custom OpenAI-compatible
+`personas/work/agent/models.json` (and the identical
+`personas/dm/agent/models.json`) adds one custom OpenAI-compatible
 provider, `bbd-local`, pointing at the `llama-server` router on
 `http://big-boi-desktop.lan:8010/v1` with the single model alias
 `qwen3.5-35b-a3b`. It sits deliberately outside `enabledModels` — it is
@@ -270,8 +284,8 @@ just a place to run `pi` interactively:
 4. The user reviews the staged diff and commits themselves (`kommit`).
    Planning/dispatch agents never commit.
 
-See [config/agent/README.md](config/agent/README.md) and
-`config/agent/AGENTS.md` (layered onto every run) for the full
+See [personas/work/agent/README.md](personas/work/agent/README.md) and
+`personas/work/agent/AGENTS.md` (layered onto every run) for the full
 dispatch/validate/stage mechanics.
 
 ## Message inbox (`/tmp/pi-agent-messages`)
@@ -414,14 +428,14 @@ both if a detached session's approvals don't seem to be happening.
 
 Timeouts: the helper waits up to 55s for you to answer a prompt before
 failing that one request closed (logged, never silently); the nono
-profile (`profiles/work.base.json`) gives the
+profile (`personas/work/profile.base.json`) gives the
 webhook backend itself 60s before giving up on the helper entirely — the
 5s of headroom is intentional, so the helper's own timeout always wins
 and gets logged with a reason.
 
 Unlisted hosts always trigger an approval prompt; the static allowlist
-(`network.allow_domain` in the shared `profiles/common.base.json` plus the
-persona's own file, `profiles/work.base.json` or `profiles/dm.base.json`)
+(`network.allow_domain` in the shared `personas/shared/common.base.json` plus the
+persona's own file, `personas/<persona>/profile.base.json`)
 never prompts.
 Grants from an approval are session-scoped only — there is no
 persistence of dynamic grants across launches. Metadata/link-local hosts
@@ -642,7 +656,7 @@ itself is left untouched.
 via kind's `networking.apiServerAddress`/`networking.apiServerPort` in
 the `Cluster` manifest, so the generated kubeconfig's server URL is
 deterministic (`https://127.0.0.1:6443`) instead of a fresh random port
-per cluster creation. `profiles/work.base.json` carries the matching
+per cluster creation. `personas/work/profile.base.json` carries the matching
 `network.open_port: [6443]` grant (the DM persona has none). Both entries
 carry the same port:
 with domain filtering (`allow_domain`) active, nono
@@ -659,7 +673,7 @@ token; widen the Role in `scripts/gen-kubeconfig.sh` deliberately if an
 operator workflow needs more than its narrow read-only default. Deny-by-
 default at the RBAC layer is the real backstop — the permission-
 extension `deny` rules on `kubectl apply`/`delete`/`exec`
-(`config/agent/extensions/pi-permission-system/config.json`) are defense
+(`personas/work/agent/extensions/pi-permission-system/config.json`) are defense
 in depth on top of this, not a substitute for it.
 
 ## Helm in the sandbox (`HELM_*`)
@@ -1218,9 +1232,9 @@ system-prompt cost even if it's never used.
    the bundle **must** equal the skill's `SKILL.md` frontmatter `name` —
    `pi` warns on a mismatch.
 3. Set its permission: add it to `permission.skill` in
-   `config/agent/extensions/pi-permission-system/config.json` (shared
+   `personas/work/agent/extensions/pi-permission-system/config.json` (shared
    planner+implementer policy) and/or to the `skill:` block in
-   `config/agent/agents/IMPLEMENT.md`'s frontmatter (implementer-only).
+   `personas/work/agent/agents/IMPLEMENT.md`'s frontmatter (implementer-only).
 4. Before enabling anything, read its `SKILL.md` and any bundled
    scripts/assets for anything malicious or that needs a tool not
    already provisioned.
@@ -1228,7 +1242,7 @@ system-prompt cost even if it's never used.
 ## The actual security boundary
 
 Pi's own permission prompts
-(`config/agent/extensions/pi-permission-system/config.json`) are a
+(`personas/work/agent/extensions/pi-permission-system/config.json`) are a
 habit-forming guardrail, not the boundary. The real boundary is nono
 (Landlock/Seatbelt) plus the untrusted `pi` user — see IMPLEMENTERS.md's
 "Threat model" section for the full writeup. None of this defends

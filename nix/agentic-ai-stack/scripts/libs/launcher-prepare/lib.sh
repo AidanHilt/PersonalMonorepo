@@ -1,6 +1,6 @@
 #include pi-writes
 
-# Preparation: everything that lays this profile's agent dir and this session's
+# Preparation: everything that lays this persona's agent dir and this session's
 # scratch state down as `pi`, plus the --dry-run report that shows what a launch
 # would do without doing any of it.
 #
@@ -64,13 +64,17 @@ seed_shared_auth_link() {
 # start and no nono call -- secrets are named, never shown.
 # shellcheck disable=SC2329
 print_dry_run() {
-  local nono_run_line payload_line git_identity_note
+  local nono_run_line payload_line git_identity_note discovered
   echo "==> --dry-run: no directories created, no helper started, no sudo/nono/setfacl/chmod commands run." >&2
   echo "Resolved (illustrative -- the real webhook URL/profile path are only known once this actually runs):" >&2
+  # A broken persona directory has to fail the report, not print an empty
+  # discovery line: `awk` alone would swallow persona_discover's exit status.
+  discovered="$(persona_discover)" || return 1
   echo "  nono:                $NONO_BIN" >&2
   echo "  pi:                  $PI_BIN" >&2
   echo "  session name:        $SESSION_NAME" >&2
   echo "  profile:             $PROFILE_FLAG" >&2
+  echo "  personas discovered: $(printf '%s\n' "$discovered" | awk 'NF {printf "%s ", $0}')[launchable: $SUPPORTED_PERSONAS -- every other discovered persona is refused until its runtime behaviour is defined]" >&2
   echo "  base profile:        $BASE_PROFILE (extends the shared base $COMMON_PROFILE, installed as $SESSIONS_ROOT/$SESSION_NAME/$COMMON_PROFILE_NAME.json beside the launch profile)" >&2
   echo "  agent config tree:   $CONFIG_AGENT_DIR" >&2
   echo "  agent dir (PI_CODING_AGENT_DIR): $AGENT_DIR" >&2

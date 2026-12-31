@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: gen-profile.sh --base <work.base.json> --out <file> \
+Usage: gen-profile.sh --base <profile.base.json> --out <file> \
   --webhook-url <url> --workdir <path> \
   [--add <path>]... [--clone <path>]... [--state-dir <path>] \
   [--read <path>]... [--allow-var NAME]... [--exec-dir <path>]... \

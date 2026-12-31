@@ -36,7 +36,7 @@
 # The RBAC layer is the backstop for anything mutating: no OBJECT write verbs,
 # so create/update/patch/delete on real resources stay denied cluster-wide. The
 # permission-extension `deny` rules on kubectl apply/delete
-# (config/agent/extensions/pi-permission-system/config.json) are defense in
+# (personas/work/agent/extensions/pi-permission-system/config.json) are defense in
 # depth on top of that, not a substitute.
 #
 # Flags (anywhere among the arguments):

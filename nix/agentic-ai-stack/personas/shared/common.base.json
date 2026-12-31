@@ -3,7 +3,7 @@
   "meta": {
     "name": "pi-sandbox-common",
     "version": "1.0.0",
-    "description": "Shared, flake-owned base for the nono 'work' and 'dm' profiles: everything the two personas have in common. NOT launch-ready and NOT a persona on its own -- profiles/work.base.json and profiles/dm.base.json extend it BY NAME, so at launch it must sit beside the generated launch profile as pi-sandbox-common.json (scripts/start-agent.sh and scripts/shell.sh put it there). It deliberately carries no approval webhook URL and no per-launch tokens: __APPROVAL_WEBHOOK_URL__ stays in each persona's own file, where scripts/gen-profile.sh substitutes it into launch-time files that only nono reads. A grant added here widens BOTH personas: persona-specific reach belongs in the persona's own file."
+    "description": "Shared, flake-owned base for the nono 'work' and 'dm' personas: everything the two personas have in common. NOT launch-ready and NOT a persona on its own -- personas/work/profile.base.json and personas/dm/profile.base.json extend it BY NAME, so at launch it must sit beside the generated launch profile as pi-sandbox-common.json (scripts/start-agent.sh and scripts/shell.sh put it there). It deliberately carries no approval webhook URL and no per-launch tokens: __APPROVAL_WEBHOOK_URL__ stays in each persona's own file, where scripts/gen-profile.sh substitutes it into launch-time files that only nono reads. A grant added here widens BOTH personas: persona-specific reach belongs in the persona's own file."
   },
   "groups": {
     "include": [

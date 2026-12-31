@@ -19,7 +19,7 @@ readonly PLAN_DIR="${AGENT_PLAN_DIR:-/tmp/pi-agent-plans}"
 # as its own local literal (there is no shared copy between the two scripts,
 # so it is mirrored here, like agent-stage's own use of the same range), and
 # it must also stay in sync with the worktreeAgents list in
-# nix/agentic-ai-stack/config/agent/subagents-worktrees.json, which is what
+# nix/agentic-ai-stack/personas/work/agent/subagents-worktrees.json, which is what
 # gives IMPLEMENT-1..IMPLEMENT-<MAX_SLOTS> their own isolated worktrees.
 MAX_SLOTS=10
 

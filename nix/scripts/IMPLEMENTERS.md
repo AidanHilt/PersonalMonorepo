@@ -696,7 +696,7 @@ scripts:
   `--slot <n>` is required and must be an integer in `1..10`, the `MAX_SLOTS` slot
   pool `agent-plan-create` allocates from (each script declares its own copy
   of that literal; keep them, and
-  `nix/agentic-ai-stack/config/agent/subagents-worktrees.json`'s
+  `nix/agentic-ai-stack/personas/work/agent/subagents-worktrees.json`'s
   `worktreeAgents` list, in sync). Each of the two paths is reported as
   `removed:` or `absent:`, and both being absent is a successful no-op (`slot
   N already free`, exit 0) with `rm -f` semantics throughout, so purging an

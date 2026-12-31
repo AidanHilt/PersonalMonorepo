@@ -17,7 +17,7 @@ readonly PLAN_DIR="${AGENT_PLAN_DIR:-/tmp/pi-agent-plans}"
 # Dispatch slots IMPLEMENT-1..IMPLEMENT-$MAX_DISPATCH_SLOTS: one per-dispatch
 # agent definition (and one isolated worktree) each. Must stay in sync with
 # the worktreeAgents list in
-# nix/agentic-ai-stack/config/agent/subagents-worktrees.json -- that's what
+# nix/agentic-ai-stack/personas/work/agent/subagents-worktrees.json -- that's what
 # actually gives each slot its own worktree.
 MAX_DISPATCH_SLOTS=10
 

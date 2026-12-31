@@ -264,7 +264,7 @@ cluster crash-loops through attach and remount.
 A bare `cluster-setup` creates the `qa-cluster` dev cluster locally with
 the API server pinned to `127.0.0.1:6443` (the sandbox's
 `network.open_port` grant in
-`nix/agentic-ai-stack/profiles/work.base.json` matches that port, so the
+`nix/agentic-ai-stack/personas/work/profile.base.json` matches that port, so the
 pin must move together with it), renames kind's `kind-qa-cluster`
 kubeconfig entries to `qa-cluster`, then runs `gen-kubeconfig` against
 the `qa-cluster` context to (re)write the sandbox's per-cluster scoped

@@ -1,0 +1,33 @@
+{
+  "extends": [
+    "pi-sandbox-common"
+  ],
+  "meta": {
+    "name": "pi-sandbox-nono-dm",
+    "version": "1.0.0",
+    "description": "Flake-owned static base for the nono 'dm' (Pathfinder 2e planning assistant) profile. Extends the shared personas/shared/common.base.json (installed beside the launch profile as pi-sandbox-common.json) and adds only this persona's own reach: the PF2 reference sites and its narrower open_urls list. It deliberately adds NO Nix daemon socket, NO mediated `nix` command, NO Kubernetes open_port and NO Go toolchain environment -- those reductions live in what this file does not add, and the `dm-profile` check pins them on the RESOLVED profile so an inherited grant cannot widen this persona silently. The approval webhook URL placeholder stays in each persona's own file, never in the shared base, because scripts/gen-profile.sh substitutes it into the launch-time copy and no other file nono reads for a session may carry a token. NOT launch-ready on its own: __APPROVAL_WEBHOOK_URL__ must be substituted, and scripts/gen-profile.sh must merge in the per-launch workdir/add filesystem grants before this is passed to `nono run --profile`."
+  },
+  "network": {
+    "allow_domain": [
+      "aonprd.com",
+      "2e.aonprd.com",
+      "paizo.com"
+    ],
+    "approval_backends": {
+      "dialog": {
+        "type": "webhook",
+        "url": "__APPROVAL_WEBHOOK_URL__",
+        "timeout_secs": 60
+      }
+    },
+    "approval_defaults": {
+      "backend": "dialog"
+    }
+  },
+  "open_urls": {
+    "allow_origins": [
+      "https://auth.openai.com"
+    ],
+    "allow_localhost": true
+  }
+}

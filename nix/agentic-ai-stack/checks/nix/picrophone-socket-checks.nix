@@ -37,9 +37,9 @@ in
           pkgs.jq
         ];
         launcher = launcherText;
-        commonProfile = ../../profiles/common.base.json;
-        workProfile = ../../profiles/work.base.json;
-        dmProfile = ../../profiles/dm.base.json;
+        commonProfile = ../../personas/shared/common.base.json;
+        workProfile = ../../personas/work/profile.base.json;
+        dmProfile = ../../personas/dm/profile.base.json;
       }
       ''
         set -eu

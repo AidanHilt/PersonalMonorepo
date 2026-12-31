@@ -7,6 +7,7 @@
 set -euo pipefail
 
 #include stack-paths
+#include personas
 #include agent-dirs
 #include session
 #include share
@@ -26,17 +27,18 @@ nono state dir" section). Uses a per-invocation COPY of that run's own
 profile.json ($SESSIONS_ROOT/<name>/shell-profile.json, regenerated on
 every call -- only its webhook approval URL is rewritten; the run's own
 profile.json is never modified). That profile extends the shared nono base
-(profiles/common.base.json) BY NAME, so this shell installs a copy beside it
+(personas/shared/common.base.json) BY NAME, so this shell installs a copy beside it
 as pi-sandbox-common.json when the run has none: nono resolves an `extends`
 entry relative to the extending profile's own directory. Starts its own
 approval helper (as you,
 the invoking user, --ui auto), independent of whether the run's own pi
 session/helper is still alive.
 
-The shell FOLLOWS the profile the run was launched with (recorded in
+The shell FOLLOWS the persona the run was launched with (recorded in
 $SESSIONS_ROOT/<name>/profile-flag): it points PI_CODING_AGENT_DIR at
-that profile's own agent dir (/var/lib/pi/.pi/agent for work,
-/var/lib/pi/.pi/agent-dm for dm), and makes the same profile-specific
+that persona's own agent dir (/var/lib/pi/.pi/agent for work,
+/var/lib/pi/.pi/agent-<persona> for every other one -- agent-dm for dm), and
+makes the same persona-specific
 skips start-agent.sh makes (no mediated-nix scratch HOME creation for
 dm, and a dm run's git author-identity lookup only warns). A run with no
 recorded flag is treated as a work run.
@@ -171,12 +173,11 @@ RUN_DIR="$(require_run_dir "$NAME")"
 SESSION_NAME="${NAME}-shell"
 RUN_PROFILE="$RUN_DIR/profile.json"
 SHELL_PROFILE="$RUN_DIR/shell-profile.json"
-# The shared base both persona profiles extend BY NAME (same two constants as
-# start-agent.sh, `profile-inheritance` check): nono resolves an `extends` entry
-# relative to the extending profile's own directory, so the run profile's copy
-# has to sit beside this shell's own copy too.
-COMMON_PROFILE="$STACK_DIR/profiles/common.base.json"
-COMMON_PROFILE_NAME="pi-sandbox-common"
+# The shared nono base both persona profiles extend BY NAME (same constant as
+# start-agent.sh, from the personas library -- `profile-inheritance` check):
+# nono resolves an `extends` entry relative to the extending profile's own
+# directory, so the run profile's copy has to sit beside this shell's own copy
+# too.
 COMMON_PROFILE_DST="$RUN_DIR/$COMMON_PROFILE_NAME.json"
 WORKDIR=""
 SHARED_PATHS=()
@@ -202,7 +203,7 @@ if [ "$DRY_RUN" = "1" ]; then
   echo "  bash:          $BASH_BIN" >&2
   echo "  run dir:       $RUN_DIR" >&2
   echo "  profile:       <recorded in $RUN_DIR/profile-flag -- 'work' if absent>" >&2
-  echo "  agent dir:     <resolved from $RUN_DIR/profile-flag: /var/lib/pi/.pi/agent for work, /var/lib/pi/.pi/agent-dm for dm>" >&2
+  echo "  agent dir:     <resolved from $RUN_DIR/profile-flag: /var/lib/pi/.pi/agent for work, /var/lib/pi/.pi/agent-<persona> otherwise>" >&2
   echo "  state dir:     $STATE_DIR" >&2
   echo "  nono process HOME:  $HOME (inherited untouched -- nono's own environment is never rewritten)" >&2
   echo "  payload HOME:   $PI_USER_HOME (the 'pi' user's own home; assigned to the bash command nono launches, never to nono itself. The invoking user's HOME=$HOME stays host-side only.)" >&2
@@ -237,7 +238,8 @@ fi
 
 # helm's config/cache/data dirs and the seeded repositories.yaml, repeated
 # here so a /tmp sweep can't leave this shell's helm without a config. No dm
-# skip: both base profiles carry the HELM_* set_vars.
+# skip: every persona's profile carries the HELM_* set_vars (they live in the
+# shared base).
 helm_seed_repositories "$HELM_CHARTS_DIR"
 
 if ! sudo -u pi test -f "$RUN_PROFILE"; then

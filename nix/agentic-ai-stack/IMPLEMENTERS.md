@@ -34,14 +34,14 @@ channel and fixed-output-derivation Nix fetches that bypass the sandbox's
 network-approval path entirely (see "Improvements (not built)" below).
 
 **Key architectural principle:** `pi`'s own permission system (ask/allow/
-deny prompts, `config/agent/extensions/pi-permission-system/config.json`)
+deny prompts, `personas/work/agent/extensions/pi-permission-system/config.json`)
 is a *habit-forming guardrail*, not the security boundary. The actual
 boundary is two independent layers:
 
 1. **nono** enforces filesystem and network limits at the OS level
    (Landlock on Linux, Seatbelt on macOS) before `pi` even starts, driven
-   by a flake-owned JSON profile (`profiles/common.base.json` plus the
-   persona's own `profiles/{work,dm}.base.json`) that is the
+   by a flake-owned JSON profile (`personas/shared/common.base.json` plus the
+   persona's own `personas/<persona>/profile.base.json`) that is the
    **ceiling** on what the sandboxed process can ever do. nono's own
    capability-expansion path (seccomp-notify, Linux-only) is disabled and
    never used: Seatbelt profiles can't be updated live, so relying on a
@@ -61,15 +61,17 @@ only `pi`'s own calls within the nono ceiling; subprocesses it spawns get
 the full nono ceiling, so a deterministic tool spawned as a subprocess may
 end up wider than the `pi` tool itself.
 
-## Profiles: work, DM, and the shared base
+## Personas: work, DM, and the shared base
 
 Two personas, each with its own flake-owned static profile, agent config
-tree, and agent dir, plus ONE shared base both of them extend. They share
+tree, and agent dir, plus ONE shared base both of them extend. Each persona
+is one directory under `personas/`; the shared base and the shared web-search
+config live in the reserved `personas/shared/`. They share
 the runtime as well (one `pi`/`nono` build, one
 `pi-extra-extensions`/`pi-extra-skills` bundle, one `auth.json` store) —
 the difference is entirely configuration-layer.
 
-- `profiles/common.base.json` — the shared base: everything the two
+- `personas/shared/common.base.json` — the shared base: everything the two
   personas have in common. Groups (`node_runtime`,
   `user_caches_{macos,linux}` and `linux_sysfs_read` platform-gated,
   `unlink_protection`); `security` (`signal_mode = isolated`,
@@ -92,7 +94,7 @@ the difference is entirely configuration-layer.
   allow-list-shaped on both for consistency. There is deliberately NO
   `allow_launch_services` (see "Voice input (`picrophone`, macOS only)"
   below).
-- `profiles/work.base.json` — the work (coding) persona:
+- `personas/work/profile.base.json` — the work (coding) persona:
   `extends: ["pi-sandbox-common"]` plus only its own reach —
   `groups.include: git_config`, the Nix daemon socket
   (`/nix/var/nix/daemon-socket/socket`) in `filesystem.unix_socket`, the
@@ -104,7 +106,7 @@ the difference is entirely configuration-layer.
   `webhook` backend whose URL is the literal placeholder token
   `__APPROVAL_WEBHOOK_URL__` (filled in at launch time by
   `scripts/gen-profile.sh` once the approval helper is running).
-- `profiles/dm.base.json` — the DM (Pathfinder 2e planning assistant)
+- `personas/dm/profile.base.json` — the DM (Pathfinder 2e planning assistant)
   persona: `extends: ["pi-sandbox-common"]` plus the PF2 reference sites
   (`aonprd.com`, `2e.aonprd.com`, `paizo.com`), its narrower `open_urls`
   (just `https://auth.openai.com`, plus `allow_localhost`), and the same
@@ -155,7 +157,7 @@ extend is `pi-sandbox-common`.
 
 The file `nono run --profile` actually reads is the GENERATED launch
 profile under `$SESSIONS_ROOT/<name>-<timestamp>/`, so `start-agent.sh`
-installs `profiles/common.base.json` beside it as
+installs `personas/shared/common.base.json` beside it as
 `pi-sandbox-common.json` on every launch (foreground via `write_as_pi`,
 the `--detached` supervisor by a plain `cp`, since that already runs as
 `pi`), and `shell.sh` installs it beside its own `shell-profile.json`
@@ -178,6 +180,60 @@ The one rule no resolved JSON exposes is the `allow_vars` append
 (`nono profile show --json` omits `environment` entirely), so
 `profile-inheritance` asserts the rule is still documented in
 `nono profile guide`.
+
+### Persona discovery (`personas/`)
+
+One directory per persona, plus the reserved `personas/shared/` holding the
+nono base every persona extends and the web-search config every persona gets
+(see [personas/README.md](personas/README.md)):
+
+```
+personas/shared/common.base.json      the shared nono base (COMMON_PROFILE)
+personas/shared/web-search.json       CONFIG_WEB_SEARCH
+personas/<name>/profile.base.json     the persona's own nono profile
+personas/<name>/agent/                its pi agent config tree
+```
+
+Nothing outside `scripts/libs/personas/lib.sh` names any of those: the
+launcher resolves `--profile <name>` by listing `personas/` and deriving the
+profile file and config tree from the name, and `agent_dir_for` derives the
+agent dir the same way. There is no per-persona `case` block and no
+per-persona path constant left in any script (`persona-discovery` pins both).
+
+**What makes a directory a persona.** The name matches
+`^[a-z][a-z0-9-]*$`, and it holds `profile.base.json` and `agent/`. That
+pattern is the containment rule: it admits no `/`, no `..`, no leading `-` and
+no `.` prefix, so a path derived from a validated name cannot leave
+`PERSONAS_DIR`. The persona directory, its profile file and its agent
+directory must each be a real entry rather than a symlink, so a link pointing
+outside the checkout is refused instead of followed. A top-level FILE (the
+directory's own `README.md`) and a `.*` scratch directory are not personas;
+every other entry that fails those rules — a directory whose name is not a
+persona name, or one missing `profile.base.json` or `agent/` — is a HARD
+error naming it. `persona_require_supported` enumerates the whole tree before
+it resolves anything, so that error fails EVERY launch, not just one aimed at
+the broken directory: a hierarchy that cannot be enumerated fully is never
+silently narrowed into a working launch.
+
+**Discovered is not launchable.** `work` and `dm` are the personas whose
+RUNTIME behaviour is defined (agent dir, shared OAuth store, Go/Nix toolchain
+environment, the launcher wrapper that starts them) — `SUPPORTED_PERSONAS` in
+`scripts/libs/personas/lib.sh`. Any other discovered persona is recognised,
+gets `agent_dir_for`'s `agent-<persona>` mapping, and is then REFUSED by
+`persona_require_supported` with a message naming it and the personas that can
+launch. An unknown name is refused with the list of what WAS discovered.
+Nothing is ever inferred to be `work` or `dm`, because that inference is
+exactly how the wrong reach would be granted to a persona nobody defined.
+Promoting a discovered persona to launchable is a separate change: decide its
+agent dir's credential handling, its toolchain environment and its wrapper,
+add it to `SUPPORTED_PERSONAS`, and pin the result in `persona-discovery`.
+
+**Agent dir mapping.** `work` keeps the pre-hierarchy `/var/lib/pi/.pi/agent`
+directory (not `agent-work`), and every other persona lives at
+`/var/lib/pi/.pi/agent-<persona>` — `agent-dm` for `dm`, unchanged. So the
+hierarchy is a source-layout change only: no deployed `auth.json`, session
+history or recorded `profile-flag` changes meaning, and `--resume` keeps
+working against the same directories.
 
 ## `gen-profile.sh` composition
 
@@ -459,16 +515,19 @@ input (`picrophone`, macOS only)" for what it does), `--add`/`--clone` (real hos
 shared — see "Live file sharing" below), `--secret`/
 `PI_SANDBOX__SECRET__<NAME>`, `--name` (nono's own session name),
 `--resume` (pi's own flag, forwarded after `--`), `--dry-run` (prints the
-resolved command INCLUDING the per-profile base profile, config tree,
-agent dir and workdir, secrets redacted by name only, performs no
+resolved command INCLUDING the per-persona base profile, config tree,
+agent dir and workdir, and the personas it discovered, secrets redacted by
+name only, performs no
 directory creation/sudo/nono calls).
 
-**Per-profile wiring**: `PROFILE_FLAG` drives exactly one `case` block
-(next to the argument parser) that resolves the base nono profile
-(`profiles/work.base.json` / `profiles/dm.base.json`), the agent config
-tree (`config/agent/` / `config/agent-dm/`), and the agent dir
-(`scripts/lib-common.sh`'s `agent_dir_for`). Every launch additionally
-installs `profiles/common.base.json` beside the generated launch profile as
+**Per-persona wiring**: `PROFILE_FLAG` is resolved by DISCOVERY, not by a
+`case` block: `scripts/libs/personas/lib.sh` derives the base nono profile
+(`personas/<persona>/profile.base.json`), the agent config tree
+(`personas/<persona>/agent/`) and -- through
+`scripts/lib-common.sh`'s `agent_dir_for` -- the agent dir from the persona
+name alone, and refuses any persona whose runtime behaviour is not defined
+(see "Persona discovery" below). Every launch additionally
+installs `personas/shared/common.base.json` beside the generated launch profile as
 `pi-sandbox-common.json` (see "How nono resolves the shared base" above).
 Everything else that differs
 between personas hangs off the same flag, so there are no other
@@ -508,19 +567,20 @@ hardcoded persona paths in the launcher:
 paths) goes through a narrow `sudo -u pi <cmd>` invocation (`mkdir`,
 `tee`, `tar -xf`, `ln -s`, `chmod`, `cp` from a world-readable Nix store
 path); every read
-of the invoking user's own files (`config/agent/` or
-`config/agent-dm/` in particular) runs as
+of the invoking user's own files (`personas/<persona>/agent/` in
+particular) runs as
 the invoking user. The `tar_copy_to_pi`/`write_as_pi` helpers stream
 bytes through a pipe rather than granting either user direct filesystem
 access into the other's trust domain — this is what lets the launcher
 work without the invoking user needing traversal rights into pi-owned
 directories.
 
-**Fixed agent dir (one per profile)**: every `start-agent.sh`/`shell.sh`
-session of a given profile, whatever
-its `--name`, shares that profile's `PI_CODING_AGENT_DIR` —
+**Fixed agent dir (one per persona)**: every `start-agent.sh`/`shell.sh`
+session of a given persona, whatever
+its `--name`, shares that persona's `PI_CODING_AGENT_DIR` —
 `/var/lib/pi/.pi/agent/` for work (`scripts/lib-common.sh`'s
-`FIXED_AGENT_DIR`) and `/var/lib/pi/.pi/agent-dm/` for DM (both resolved
+`FIXED_AGENT_DIR`) and `/var/lib/pi/.pi/agent-<persona>/` for every other
+discovered one (`agent-dm/` for DM; all resolved
 through `agent_dir_for`);
 there is no more per-run `pi/agent/` subtree. `PI_CODING_AGENT_DIR` is
 still `export`ed explicitly by every script that launches `pi` or a
@@ -529,7 +589,7 @@ supervisor), rather than relying on `pi`'s own `$HOME`-relative default,
 since `sudo -u pi` is not guaranteed to reset `$HOME` the way a full
 login shell would. NEITHER directory (nor their sibling
 `/var/lib/pi/.pi/web-search.json` — see `FIXED_WEB_SEARCH_FILE`, shared
-by both personas; its
+by every persona; its
 location is an inference from pi's own default ($HOME/.pi/agent and its
 web-search.json sibling), since `pi`'s own source isn't vendored in this
 checkout) is EVER deleted by any script in
@@ -548,8 +608,8 @@ had access to their own agent dir; this has since been fixed).
     extensions/, skills/         <- pi-extra-extensions/pi-extra-skills
                                      build output (same bundle as agent-dm)
     settings.json, AGENTS.md, agents/*, extensions/pi-permission-system/
-                                 <- config/agent/ layered on top
-                                    (extensions/skills first, config/ on
+                                 <- personas/work/agent/ layered on top
+                                    (extensions/skills first, that tree on
                                     top, never destructively)
     auth.json                   <- pi's own OAuth file for the work persona
                                     (see "Credentials" below)
@@ -557,13 +617,13 @@ had access to their own agent dir; this has since been fixed).
     extensions/, skills/, settings.json, AGENTS.md,
     extensions/pi-permission-system/
                                  <- the SAME runtime bundle, then
-                                    config/agent-dm/ layered on top
+                                    personas/dm/agent/ layered on top
     auth.json                    <- SYMLINK to ../auth.json (one shared
                                     OAuth store across personas)
   auth.json                      <- the shared OAuth store both personas
                                     can point at (DM always; work when
                                     created that way)
-  web-search.json                <- config/web-search.json (both personas)
+  web-search.json                <- personas/shared/web-search.json (every persona)
 ```
 
 **Per-session state layout** (`$SESSIONS_ROOT/<name>-<timestamp>/`,
@@ -592,13 +652,13 @@ supervisor.sh, supervisor.log, approval-helper-info.json
 ```
 
 **Idempotent seeding / `--resume`**: every launch re-syncs
-`agent/{extensions,skills}/` (under that profile's own agent dir; through
+`agent/{extensions,skills}/` (under that persona's own agent dir; through
 `seed_bundle_as_pi`, which also restores the store's file modes) and
-layers `config/agent/` (work) or `config/agent-dm/` (DM), plus
-`config/web-search.json`, on top again, but NEVER
+layers `personas/<persona>/agent/`, plus
+`personas/shared/web-search.json`, on top again, but NEVER
 deletes that directory first — it only adds/overwrites those specific
 paths. Since this is the same directory for every `--name` of a
-profile, anything
+persona, anything
 `pi` itself writes there (its own session history, included) survives
 across EVERY launch of that profile, whatever `--name` is given — that's
 what makes
@@ -909,17 +969,28 @@ dependency-first order ahead of the script body. The layout is
 `scripts/libs/<subject>/lib.sh`, one directory per subject:
 
 - `stack-paths` — `PERSONAL_MONOREPO_LOCATION` (required, checked where it is
-  first read) and `STACK_DIR`; `SESSIONS_ROOT=/tmp/pi-sessions` (overridable via
+  first read), `STACK_DIR`, and `PERSONAS_DIR` (the ONE root every persona path
+  is derived from — see "Persona discovery" below); `SESSIONS_ROOT=/tmp/pi-sessions`
+  (overridable via
   `PI_STACK_SESSIONS_ROOT` — transient, per-session bookkeeping only, see
   "Per-session state layout" above).
+- `personas` — the persona hierarchy: `PERSONAS_DIR`'s layout constants
+  (`PERSONA_PROFILE_BASENAME`, `PERSONA_AGENT_SUBDIR`, the reserved
+  `PERSONA_SHARED_NAME`), the shared `COMMON_PROFILE`/`COMMON_PROFILE_NAME`/
+  `CONFIG_WEB_SEARCH`, `SUPPORTED_PERSONAS`/`DEFAULT_PERSONA`, and the
+  discovery API (`persona_name_is_valid`, `persona_problem`, `persona_discover`,
+  `persona_dir_for`, `persona_profile_for`, `persona_config_dir_for`,
+  `persona_supported`, `persona_require_supported`) — see "Persona discovery"
+  below.
 - `agent-dirs` — `PI_USER_HOME` (the `pi` user's actual home, `/var/lib/pi`,
   assigned to the sandboxed process's `HOME` — see "Sandbox `HOME` and the Go
   toolchain env" above), `NIX_COMMAND_HOME`, `FIXED_AGENT_DIR`/`FIXED_PI_HOME`/
-  `FIXED_WEB_SEARCH_FILE` (the work profile's persistent agent dir, their
+  `FIXED_WEB_SEARCH_FILE` (the work persona's persistent agent dir, their
   shared parent, and the shared web-search config file — see "Fixed agent dir"
-  above), and `agent_dir_for` (the single authority on per-profile agent dirs:
-  `work` -> `FIXED_AGENT_DIR`, `dm` -> `$FIXED_PI_HOME/agent-dm`, anything else a
-  hard error rather than a silent fall-back to work).
+  above), and `agent_dir_for` (the single authority on per-persona agent dirs:
+  `work` -> `FIXED_AGENT_DIR`, every other persona ->
+  `$FIXED_PI_HOME/agent-<persona>` (`agent-dm` for `dm`), anything not a
+  discovered persona a hard error rather than a silent fall-back to work).
 - `session` — process and session handling: `resolve_or_die`/`resolve_stack_bin`,
   `validate_run_name` (anchors a run name to `^[A-Za-z0-9._-]+$`, rejecting path
   traversal), `require_run_dir`, `nono_state_dir` (the single, shared nono
@@ -1136,26 +1207,29 @@ together:
 
 ## Configuration bundling
 
-`config/` is a 1:1 mirror of `~/.pi/` — `config/agent/` mirrors
-`~/.pi/agent/` (`settings.json`, `AGENTS.md`, `agents/*`, each
-extension's `config.json`), and `config/agent-dm/` mirrors the same tree
+Each persona's `agent/` tree is a 1:1 mirror of its own
+`PI_CODING_AGENT_DIR` — `personas/work/agent/` mirrors `~/.pi/agent/`
+(`settings.json`, `AGENTS.md`, `agents/*`, each extension's
+`config.json`), and `personas/dm/agent/` mirrors the same tree
 for the DM persona (minus `agents/` and
 `subagents-worktrees.json`, which that persona does not use). See
-[config/agent/README.md](config/agent/README.md) and
-[config/agent-dm/README.md](config/agent-dm/README.md)
+[personas/work/agent/README.md](personas/work/agent/README.md) and
+[personas/dm/agent/README.md](personas/dm/agent/README.md)
 for the file-by-file breakdown. Every launch of `start-agent.sh`
-layers the PROFILE's directory (via a tar-pipe copy, so it never needs
-to be `pi`-readable in place) onto that profile's `PI_CODING_AGENT_DIR`,
-on
+layers the PERSONA's `agent/` directory (via a tar-pipe copy, so it never
+needs to be `pi`-readable in place) onto that persona's
+`PI_CODING_AGENT_DIR`, on
 top of the `pi-extra-extensions`/`pi-extra-skills` build outputs already
-copied there — the SAME bundle for both personas, since the persona
+copied there — the SAME bundle for every persona, since the persona
 difference is configuration-layer only (do not build reduced bundles).
+What every persona shares -- the nono base and the web-search config --
+lives beside the persona directories in `personas/shared/`.
 **Config only, never a secret** — edit the SOURCE under
-`config/agent/` or `config/agent-dm/`, never a deployed copy.
+`personas/<persona>/agent/`, never a deployed copy.
 
-`config/agent/extensions/nono-sandbox/index.ts`,
-`config/agent/skills/nono-sandbox/SKILL.md` (and their identical
-`config/agent-dm/` copies — the denial UX is persona-independent, so the
+`personas/work/agent/extensions/nono-sandbox/index.ts`,
+`personas/work/agent/skills/nono-sandbox/SKILL.md` (and their identical
+`personas/dm/agent/` copies — the denial UX is persona-independent, so the
 DM tree ships the same files byte-for-byte) detect a nono sandbox denial
 (`NONO_CAP_FILE`, tool-result error patterns) and tell the agent to ask
 the user to relaunch with `start-agent.sh --add <path> --name
@@ -1172,8 +1246,8 @@ selection plus `/model` cycling — patterns are `provider/id`, resolved
 against the available catalogue at startup.
 
 `models.json` is the agent dir's own catalogue layer over the built-in
-providers: `config/agent/models.json` and the identical
-`config/agent-dm/models.json` add the `bbd-local` provider (llama.cpp on
+providers: `personas/work/agent/models.json` and the identical
+`personas/dm/agent/models.json` add the `bbd-local` provider (llama.cpp on
 `big-boi-desktop.lan:8010`), whose `apiKey` is `$LLAMA_API_KEY`
 environment interpolation rather than a value. It is seeded by the same
 recursive copy as every other file in this tree, and Pi re-reads it when
@@ -1195,7 +1269,7 @@ model gets used at all. The script's list is the source of truth for what
 is pinnable; see nix/scripts IMPLEMENTERS.md's "Agent dispatch scripts"
 section for the validation and cleanup rules.
 
-`config/agent/extensions/codex-failover-router/index.ts` is a LOCAL Pi
+`personas/work/agent/extensions/codex-failover-router/index.ts` is a LOCAL Pi
 extension (auto-discovered at `extensions/<name>/index.ts`, so no
 settings entry is involved) that registers exactly one VIRTUAL model,
 `codex-failover/auto`. It is routing logic, not a provider, so it never
@@ -1232,12 +1306,12 @@ resolves `$LLAMA_API_KEY` from the sandbox environment at request time
 
 ### Message inbox (`message-inbox`)
 
-`config/agent/extensions/message-inbox/` is the receiving half of the
+`personas/work/agent/extensions/message-inbox/` is the receiving half of the
 host→agent handoff described in [README.md](README.md)'s "Message inbox"
 section: the fixed directory `/tmp/pi-agent-messages`, one file per
 message, filename as header, UTF-8 contents as body. It is discovered
 automatically (`extensions/<name>/index.ts`, no settings entry) and is
-wired into the WORK tree only — `config/agent-dm/` does not carry it, so
+wired into the WORK tree only — `personas/dm/agent/` does not carry it, so
 a DM session never watches or consumes host messages.
 
 Two files, split by testability rather than by taste:
@@ -1316,8 +1390,8 @@ directory can both receive (and race to remove) the same file.
 ## Permission model (Pi-level)
 
 `@gotgenes/pi-permission-system`
-(`config/agent/extensions/pi-permission-system/config.json`, and the DM
-tree's own copy under `config/agent-dm/`) provides
+(`personas/work/agent/extensions/pi-permission-system/config.json`, and the DM
+tree's own copy under `personas/dm/agent/`) provides
 pattern-based allow/ask/deny rules for `edit`/`write`/`read`/`bash`. This
 is a guardrail on top of the real boundary described above, not a
 substitute for it — see "Threat model" above.
@@ -1802,12 +1876,20 @@ policy, so the grant may be intent-encoding plus implied filesystem access
 rather than the operative fix) — see README.md's "Voice input" section for
 the failure points and the manual validation checklist. Do not add TCC/
 LaunchServices/socket grants on speculation: if the trial needs one, add the
-narrowest grant to `profiles/work.base.json` (or `gen-profile.sh` for a
+narrowest grant to `personas/work/profile.base.json` (or `gen-profile.sh` for a
 per-launch path) and record the evidence there.
 
 ## Making changes
 
-- **Changing what BOTH personas get**: edit `profiles/common.base.json`.
+- **Adding a persona**: create `personas/<name>/` with `profile.base.json`
+  and `agent/` (see [personas/README.md](personas/README.md)). Discovery
+  picks it up immediately, but `--profile <name>` refuses it until its
+  RUNTIME behaviour exists too — add it to `SUPPORTED_PERSONAS` in
+  `scripts/libs/personas/lib.sh` only once its agent dir's credential
+  handling, toolchain environment and launcher wrapper are defined, and
+  pin the result in `checks/nix/persona-discovery.nix`.
+- **Changing what EVERY persona gets**: edit
+  `personas/shared/common.base.json`.
   That file is the shared `pi-sandbox-common` base both persona files extend
   by name, so a grant there widens both at once and persona-specific reach
   never belongs in it — `profile-inheritance` pins that it carries no
@@ -1818,12 +1900,12 @@ per-launch path) and record the evidence there.
   a launch does (see "How nono resolves the shared base" above) before
   believing the result: `nono profile show` on a bare repo file cannot see
   the base at all.
-- **Changing the work profile**: edit `profiles/work.base.json`
+- **Changing the work profile**: edit `personas/work/profile.base.json`
   directly (static content) or
   `scripts/gen-profile.sh` (per-launch composition logic).
-- **Changing the DM profile**: edit `profiles/dm.base.json` (static
-  content) and/or `scripts/start-agent.sh`'s per-profile `case` block /
-  DM skips. The `dm-profile` check pins the reductions that must survive
+- **Changing the DM profile**: edit `personas/dm/profile.base.json` (static
+  content) and/or the DM skips in `scripts/start-agent.sh`. The `dm-profile`
+  check pins the reductions that must survive
   (no daemon socket, no mediated `nix`, six deny-only commands, PF2 egress, no
   `open_port`, no `GO*` env) — extend it, don't relax it, if a real
   requirement changes. Note what is deliberately NOT a DM/work
@@ -1833,8 +1915,10 @@ per-launch path) and record the evidence there.
   they fix a property of the sandbox's `HOME` and of nono's own filtering
   rather than anything persona-specific.
 - **Adding a permanent egress domain**: add it to the persona file whose
-  `network.allow_domain` should grow — `work.base.json` for coding reach,
-  `dm.base.json` for the PF2 persona — and to `common.base.json` only when
+  `network.allow_domain` should grow — `personas/work/profile.base.json` for
+  coding reach,
+  `personas/dm/profile.base.json` for the PF2 persona — and to
+  `personas/shared/common.base.json` only when
   BOTH personas legitimately need it (the model/search providers, the
   chart-repository hosts and the LAN hosts are the sets that belong there,
   because they exist for tooling or for the shared model config rather than
@@ -1845,20 +1929,22 @@ per-launch path) and record the evidence there.
 - **Adding a helm chart repository**: nothing to wire up in this stack.
   Commit the `Chart.lock` that references it and the next launch seeds its
   `repositories.yaml` entry (see "Helm config/cache and chart
-  repositories" above) — but DO add its host(s) to `common.base.json`'s
+  repositories" above) — but DO add its host(s) to
+  `personas/shared/common.base.json`'s
   `network.allow_domain`, or every dependency build prompts for approval
   and fails closed when nobody answers. `oci://` and `file://`
   dependencies need no `repositories.yaml` entry at all; an `oci://`
   registry still needs its host allow-listed.
-- **Changing agent config**: edit the source under `config/agent/` (or
-  `config/agent-dm/` for the DM persona) (see
-  [config/agent/README.md](config/agent/README.md)) — never a deployed
-  copy. Never add a secret here.
-- **Changing models or providers**: `config/agent/settings.json`
-  (default model, `enabledModels` cycling) and `config/agent/models.json`
-  (custom providers), plus their `config/agent-dm/` counterparts; the
+- **Changing agent config**: edit the source under
+  `personas/<persona>/agent/` (see
+  [personas/work/agent/README.md](personas/work/agent/README.md)) — never a
+  deployed copy. Never add a secret here.
+- **Changing models or providers**: `personas/work/agent/settings.json`
+  (default model, `enabledModels` cycling) and
+  `personas/work/agent/models.json`
+  (custom providers), plus their `personas/dm/agent/` counterparts; the
   automatic Codex→Ollama-Cloud fallback lives in
-  `config/agent/extensions/codex-failover-router/index.ts` (see "Model
+  `personas/work/agent/extensions/codex-failover-router/index.ts` (see "Model
   configuration" above).
 - **Updating pinned extensions**: `nix run .#update-pi-extensions`
   (`scripts/update-pi-extensions.sh`) regenerates
@@ -1894,16 +1980,16 @@ per-launch path) and record the evidence there.
   `checks/javascript/` and is `cp`ed into the build by the check; only the
   payload it tests stays a committed `.mjs` file under
   `extensions/patches/<extension>/`, exported through the bundle's passthru.
-- **The `IMPLEMENT` agent definition and worktrees**: `config/agent/
+- **The `IMPLEMENT` agent definition and worktrees**: `personas/work/agent/
   agents/IMPLEMENT.md` is the base template for the implementation
-  subagent. `config/agent/subagents-worktrees.json` opts `IMPLEMENT` and
+  subagent. `personas/work/agent/subagents-worktrees.json` opts `IMPLEMENT` and
   its per-dispatch `IMPLEMENT-1`..`IMPLEMENT-10` slot copies into isolated
   git worktrees via `@gotgenes/pi-subagents-worktrees`; this slot count
   must stay in sync with `MAX_SLOTS` in
   `nix/scripts/scripts/agent/agent-plan-create/run.sh`. Per-dispatch model
   selection is `agent-plan-create --model <id>`, which pins `.model` in the
   copy and leaves the template's model and lock alone (see "Model
-  configuration" above). See `config/agent/AGENTS.md`'s "Worktrees"
+  configuration" above). See `personas/work/agent/AGENTS.md`'s "Worktrees"
   section for how dispatch/validate/stage fits together.
 
 ## Composing long tool arguments (`agent-plan-create` and
@@ -1946,7 +2032,7 @@ read -r -d '' STEPS <<'EOF'
 EOF
 
 read -r -d '' OUT <<'EOF'
-No changes to config/agent/AGENTS.md, no script changes, no new docs
+No changes to personas/work/agent/AGENTS.md, no script changes, no new docs
 files, no code changes of any kind.
 EOF
 
@@ -2024,7 +2110,7 @@ program those checks run lives under `checks/javascript/` as a standalone
   `{ pkgs, pkgsUnstable, self, system }` returning an attrset of check name ->
   derivation. That argument set is the module's whole dependency surface: no
   module reaches into the flake's lexical scope, and anything else it needs
-  (a package, the launcher script, `profiles/common.base.json`) it either
+  (a package, the launcher script, `personas/shared/common.base.json`) it either
   receives as an argument or references with its own relative path.
 - **Discovery.** `flake.nix` reads the directory with `builtins.readDir` and
   keeps the regular `.nix` files, sorted with `builtins.lessThan`, so merge
@@ -2046,6 +2132,7 @@ Current modules:
 | `package-checks.nix` | `approval-helper-tests`, `voice-launch-helper-tests` |
 | `profile-checks.nix` | `gen-profile-self-test`, `work-profile`, `dm-profile` |
 | `profile-inheritance.nix` | `profile-inheritance` |
+| `persona-discovery.nix` | `persona-discovery`, `persona-launch-mapping` |
 | `helm-repositories.nix` | `helm-repositories` |
 | `message-inbox.nix` | `message-inbox` |
 | `share-cleanup.nix` | `share-cleanup` |
@@ -2105,8 +2192,9 @@ Fixtures:
   scalar, an array `["pi-sandbox-common"]` is neither resolved nor
   rewritten (see "`gen-profile.sh` composition" above).
 - `work-profile` — runs `scripts/gen-profile.sh` against the REAL
-  `profiles/work.base.json` in its `--os darwin` (no closure lookup) mode,
-  puts `profiles/common.base.json` beside the result as
+  `personas/work/profile.base.json` in its `--os darwin` (no closure lookup)
+  mode,
+  puts `personas/shared/common.base.json` beside the result as
   `pi-sandbox-common.json` the way a launch does, and then asserts on
   `nono profile show --json`'s RESOLVED output — the profile nono actually
   enforces, so an inheritance mistake (or a nono release that changes merge
@@ -2152,7 +2240,7 @@ Fixtures:
   throwaway `HOME`/`TMPDIR`, no network), so it is a real resolution, not a
   JSON comparison. It never invokes `sudo`, `agent-validate`, or any host
   launcher.
-- `dm-profile` — the same treatment for `profiles/dm.base.json` (real
+- `dm-profile` — the same treatment for `personas/dm/profile.base.json` (real
   profile, `--os darwin`, the shared base installed beside it, assertions on
   the RESOLVED output). This is the profile whose
   whole point is having LESS access, so its assertions pin the
@@ -2173,7 +2261,8 @@ Fixtures:
   `proxy.golang.org`, `nix-community.cachix.org`; `network.open_port`
   is empty; the resolved shape matches work's (`security`, `workdir`,
   `rollback`) and its read-write grants are `/tmp` plus this launch's
-  workdir; `profiles/dm.base.json` itself declares no `environment` and the
+  workdir; `personas/dm/profile.base.json` itself declares no `environment`
+  and the
   shared base's list carries no `GO*` entry;
   the `__APPROVAL_WEBHOOK_URL__` placeholder is fully substituted
   (the dialog URL equals the URL the check passed in), and the
@@ -2181,14 +2270,15 @@ Fixtures:
   values are only required to be under `/tmp` — `work-profile` owns the
   exact-value
   comparison against `lib-common.sh`). It can NOT assert
-  anything about `config/agent-dm/`, which the launcher (not
+  anything about `personas/dm/agent/`, which the launcher (not
   `gen-profile.sh`) lays down. Like `work-profile`, it never invokes
   `sudo`, `agent-validate`, or any host launcher.
 - `profile-inheritance` — the wiring and the persona differential the two
   resolved-profile checks cannot see. It pins: one name in three files
-  (`start-agent.sh` and `shell.sh` both define
-  `COMMON_PROFILE_NAME=pi-sandbox-common` and read
-  `profiles/common.base.json`; both persona files extend exactly
+  (`start-agent.sh` and `shell.sh` both take
+  `COMMON_PROFILE_NAME=pi-sandbox-common` and the shared base's path
+  `personas/shared/common.base.json` from the personas library, exactly
+  once each; both persona files extend exactly
   `["pi-sandbox-common"]`; the shared base still extends nono's built-in
   `default`); that the shared base is persona-NEUTRAL (no socket connect
   grant, no `open_port`, no approval webhook, no `set_vars.HOME`, and none of
@@ -2210,6 +2300,27 @@ Fixtures:
   identical `security`/`workdir`/`rollback`). It resolves BOTH personas
   through `gen-profile.sh` with the base installed beside each, and runs
   `nono`; no `sudo`, npm, network or host launcher.
+- `persona-discovery` — the hierarchy itself, driven against a fixture tree
+  rooted at `$PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack/personas`: both
+  existing personas are discovered with their EXISTING agent dirs
+  (`/var/lib/pi/.pi/agent` and `/var/lib/pi/.pi/agent-dm`, so no deployed
+  `auth.json`, session history or recorded `profile-flag` changes meaning);
+  profile file, config tree and shared resources are DERIVED from the persona
+  name; a synthetic third persona is discovered and gets
+  `/var/lib/pi/.pi/agent-<name>` but is refused as a launch target; the
+  reserved `shared`, an unknown name and every malformed/unsafe name
+  (`..`, `-rf`, `Alpha`, spaces) are refused before a path is derived from
+  them; and a persona directory that is a symlink, carries a symlinked
+  profile or config tree, or lacks either entry fails discovery outright
+  rather than disappearing from it. It also pins that the launcher has no
+  per-persona `case` list and no hardcoded persona path left.
+- `persona-launch-mapping` — `--profile` resolution end to end through the
+  real launcher's `--dry-run`, against a COPY of the stack tree so a
+  synthetic persona can exist: `work` and `dm` still resolve to exactly the
+  profile file, config tree, agent dir and installed `pi-sandbox-common.json`
+  they always did, the extra discovered persona is refused by name, an
+  unknown name is refused with the list of what WAS discovered, and a
+  malformed persona directory fails even a `work` launch.
 - `helm-repositories` — `scripts/lib-common.sh`'s
   `helm_repositories_yaml`, run hermetically against a fixture chart tree
   built inside the check, with the derived `repositories.yaml` pinned

@@ -1,20 +1,21 @@
-# config/agent-dm/
+# personas/dm/agent/
 
 This directory is a direct, 1:1 mirror of the final `PI_CODING_AGENT_DIR`
 tree the launcher seeds for the **DM** persona (a Pathfinder 2e planning
 assistant): every file already lives at its final relative path
 (`settings.json`, `AGENTS.md`, `extensions/<name>/config.json`, ...), so
-`start-agent.sh --profile dm` lays it onto that profile's own, persistent
+`start-agent.sh --profile dm` lays it onto that persona's own, persistent
 agent directory (`/var/lib/pi/.pi/agent-dm/` — see IMPLEMENTERS.md's
 "Fixed agent dir" section) with a single recursive copy — no per-file
-translation. It is the sibling of `config/agent/` (the work persona's
-tree) and of the top-level `config/`, which mirrors the rest of `~/.pi/`
-the same way (e.g. `config/web-search.json` mirrors
-`~/.pi/web-search.json`, i.e. `/var/lib/pi/.pi/web-search.json`, and is
-shared by both personas).
+translation. It is the `agent/` half of this persona's directory, beside
+the nono profile it runs under (`personas/dm/profile.base.json`), and a
+sibling of `personas/work/agent/` (the work persona's tree). The resources
+every persona shares live in `personas/shared/` (e.g.
+`personas/shared/web-search.json` mirrors `~/.pi/web-search.json`, i.e.
+`/var/lib/pi/.pi/web-search.json`).
 
 The two persona trees never overlap: a work launch seeds
-`/var/lib/pi/.pi/agent/` from `config/agent/`, a DM launch seeds
+`/var/lib/pi/.pi/agent/` from `personas/work/agent/`, a DM launch seeds
 `/var/lib/pi/.pi/agent-dm/` from here. What they DO share, deliberately,
 is the runtime side:
 

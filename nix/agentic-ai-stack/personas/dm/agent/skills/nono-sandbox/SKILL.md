@@ -18,7 +18,7 @@ to.** Retries, approval prompts, chmod, chown, sudo, and macOS privacy
 settings do not grant new nono capabilities. Unlike the upstream nolabs-ai
 `pi` nono package, this stack's `pi` user has no business running `nono
 run --allow` itself or drafting its own profile -- the flake, not the
-agent, owns the profile (see `profiles/work.base.json`,
+agent, owns the profile (see `personas/<persona>/profile.base.json`,
 `scripts/gen-profile.sh`).
 
 ## When to use this skill
@@ -77,7 +77,8 @@ profile, not the agent or the sandboxed `pi` user):
 
 ## Notes specific to this stack
 
-- The active profile is always `profiles/work.base.json` (composed by
+- The active profile is always the launched persona's own
+  `personas/<persona>/profile.base.json` (composed by
   `scripts/gen-profile.sh` into a per-run `profile.json`) -- never assume
   or reference the upstream nolabs-ai `pi` nono package's profile/package
   names (`nolabs-ai/pi`, `nono pull`, `nono profile init`); none of that

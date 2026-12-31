@@ -2,7 +2,7 @@
 
 Cleans up the local `pi-agent-*` branches left behind by IMPLEMENT
 subagent dispatches (see `agent-stage` and
-`nix/agentic-ai-stack/config/agent/AGENTS.md`'s planning workflow).
+`nix/agentic-ai-stack/personas/work/agent/AGENTS.md`'s planning workflow).
 `agent-stage` squash-stages a dispatch's branch onto the current branch
 without ever merging or deleting it, so `pi-agent-*` branches pile up
 over time; this script finds the ones that are safe to remove.

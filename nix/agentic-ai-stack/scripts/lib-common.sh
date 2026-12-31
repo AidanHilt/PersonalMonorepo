@@ -27,6 +27,9 @@ _lib_common_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/libs"
 # shellcheck source=libs/stack-paths/lib.sh
 # shellcheck disable=SC1091
 . "$_lib_common_dir/stack-paths/lib.sh"
+# shellcheck source=libs/personas/lib.sh
+# shellcheck disable=SC1091
+. "$_lib_common_dir/personas/lib.sh"
 # shellcheck source=libs/agent-dirs/lib.sh
 # shellcheck disable=SC1091
 . "$_lib_common_dir/agent-dirs/lib.sh"

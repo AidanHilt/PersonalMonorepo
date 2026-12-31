@@ -8,7 +8,7 @@
 }:
 
 {
-  # The message inbox extension (config/agent/extensions/message-inbox).
+  # The message inbox extension (personas/work/agent/extensions/message-inbox).
   # Its logic is plain .mjs, so `node --test` drives it without a
   # TypeScript toolchain; index.ts is then asserted to be wired to the
   # payload the tests ran.
@@ -22,9 +22,9 @@
           pkgs.gnugrep
           pkgs.nodejs_24
         ];
-        inbox = ../../config/agent/extensions/message-inbox/inbox.mjs;
+        inbox = ../../personas/work/agent/extensions/message-inbox/inbox.mjs;
         inboxTest = ../../tests/message-inbox.test.mjs;
-        index = ../../config/agent/extensions/message-inbox/index.ts;
+        index = ../../personas/work/agent/extensions/message-inbox/index.ts;
       }
       ''
         set -eu

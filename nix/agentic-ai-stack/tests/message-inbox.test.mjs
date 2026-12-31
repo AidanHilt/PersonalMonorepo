@@ -1,5 +1,5 @@
 /**
- * Behaviour of the message inbox (config/agent/extensions/message-inbox).
+ * Behaviour of the message inbox (personas/work/agent/extensions/message-inbox).
  *
  * Everything runs against a real temporary directory and an injected watcher,
  * so no case depends on the filesystem delivering watch events; the last case

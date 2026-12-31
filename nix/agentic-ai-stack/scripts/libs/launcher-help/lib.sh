@@ -11,21 +11,31 @@ Starts one nono-sandboxed `pi` session as the untrusted `pi` user (nix run
 section for the full architecture writeup.
 
 Flags:
-  --profile work|dm          Which flake-owned nono profile (and so which
-                             agent config tree, agent dir, and network/
-                             command policy) to use. Default "work":
-                             coding sessions against the monorepo, with
-                             the Nix daemon, GitHub/Go/exa egress and the
-                             mediated `nix` command. "dm": a Pathfinder
-                             2e planning assistant, whose workdir is a
-                             campaign folder, with NO Nix access (no
-                             daemon socket, no mediated `nix`, no Go
-                             toolchain env) and only the PF2 reference
-                             sites allow-listed. The two profiles keep
+  --profile work|dm          Which persona to launch: its flake-owned nono
+                             profile (personas/<name>/profile.base.json),
+                             its pi agent config tree
+                             (personas/<name>/agent/) and so its agent
+                             dir, network and command policy. Default
+                             "work": coding sessions against the
+                             monorepo, with the Nix daemon,
+                             GitHub/Go/exa egress and the mediated `nix`
+                             command. "dm": a Pathfinder 2e planning
+                             assistant, whose workdir is a campaign
+                             folder, with NO Nix access (no daemon
+                             socket, no mediated `nix`, no Go toolchain
+                             env) and only the PF2 reference sites
+                             allow-listed. The two personas keep
                              completely separate PI_CODING_AGENT_DIRs
                              (see "Idempotent per-run seeding" below) but
                              share one auth.json and one
                              extensions/skills bundle.
+                             A persona directory is DISCOVERED, not
+                             listed here: any other one is recognised and
+                             refused, because only work and dm have a
+                             defined runtime behaviour -- see
+                             personas/README.md. An unknown name is an
+                             error naming the personas that were found;
+                             nothing is ever inferred to be work or dm.
   --workdir PATH             Use PATH as this session's live-shared
                              workdir (nono's own "workdir") instead of
                              the invoking shell's current directory. Goes
@@ -93,14 +103,15 @@ Flags:
                              per-session /tmp bookkeeping directory name
                              ($PI_STACK_SESSIONS_ROOT/NAME-<timestamp>/,
                              default root /tmp/pi-sessions). Default root:
-                             "pi". NOTE: this profile's own shared
+                             "pi". NOTE: this persona's own shared
                              PI_CODING_AGENT_DIR (/var/lib/pi/.pi/agent
-                             for work, /var/lib/pi/.pi/agent-dm for dm --
+                             for work, /var/lib/pi/.pi/agent-<persona>
+                             for the others --
                              see "Idempotent per-run seeding / --resume"
                              below) is what
                              actually makes `--resume` meaningful now --
                              it is the SAME directory for every --name of
-                             that profile,
+                             that persona,
                              not something this flag selects between.
   --resume                   Forwarded to `pi` itself as `--resume` (pi's
                              own session picker) -- unrelated to nono's own
@@ -176,17 +187,18 @@ Live file sharing (workdir, --add, --clone):
   git repository): a missing identity warns and the launch continues.
 
 Idempotent per-run seeding / --resume:
-  Every launch re-syncs THIS PROFILE's own persistent agent dir --
-  /var/lib/pi/.pi/agent/ for work, /var/lib/pi/.pi/agent-dm/ for dm --
+  Every launch re-syncs THIS PERSONA's own persistent agent dir --
+  /var/lib/pi/.pi/agent/ for work, /var/lib/pi/.pi/agent-<persona> for the
+  others (agent-dm for dm) --
   (PI_CODING_AGENT_DIR, the same directory for every --name of that
-  profile) from config/agent/ or config/agent-dm/ respectively, plus the
+  persona) from personas/<persona>/agent/, plus the
   pi-extra-extensions/pi-extra-skills build
   outputs -- but it only ever ADDS/overwrites those specific files, never
   deletes that directory first. So anything `pi` itself persists there
   (its own session history, included) survives across EVERY launch of
-  that profile,
+  that persona,
   whatever --name is given -- that's what makes --resume meaningful.
-  The two profiles never share an agent dir (work's own tree is not
+  The personas never share an agent dir (work's own tree is not
   touched by a dm launch), but they DO share one auth.json (the dm agent
   dir's auth.json is a symlink to /var/lib/pi/.pi/auth.json, see
   IMPLEMENTERS.md) and one extensions/skills bundle.

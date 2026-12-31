@@ -1,4 +1,4 @@
-# config/agent/
+# personas/work/agent/
 
 This directory is a direct, 1:1 mirror of the final `PI_CODING_AGENT_DIR`
 tree the launcher seeds: every file already lives at its final relative
@@ -6,8 +6,10 @@ path (`settings.json`, `AGENTS.md`, `agents/*`,
 `extensions/<name>/config.json`, ...), so `start-agent.sh` lays it onto
 the one fixed, shared agent directory (`/var/lib/pi/.pi/agent/` — see
 IMPLEMENTERS.md's "Fixed agent dir" section) with a single recursive
-copy — no per-file translation. It's a sibling of the top-level `config/`, which mirrors the
-rest of `~/.pi/` the same way (e.g. `config/web-search.json` mirrors
+copy — no per-file translation. It is the `agent/` half of this persona's
+directory, beside the nono profile it runs under
+(`personas/work/profile.base.json`); the resources every persona shares
+live in `personas/shared/` (e.g. `personas/shared/web-search.json` mirrors
 `~/.pi/web-search.json`, i.e. `/var/lib/pi/.pi/web-search.json`).
 
 **Config only. Never a secret, token, or key — not even a placeholder

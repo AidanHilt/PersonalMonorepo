@@ -8,8 +8,8 @@
 # what the app's connect(2) needs on the socket itself.
 #
 # The extension binds <tmpdir>/picrophone/stt-<pid>-<time>.sock, so the directory
-# has to exist pi-owned before nono starts; profiles/common.base.json grants bind
-# on its DIRECT children (macOS only, both personas).
+# has to exist pi-owned before nono starts; personas/shared/common.base.json
+# grants bind on its DIRECT children (macOS only, every persona).
 # shellcheck disable=SC2034 # read by the launcher that sources this library
 PICROPHONE_SOCKET_DIR="/tmp/picrophone"
 

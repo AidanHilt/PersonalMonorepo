@@ -10,7 +10,7 @@ The DM profile is a Pathfinder 2e planning assistant: no Nix daemon, no
 mediated `nix`, no Go toolchain, no Kubernetes access, and only the PF2
 reference sites (`aonprd.com`, `2e.aonprd.com`, `paizo.com`) plus the
 model/search providers allow-listed. Its agent config tree is
-`nix/agentic-ai-stack/config/agent-dm/`, seeded into its own
+`nix/agentic-ai-stack/personas/dm/agent/`, seeded into its own
 `/var/lib/pi/.pi/agent-dm/` — separate from the work persona's agent dir,
 but sharing one `auth.json` and one extensions/skills bundle.
 

@@ -30,8 +30,8 @@
 
   # The work persona's launch profile, resolved the way nono resolves it.
   # gen-profile.sh composes the per-launch grants onto
-  # profiles/work.base.json, which carries only the work persona's own
-  # additions and names the shared base (profiles/common.base.json,
+  # personas/work/profile.base.json, which carries only the work persona's own
+  # additions and names the shared base (personas/shared/common.base.json,
   # installed beside it as pi-sandbox-common.json exactly as
   # start-agent.sh does before `nono run`). Every security-relevant
   # assertion below therefore runs on `nono profile show --json` output,
@@ -74,7 +74,7 @@
         stage="$PWD/work/stage"
         profile="$stage/profile.json"
         bash ${../../scripts/gen-profile.sh} \
-          --base ${../../profiles/work.base.json} \
+          --base ${../../personas/work/profile.base.json} \
           --out "$profile" \
           --webhook-url "$url" \
           --workdir "$PWD/work/workdir" \
@@ -83,7 +83,7 @@
         # What start-agent.sh puts there before `nono run`: nono resolves
         # the launch profile's `extends` base relative to the launch
         # profile's own directory.
-        cp ${../../profiles/common.base.json} "$stage/pi-sandbox-common.json"
+        cp ${../../personas/shared/common.base.json} "$stage/pi-sandbox-common.json"
         companion="$stage/pi-sandbox-common.json"
 
         jq empty "$profile" || fail "generated profile is not valid JSON"
@@ -113,9 +113,9 @@
         #    own reach and names the shared base, which itself still
         #    extends nono's built-in `default`.
         jq -e '.extends == ["pi-sandbox-common"]' "$profile" >/dev/null ||
-          fail "profiles/work.base.json no longer extends the shared pi-sandbox-common base by name"
+          fail "personas/work/profile.base.json no longer extends the shared pi-sandbox-common base by name"
         jq -e '.extends == "default"' "$companion" >/dev/null ||
-          fail "profiles/common.base.json no longer extends nono's built-in 'default' profile"
+          fail "personas/shared/common.base.json no longer extends nono's built-in 'default' profile"
         jq -e --slurpfile d "$default_resolved" \
           '($d[0].groups.include - .groups.include) | length == 0' "$resolved" >/dev/null ||
           fail "the resolved work profile has lost a group nono's built-in 'default' profile provides"
@@ -214,7 +214,7 @@
         jq -e '.network.approval_defaults.backend == "dialog"' "$profile" >/dev/null ||
           fail "the launch profile no longer routes approvals to the dialog backend"
         jq -e '(.network.approval_backends == null) and (.environment.set_vars.HOME == null) and (.filesystem.unix_socket == null) and (.network.open_port == null) and ((.command_policies.commands | keys) == ["darwin-rebuild","home-manager","nix-channel","nix-env","nixos-rebuild","update"])' "$companion" >/dev/null ||
-          fail "profiles/common.base.json carries a token-bearing block or persona-only reach -- it is the base BOTH personas resolve"
+          fail "personas/shared/common.base.json carries a token-bearing block or persona-only reach -- it is the base BOTH personas resolve"
 
         # 10. Environment allow-list split: the shared names in the base,
         #     the work persona's Go/secret leftovers in its own file, and
@@ -222,10 +222,10 @@
         #     allow_vars, so a re-declaration could silently drift).
         got_common_vars="$(jq -c '.environment.allow_vars | sort' "$companion")"
         [ "$got_common_vars" = '["GIT_CONFIG_COUNT","GIT_CONFIG_KEY_*","GIT_CONFIG_VALUE_*","HOME","LANG","LC_*","NIX_SSL_CERT_FILE","NODE_EXTRA_CA_CERTS","PATH","PI_*","SSL_CERT_FILE","TERM","TZ","USER"]' ] ||
-          fail "profiles/common.base.json's environment.allow_vars changed: $got_common_vars"
+          fail "personas/shared/common.base.json's environment.allow_vars changed: $got_common_vars"
         got_work_vars="$(jq -c '.environment.allow_vars | sort' "$profile")"
         [ "$got_work_vars" = '["GOCACHE","GOPATH","PI_SANDBOX__SECRET__*"]' ] ||
-          fail "profiles/work.base.json's own environment.allow_vars additions changed: $got_work_vars"
+          fail "personas/work/profile.base.json's own environment.allow_vars additions changed: $got_work_vars"
 
         # 11. The helm config/cache/data locations are exactly the ones
         #     lib-common.sh seeds, so the two halves can never drift apart
@@ -247,10 +247,10 @@
         touch $out
       '';
 
-  # A REAL profile generated from profiles/dm.base.json through
+  # A REAL profile generated from personas/dm/profile.base.json through
   # scripts/gen-profile.sh, resolved the way nono resolves it: that file
   # adds only the DM persona's own reach and names the shared base
-  # (profiles/common.base.json, installed beside it as
+  # (personas/shared/common.base.json, installed beside it as
   # pi-sandbox-common.json, exactly as start-agent.sh does). The DM
   # (Pathfinder 2e) profile deliberately has LESS access than work, and
   # these assertions pin the reductions WHERE THEY WOULD LEAK -- the
@@ -262,7 +262,8 @@
   # ones the single-file profile of before this consolidation resolved
   # to.
   #
-  # What it can NOT assert: the DM config tree (config/agent-dm/) is laid
+  # What it can NOT assert: the DM persona's config tree
+  # (personas/dm/agent/) is laid
   # down by the launcher, not gen-profile.sh.
   dm-profile =
     pkgs.runCommand "dm-profile-check"
@@ -293,13 +294,13 @@
         stage="$PWD/work/stage"
         profile="$stage/profile.json"
         bash ${../../scripts/gen-profile.sh} \
-          --base ${../../profiles/dm.base.json} \
+          --base ${../../personas/dm/profile.base.json} \
           --out "$profile" \
           --webhook-url "$webhook_url" \
           --workdir "$PWD/work/workdir" \
           --os darwin
 
-        cp ${../../profiles/common.base.json} "$stage/pi-sandbox-common.json"
+        cp ${../../personas/shared/common.base.json} "$stage/pi-sandbox-common.json"
         companion="$stage/pi-sandbox-common.json"
 
         jq empty "$profile" || fail "generated profile is not valid JSON"
@@ -329,7 +330,7 @@
         #    own additions are the shared base's, and `git_config` is
         #    deliberately absent (a campaign folder is not a repository).
         jq -e '.extends == ["pi-sandbox-common"]' "$profile" >/dev/null ||
-          fail "profiles/dm.base.json no longer extends the shared pi-sandbox-common base by name"
+          fail "personas/dm/profile.base.json no longer extends the shared pi-sandbox-common base by name"
         jq -e --slurpfile d "$default_resolved" \
           '($d[0].groups.include - .groups.include) | length == 0' "$resolved" >/dev/null ||
           fail "the resolved DM profile has lost a group nono's built-in 'default' profile provides"
@@ -401,7 +402,7 @@
         #    allow-listed variable, GIT_CONFIG_* and PI_* included, comes from
         #    the shared base -- and no GO* entry exists anywhere.
         jq -e '(.environment == null) or (.environment.allow_vars == null)' "$profile" >/dev/null ||
-          fail "profiles/dm.base.json now declares its own environment.allow_vars instead of inheriting the shared base's"
+          fail "personas/dm/profile.base.json now declares its own environment.allow_vars instead of inheriting the shared base's"
         jq -e '[.environment.allow_vars[] | select(startswith("GO"))] | length == 0' "$companion" >/dev/null ||
           fail "the shared base's environment.allow_vars carries a GO* entry (no persona gets one from the base)"
 
@@ -414,7 +415,7 @@
         [ "$got_url" = "$webhook_url" ] ||
           fail "approval webhook url is '$got_url', expected '$webhook_url'"
         jq -e '(.network.approval_backends == null) and (.environment.set_vars.HOME == null) and (.network.open_port == null) and (.filesystem.unix_socket == null) and ((.command_policies.commands | keys) == ["darwin-rebuild","home-manager","nix-channel","nix-env","nixos-rebuild","update"])' "$companion" >/dev/null ||
-          fail "profiles/common.base.json carries a token-bearing block or persona-only reach -- it is the base BOTH personas resolve"
+          fail "personas/shared/common.base.json carries a token-bearing block or persona-only reach -- it is the base BOTH personas resolve"
 
         # 9. helm's config/cache/data locations come from the shared,
         #    persona-independent HELM_* set_vars instead of helm's own
