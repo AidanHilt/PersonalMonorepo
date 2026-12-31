@@ -12,7 +12,11 @@ XDG_STATE_HOME with every other session -- see IMPLEMENTERS.md's "Single
 nono state dir" section). Uses a per-invocation COPY of that run's own
 profile.json ($SESSIONS_ROOT/<name>/shell-profile.json, regenerated on
 every call -- only its webhook approval URL is rewritten; the run's own
-profile.json is never modified). Starts its own approval helper (as you,
+profile.json is never modified). That profile extends the shared nono base
+(profiles/common.base.json) BY NAME, so this shell installs a copy beside it
+as pi-sandbox-common.json when the run has none: nono resolves an `extends`
+entry relative to the extending profile's own directory. Starts its own
+approval helper (as you,
 the invoking user, --ui auto), independent of whether the run's own pi
 session/helper is still alive.
 
@@ -154,6 +158,15 @@ RUN_DIR="$(require_run_dir "$NAME")"
 SESSION_NAME="${NAME}-shell"
 RUN_PROFILE="$RUN_DIR/profile.json"
 SHELL_PROFILE="$RUN_DIR/shell-profile.json"
+# The shared base both persona profiles extend BY NAME (same two constants as
+# start-agent.sh, `profile-inheritance` check): nono resolves an `extends` entry
+# relative to the extending profile's own directory, so the run profile's copy
+# has to sit beside this shell's own copy too.
+# shellcheck disable=SC2153 # STACK_DIR is set by the lib-common.sh source above,
+# not a misspelling of STATE_DIR.
+COMMON_PROFILE="$STACK_DIR/profiles/common.base.json"
+COMMON_PROFILE_NAME="pi-sandbox-common"
+COMMON_PROFILE_DST="$RUN_DIR/$COMMON_PROFILE_NAME.json"
 WORKDIR=""
 SHARED_PATHS=()
 
@@ -182,6 +195,7 @@ if [ "$DRY_RUN" = "1" ]; then
   echo "  session name:  $SESSION_NAME" >&2
   echo "  run profile:   $RUN_PROFILE (must already exist -- start the run with 'nix run .#start-agent' first)" >&2
   echo "  shell profile: $SHELL_PROFILE (a copy of the run profile with only its webhook URL rewritten)" >&2
+  echo "  shared base:   $COMMON_PROFILE (installed as $COMMON_PROFILE_DST if the run has none -- the run profile extends it by name)" >&2
   echo "  workdir:       <recorded in $RUN_DIR/workdir-path by start-agent.sh -- re-shared (not re-copied) with 'pi' on start, released on exit>" >&2
   echo "  shared paths:  <recorded in $RUN_DIR/shared-paths -- all re-shared with 'pi' on start, released on exit>" >&2
   echo "  CA bundle:     $CA_BUNDLE (parent dir $CA_BUNDLE_DIR read-granted; see PI_STACK_CA_BUNDLE below)" >&2
@@ -305,6 +319,15 @@ write_as_pi() {
   # shellcheck disable=SC2024
   sudo -u pi tee "$1" <"$2" >/dev/null
 }
+
+# The run profile's shared base has to sit beside it (and beside this shell's
+# copy). Written only when absent: a run that carries one was launched against
+# that exact copy, so re-writing it from whatever checkout this shell runs from
+# is a fallback for a cleaned-up /tmp directory, not a refresh.
+if ! sudo -u pi test -f "$COMMON_PROFILE_DST"; then
+  echo "==> Installing the shared nono base at $COMMON_PROFILE_DST (this run has none; its profile extends it by name)..." >&2
+  write_as_pi "$COMMON_PROFILE_DST" "$COMMON_PROFILE"
+fi
 
 RUN_PROFILE_JSON="$(mktemp)"
 # The redirect runs as the invoking user, who owns this mktemp file; only

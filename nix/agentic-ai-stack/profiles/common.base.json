@@ -1,0 +1,130 @@
+{
+  "extends": "default",
+  "meta": {
+    "name": "pi-sandbox-common",
+    "version": "1.0.0",
+    "description": "Shared, flake-owned base for the nono 'work' and 'dm' profiles: everything the two personas have in common. NOT launch-ready and NOT a persona on its own -- profiles/work.base.json and profiles/dm.base.json extend it BY NAME, so at launch it must sit beside the generated launch profile as pi-sandbox-common.json (scripts/start-agent.sh and scripts/shell.sh put it there). It deliberately carries no approval webhook URL and no per-launch tokens: __APPROVAL_WEBHOOK_URL__ stays in each persona's own file, where scripts/gen-profile.sh substitutes it into launch-time files that only nono reads. A grant added here widens BOTH personas: persona-specific reach belongs in the persona's own file."
+  },
+  "groups": {
+    "include": [
+      "node_runtime",
+      {
+        "name": "user_caches_macos",
+        "when": "macos"
+      },
+      {
+        "name": "user_caches_linux",
+        "when": "linux"
+      },
+      {
+        "name": "linux_sysfs_read",
+        "when": "linux"
+      },
+      "unlink_protection"
+    ]
+  },
+  "security": {
+    "signal_mode": "isolated",
+    "capability_elevation": false
+  },
+  "workdir": {
+    "access": "readwrite"
+  },
+  "filesystem": {
+    "allow": [
+      "/tmp"
+    ],
+    "read": [],
+    "unix_socket_dir_bind": [
+      {
+        "path": "/tmp/picrophone",
+        "when": "macos"
+      }
+    ]
+  },
+  "network": {
+    "block": false,
+    "allow_domain": [
+      "pi.dev",
+      "ollama.com",
+      "auth.openai.com",
+      "api.exa.ai",
+      "big-boi-desktop.lan",
+      "192.168.86.40",
+      "bjw-s-labs.github.io",
+      "valkey.io",
+      "registry-1.docker.io",
+      "chatgpt.com"
+    ]
+  },
+  "rollback": {
+    "exclude_patterns": [
+      "node_modules",
+      ".next",
+      "__pycache__",
+      "target",
+      ".pi"
+    ],
+    "exclude_globs": [
+      "*.tmp.[0-9]*.[0-9]*"
+    ]
+  },
+  "environment": {
+    "allow_vars": [
+      "PATH",
+      "HOME",
+      "USER",
+      "TERM",
+      "LANG",
+      "LC_*",
+      "TZ",
+      "PI_*",
+      "SSL_CERT_FILE",
+      "NIX_SSL_CERT_FILE",
+      "NODE_EXTRA_CA_CERTS",
+      "GIT_CONFIG_COUNT",
+      "GIT_CONFIG_KEY_*",
+      "GIT_CONFIG_VALUE_*"
+    ],
+    "set_vars": {
+      "HELM_CONFIG_HOME": "/tmp/pi-helm/config",
+      "HELM_CACHE_HOME": "/tmp/pi-helm/cache",
+      "HELM_DATA_HOME": "/tmp/pi-helm/data",
+      "HELM_REPOSITORY_CONFIG": "/tmp/pi-helm/config/repositories.yaml"
+    }
+  },
+  "command_policies": {
+    "commands": {
+      "update": {
+        "from": {
+          "session": "deny"
+        }
+      },
+      "nixos-rebuild": {
+        "from": {
+          "session": "deny"
+        }
+      },
+      "darwin-rebuild": {
+        "from": {
+          "session": "deny"
+        }
+      },
+      "home-manager": {
+        "from": {
+          "session": "deny"
+        }
+      },
+      "nix-env": {
+        "from": {
+          "session": "deny"
+        }
+      },
+      "nix-channel": {
+        "from": {
+          "session": "deny"
+        }
+      }
+    }
+  }
+}

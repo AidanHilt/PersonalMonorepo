@@ -8,6 +8,10 @@ set -euo pipefail
 # the checkout (running as the invoking user) rather than re-packaged into the
 # store the way this script itself is; config/agent*/ is streamed in through a
 # tar pipe (tar_copy_to_pi below), so it need not be `pi`-readable in place.
+# profiles/common.base.json is the one file every launch profile needs BESIDE it
+# (nono resolves the profile's `extends` base relative to the profile's own
+# directory), so it is copied into the per-run directory as
+# pi-sandbox-common.json before `nono run` -- foreground and --detached alike.
 : "${PERSONAL_MONOREPO_LOCATION:?PERSONAL_MONOREPO_LOCATION must point at the monorepo checkout}"
 # shellcheck source=lib-common.sh
 # shellcheck disable=SC1091
@@ -23,9 +27,17 @@ GO_CACHE_DIR="/var/lib/pi/Library/Caches"
 GO_PATH_DIR="$FIXED_PI_HOME/go"
 # picrophone's voice socket directory: the extension binds
 # <tmpdir>/picrophone/stt-<pid>-<time>.sock and Picrophone.app connects from
-# outside the sandbox. Both base profiles grant bind on DIRECT children of this
-# directory (macOS only), so it must exist pi-owned before nono starts.
+# outside the sandbox. profiles/common.base.json grants bind on DIRECT children
+# of this directory (macOS only, both personas), so it must exist pi-owned
+# before nono starts.
 PICROPHONE_SOCKET_DIR="/tmp/picrophone"
+# The shared base both persona profiles extend BY NAME. nono resolves an
+# `extends` entry that is not a built-in profile relative to the extending
+# profile's own directory, so the launch profile needs a copy of
+# profiles/common.base.json beside it under exactly this name. Kept in sync with
+# shell.sh's own copy of these two constants (`profile-inheritance` check).
+COMMON_PROFILE="$STACK_DIR/profiles/common.base.json"
+COMMON_PROFILE_NAME="pi-sandbox-common"
 
 PROFILE_FLAG="work"
 AUDIT_FLAG=0
@@ -575,7 +587,7 @@ if [ "$DRY_RUN" = "1" ]; then
   echo "  pi:                  $PI_BIN" >&2
   echo "  session name:        $SESSION_NAME" >&2
   echo "  profile:             $PROFILE_FLAG" >&2
-  echo "  base profile:        $BASE_PROFILE" >&2
+  echo "  base profile:        $BASE_PROFILE (extends the shared base $COMMON_PROFILE, installed as $SESSIONS_ROOT/$SESSION_NAME/$COMMON_PROFILE_NAME.json beside the launch profile)" >&2
   echo "  agent config tree:   $CONFIG_AGENT_DIR" >&2
   echo "  agent dir (PI_CODING_AGENT_DIR): $AGENT_DIR" >&2
   echo "  workdir (live-shared): $WORKDIR${WORKDIR_FLAG:+ (from --workdir)}" >&2
@@ -632,6 +644,7 @@ fi
 
 RUN_DIR="$SESSIONS_ROOT/$SESSION_NAME"
 STATE_DIR="$RUN_DIR/state"
+COMMON_PROFILE_DST="$RUN_DIR/$COMMON_PROFILE_NAME.json"
 NONO_STATE_DIR="$(nono_state_dir)"
 
 if [ -d "$NONO_STATE_DIR" ]; then
@@ -1054,6 +1067,9 @@ if [ "$DETACHED_FLAG" != "1" ]; then
     "${EXTRA_GEN_ARGS[@]}" "${READ_ROOT_ARGS[@]}" "${EXEC_DIR_ARGS[@]}" "${VOICE_GEN_ARGS[@]}"
   write_as_pi "$RUN_DIR/profile.json" "$TMP_PROFILE"
   rm -f "$TMP_PROFILE"
+  # nono resolves the launch profile's shared base relative to the launch
+  # profile's own directory, so it has to sit beside it.
+  write_as_pi "$COMMON_PROFILE_DST" "$COMMON_PROFILE"
 
   export PI_CODING_AGENT_DIR="$AGENT_DIR"
   export XDG_STATE_HOME="$NONO_STATE_DIR"
@@ -1113,6 +1129,9 @@ TMP_PROFILE="\$(mktemp)"
   $GEN_ARGS_QUOTED
 cp "\$TMP_PROFILE" "$RUN_DIR/profile.json"
 rm -f "\$TMP_PROFILE"
+# The launch profile's $(extends) base resolves relative to the launch
+# profile's own directory, so the shared base sits beside it.
+cp "$COMMON_PROFILE" "$COMMON_PROFILE_DST"
 
 # NOTE: HOME is deliberately NOT assigned here (unlike the exports below).
 # This nono process must keep inheriting the invoking user's HOME, because nono

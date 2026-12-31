@@ -40,7 +40,8 @@ boundary is two independent layers:
 
 1. **nono** enforces filesystem and network limits at the OS level
    (Landlock on Linux, Seatbelt on macOS) before `pi` even starts, driven
-   by a flake-owned JSON profile (`profiles/work.base.json`) that is the
+   by a flake-owned JSON profile (`profiles/common.base.json` plus the
+   persona's own `profiles/{work,dm}.base.json`) that is the
    **ceiling** on what the sandboxed process can ever do. nono's own
    capability-expansion path (seccomp-notify, Linux-only) is disabled and
    never used: Seatbelt profiles can't be updated live, so relying on a
@@ -60,74 +61,123 @@ only `pi`'s own calls within the nono ceiling; subprocesses it spawns get
 the full nono ceiling, so a deterministic tool spawned as a subprocess may
 end up wider than the `pi` tool itself.
 
-## Profiles: work and DM
+## Profiles: work, DM, and the shared base
 
-Two personas, each with its own flake-owned static base profile, agent
-config tree, and agent dir. They share the runtime (one `pi`/`nono`
-build, one `pi-extra-extensions`/`pi-extra-skills` bundle, one
-`auth.json` store) — the difference is entirely configuration-layer.
+Two personas, each with its own flake-owned static profile, agent config
+tree, and agent dir, plus ONE shared base both of them extend. They share
+the runtime as well (one `pi`/`nono` build, one
+`pi-extra-extensions`/`pi-extra-skills` bundle, one `auth.json` store) —
+the difference is entirely configuration-layer.
 
-- `profiles/work.base.json` — the flake-owned, static base profile for the
-  work (coding) persona. Extends nono's built-in `default`. Groups kept:
-  `node_runtime`,
-  `user_caches_{macos,linux}`, `linux_sysfs_read`, `git_config`,
-  `unlink_protection`; `security.signal_mode = isolated`;
-  `capability_elevation = false`; `open_urls` (`auth.openai.com`,
-  `github.com`, plus `allow_localhost`). There is deliberately NO
-  `allow_launch_services`: nothing in the sandbox may reach macOS
-  LaunchServices (see "Voice input (`picrophone`, macOS only)" below).
-  Linux is allow-list only: `filesystem.deny` is never used, since
-  Landlock refuses to start with deny-inside-allow — macOS (Seatbelt)
-  doesn't have this restriction but the profile stays allow-list-shaped
-  on both for consistency. The Nix daemon socket
-  (`/nix/var/nix/daemon-socket/socket`) is granted via
-  `filesystem.unix_socket`. The only socket BIND grant is
-  `filesystem.unix_socket_dir_bind` on `/tmp/picrophone`, macOS only:
-  picrophone's voice socket, see "Voice input (`picrophone`, macOS only)"
-  below. `network.allow_domain` is a static host
-  whitelist (Ollama Cloud (`ollama.com`), GitHub, exa.ai, `auth.openai.com`);
-  `network.approval_backends`/`approval_defaults` configure a `webhook`
-  backend whose URL is the literal placeholder token
-  `__APPROVAL_WEBHOOK_URL__`, filled in at launch time by
-  `scripts/gen-profile.sh` once the approval helper is running.
+- `profiles/common.base.json` — the shared base: everything the two
+  personas have in common. Groups (`node_runtime`,
+  `user_caches_{macos,linux}` and `linux_sysfs_read` platform-gated,
+  `unlink_protection`); `security` (`signal_mode = isolated`,
+  `capability_elevation = false`); `workdir` read-write; `filesystem`
+  (`/tmp` read-write, no `deny` list, and the macOS-gated
+  `filesystem.unix_socket_dir_bind` on `/tmp/picrophone` — picrophone's
+  voice socket, see "Voice input (`picrophone`, macOS only)" below); the
+  shared `network.allow_domain` hosts (model/search providers, the helm
+  chart repositories, the LAN hosts); `rollback` exclusions; the shared
+  `environment.allow_vars` list and the persona-independent `HELM_*`
+  `set_vars`; and the six deny-only system command policies. Extends
+  nono's built-in `default`. It is persona-NEUTRAL by contract: a grant
+  added here widens BOTH personas, so persona-specific reach never
+  belongs in it (`profile-inheritance` pins that it carries no
+  `filesystem.unix_socket`, no `open_port`, no mediated `nix`, no
+  approval webhook, no `@git` scratch `HOME`, and none of the
+  persona-only egress hosts). Linux is allow-list only: `filesystem.deny`
+  is never used, since Landlock refuses to start with deny-inside-allow
+  — macOS (Seatbelt) doesn't have this restriction but the profile stays
+  allow-list-shaped on both for consistency. There is deliberately NO
+  `allow_launch_services` (see "Voice input (`picrophone`, macOS only)"
+  below).
+- `profiles/work.base.json` — the work (coding) persona:
+  `extends: ["pi-sandbox-common"]` plus only its own reach —
+  `groups.include: git_config`, the Nix daemon socket
+  (`/nix/var/nix/daemon-socket/socket`) in `filesystem.unix_socket`, the
+  mediated `nix` command policy, `network.open_port: [6443]`, its own
+  `network.allow_domain` entries (GitHub, the Go proxy, the Nix cache),
+  `open_urls` (`auth.openai.com`, `github.com`, plus `allow_localhost`),
+  the `GOCACHE`/`GOPATH`/`PI_SANDBOX__SECRET__*` `allow_vars` additions,
+  and `network.approval_backends`/`approval_defaults` pointing at a
+  `webhook` backend whose URL is the literal placeholder token
+  `__APPROVAL_WEBHOOK_URL__` (filled in at launch time by
+  `scripts/gen-profile.sh` once the approval helper is running).
 - `profiles/dm.base.json` — the DM (Pathfinder 2e planning assistant)
-  persona's static base profile. Same shape, deliberately LESS access, and
-  the reductions are the point (pinned by the `dm-profile` check, see
+  persona: `extends: ["pi-sandbox-common"]` plus the PF2 reference sites
+  (`aonprd.com`, `2e.aonprd.com`, `paizo.com`), its narrower `open_urls`
+  (just `https://auth.openai.com`, plus `allow_localhost`), and the same
+  approval webhook placeholder. Its reductions are what the file does
+  NOT add, and they are the point (pinned by the `dm-profile` check, see
   "Checks" below):
   - **no `filesystem.unix_socket` at all** (no Nix daemon socket) and
     **no mediated `nix` command policy** — there is nothing for one to
     talk to, and that persona has no business evaluating flakes. The one
-    socket grant it does carry is the same macOS-only
-    `filesystem.unix_socket_dir_bind` on `/tmp/picrophone` the work
-    profile has, because both personas share one extension bundle and so
-    both need picrophone's voice socket to be bindable (see "Voice input
-    (`picrophone`, macOS only)" below); it is direct-children-only and
-    adds no reach beyond `/tmp`, which both profiles already grant
-    read-write;
-  - `command_policies.commands` is exactly the six deny-only system
+    socket grant it does carry comes from the shared base: the macOS-only
+    `filesystem.unix_socket_dir_bind` on `/tmp/picrophone`, because both
+    personas share one extension bundle and so both need picrophone's
+    voice socket to be bindable; it is direct-children-only and adds no
+    reach beyond `/tmp`, which both profiles already grant read-write;
+  - `command_policies.commands` stays exactly the six deny-only system
     commands (`update`, `nixos-rebuild`, `darwin-rebuild`,
     `home-manager`, `nix-env`, `nix-channel`), all
-    `{"from": {"session": "deny"}}`. The mere PRESENCE of that block
-    still activates nono's tool sandbox for the whole session (see "Exec
-    gate under command mediation" below) with no per-command policy
-    beyond those denies — deliberate, and the reason `--exec-dir`
-    handling in `start-agent.sh` stays profile-independent;
-  - `groups.include` drops `git_config` (a campaign folder is not a git
-    repository) and keeps the rest;
-  - `network.allow_domain` is only `pi.dev`, `ollama.com`,
-    `auth.openai.com`, `api.exa.ai`, `aonprd.com`, `2e.aonprd.com`,
-    `paizo.com`, with **no `open_port`** (no Kubernetes API grant) and
-    the same `approval_backends`/`approval_defaults` (same placeholder)
-    as work;
+    `{"from": {"session": "deny"}}`, inherited from the shared base and
+    not extended. The mere PRESENCE of that block still activates nono's
+    tool sandbox for the whole session (see "Exec gate under command
+    mediation" below) with no per-command policy beyond those denies —
+    deliberate, and the reason `--exec-dir` handling in `start-agent.sh`
+    stays profile-independent;
+  - `groups.include` adds nothing, so `git_config` is absent (a campaign
+    folder is not a git repository) while the base's groups stay;
+  - `network.allow_domain` adds only the PF2 sites, with **no
+    `open_port`** (no Kubernetes API grant);
   - `open_urls.allow_origins` is just `https://auth.openai.com`;
-  - `environment.allow_vars` keeps `PI_*` (which is what lets
+  - `environment` is absent, so the base's allow-list comes through
+    unchanged. That list keeps `PI_*` (which is what lets
     `start-agent.sh`'s exported `PI_CODING_AGENT_DIR` reach the payload —
-    without it the DM session would silently fall back to the work
-    agent dir) but drops the work-list's `GOCACHE`/`GOPATH` (no Go
-    toolchain) and its now-unused `PI_SANDBOX__SECRET__*` pattern (the
-    launcher strips that prefix before exporting, and secret names are
-    allow-listed dynamically anyway — see "Environment variable
-    filtering").
+    without it the DM session would silently fall back to the work agent
+    dir), and it carries no `GOCACHE`/`GOPATH` (no Go toolchain in either
+    persona's base; the work file adds them) and no
+    `PI_SANDBOX__SECRET__*` leftover (that one is work-only, and secret
+    names are allow-listed dynamically anyway — see "Environment
+    variable filtering").
+
+### How nono resolves the shared base
+
+`extends` resolves by NAME only — a built-in profile, a package profile,
+`<name>.json` in the user profile directory, or, for a profile given by
+file path, a sibling `<name>.json` in that profile's OWN directory. Paths
+(relative or absolute) are rejected outright (`invalid base profile
+name`), and profile names allow alphanumerics and hyphens only — which is
+why the repo file is `common.base.json` while the name both personas
+extend is `pi-sandbox-common`.
+
+The file `nono run --profile` actually reads is the GENERATED launch
+profile under `$SESSIONS_ROOT/<name>-<timestamp>/`, so `start-agent.sh`
+installs `profiles/common.base.json` beside it as
+`pi-sandbox-common.json` on every launch (foreground via `write_as_pi`,
+the `--detached` supervisor by a plain `cp`, since that already runs as
+`pi`), and `shell.sh` installs it beside its own `shell-profile.json`
+copy when the run has none. Validating a persona profile on its own
+therefore means putting `common.base.json` beside it under that name
+first; `nono profile show` on the bare repo file fails with "base profile
+'pi-sandbox-common' not found".
+
+What the split relies on from nono, and what the checks pin: array fields
+(`filesystem.*`, `allow_domain`, `open_port`, `rollback.*`,
+`groups.include`, `environment.allow_vars`) append and dedupe (so resolved
+order is base-then-child, which is why the checks compare sorted sets);
+`command_policies.commands` and `environment.set_vars` merge per entry;
+scalars are child-wins; and `open_urls` REPLACES wholesale when the child
+provides it — which is why both personas keep their own `open_urls`, and
+why the webhook URL placeholder lives in the persona file rather than the
+shared base: `gen-profile.sh` substitutes tokens only in the launch-time
+copy it writes, and no other file nono reads for a session may carry one.
+The one rule no resolved JSON exposes is the `allow_vars` append
+(`nono profile show --json` omits `environment` entirely), so
+`profile-inheritance` asserts the rule is still documented in
+`nono profile guide`.
 
 ## `gen-profile.sh` composition
 
@@ -143,6 +193,13 @@ build, one `pi-extra-extensions`/`pi-extra-skills` bundle, one
   `--self-test` exercises its dedupe/substitution logic against fixture
   data with no dependency on `nix`/`nono` (`GEN_PROFILE_CLOSURE_CMD`
   overrides the closure lookup).
+
+`extends` is copied through untouched: this script composes grants onto ONE
+profile file and never resolves, merges or renames the inheritance chain, so
+the persona file's `pi-sandbox-common` entry reaches `nono run` verbatim (`--self-test`
+pins that pass-through). The cost is a layout constraint, not a logic one: the
+named base has to sit beside `--out` by the time nono reads the output — see
+"How nono resolves the shared base" above for who puts it there.
 
 **Composition steps:**
 
@@ -214,8 +271,9 @@ This is defence in depth, not a hard guarantee: interpreters already
 present in the baseline closure can still run agent-written scripts.
 
 **Exec gate under command mediation (`command_policies.executable_dirs`)**:
-BOTH base profiles declare `command_policies.commands` (`dm.base.json`
-keeps the six deny-only system commands and nothing else), so nono's tool
+EVERY launch profile resolves with `command_policies.commands` present — the
+shared base carries the six deny-only system commands, which is all the DM
+persona ever has there (it adds no command policy of its own) — so nono's tool
 sandbox is always active for this stack, and that gate builds the
 session's EXECUTE grant from every trusted directory on `PATH` (see nono's
 [Tool Sandbox](https://nono.sh/docs/cli/features/tool-sandbox) docs): a
@@ -297,15 +355,16 @@ that without widening the trust boundary:
   nowhere useful, and it made the effective policy depend on whichever
   home `$HOME` happened to expand against.
 
-**Environment variable filtering**: `work.base.json`'s top-level
-`environment` block (and the `nix` command policy's nested
-`sandbox.environment`) allow-lists `PATH`, `HOME`, `USER`, `TERM`,
-`LANG`, `LC_*`, `TZ`, `PI_*`, `PI_SANDBOX__SECRET__*`.
-`GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_*`/
+**Environment variable filtering**: `common.base.json`'s top-level
+`environment.allow_vars` — shared by both personas — allow-lists `PATH`,
+`HOME`, `USER`, `TERM`,
+`LANG`, `LC_*`, `TZ`, `PI_*`; `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_*`/
 `GIT_CONFIG_VALUE_*` and `SSL_CERT_FILE`/`NIX_SSL_CERT_FILE`/
-`NODE_EXTRA_CA_CERTS` are also allow-listed, for `safe.directory`
+`NODE_EXTRA_CA_CERTS` are there too, for `safe.directory`
 registration plus forwarded git author identity, and CA trust
-respectively (see "Credentials" below).
+respectively (see "Credentials" below). `work.base.json` adds only
+`GOCACHE`/`GOPATH` and the `PI_SANDBOX__SECRET__*` leftover, and its `nix`
+command policy keeps a nested `sandbox.environment` of its own.
 
 Those entries are all STATIC, and the secret-related one only matches the
 `PI_SANDBOX__SECRET__*` host-env spelling — which never reaches the
@@ -328,9 +387,10 @@ which is why `HOME` still appears in that block's own `allow_vars`.
 locations, which is why those appear in no `allow_vars` list at all — see
 "Helm config/cache and chart repositories" below.
 
-`dm.base.json`'s top-level list is the same minus the work-only entries:
-no `GOCACHE`/`GOPATH` (that persona has no Go toolchain) and no
-`PI_SANDBOX__SECRET__*` leftover. It DOES keep `PI_*`, which is
+The DM persona declares no `environment` block at all, so it resolves to
+exactly the base's list: no `GOCACHE`/`GOPATH` (that
+persona has no Go toolchain) and no `PI_SANDBOX__SECRET__*` leftover.
+It DOES get `PI_*`, which is
 load-bearing rather than cosmetic: `start-agent.sh` exports
 `PI_CODING_AGENT_DIR` for the payload, and without the `PI_*` pattern
 nono would strip it, leaving the DM session pointed at `pi`'s own
@@ -407,7 +467,10 @@ directory creation/sudo/nono calls).
 (next to the argument parser) that resolves the base nono profile
 (`profiles/work.base.json` / `profiles/dm.base.json`), the agent config
 tree (`config/agent/` / `config/agent-dm/`), and the agent dir
-(`scripts/lib-common.sh`'s `agent_dir_for`). Everything else that differs
+(`scripts/lib-common.sh`'s `agent_dir_for`). Every launch additionally
+installs `profiles/common.base.json` beside the generated launch profile as
+`pi-sandbox-common.json` (see "How nono resolves the shared base" above).
+Everything else that differs
 between personas hangs off the same flag, so there are no other
 hardcoded persona paths in the launcher:
 
@@ -742,10 +805,11 @@ chart:
 
 Both are fixed flake-side, on every launch, without touching the host:
 
-- **`environment.set_vars` in both base profiles** pins
+- **`environment.set_vars` in the shared base profile** pins
   `HELM_CONFIG_HOME` (`/tmp/pi-helm/config`), `HELM_CACHE_HOME`
   (`/tmp/pi-helm/cache`), `HELM_DATA_HOME` (`/tmp/pi-helm/data`) and
-  `HELM_REPOSITORY_CONFIG` (`/tmp/pi-helm/config/repositories.yaml`).
+  `HELM_REPOSITORY_CONFIG` (`/tmp/pi-helm/config/repositories.yaml`);
+  `set_vars` merges as a map, so both personas resolve with all four.
   These are static values injected into the payload *after* nono's
   `allow_vars` filtering, which is why no `HELM_*` entry appears in
   `environment.allow_vars` and why nothing here is exported or
@@ -754,8 +818,8 @@ Both are fixed flake-side, on every launch, without touching the host:
   pi-owned scratch path under `/tmp` (already granted read-write by both
   profiles), shared across sessions on purpose so the chart index cache is
   reused. It is deliberately persona-INDEPENDENT: what it fixes is a
-  property of the sandbox's `HOME`, not of a persona's tooling, so
-  `dm.base.json` carries the same block (`dm-profile` pins that it does).
+  property of the sandbox's `HOME`, not of a persona's tooling, so it
+  lives in `common.base.json` rather than in either persona's file.
 - **`scripts/lib-common.sh`'s `helm_seed_repositories`** creates those
   pi-owned directories and, only if `$HELM_REPOSITORY_CONFIG` does not
   exist yet, writes it from `helm_repositories_yaml`'s scan of
@@ -782,10 +846,11 @@ Both are fixed flake-side, on every launch, without touching the host:
 
 A newly committed chart with an `http(s)://` dependency therefore needs no
 profile edit: the next launch's scan covers it. Three checks pin the
-mechanism — `work-profile` asserts the four `HELM_*` set_vars equal
+mechanism — `work-profile` asserts the shared base's four `HELM_*` set_vars
+equal
 `lib-common.sh`'s constants (so the seeding location and the profile's own
-environment can never drift apart), `dm-profile` asserts the DM profile
-carries them too, and the `helm-repositories` fixture pins the derivation
+environment can never drift apart), `dm-profile` asserts they reach the
+resolved DM profile, and the `helm-repositories` fixture pins the derivation
 itself against a fixture chart tree.
 
 ## Single nono state dir
@@ -1496,7 +1561,7 @@ voice installed on the host.
 (`tmpdir()/picrophone/stt-<pid>-<time>.sock`), and Seatbelt treats a pathname
 AF_UNIX `bind(2)` as a NETWORK operation: `/tmp` being read-write says nothing
 about it, and the extension logged `listen EPERM` binding that path while the
-same bind succeeded as `pi` outside nono. So both base profiles carry
+same bind succeeded as `pi` outside nono. So the shared base carries
 
 ```json
 "filesystem": {
@@ -1507,7 +1572,8 @@ same bind succeeded as `pi` outside nono. So both base profiles carry
 ```
 
 Four properties make that the narrowest form that can work, and the
-`work-profile`/`dm-profile`/`picrophone-socket-dir` checks pin them:
+`work-profile`/`dm-profile`/`profile-inheritance`/`picrophone-socket-dir`
+checks pin them:
 
 - `unix_socket_dir_bind`, not `unix_socket` — the filename is generated at
   runtime (`stt-<pid>-<time>.sock`), so no exact path can be named in advance.
@@ -1517,7 +1583,10 @@ Four properties make that the narrowest form that can work, and the
 - `when: macos` — picrophone has no Linux implementation, and the Linux
   profile stays exactly as it was.
 - both personas — the extension bundle is shared, so whichever persona runs
-  can reach `/voice`.
+  can reach `/voice`. The grant therefore lives ONCE, in the shared base, and
+  neither persona file may re-declare it (`profile-inheritance` refuses that:
+  re-declaring a key replaces the base's, which is how a second, wider entry
+  would get in).
 
 It implies read-write on that one directory, which both profiles already had
 for all of `/tmp`; it grants no new path reach, and it is not a
@@ -1677,6 +1746,17 @@ per-launch path) and record the evidence there.
 
 ## Making changes
 
+- **Changing what BOTH personas get**: edit `profiles/common.base.json`.
+  That file is the shared `pi-sandbox-common` base both persona files extend
+  by name, so a grant there widens both at once and persona-specific reach
+  never belongs in it — `profile-inheritance` pins that it carries no
+  `filesystem.unix_socket`, no `open_port`, no mediated `nix`, no approval
+  webhook, no `@git` scratch `HOME` and no persona-only host, and that the
+  DM persona's resolved profile stays a subset of work's on every
+  security-relevant axis. When you touch it, resolve BOTH personas the way
+  a launch does (see "How nono resolves the shared base" above) before
+  believing the result: `nono profile show` on a bare repo file cannot see
+  the base at all.
 - **Changing the work profile**: edit `profiles/work.base.json`
   directly (static content) or
   `scripts/gen-profile.sh` (per-launch composition logic).
@@ -1686,20 +1766,25 @@ per-launch path) and record the evidence there.
   (no daemon socket, no mediated `nix`, six deny-only commands, PF2 egress, no
   `open_port`, no `GO*` env) — extend it, don't relax it, if a real
   requirement changes. Note what is deliberately NOT a DM/work
-  difference: the `HELM_*` `set_vars` block (see "Helm config/cache and
-  chart repositories" above), because it fixes a property of the sandbox's
-  `HOME` rather than anything persona-specific.
-- **Adding a permanent egress domain**: add it to `work.base.json`'s
-  `network.allow_domain` (and to `dm.base.json`'s if the DM persona needs
-  it too — the two lists are independent on purpose; the chart-repository
-  hosts are the one set both share for tooling, not persona, reasons). For
+  difference: the `HELM_*` `set_vars` block and the shared
+  `environment.allow_vars` list (see "Helm config/cache and
+  chart repositories" and "Environment variable filtering" above), because
+  they fix a property of the sandbox's `HOME` and of nono's own filtering
+  rather than anything persona-specific.
+- **Adding a permanent egress domain**: add it to the persona file whose
+  `network.allow_domain` should grow — `work.base.json` for coding reach,
+  `dm.base.json` for the PF2 persona — and to `common.base.json` only when
+  BOTH personas legitimately need it (the model/search providers, the
+  chart-repository hosts and the LAN hosts are the sets that belong there,
+  because they exist for tooling or for the shared model config rather than
+  for one persona's work). For
   a one-off exception, let the approval
   helper prompt instead (see README.md's "Approvals" section) — grants
   from a prompt are session-scoped only.
 - **Adding a helm chart repository**: nothing to wire up in this stack.
   Commit the `Chart.lock` that references it and the next launch seeds its
   `repositories.yaml` entry (see "Helm config/cache and chart
-  repositories" above) — but DO add its host(s) to both profiles'
+  repositories" above) — but DO add its host(s) to `common.base.json`'s
   `network.allow_domain`, or every dependency build prompts for approval
   and fails closed when nobody answers. `oci://` and `file://`
   dependencies need no `repositories.yaml` entry at all; an `oci://`
@@ -1870,31 +1955,65 @@ Fixtures:
   `HOME`/`TMPDIR` inside the build sandbox, and the self-test supplies
   its own fake closure command (`GEN_PROFILE_CLOSURE_CMD`), so neither
   `nix` nor `nono` is invoked. `$out` is only touched once the self-test
-  succeeded. Do not rewrite the self-test to fit this check.
+  succeeded. Do not rewrite the self-test to fit this check. It also pins
+  that `extends` passes through untouched — a scalar `"default"` stays a
+  scalar, an array `["pi-sandbox-common"]` is neither resolved nor
+  rewritten (see "`gen-profile.sh` composition" above).
 - `work-profile` — runs `scripts/gen-profile.sh` against the REAL
-  `profiles/work.base.json` in its `--os darwin` (no closure lookup) mode.
-  That mode is host-independent and cheap; the Linux closure-merge path
-  is already covered by the self-test above. It then asserts, with `jq`,
-  the invariants that must survive any base-profile edit:
-  - the mediated `nix` sandbox `HOME` is exactly `/tmp/pi-nix-home`;
-  - `@git:toplevel` is still in that sandbox's `fs_read` **and**
-    `fs_write`, and `@git:common-dir` still in its `fs_read` (both must
-    stay literal strings for nono to expand);
-  - no `fs_read`/`fs_write` entry grants `/var/lib/pi` or any descendant;
-  - the `update`, `nixos-rebuild`, `darwin-rebuild`, `home-manager`,
-    `nix-env` and `nix-channel` command policies are still session `deny`;
-  - the `nix` invocation allow list still has the exact prefix
-    `["--version"]` (see "Nix daemon access" above);
-  - `filesystem.unix_socket_dir_bind` is exactly the one macOS-gated
-    `/tmp/picrophone` direct-child entry, `filesystem.unix_socket` is still
-    exactly the daemon socket, and no `unix_socket_dir`/`unix_socket_subtree*`
-    range is granted (see "Voice input (`picrophone`, macOS only)" above).
+  `profiles/work.base.json` in its `--os darwin` (no closure lookup) mode,
+  puts `profiles/common.base.json` beside the result as
+  `pi-sandbox-common.json` the way a launch does, and then asserts on
+  `nono profile show --json`'s RESOLVED output — the profile nono actually
+  enforces, so an inheritance mistake (or a nono release that changes merge
+  semantics) fails here rather than at a launch. Generated-profile mode is
+  host-independent and cheap; the Linux closure-merge path is already
+  covered by the self-test above. Asserted with `jq`, against the values the
+  pre-split single-file profile resolved to:
+  - `extends` on the generated file is still `["pi-sandbox-common"]`, and the
+    resolved group set is the base's plus `git_config`, with nothing
+    `default` provides lost;
+  - the shared shape arrives intact: `signal_mode == isolated`,
+    `capability_elevation == false`, `workdir.access == readwrite`, no
+    `filesystem.deny` entry, and the read-write grants are exactly `/tmp`
+    plus this launch's workdir;
+  - `filesystem.unix_socket` is still exactly the daemon socket,
+    `filesystem.unix_socket_dir_bind` is exactly the one macOS-gated
+    `/tmp/picrophone` direct-child entry, and no
+    `unix_socket_dir`/`unix_socket_subtree*` range is granted (see "Voice
+    input (`picrophone`, macOS only)" above);
+  - the resolved `allow_domain`, `open_port` (6443), `rollback` exclusions
+    and `open_urls` are unchanged (sorted comparisons, since array merge
+    order is base-then-child);
+  - `command_policies.commands` is exactly the six deny-only system
+    commands plus the mediated `nix`, the six are still session `deny`, the
+    mediated `nix` sandbox `HOME` is exactly `/tmp/pi-nix-home`,
+    `@git:toplevel` is still in that sandbox's `fs_read` **and** `fs_write`
+    and `@git:common-dir` still in its `fs_read` (both must stay literal
+    strings for nono to expand), no `fs_read`/`fs_write` entry grants
+    `/var/lib/pi` or any descendant, and the `nix` invocation allow list
+    still has the exact prefix `["--version"]` (see "Nix daemon access"
+    above);
+  - the `__APPROVAL_WEBHOOK_URL__` placeholder is fully substituted (the
+    dialog URL equals the URL the check passed in) and approvals still
+    default to the `dialog` backend; the shared base carries none of that
+    (no `approval_backends`, no `set_vars.HOME`, no `filesystem.unix_socket`,
+    no `open_port`, only the six deny-only commands);
+  - the shared base's `environment.allow_vars` is exactly the shared list and
+    the generated profile's own is exactly the work additions (no name in
+    both — nono appends and dedupes, so a re-declaration would silently
+    drift); the four `HELM_*` `set_vars` equal `lib-common.sh`'s constants.
 
-  It never invokes `nono`, `sudo`, `agent-validate`, or any host launcher.
+  It runs `nono` (from the flake's own `pkgsUnstable.nono`, against a
+  throwaway `HOME`/`TMPDIR`, no network), so it is a real resolution, not a
+  JSON comparison. It never invokes `sudo`, `agent-validate`, or any host
+  launcher.
 - `dm-profile` — the same treatment for `profiles/dm.base.json` (real
-  profile, `--os darwin`, `jq` assertions). This is the profile whose
+  profile, `--os darwin`, the shared base installed beside it, assertions on
+  the RESOLVED output). This is the profile whose
   whole point is having LESS access, so its assertions pin the
-  reductions: no `filesystem.unix_socket` (connect) grant, and
+  reductions WHERE THEY WOULD LEAK — on the resolved profile, so a grant
+  added to the shared base cannot silently widen this persona: no
+  `filesystem.unix_socket` (connect) grant, and
   `filesystem.unix_socket_dir_bind` is exactly the one macOS-gated
   `/tmp/picrophone` direct-child entry with no wider socket range — the
   security property is "no Nix daemon access, no socket reach beyond
@@ -1903,18 +2022,49 @@ Fixtures:
   the mediated
   `nix` command policy is absent entirely; `command_policies.commands`
   is exactly the six deny-only system commands, each `from.session ==
-  "deny"`; `network.allow_domain` includes `aonprd.com`,
-  `2e.aonprd.com`, `paizo.com` and excludes `github.com`,
+  "deny"`; the resolved group set is the base's minus `git_config`;
+  the resolved `allow_domain` is pinned exactly (the PF2 sites plus the
+  shared base's hosts) and excludes `github.com`,
   `proxy.golang.org`, `nix-community.cachix.org`; `network.open_port`
-  does not include 6443; `environment.allow_vars` carries no `GO*` entry;
-  and the `__APPROVAL_WEBHOOK_URL__` placeholder is fully substituted
+  is empty; the resolved shape matches work's (`security`, `workdir`,
+  `rollback`) and its read-write grants are `/tmp` plus this launch's
+  workdir; `profiles/dm.base.json` itself declares no `environment` and the
+  shared base's list carries no `GO*` entry;
+  the `__APPROVAL_WEBHOOK_URL__` placeholder is fully substituted
   (the dialog URL equals the URL the check passed in), and the
-  persona-independent `HELM_*` `set_vars` block is present (asserted only
-  to be under `/tmp` — `work-profile` owns the exact-value comparison
-  against `lib-common.sh`). It can NOT assert
+  persona-independent `HELM_*` `set_vars` reach the resolved profile (their
+  values are only required to be under `/tmp` — `work-profile` owns the
+  exact-value
+  comparison against `lib-common.sh`). It can NOT assert
   anything about `config/agent-dm/`, which the launcher (not
   `gen-profile.sh`) lays down. Like `work-profile`, it never invokes
-  `nono`, `sudo`, `agent-validate`, or any host launcher.
+  `sudo`, `agent-validate`, or any host launcher.
+- `profile-inheritance` — the wiring and the persona differential the two
+  resolved-profile checks cannot see. It pins: one name in three files
+  (`start-agent.sh` and `shell.sh` both define
+  `COMMON_PROFILE_NAME=pi-sandbox-common` and read
+  `profiles/common.base.json`; both persona files extend exactly
+  `["pi-sandbox-common"]`; the shared base still extends nono's built-in
+  `default`); that the shared base is persona-NEUTRAL (no socket connect
+  grant, no `open_port`, no approval webhook, no `set_vars.HOME`, and none of
+  `github.com`/`proxy.golang.org`/`nix-community.cachix.org`/`aonprd.com`/
+  `paizo.com`), and that neither persona file re-declares
+  `unix_socket_dir_bind`; that BOTH platforms' `when` predicates
+  (`user_caches_macos`, `user_caches_linux`, `linux_sysfs_read`, the
+  macOS-only picrophone bind) live in the base, since a build host can only
+  resolve its own; that both launch paths install the base beside the launch
+  profile (foreground `write_as_pi`, the `--detached` supervisor's `cp`, and
+  `shell.sh`'s absent-only fallback); that `nono profile guide` still
+  documents the one rule no resolved JSON exposes (child `allow_vars`
+  appended to the base's and deduplicated, `set_vars` merged as a map) — this
+  one fails loudly on a nono bump, so re-verify before relaxing it; and that
+  the DM persona's resolved profile is a SUBSET of work's on every
+  security-relevant axis (its own `allow_domain` additions are exactly the
+  three PF2 sites, its `open_urls` origins are work's, its command policies
+  are work's minus `nix`, no socket/port grant work lacks, no `git_config`,
+  identical `security`/`workdir`/`rollback`). It resolves BOTH personas
+  through `gen-profile.sh` with the base installed beside each, and runs
+  `nono`; no `sudo`, npm, network or host launcher.
 - `helm-repositories` — `scripts/lib-common.sh`'s
   `helm_repositories_yaml`, run hermetically against a fixture chart tree
   built inside the check, with the derived `repositories.yaml` pinned
@@ -1945,8 +2095,9 @@ Fixtures:
 
 - `picrophone-socket-dir` — the launcher half of the voice-socket grant. It
   reads `PICROPHONE_SOCKET_DIR` out of `scripts/start-agent.sh` and asserts
-  both base profiles grant `filesystem.unix_socket_dir_bind` on exactly that
-  path, macOS-gated (the launcher's directory and the sandbox's grant drifting
+  the shared base grants `filesystem.unix_socket_dir_bind` on exactly that
+  path, macOS-gated, and that neither persona file re-declares it (the
+  launcher's directory and the sandbox's grant drifting
   apart would silently leave the bind undone). It then runs the launcher's own
   `prepare_picrophone_socket_dir` (extracted from `start-agent.sh`, `sudo -u
   pi` reduced to the command itself) and asserts: an absent directory is
@@ -1986,7 +2137,7 @@ Fixtures:
   non-Darwin host refuses `--voice` with a macOS-only error before any grant
   work, and `--voice --detached` is refused. It also greps the launcher, the
   shell and the shared library for any trace of `--allow-launch-services`/
-  `launch_services_flag`, greps both base profiles for
+  `launch_services_flag`, greps all three profile files for
   `allow_launch_services`, and pins the launch wiring at the source level:
   the helper block sits inside the foreground branch, starts with
   `--info-file`/`--parent-pid`, is handed the

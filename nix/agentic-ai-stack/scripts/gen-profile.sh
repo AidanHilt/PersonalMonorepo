@@ -17,6 +17,14 @@
 # `nix-store` at all) by setting GEN_PROFILE_CLOSURE_CMD to the path of an
 # executable that takes one argument (a closure root) and prints one store
 # path per line to stdout; see --self-test for an example.
+#
+# `extends` is passed through untouched: this script composes grants onto ONE
+# profile file and never resolves, merges or renames the inheritance chain. When
+# that chain names a non-built-in profile (profiles/common.base.json, resolved
+# by nono under the name pi-sandbox-common), the named base has to sit beside
+# --out by the time `nono run --profile <out>` reads it -- nono resolves such an
+# entry relative to the extending profile's own directory. scripts/start-agent.sh
+# and scripts/shell.sh put it there; --self-test pins the pass-through.
 set -euo pipefail
 
 usage() {
@@ -555,6 +563,31 @@ EOF
   local expected_exec_dirs_append='["/opt/already-there","/nix/store/git-pkg/libexec/git-core","/nix/store/new-pkg/libexec/helpers"]'
   if [[ "$exec_dirs_append" != "$expected_exec_dirs_append" ]]; then
     echo "self-test FAIL: command_policies.executable_dirs append mismatch: got $exec_dirs_append want $expected_exec_dirs_append" >&2
+    fail=1
+  fi
+
+  # --- `extends` passes through untouched: gen-profile.sh composes grants onto
+  # ONE profile file and leaves nono's inheritance chain for nono to resolve at
+  # `nono run` time. A persona profile that names a non-built-in base
+  # (pi-sandbox-common) must come out of here still naming it, byte for byte.
+  local extends_scalar
+  extends_scalar="$(jq -c '.extends' "$out_linux")"
+  if [[ "$extends_scalar" != '"default"' ]]; then
+    echo "self-test FAIL: a scalar extends entry was rewritten: $extends_scalar" >&2
+    fail=1
+  fi
+
+  local base_inheriting="$tmp_dir/base-inheriting.json"
+  jq '.extends = ["pi-sandbox-common"]' "$base" >"$base_inheriting"
+  local out_inheriting="$tmp_dir/out-inheriting.json"
+  GEN_PROFILE_CLOSURE_CMD="bash $fake_closure" build_profile \
+    "$out_inheriting" "$base_inheriting" "http://127.0.0.1:9999/tok" "darwin" \
+    "$tmp_dir/workdir" "" -- -- -- -- -- -- >/dev/null
+
+  local extends_array
+  extends_array="$(jq -c '.extends' "$out_inheriting")"
+  if [[ "$extends_array" != '["pi-sandbox-common"]' ]]; then
+    echo "self-test FAIL: an extends array was resolved or rewritten: $extends_array" >&2
     fail=1
   fi
 

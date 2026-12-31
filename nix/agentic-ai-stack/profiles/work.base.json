@@ -1,73 +1,33 @@
 {
-  "extends": "default",
+  "extends": [
+    "pi-sandbox-common"
+  ],
   "meta": {
     "name": "pi-sandbox-nono-work",
     "version": "1.0.0",
-    "description": "Flake-owned static base for the nono 'work' profile. NOT launch-ready on its own: __APPROVAL_WEBHOOK_URL__ must be substituted, and scripts/gen-profile.sh must merge in the per-launch closure/workdir/add/clone filesystem grants before this is passed to `nono run --profile`."
+    "description": "Flake-owned static base for the nono 'work' profile. Extends the shared profiles/common.base.json (installed beside the launch profile as pi-sandbox-common.json) and adds only this persona's own reach: the Nix daemon socket with its mediated `nix` command, git_config, the Go toolchain environment, the Kubernetes API port, the GitHub/Go/Nix-cache hosts and the per-launch approval webhook. The webhook URL placeholder stays HERE rather than in the shared base: scripts/gen-profile.sh substitutes it in this file's launch-time copy, and no other file nono reads for a session may carry a token. NOT launch-ready on its own: __APPROVAL_WEBHOOK_URL__ must be substituted, and scripts/gen-profile.sh must merge in the per-launch closure/workdir/add/clone filesystem grants before this is passed to `nono run --profile`."
   },
   "groups": {
     "include": [
-      "node_runtime",
-      {
-        "name": "user_caches_macos",
-        "when": "macos"
-      },
-      {
-        "name": "user_caches_linux",
-        "when": "linux"
-      },
-      {
-        "name": "linux_sysfs_read",
-        "when": "linux"
-      },
-      "git_config",
-      "unlink_protection"
+      "git_config"
     ]
   },
-  "security": {
-    "signal_mode": "isolated",
-    "capability_elevation": false
-  },
-  "workdir": {
-    "access": "readwrite"
-  },
   "filesystem": {
-    "allow": [
-      "/tmp"
-    ],
-    "read": [],
     "unix_socket": [
       "/nix/var/nix/daemon-socket/socket"
-    ],
-    "unix_socket_dir_bind": [
-      {
-        "path": "/tmp/picrophone",
-        "when": "macos"
-      }
     ]
   },
   "network": {
-    "block": false,
     "open_port": [
       6443
     ],
     "allow_domain": [
       "nix-community.cachix.org",
-      "pi.dev",
-      "ollama.com",
       "proxy.golang.org",
-      "auth.openai.com",
       "github.com",
       "api.github.com",
       "raw.githubusercontent.com",
-      "codeload.github.com",
-      "api.exa.ai",
-      "big-boi-desktop.lan",
-      "192.168.86.40",
-      "bjw-s-labs.github.io",
-      "valkey.io",
-      "registry-1.docker.io",
-      "chatgpt.com"
+      "codeload.github.com"
     ],
     "approval_backends": {
       "dialog": {
@@ -87,77 +47,15 @@
     ],
     "allow_localhost": true
   },
-  "rollback": {
-    "exclude_patterns": [
-      "node_modules",
-      ".next",
-      "__pycache__",
-      "target",
-      ".pi"
-    ],
-    "exclude_globs": [
-      "*.tmp.[0-9]*.[0-9]*"
-    ]
-  },
   "environment": {
     "allow_vars": [
-      "PATH",
-      "HOME",
-      "USER",
-      "TERM",
-      "LANG",
-      "LC_*",
-      "TZ",
-      "PI_*",
       "PI_SANDBOX__SECRET__*",
-      "SSL_CERT_FILE",
-      "NIX_SSL_CERT_FILE",
-      "NODE_EXTRA_CA_CERTS",
-      "GIT_CONFIG_COUNT",
-      "GIT_CONFIG_KEY_*",
-      "GIT_CONFIG_VALUE_*",
       "GOCACHE",
       "GOPATH"
-    ],
-    "set_vars": {
-      "HELM_CONFIG_HOME": "/tmp/pi-helm/config",
-      "HELM_CACHE_HOME": "/tmp/pi-helm/cache",
-      "HELM_DATA_HOME": "/tmp/pi-helm/data",
-      "HELM_REPOSITORY_CONFIG": "/tmp/pi-helm/config/repositories.yaml"
-    }
+    ]
   },
   "command_policies": {
     "commands": {
-      "update": {
-        "from": {
-          "session": "deny"
-        }
-      },
-      "nixos-rebuild": {
-        "from": {
-          "session": "deny"
-        }
-      },
-      "darwin-rebuild": {
-        "from": {
-          "session": "deny"
-        }
-      },
-      "home-manager": {
-        "from": {
-          "session": "deny"
-        }
-      },
-      "nix-env": {
-        "from": {
-          "session": "deny"
-        }
-      },
-      "nix-channel": {
-        "from": {
-          "session": "deny"
-        }
-      },
       "nix": {
         "from": {
           "session": {

@@ -1489,6 +1489,22 @@
                 touch $out
               '';
 
+          # The work persona's launch profile, resolved the way nono resolves it.
+          # gen-profile.sh composes the per-launch grants onto
+          # profiles/work.base.json, which carries only the work persona's own
+          # additions and names the shared base (profiles/common.base.json,
+          # installed beside it as pi-sandbox-common.json exactly as
+          # start-agent.sh does before `nono run`). Every security-relevant
+          # assertion below therefore runs on `nono profile show --json` output,
+          # not on the file: an inheritance mistake -- or a nono release that
+          # changes merge semantics -- has to fail here rather than at somebody's
+          # launch. The pinned values are the ones the single-file profile of
+          # before this consolidation resolved to.
+          #
+          # A build host can only resolve its own platform, so the macOS-gated
+          # entries are asserted on a Darwin build and their Linux counterparts
+          # on a Linux build; both variants' `when` predicates are pinned in the
+          # file-level `profile-inheritance` check.
           work-profile =
             pkgs.runCommand "work-profile-check"
               {
@@ -1496,87 +1512,196 @@
                   pkgs.bash
                   pkgs.coreutils
                   pkgs.gawk
+                  pkgs.gnugrep
                   pkgs.jq
+                  pkgsUnstable.nono
                 ];
               }
               ''
                 set -eu
-                mkdir -p work/home work/tmp
+                mkdir -p work/home work/tmp work/stage
                 export HOME="$PWD/work/home"
                 export TMPDIR="$PWD/work/tmp"
-
-                profile="$PWD/work/profile.json"
-                bash ${./scripts/gen-profile.sh} \
-                  --base ${./profiles/work.base.json} \
-                  --out "$profile" \
-                  --webhook-url "http://127.0.0.1:65535/work-profile-check-token" \
-                  --workdir "$PWD/work/workdir" \
-                  --os darwin
+                export NONO_NO_UPDATE_CHECK=1
+                export NONO_NO_PACK_UPDATE_HINTS=1
+                unset XDG_CONFIG_HOME || true
 
                 fail() {
                   echo "work-profile-check FAIL: $*" >&2
                   exit 1
                 }
 
+                url="http://127.0.0.1:65535/work-profile-check-token"
+                stage="$PWD/work/stage"
+                profile="$stage/profile.json"
+                bash ${./scripts/gen-profile.sh} \
+                  --base ${./profiles/work.base.json} \
+                  --out "$profile" \
+                  --webhook-url "$url" \
+                  --workdir "$PWD/work/workdir" \
+                  --os darwin
+
+                # What start-agent.sh puts there before `nono run`: nono resolves
+                # the launch profile's `extends` base relative to the launch
+                # profile's own directory.
+                cp ${./profiles/common.base.json} "$stage/pi-sandbox-common.json"
+                companion="$stage/pi-sandbox-common.json"
+
                 jq empty "$profile" || fail "generated profile is not valid JSON"
+
+                resolved="$PWD/work/resolved.json"
+                nono --silent profile show --json "$profile" >"$resolved" ||
+                  fail "nono could not resolve the generated work profile (is pi-sandbox-common.json beside it?)"
+                default_resolved="$PWD/work/resolved-default.json"
+                nono --silent profile show --json default >"$default_resolved" ||
+                  fail "nono could not resolve its own built-in 'default' profile"
+
+                case "$(uname -s)" in
+                Darwin)
+                  want_groups='["git_config","node_runtime","unlink_protection","user_caches_macos"]'
+                  want_bind='["/tmp/picrophone"]'
+                  ;;
+                Linux)
+                  want_groups='["git_config","linux_sysfs_read","node_runtime","unlink_protection","user_caches_linux"]'
+                  want_bind='[]'
+                  ;;
+                *)
+                  fail "unsupported build platform: $(uname -s)"
+                  ;;
+                esac
+
+                # 1. The chain this design rests on: the work file adds only its
+                #    own reach and names the shared base, which itself still
+                #    extends nono's built-in `default`.
+                jq -e '.extends == ["pi-sandbox-common"]' "$profile" >/dev/null ||
+                  fail "profiles/work.base.json no longer extends the shared pi-sandbox-common base by name"
+                jq -e '.extends == "default"' "$companion" >/dev/null ||
+                  fail "profiles/common.base.json no longer extends nono's built-in 'default' profile"
+                jq -e --slurpfile d "$default_resolved" \
+                  '($d[0].groups.include - .groups.include) | length == 0' "$resolved" >/dev/null ||
+                  fail "the resolved work profile has lost a group nono's built-in 'default' profile provides"
+                got_groups="$(jq -c --slurpfile d "$default_resolved" '.groups.include - $d[0].groups.include | sort' "$resolved")"
+                [ "$got_groups" = "$want_groups" ] ||
+                  fail "the resolved work profile's own group additions are $got_groups, expected $want_groups"
 
                 sb='.command_policies.commands.nix.from.session.sandbox'
                 cmds='.command_policies.commands'
 
-                # 1. The mediated `nix` command runs with its own scratch HOME,
-                #    never the payload's real pi home.
-                got_home="$(jq -r "$sb.environment.set_vars.HOME" "$profile")"
-                [ "$got_home" = "/tmp/pi-nix-home" ] ||
-                  fail "nix sandbox HOME is '$got_home', expected '/tmp/pi-nix-home'"
+                # 2. The sandbox shape both personas share (it arrives through the
+                #    base): isolated signals, no capability elevation, a read-write
+                #    workdir, an allow-list-only filesystem (never a deny list),
+                #    and /tmp plus this launch's workdir as the only read-write
+                #    grants.
+                jq -e '.security.signal_mode == "isolated" and .security.capability_elevation == false' "$resolved" >/dev/null ||
+                  fail "the resolved work profile no longer isolates signals or still allows capability elevation"
+                jq -e '.workdir.access == "readwrite"' "$resolved" >/dev/null ||
+                  fail "the resolved work profile's workdir is not read-write"
+                jq -e '(.filesystem.deny | length) == 0' "$resolved" >/dev/null ||
+                  fail "the resolved work profile now carries filesystem.deny entries (both profiles stay allow-list shaped)"
+                jq -e --arg wd "$PWD/work/workdir" '(.filesystem.allow | sort) == (["/tmp", $wd] | sort)' "$resolved" >/dev/null ||
+                  fail "the resolved work profile's read-write grants are not exactly /tmp plus this launch's workdir"
+                jq -e '(.filesystem.read | length) == 0' "$resolved" >/dev/null ||
+                  fail "the resolved work profile grants read paths this launch never asked for"
 
-                # 2. Dynamic worktree grants stay LITERAL tokens: nono expands
-                #    @git:toplevel/@git:common-dir at mediated-command launch.
-                jq -e "$sb.fs_read | index(\"@git:toplevel\") != null" "$profile" >/dev/null ||
-                  fail "@git:toplevel is missing from the nix sandbox fs_read"
-                jq -e "$sb.fs_write | index(\"@git:toplevel\") != null" "$profile" >/dev/null ||
-                  fail "@git:toplevel is missing from the nix sandbox fs_write"
-                jq -e "$sb.fs_read | index(\"@git:common-dir\") != null" "$profile" >/dev/null ||
-                  fail "@git:common-dir is missing from the nix sandbox fs_read"
+                # 3. picrophone's voice socket is the ONLY place bind is granted,
+                #    and only for DIRECT children of one directory, on macOS
+                #    (seatbelt treats unix-socket bind as a network operation);
+                #    the Nix daemon socket is the only connect grant.
+                jq -e --argjson want "$want_bind" '.filesystem.unix_socket_dir_bind == $want' "$resolved" >/dev/null ||
+                  fail "the resolved work profile's unix_socket_dir_bind is not the single macOS-gated /tmp/picrophone direct-child directory ($want_bind)"
+                jq -e '((.filesystem.unix_socket_dir + .filesystem.unix_socket_subtree + .filesystem.unix_socket_subtree_bind) | length) == 0' "$resolved" >/dev/null ||
+                  fail "the resolved work profile grants a Unix socket directory/subtree range wider than direct children of /tmp/picrophone"
+                jq -e '.filesystem.unix_socket == ["/nix/var/nix/daemon-socket/socket"]' "$resolved" >/dev/null ||
+                  fail "the resolved work profile's connect-only unix_socket grants are no longer exactly the Nix daemon socket"
 
-                # 3. No part of the pi user's real home may be granted to the
-                #    mediated nix command, directly or by descent.
-                jq -e "$sb.fs_read + $sb.fs_write | map(select(. == \"/var/lib/pi\" or startswith(\"/var/lib/pi/\"))) | length == 0" "$profile" >/dev/null ||
-                  fail "nix sandbox fs_read/fs_write grants /var/lib/pi or a descendant"
+                # 4. Egress and rollback: the shared base's hosts plus the work
+                #    persona's own, the Kubernetes API port, and the rollback
+                #    exclusions.
+                want_domains='["192.168.86.40","api.exa.ai","api.github.com","auth.openai.com","big-boi-desktop.lan","bjw-s-labs.github.io","chatgpt.com","codeload.github.com","github.com","nix-community.cachix.org","ollama.com","pi.dev","proxy.golang.org","raw.githubusercontent.com","registry-1.docker.io","valkey.io"]'
+                got_domains="$(jq -c '.network.allow_domain | sort' "$resolved")"
+                [ "$got_domains" = "$want_domains" ] ||
+                  fail "the resolved work profile's allow_domain is $got_domains, expected $want_domains"
+                jq -e '.network.open_port == [6443]' "$resolved" >/dev/null ||
+                  fail "the resolved work profile no longer opens exactly the Kubernetes API port 6443"
+                jq -e '(.rollback.exclude_patterns | sort) == [".next",".pi","__pycache__","node_modules","target"]' "$resolved" >/dev/null ||
+                  fail "the resolved work profile's rollback exclude_patterns changed"
+                jq -e '.rollback.exclude_globs == ["*.tmp.[0-9]*.[0-9]*"]' "$resolved" >/dev/null ||
+                  fail "the resolved work profile's rollback exclude_globs changed"
+                jq -e '(.open_urls.allow_origins | sort) == ["https://auth.openai.com","https://github.com"] and .open_urls.allow_localhost == true' "$resolved" >/dev/null ||
+                  fail "the resolved work profile's open_urls changed"
 
-                # 4. Update/system-rebuild commands stay denied from the session.
+                # 5. The six system-mutating commands stay denied from the session
+                #    (they arrive through the shared base), and the mediated `nix`
+                #    command is the work persona's alone.
+                jq -e --argjson want '["darwin-rebuild","home-manager","nix","nix-channel","nix-env","nixos-rebuild","update"]' \
+                  "$cmds | keys | sort == \$want" "$resolved" >/dev/null ||
+                  fail "the resolved work profile's command policies are not the six deny-only system commands plus the mediated nix command"
                 for cmd in update nixos-rebuild darwin-rebuild home-manager nix-env nix-channel; do
-                  got="$(jq -r --arg c "$cmd" "$cmds | .[\$c].from.session // \"<missing>\"" "$profile")"
+                  got="$(jq -r --arg c "$cmd" "$cmds | .[\$c].from.session // \"<missing>\"" "$resolved")"
                   [ "$got" = "deny" ] ||
                     fail "command policy '$cmd' session mode is '$got', expected 'deny'"
                 done
 
-                # 5. The nix invocation allow list carries the exact prefix
+                # 6. The mediated `nix` command runs with its own scratch HOME,
+                #    never the payload's real pi home.
+                got_home="$(jq -r "$sb.environment.set_vars.HOME" "$resolved")"
+                [ "$got_home" = "/tmp/pi-nix-home" ] ||
+                  fail "nix sandbox HOME is '$got_home', expected '/tmp/pi-nix-home'"
+
+                # 7. Dynamic worktree grants stay LITERAL tokens: nono expands
+                #    @git:toplevel/@git:common-dir at mediated-command launch.
+                jq -e "$sb.fs_read | index(\"@git:toplevel\") != null" "$resolved" >/dev/null ||
+                  fail "@git:toplevel is missing from the nix sandbox fs_read"
+                jq -e "$sb.fs_write | index(\"@git:toplevel\") != null" "$resolved" >/dev/null ||
+                  fail "@git:toplevel is missing from the nix sandbox fs_write"
+                jq -e "$sb.fs_read | index(\"@git:common-dir\") != null" "$resolved" >/dev/null ||
+                  fail "@git:common-dir is missing from the nix sandbox fs_read"
+                jq -e "$sb.fs_read + $sb.fs_write | map(select(. == \"/var/lib/pi\" or startswith(\"/var/lib/pi/\"))) | length == 0" "$resolved" >/dev/null ||
+                  fail "nix sandbox fs_read/fs_write grants /var/lib/pi or a descendant"
+
+                # 8. The nix invocation allow list carries the exact prefix
                 #    [--version] that agent-validate's version probe needs.
-                jq -e "$cmds.nix.from.session.invocation_policy.allow | map(select(.argv.prefix == [\"--version\"])) | length == 1" "$profile" >/dev/null ||
+                jq -e "$cmds.nix.from.session.invocation_policy.allow | map(select(.argv.prefix == [\"--version\"])) | length == 1" "$resolved" >/dev/null ||
                   fail "the nix invocation allow list is missing the exact prefix [\"--version\"]"
 
-                # 6. The helm config/cache/data locations are exactly the ones
-                #    lib-common.sh seeds, so the two halves can never drift apart
-                #    and helm never derives them from the sandbox's $HOME.
+                # 9. The per-launch approval webhook (the one substituted token)
+                #    stays in the launch profile, and the shared base carries
+                #    neither a token-bearing block nor persona-only reach.
+                jq -e '[.. | strings | select(contains("__APPROVAL_WEBHOOK_URL__"))] | length == 0' "$profile" >/dev/null ||
+                  fail "the __APPROVAL_WEBHOOK_URL__ placeholder was not substituted"
+                got_url="$(jq -r '.network.approval_backends.dialog.url' "$profile")"
+                [ "$got_url" = "$url" ] ||
+                  fail "approval webhook url is '$got_url', expected '$url'"
+                jq -e '.network.approval_defaults.backend == "dialog"' "$profile" >/dev/null ||
+                  fail "the launch profile no longer routes approvals to the dialog backend"
+                jq -e '(.network.approval_backends == null) and (.environment.set_vars.HOME == null) and (.filesystem.unix_socket == null) and (.network.open_port == null) and ((.command_policies.commands | keys) == ["darwin-rebuild","home-manager","nix-channel","nix-env","nixos-rebuild","update"])' "$companion" >/dev/null ||
+                  fail "profiles/common.base.json carries a token-bearing block or persona-only reach -- it is the base BOTH personas resolve"
+
+                # 10. Environment allow-list split: the shared names in the base,
+                #     the work persona's Go/secret leftovers in its own file, and
+                #     no name in both (nono appends and dedupes inherited
+                #     allow_vars, so a re-declaration could silently drift).
+                got_common_vars="$(jq -c '.environment.allow_vars | sort' "$companion")"
+                [ "$got_common_vars" = '["GIT_CONFIG_COUNT","GIT_CONFIG_KEY_*","GIT_CONFIG_VALUE_*","HOME","LANG","LC_*","NIX_SSL_CERT_FILE","NODE_EXTRA_CA_CERTS","PATH","PI_*","SSL_CERT_FILE","TERM","TZ","USER"]' ] ||
+                  fail "profiles/common.base.json's environment.allow_vars changed: $got_common_vars"
+                got_work_vars="$(jq -c '.environment.allow_vars | sort' "$profile")"
+                [ "$got_work_vars" = '["GOCACHE","GOPATH","PI_SANDBOX__SECRET__*"]' ] ||
+                  fail "profiles/work.base.json's own environment.allow_vars additions changed: $got_work_vars"
+
+                # 11. The helm config/cache/data locations are exactly the ones
+                #     lib-common.sh seeds, so the two halves can never drift apart
+                #     and helm never derives them from the sandbox's $HOME. They
+                #     live in the shared base: persona-independent, and both
+                #     personas carry them.
                 export PERSONAL_MONOREPO_LOCATION="$PWD/monorepo"
                 . ${./scripts/lib-common.sh}
                 for helm_var in HELM_CONFIG_HOME HELM_CACHE_HOME HELM_DATA_HOME HELM_REPOSITORY_CONFIG; do
                   want="''${!helm_var}"
                   [ -n "$want" ] || fail "lib-common.sh does not define $helm_var"
-                  got="$(jq -r --arg v "$helm_var" '.environment.set_vars[$v] // "<missing>"' "$profile")"
+                  got="$(jq -r --arg v "$helm_var" '.environment.set_vars[$v] // "<missing>"' "$companion")"
                   [ "$got" = "$want" ] ||
                     fail "environment.set_vars.$helm_var is '$got', expected '$want' (lib-common.sh's constant)"
                 done
-
-                # 7. picrophone's voice socket is the ONLY place bind is granted,
-                #    and only for DIRECT children of one directory, on macOS
-                #    (seatbelt treats unix-socket bind as a network operation).
-                jq -e '(.filesystem.unix_socket_dir_bind // []) == [{"path":"/tmp/picrophone","when":"macos"}]' "$profile" >/dev/null ||
-                  fail "the work profile's unix_socket_dir_bind is not the single macOS-only /tmp/picrophone direct-child directory"
-                jq -e '((.filesystem.unix_socket_dir // []) + (.filesystem.unix_socket_subtree // []) + (.filesystem.unix_socket_subtree_bind // [])) | length == 0' "$profile" >/dev/null ||
-                  fail "the work profile grants a Unix socket directory/subtree range wider than direct children of /tmp/picrophone"
-                jq -e '(.filesystem.unix_socket // []) == ["/nix/var/nix/daemon-socket/socket"]' "$profile" >/dev/null ||
-                  fail "the work profile's connect-only unix_socket grants are no longer exactly the Nix daemon socket"
 
                 touch $out
               '';
@@ -1722,13 +1847,19 @@
               '';
 
           # A REAL profile generated from profiles/dm.base.json through
-          # scripts/gen-profile.sh, in the same Darwin/no-closure mode as
-          # work-profile. The DM (Pathfinder 2e) profile deliberately has LESS
-          # access than work, and these assertions pin the reductions: no Nix
-          # daemon socket, no mediated `nix` policy, only the six deny-only system
+          # scripts/gen-profile.sh, resolved the way nono resolves it: that file
+          # adds only the DM persona's own reach and names the shared base
+          # (profiles/common.base.json, installed beside it as
+          # pi-sandbox-common.json, exactly as start-agent.sh does). The DM
+          # (Pathfinder 2e) profile deliberately has LESS access than work, and
+          # these assertions pin the reductions WHERE THEY WOULD LEAK -- the
+          # resolved profile -- so a grant added to the shared base (which both
+          # personas inherit) cannot silently widen this one: no Nix daemon
+          # socket, no mediated `nix` policy, only the six deny-only system
           # commands, PF2 egress instead of the work allowlist, no Kubernetes
-          # open_port, and no Go toolchain environment -- plus the
-          # persona-independent HELM_* set_vars every profile carries.
+          # open_port, and no Go toolchain environment. The pinned values are the
+          # ones the single-file profile of before this consolidation resolved
+          # to.
           #
           # What it can NOT assert: the DM config tree (config/agent-dm/) is laid
           # down by the launcher, not gen-profile.sh.
@@ -1740,16 +1871,26 @@
                   pkgs.coreutils
                   pkgs.gawk
                   pkgs.jq
+                  pkgsUnstable.nono
                 ];
               }
               ''
                 set -eu
-                mkdir -p work/home work/tmp
+                mkdir -p work/home work/tmp work/stage
                 export HOME="$PWD/work/home"
                 export TMPDIR="$PWD/work/tmp"
+                export NONO_NO_UPDATE_CHECK=1
+                export NONO_NO_PACK_UPDATE_HINTS=1
+                unset XDG_CONFIG_HOME || true
 
-                profile="$PWD/work/profile.json"
+                fail() {
+                  echo "dm-profile-check FAIL: $*" >&2
+                  exit 1
+                }
+
                 webhook_url="http://127.0.0.1:65535/dm-profile-check-token"
+                stage="$PWD/work/stage"
+                profile="$stage/profile.json"
                 bash ${./scripts/gen-profile.sh} \
                   --base ${./profiles/dm.base.json} \
                   --out "$profile" \
@@ -1757,76 +1898,310 @@
                   --workdir "$PWD/work/workdir" \
                   --os darwin
 
-                fail() {
-                  echo "dm-profile-check FAIL: $*" >&2
-                  exit 1
-                }
+                cp ${./profiles/common.base.json} "$stage/pi-sandbox-common.json"
+                companion="$stage/pi-sandbox-common.json"
 
                 jq empty "$profile" || fail "generated profile is not valid JSON"
 
+                resolved="$PWD/work/resolved.json"
+                nono --silent profile show --json "$profile" >"$resolved" ||
+                  fail "nono could not resolve the generated DM profile (is pi-sandbox-common.json beside it?)"
+                default_resolved="$PWD/work/resolved-default.json"
+                nono --silent profile show --json default >"$default_resolved" ||
+                  fail "nono could not resolve its own built-in 'default' profile"
+
+                case "$(uname -s)" in
+                Darwin)
+                  want_groups='["node_runtime","unlink_protection","user_caches_macos"]'
+                  want_bind='["/tmp/picrophone"]'
+                  ;;
+                Linux)
+                  want_groups='["linux_sysfs_read","node_runtime","unlink_protection","user_caches_linux"]'
+                  want_bind='[]'
+                  ;;
+                *)
+                  fail "unsupported build platform: $(uname -s)"
+                  ;;
+                esac
+
+                # 1. Same chain, minus the work persona's group: the DM profile's
+                #    own additions are the shared base's, and `git_config` is
+                #    deliberately absent (a campaign folder is not a repository).
+                jq -e '.extends == ["pi-sandbox-common"]' "$profile" >/dev/null ||
+                  fail "profiles/dm.base.json no longer extends the shared pi-sandbox-common base by name"
+                jq -e --slurpfile d "$default_resolved" \
+                  '($d[0].groups.include - .groups.include) | length == 0' "$resolved" >/dev/null ||
+                  fail "the resolved DM profile has lost a group nono's built-in 'default' profile provides"
+                got_groups="$(jq -c --slurpfile d "$default_resolved" '.groups.include - $d[0].groups.include | sort' "$resolved")"
+                [ "$got_groups" = "$want_groups" ] ||
+                  fail "the resolved DM profile's own group additions are $got_groups, expected $want_groups (no git_config for this persona)"
+
                 cmds='.command_policies.commands'
 
-                # 1. No Nix daemon access at all. The one socket grant the persona
-                #    carries is picrophone's voice socket: bind/connect on DIRECT
-                #    children of a single macOS directory.
-                jq -e '((.filesystem.unix_socket // []) | length) == 0' "$profile" >/dev/null ||
-                  fail "the DM profile still grants filesystem.unix_socket (connect) access"
-                jq -e '(.filesystem.unix_socket_dir_bind // []) == [{"path":"/tmp/picrophone","when":"macos"}]' "$profile" >/dev/null ||
-                  fail "the DM profile's Unix socket grant is not the single macOS-only /tmp/picrophone direct-child directory"
-                jq -e '((.filesystem.unix_socket_dir // []) + (.filesystem.unix_socket_subtree // []) + (.filesystem.unix_socket_subtree_bind // [])) | length == 0' "$profile" >/dev/null ||
-                  fail "the DM profile grants a Unix socket directory/subtree range wider than direct children of /tmp/picrophone"
+                # 2. No Nix daemon access at all, and the one socket grant the
+                #    persona carries is picrophone's voice socket: bind/connect on
+                #    DIRECT children of a single macOS directory, with no wider
+                #    range.
+                jq -e '(.filesystem.unix_socket | length) == 0' "$resolved" >/dev/null ||
+                  fail "the resolved DM profile still grants filesystem.unix_socket (connect) access"
+                jq -e --argjson want "$want_bind" '.filesystem.unix_socket_dir_bind == $want' "$resolved" >/dev/null ||
+                  fail "the resolved DM profile's Unix socket grant is not the single macOS-gated /tmp/picrophone direct-child directory ($want_bind)"
+                jq -e '((.filesystem.unix_socket_dir + .filesystem.unix_socket_subtree + .filesystem.unix_socket_subtree_bind) | length) == 0' "$resolved" >/dev/null ||
+                  fail "the resolved DM profile grants a Unix socket directory/subtree range wider than direct children of /tmp/picrophone"
 
-                # 2. Exactly the six system-mutating commands, each deny-only, and
-                #    NO mediated `nix` command policy.
+                # 3. Exactly the six system-mutating commands, each deny-only (the
+                #    same shape as work), and NO mediated `nix` command policy --
+                #    which must not arrive by inheritance.
                 jq -e --argjson want '["darwin-rebuild","home-manager","nix-channel","nix-env","nixos-rebuild","update"]' \
-                  "$cmds | keys | sort == \$want" "$profile" >/dev/null ||
-                  fail "command_policies.commands is not exactly the six deny-only system commands"
-                jq -e "$cmds | has(\"nix\") | not" "$profile" >/dev/null ||
-                  fail "the DM profile carries a mediated 'nix' command policy"
+                  "$cmds | keys | sort == \$want" "$resolved" >/dev/null ||
+                  fail "the resolved DM profile's command policies are not exactly the six deny-only system commands"
+                jq -e "$cmds | has(\"nix\") | not" "$resolved" >/dev/null ||
+                  fail "the resolved DM profile carries a mediated 'nix' command policy"
                 for cmd in update nixos-rebuild darwin-rebuild home-manager nix-env nix-channel; do
-                  got="$(jq -r --arg c "$cmd" "$cmds | .[\$c].from.session // \"<missing>\"" "$profile")"
+                  got="$(jq -r --arg c "$cmd" "$cmds | .[\$c].from.session // \"<missing>\"" "$resolved")"
                   [ "$got" = "deny" ] ||
                     fail "command policy '$cmd' session mode is '$got', expected 'deny'"
                 done
 
-                # 3. Egress is the PF2 reference sites plus the model/search
-                #    providers -- no GitHub/Go/Nix-cache hosts.
-                for host in aonprd.com 2e.aonprd.com paizo.com; do
-                  jq -e --arg h "$host" '.network.allow_domain | index($h) != null' "$profile" >/dev/null ||
-                    fail "network.allow_domain is missing $host"
-                done
+                # 4. Egress is the PF2 reference sites plus the shared base's
+                #    model/search/helm/LAN hosts -- and nothing the work persona
+                #    alone is entitled to.
+                want_domains='["192.168.86.40","2e.aonprd.com","aonprd.com","api.exa.ai","auth.openai.com","big-boi-desktop.lan","bjw-s-labs.github.io","chatgpt.com","ollama.com","paizo.com","pi.dev","registry-1.docker.io","valkey.io"]'
+                got_domains="$(jq -c '.network.allow_domain | sort' "$resolved")"
+                [ "$got_domains" = "$want_domains" ] ||
+                  fail "the resolved DM profile's allow_domain is $got_domains, expected $want_domains"
                 for host in github.com proxy.golang.org nix-community.cachix.org; do
-                  jq -e --arg h "$host" '(.network.allow_domain // []) | index($h) == null' "$profile" >/dev/null ||
-                    fail "network.allow_domain still lists $host"
+                  jq -e --arg h "$host" '(.network.allow_domain // []) | index($h) == null' "$resolved" >/dev/null ||
+                    fail "the resolved DM profile's allow_domain still lists $host"
                 done
 
-                # 4. No Kubernetes API-server port grant, which must not arrive by
-                #    inheritance from the work profile.
-                jq -e '((.network.open_port // []) | index(6443)) == null' "$profile" >/dev/null ||
-                  fail "network.open_port still grants 6443"
+                # 5. No Kubernetes API-server port grant, which must not arrive by
+                #    inheritance.
+                jq -e '(.network.open_port | length) == 0' "$resolved" >/dev/null ||
+                  fail "the resolved DM profile grants an open_port (the work persona's 6443 must not leak in)"
 
-                # 5. No Go toolchain environment (no GOCACHE/GOPATH).
-                jq -e '[.environment.allow_vars[] | select(startswith("GO"))] | length == 0' "$profile" >/dev/null ||
-                  fail "environment.allow_vars still carries a GO* entry"
+                # 6. The rest of the shared shape is identical to work's: isolated
+                #    signals, no capability elevation, a read-write workdir, an
+                #    allow-list-only filesystem, and the same rollback exclusions.
+                jq -e '.security.signal_mode == "isolated" and .security.capability_elevation == false' "$resolved" >/dev/null ||
+                  fail "the resolved DM profile no longer isolates signals or still allows capability elevation"
+                jq -e '.workdir.access == "readwrite"' "$resolved" >/dev/null ||
+                  fail "the resolved DM profile's workdir is not read-write"
+                jq -e '(.filesystem.deny | length) == 0' "$resolved" >/dev/null ||
+                  fail "the resolved DM profile now carries filesystem.deny entries (both profiles stay allow-list shaped)"
+                jq -e --arg wd "$PWD/work/workdir" '(.filesystem.allow | sort) == (["/tmp", $wd] | sort)' "$resolved" >/dev/null ||
+                  fail "the resolved DM profile's read-write grants are not exactly /tmp plus this launch's workdir"
+                jq -e '(.rollback.exclude_patterns | sort) == [".next",".pi","__pycache__","node_modules","target"]' "$resolved" >/dev/null ||
+                  fail "the resolved DM profile's rollback exclusions changed"
+                jq -e '.open_urls.allow_origins == ["https://auth.openai.com"] and .open_urls.allow_localhost == true' "$resolved" >/dev/null ||
+                  fail "the resolved DM profile's open_urls changed (auth.openai.com plus localhost only)"
 
-                # 6. The approval webhook placeholder was substituted everywhere.
+                # 7. Environment: this persona declares NO names of its own -- every
+                #    allow-listed variable, GIT_CONFIG_* and PI_* included, comes from
+                #    the shared base -- and no GO* entry exists anywhere.
+                jq -e '(.environment == null) or (.environment.allow_vars == null)' "$profile" >/dev/null ||
+                  fail "profiles/dm.base.json now declares its own environment.allow_vars instead of inheriting the shared base's"
+                jq -e '[.environment.allow_vars[] | select(startswith("GO"))] | length == 0' "$companion" >/dev/null ||
+                  fail "the shared base's environment.allow_vars carries a GO* entry (no persona gets one from the base)"
+
+                # 8. The approval webhook placeholder was substituted everywhere,
+                #    and the shared base (which nono also reads for this session)
+                #    carries no token-bearing block.
                 jq -e '[.. | strings | select(contains("__APPROVAL_WEBHOOK_URL__"))] | length == 0' "$profile" >/dev/null ||
                   fail "the __APPROVAL_WEBHOOK_URL__ placeholder was not substituted"
                 got_url="$(jq -r '.network.approval_backends.dialog.url' "$profile")"
                 [ "$got_url" = "$webhook_url" ] ||
                   fail "approval webhook url is '$got_url', expected '$webhook_url'"
+                jq -e '(.network.approval_backends == null) and (.environment.set_vars.HOME == null) and (.network.open_port == null) and (.filesystem.unix_socket == null) and ((.command_policies.commands | keys) == ["darwin-rebuild","home-manager","nix-channel","nix-env","nixos-rebuild","update"])' "$companion" >/dev/null ||
+                  fail "profiles/common.base.json carries a token-bearing block or persona-only reach -- it is the base BOTH personas resolve"
 
-                # 7. helm's config/cache/data locations come from the
+                # 9. helm's config/cache/data locations come from the shared,
                 #    persona-independent HELM_* set_vars instead of helm's own
-                #    $HOME-derived defaults; work-profile additionally ties them to
-                #    lib-common.sh's constants.
+                #    $HOME-derived defaults (work-profile ties them to
+                #    lib-common.sh's constants).
                 for helm_var in HELM_CONFIG_HOME HELM_CACHE_HOME HELM_DATA_HOME HELM_REPOSITORY_CONFIG; do
-                  got="$(jq -r --arg v "$helm_var" '.environment.set_vars[$v] // "<missing>"' "$profile")"
+                  got="$(jq -r --arg v "$helm_var" '.environment.set_vars[$v] // "<missing>"' "$companion")"
                   case "$got" in
                   /tmp/*) ;;
                   *) fail "environment.set_vars.$helm_var is '$got', expected a HELM_* path under /tmp" ;;
                   esac
                 done
+
+                touch $out
+              '';
+
+          # The wiring and the persona differential of the shared-base split.
+          # work-profile and dm-profile pin each persona's RESOLVED profile; this
+          # check pins what they cannot: that the shared base is a persona-neutral
+          # file, that both launch paths install it where nono resolves it, that
+          # both platforms' `when` predicates live in it, that the one inheritance
+          # rule no resolved JSON exposes (environment.allow_vars) is still what
+          # nono documents, and that the DM persona's effective profile stays a
+          # subset of work's on every security-relevant axis -- the "never widen
+          # DM" property.
+          profile-inheritance =
+            pkgs.runCommand "profile-inheritance-check"
+              {
+                nativeBuildInputs = [
+                  pkgs.bash
+                  pkgs.coreutils
+                  pkgs.gawk
+                  pkgs.gnugrep
+                  pkgs.jq
+                  pkgsUnstable.nono
+                ];
+                launcher = ./scripts/start-agent.sh;
+                shell = ./scripts/shell.sh;
+                commonProfile = ./profiles/common.base.json;
+                workProfile = ./profiles/work.base.json;
+                dmProfile = ./profiles/dm.base.json;
+              }
+              ''
+                set -eu
+                mkdir -p work/home work/tmp work/work work/dm
+                export HOME="$PWD/work/home"
+                export TMPDIR="$PWD/work/tmp"
+                export NONO_NO_UPDATE_CHECK=1
+                export NONO_NO_PACK_UPDATE_HINTS=1
+                unset XDG_CONFIG_HOME || true
+
+                fail() {
+                  echo "profile-inheritance-check FAIL: $*" >&2
+                  exit 1
+                }
+
+                # 1. One name, three files: both personas extend the shared base
+                #    BY NAME (nono resolves such an entry relative to the extending
+                #    profile's own directory, as <name>.json; profile names allow
+                #    alphanumerics and hyphens only), and both scripts that write a
+                #    launch profile agree on that name and source path.
+                want_name='pi-sandbox-common'
+                for script in "$launcher" "$shell"; do
+                  grep -Fq "COMMON_PROFILE_NAME=\"$want_name\"" "$script" ||
+                    fail "$(basename "$script") does not define COMMON_PROFILE_NAME=$want_name (the name both persona profiles extend)"
+                  grep -Fq 'COMMON_PROFILE="$STACK_DIR/profiles/common.base.json"' "$script" ||
+                    fail "$(basename "$script") does not read the shared base from profiles/common.base.json"
+                done
+                for pair in "work:$workProfile" "dm:$dmProfile"; do
+                  persona="''${pair%%:*}"
+                  file="''${pair#*:}"
+                  [ "$(jq -c '.extends' "$file")" = "[\"$want_name\"]" ] ||
+                    fail "profiles/$persona.base.json does not extend exactly [\"$want_name\"]"
+                done
+                [ "$(jq -r '.extends' "$commonProfile")" = "default" ] ||
+                  fail "profiles/common.base.json no longer extends nono's built-in 'default' profile"
+
+                # 2. The shared base is persona-NEUTRAL: no persona-only reach, no
+                #    token-bearing block, and no socket connect grant (a grant here
+                #    widens BOTH personas).
+                jq -e '(.filesystem.unix_socket == null) and (.network.open_port == null) and (.network.approval_backends == null) and (.environment.set_vars.HOME == null)' "$commonProfile" >/dev/null ||
+                  fail "profiles/common.base.json carries persona-only reach or a token-bearing block (it is the base BOTH personas resolve)"
+                for host in github.com proxy.golang.org nix-community.cachix.org aonprd.com paizo.com; do
+                  jq -e --arg h "$host" '(.network.allow_domain // []) | index($h) == null' "$commonProfile" >/dev/null ||
+                    fail "profiles/common.base.json allow-lists the persona-only host $host"
+                done
+                for file in "$workProfile" "$dmProfile"; do
+                  jq -e '.filesystem.unix_socket_dir_bind == null' "$file" >/dev/null ||
+                    fail "$(basename "$file") re-declares filesystem.unix_socket_dir_bind instead of inheriting the base's single macOS-gated grant"
+                done
+
+                # 3. Both platforms' predicates live in the base. A build host can
+                #    only resolve its own, so the other variant is pinned here.
+                jq -e '.groups.include | index({"name":"user_caches_macos","when":"macos"}) != null' "$commonProfile" >/dev/null ||
+                  fail "the shared base no longer includes user_caches_macos gated to macOS"
+                jq -e '.groups.include | index({"name":"user_caches_linux","when":"linux"}) != null' "$commonProfile" >/dev/null ||
+                  fail "the shared base no longer includes user_caches_linux gated to Linux"
+                jq -e '.groups.include | index({"name":"linux_sysfs_read","when":"linux"}) != null' "$commonProfile" >/dev/null ||
+                  fail "the shared base no longer includes linux_sysfs_read gated to Linux"
+                jq -e '.filesystem.unix_socket_dir_bind == [{"path":"/tmp/picrophone","when":"macos"}]' "$commonProfile" >/dev/null ||
+                  fail "the shared base's picrophone bind grant is not the single macOS-gated direct-child directory"
+
+                # 4. Both launch paths install the base beside the launch profile:
+                #    the foreground path streams it in as `pi` (write_as_pi, the
+                #    invoking user owns the read), the --detached supervisor is
+                #    already `pi` and copies it, and shell.sh has the fallback for a
+                #    run whose directory holds none.
+                [ "$(grep -c -F 'write_as_pi "$COMMON_PROFILE_DST" "$COMMON_PROFILE"' "$launcher")" = 1 ] ||
+                  fail "start-agent.sh's foreground path no longer installs the shared base beside the launch profile"
+                grep -Fq 'cp "$COMMON_PROFILE" "$COMMON_PROFILE_DST"' "$launcher" ||
+                  fail "start-agent.sh's --detached supervisor no longer installs the shared base beside the launch profile"
+                grep -Fq 'sudo -u pi test -f "$COMMON_PROFILE_DST"' "$shell" ||
+                  fail "shell.sh no longer checks for the shared base before starting a shell session"
+
+                # 5. The one inheritance rule no resolved JSON can show:
+                #    profiles/common.base.json carries the shared
+                #    environment.allow_vars list, which only works because nono
+                #    APPENDS a child's allow_vars to its bases' (and merges set_vars
+                #    as a map). `nono profile show` omits environment entirely, so
+                #    this fails loudly when a nono bump changes that rule: re-verify
+                #    the merge semantics before relaxing it.
+                guide="$(nono profile guide)"
+                case "$guide" in
+                *'appended to base values and deduplicated'*) ;;
+                *) fail "nono no longer documents that child allow_vars are appended to base values and deduplicated -- the shared base's environment.allow_vars split relies on it" ;;
+                esac
+                case "$guide" in
+                *'`set_vars` merges as a map'*) ;;
+                *) fail "nono no longer documents that set_vars merges as a map -- the shared HELM_* block relies on it" ;;
+                esac
+
+                # 6. Resolve both personas exactly the way a launch does
+                #    (gen-profile.sh onto the persona file, the shared base beside
+                #    it) and pin the differential.
+                for pair in "work:$workProfile:$PWD/work/work" "dm:$dmProfile:$PWD/work/dm"; do
+                  persona="''${pair%%:*}"
+                  rest="''${pair#*:}"
+                  file="''${rest%%:*}"
+                  dir="''${rest#*:}"
+                  bash ${./scripts/gen-profile.sh} \
+                    --base "$file" \
+                    --out "$dir/profile.json" \
+                    --webhook-url "http://127.0.0.1:65535/profile-inheritance-$persona-token" \
+                    --workdir "$dir/workdir" \
+                    --os darwin >/dev/null
+                  cp "$commonProfile" "$dir/$want_name.json"
+                  nono --silent profile show --json "$dir/profile.json" >"$dir/resolved.json" ||
+                    fail "nono could not resolve the generated $persona profile"
+                done
+                work_resolved="$PWD/work/work/resolved.json"
+                dm_resolved="$PWD/work/dm/resolved.json"
+
+                # 6a. Everything the DM persona inherits is also work's: its only
+                #     own egress is the three PF2 hosts, and nothing else may differ
+                #     in its favour.
+                jq -e --slurpfile w "$work_resolved" \
+                  '((.network.allow_domain - ["aonprd.com","2e.aonprd.com","paizo.com"] - $w[0].network.allow_domain) | length) == 0' \
+                  "$dm_resolved" >/dev/null ||
+                  fail "the DM profile allow-lists a host that is neither a PF2 site nor on the work profile's list (it inherited reach work did not have)"
+                jq -e --slurpfile w "$work_resolved" \
+                  '(.network.allow_domain - $w[0].network.allow_domain | sort) == ["2e.aonprd.com","aonprd.com","paizo.com"]' \
+                  "$dm_resolved" >/dev/null ||
+                  fail "the DM profile's own allow_domain additions are not exactly the PF2 reference sites"
+                jq -e --slurpfile w "$work_resolved" \
+                  '(.open_urls.allow_origins - $w[0].open_urls.allow_origins) | length == 0' \
+                  "$dm_resolved" >/dev/null ||
+                  fail "the DM profile allows an open_urls origin the work profile does not"
+
+                # 6b. No command, socket or port reach beyond work's: the six
+                #     deny-only system commands are inherited identically and the
+                #     mediated `nix` command is work's alone.
+                jq -e --slurpfile w "$work_resolved" \
+                  '.command_policies.commands == ($w[0].command_policies.commands | with_entries(select(.key != "nix")))' \
+                  "$dm_resolved" >/dev/null ||
+                  fail "the DM profile's command policies are not exactly the work profile's minus the mediated nix command"
+                jq -e --slurpfile w "$work_resolved" \
+                  '(((.filesystem.unix_socket - $w[0].filesystem.unix_socket) | length) == 0) and (((.network.open_port - $w[0].network.open_port) | length) == 0) and (((.filesystem.unix_socket_dir_bind - $w[0].filesystem.unix_socket_dir_bind) | length) == 0)' \
+                  "$dm_resolved" >/dev/null ||
+                  fail "the DM profile carries a socket or port grant the work profile does not"
+
+                # 6c. The group set is work's minus git_config, and the shared
+                #     shape (security, workdir, rollback) is identical in both.
+                jq -e --slurpfile w "$work_resolved" '(.groups.include - $w[0].groups.include) | length == 0' "$dm_resolved" >/dev/null ||
+                  fail "the DM profile has a security group the work profile does not"
+                jq -e '.groups.include | index("git_config") == null' "$dm_resolved" >/dev/null ||
+                  fail "the DM profile now includes git_config (a campaign folder is not a repository)"
+                jq -e --slurpfile w "$work_resolved" '.security == $w[0].security and .workdir == $w[0].workdir and .rollback == $w[0].rollback' "$dm_resolved" >/dev/null ||
+                  fail "the DM profile's shared sandbox shape (security/workdir/rollback) differs from the work profile's"
 
                 touch $out
               '';
@@ -1847,6 +2222,7 @@
                   pkgs.jq
                 ];
                 launcher = ./scripts/start-agent.sh;
+                commonProfile = ./profiles/common.base.json;
                 workProfile = ./profiles/work.base.json;
                 dmProfile = ./profiles/dm.base.json;
               }
@@ -1858,20 +2234,24 @@
                   exit 1
                 }
 
-                # 1. One directory, one name: the launcher's constant and both base
-                #    profiles' grant have to agree.
+                # 1. One directory, one name: the launcher's constant and the shared
+                #    base's grant have to agree. The grant lives in the shared base
+                #    (both personas inherit it); neither persona file may re-declare
+                #    it, which would widen the one place bind is granted.
                 sock_dir="$(awk -F'"' '/^PICROPHONE_SOCKET_DIR=/ { print $2; exit }' "$launcher")"
                 case "$sock_dir" in
                   /*) ;;
                   *) fail "could not read PICROPHONE_SOCKET_DIR from start-agent.sh (got '$sock_dir')" ;;
                 esac
+                [ "$(jq -r '.filesystem.unix_socket_dir_bind[0].path // "<missing>"' "$commonProfile")" = "$sock_dir" ] ||
+                  fail "the shared base does not grant unix_socket_dir_bind on '$sock_dir' (the launcher's PICROPHONE_SOCKET_DIR)"
+                [ "$(jq -r '.filesystem.unix_socket_dir_bind[0].when // "<missing>"' "$commonProfile")" = "macos" ] ||
+                  fail "the shared base's '$sock_dir' socket grant is not gated to macOS"
                 for pair in "work:$workProfile" "dm:$dmProfile"; do
                   name="''${pair%%:*}"
                   profile="''${pair#*:}"
-                  [ "$(jq -r '.filesystem.unix_socket_dir_bind[0].path // "<missing>"' "$profile")" = "$sock_dir" ] ||
-                    fail "the $name profile does not grant unix_socket_dir_bind on '$sock_dir' (the launcher's PICROPHONE_SOCKET_DIR)"
-                  [ "$(jq -r '.filesystem.unix_socket_dir_bind[0].when // "<missing>"' "$profile")" = "macos" ] ||
-                    fail "the $name profile's '$sock_dir' socket grant is not gated to macOS"
+                  jq -e '.filesystem.unix_socket_dir_bind == null' "$profile" >/dev/null ||
+                    fail "the $name profile re-declares filesystem.unix_socket_dir_bind instead of inheriting the shared base's single macOS-gated grant"
                 done
 
                 # 2. The preparation is macOS-gated and runs for whichever persona
@@ -2185,6 +2565,7 @@
                 common_sh=${./scripts/lib-common.sh}
                 work_profile=${./profiles/work.base.json}
                 dm_profile=${./profiles/dm.base.json}
+                common_profile=${./profiles/common.base.json}
                 stack=${./.}
                 work="$PWD/work"
                 mkdir -p "$work/home" "$work/tmp" "$work/bin" "$work/repo" "$work/mono/nix"
@@ -2311,7 +2692,7 @@
                     fail "$(basename "$script") still records or reads the LaunchServices opt-in"
                   fi
                 done
-                for profile in "$work_profile" "$dm_profile"; do
+                for profile in "$work_profile" "$dm_profile" "$common_profile"; do
                   if grep -Fq 'allow_launch_services' "$profile"; then
                     fail "$(basename "$profile") still opens nono's LaunchServices gate"
                   fi

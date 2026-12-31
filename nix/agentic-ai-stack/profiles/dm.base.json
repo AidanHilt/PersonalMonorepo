@@ -1,63 +1,17 @@
 {
-  "extends": "default",
+  "extends": [
+    "pi-sandbox-common"
+  ],
   "meta": {
     "name": "pi-sandbox-nono-dm",
     "version": "1.0.0",
-    "description": "Flake-owned static base for the nono 'dm' (Pathfinder 2e planning assistant) profile. NOT launch-ready on its own: __APPROVAL_WEBHOOK_URL__ must be substituted, and scripts/gen-profile.sh must merge in the per-launch workdir/add filesystem grants before this is passed to `nono run --profile`. Differs from work.base.json in having no Nix daemon socket, no mediated `nix` command, no Go toolchain environment and no Kubernetes open_port; its only allow-listed egress is the PF2 reference sites plus the model/search providers, and the helm chart-repository hosts both profiles carry (see environment.set_vars below) -- helm's config/cache locations and the seeded chart-repo definitions are persona-independent, since what needs fixing there is the sandbox's $HOME, not the persona's tooling."
-  },
-  "groups": {
-    "include": [
-      "node_runtime",
-      {
-        "name": "user_caches_macos",
-        "when": "macos"
-      },
-      {
-        "name": "user_caches_linux",
-        "when": "linux"
-      },
-      {
-        "name": "linux_sysfs_read",
-        "when": "linux"
-      },
-      "unlink_protection"
-    ]
-  },
-  "security": {
-    "signal_mode": "isolated",
-    "capability_elevation": false
-  },
-  "workdir": {
-    "access": "readwrite"
-  },
-  "filesystem": {
-    "allow": [
-      "/tmp"
-    ],
-    "read": [],
-    "unix_socket_dir_bind": [
-      {
-        "path": "/tmp/picrophone",
-        "when": "macos"
-      }
-    ]
+    "description": "Flake-owned static base for the nono 'dm' (Pathfinder 2e planning assistant) profile. Extends the shared profiles/common.base.json (installed beside the launch profile as pi-sandbox-common.json) and adds only this persona's own reach: the PF2 reference sites and its narrower open_urls list. It deliberately adds NO Nix daemon socket, NO mediated `nix` command, NO Kubernetes open_port and NO Go toolchain environment -- those reductions live in what this file does not add, and the `dm-profile` check pins them on the RESOLVED profile so an inherited grant cannot widen this persona silently. The approval webhook URL placeholder stays in each persona's own file, never in the shared base, because scripts/gen-profile.sh substitutes it into the launch-time copy and no other file nono reads for a session may carry a token. NOT launch-ready on its own: __APPROVAL_WEBHOOK_URL__ must be substituted, and scripts/gen-profile.sh must merge in the per-launch workdir/add filesystem grants before this is passed to `nono run --profile`."
   },
   "network": {
-    "block": false,
     "allow_domain": [
-      "pi.dev",
-      "ollama.com",
-      "auth.openai.com",
-      "api.exa.ai",
       "aonprd.com",
       "2e.aonprd.com",
-      "paizo.com",
-      "big-boi-desktop.lan",
-      "192.168.86.40",
-      "bjw-s-labs.github.io",
-      "valkey.io",
-      "registry-1.docker.io",
-      "chatgpt.com"
+      "paizo.com"
     ],
     "approval_backends": {
       "dialog": {
@@ -75,75 +29,5 @@
       "https://auth.openai.com"
     ],
     "allow_localhost": true
-  },
-  "rollback": {
-    "exclude_patterns": [
-      "node_modules",
-      ".next",
-      "__pycache__",
-      "target",
-      ".pi"
-    ],
-    "exclude_globs": [
-      "*.tmp.[0-9]*.[0-9]*"
-    ]
-  },
-  "environment": {
-    "allow_vars": [
-      "PATH",
-      "HOME",
-      "USER",
-      "TERM",
-      "LANG",
-      "LC_*",
-      "TZ",
-      "PI_*",
-      "SSL_CERT_FILE",
-      "NIX_SSL_CERT_FILE",
-      "NODE_EXTRA_CA_CERTS",
-      "GIT_CONFIG_COUNT",
-      "GIT_CONFIG_KEY_*",
-      "GIT_CONFIG_VALUE_*"
-    ],
-    "set_vars": {
-      "HELM_CONFIG_HOME": "/tmp/pi-helm/config",
-      "HELM_CACHE_HOME": "/tmp/pi-helm/cache",
-      "HELM_DATA_HOME": "/tmp/pi-helm/data",
-      "HELM_REPOSITORY_CONFIG": "/tmp/pi-helm/config/repositories.yaml"
-    }
-  },
-  "command_policies": {
-    "commands": {
-      "update": {
-        "from": {
-          "session": "deny"
-        }
-      },
-      "nixos-rebuild": {
-        "from": {
-          "session": "deny"
-        }
-      },
-      "darwin-rebuild": {
-        "from": {
-          "session": "deny"
-        }
-      },
-      "home-manager": {
-        "from": {
-          "session": "deny"
-        }
-      },
-      "nix-env": {
-        "from": {
-          "session": "deny"
-        }
-      },
-      "nix-channel": {
-        "from": {
-          "session": "deny"
-        }
-      }
-    }
   }
 }

@@ -16,6 +16,7 @@ flake.nix               # packages: nono, pi-coding-agent, pi-extra-extensions,
 approval-helper/         # host-side Go process implementing nono's webhook
                          # approval protocol (see "Approvals" below)
 profiles/
+  common.base.json       # flake-owned shared base both personas extend
   work.base.json         # flake-owned base nono profile: coding sessions
   dm.base.json           # flake-owned base nono profile: DM/PF2e persona
 scripts/
@@ -39,7 +40,7 @@ extra-skills.nix          # build-time pinned agent skills bundle (same)
 This stack runs two independent, separately-launched personas. They are
 separate **configurations** on top of one shared runtime — same flake, same
 `pi`/`nono` builds, same extension/skill bundle, same `auth.json` — and each
-has its own nono base profile, its own agent config tree, and its own
+has its own nono persona profile, its own agent config tree, and its own
 persistent agent dir under `/var/lib/pi/.pi/`.
 
 | | work | DM |
@@ -47,6 +48,7 @@ persistent agent dir under `/var/lib/pi/.pi/`.
 | launcher (`nix/scripts`) | `start-pi-agent` | `start-dm-agent` |
 | `start-agent.sh --profile` | `work` (default) | `dm` |
 | base nono profile | `profiles/work.base.json` | `profiles/dm.base.json` |
+| shared base (both personas) | `profiles/common.base.json`, resolved as `pi-sandbox-common` | same |
 | agent config tree | `config/agent/` | `config/agent-dm/` |
 | agent dir (`PI_CODING_AGENT_DIR`) | `/var/lib/pi/.pi/agent/` | `/var/lib/pi/.pi/agent-dm/` |
 | workdir | your cwd (a repo checkout) | a campaign folder |
@@ -54,7 +56,31 @@ persistent agent dir under `/var/lib/pi/.pi/`.
 | Go toolchain env (`GOCACHE`/`GOPATH`) | yes | **no** |
 | helm config/cache (`HELM_*`) | `/tmp/pi-helm`, seeded from this repo's `Chart.lock` files | same — see "Helm in the sandbox" (persona-independent) |
 | Kubernetes API `open_port` | 6443 | **none** |
-| allow-listed egress | Ollama Cloud, GitHub, Go proxy, exa.ai, Nix caches, LAN, helm chart repos | Ollama Cloud, exa.ai, `auth.openai.com`, `aonprd.com`, `2e.aonprd.com`, `paizo.com`, helm chart repos, LAN (`big-boi-desktop.lan`) |
+| allow-listed egress | the shared list (Ollama Cloud, exa.ai, `auth.openai.com`, helm chart repos, LAN) plus GitHub, Go proxy, Nix caches | the shared list plus `aonprd.com`, `2e.aonprd.com`, `paizo.com` |
+
+The two persona files carry only their own reach: both `extends` one
+shared base by name (`pi-sandbox-common`, i.e. the repo file
+`profiles/common.base.json`). Whatever the
+two personas have in common — the runtime groups, `signal_mode`/
+`capability_elevation`, the read-write workdir, `/tmp` and the macOS-gated
+`/tmp/picrophone` bind, the model/search/LAN/chart-repository egress, the
+rollback exclusions, the shared `environment.allow_vars` list, the
+`HELM_*` `set_vars` and the six deny-only system commands — lives there,
+so a grant added to it widens BOTH personas. Persona-specific reach (the
+Nix daemon socket, the mediated `nix` command, `open_port: [6443]`,
+`git_config`, the Go env and the GitHub/Go/Nix-cache hosts for work; the
+PF2 sites for DM) stays in the persona's own file.
+
+`extends` resolves by NAME, not path: nono looks for a sibling
+`<name>.json` next to the profile file it was given. The file `nono run`
+reads is the generated launch profile under
+`/tmp/pi-sessions/<name>-<timestamp>/`, so `start-agent.sh` installs
+`profiles/common.base.json` beside it as `pi-sandbox-common.json` on every
+launch — foreground and `--detached` alike — and `shell.sh` does the same
+if a run somehow has none. Running `nono profile show` on a bare repo
+profile therefore fails with "base profile 'pi-sandbox-common' not found";
+put the base beside it first. The design rationale and the merge rules it
+relies on are in IMPLEMENTERS.md's "How nono resolves the shared base".
 
 The work persona is unchanged: coding sessions in the monorepo, with the Nix
 daemon, the mediated `nix` command, GitHub/Go egress and the plan/dispatch/
@@ -65,9 +91,18 @@ PF2 knowledge refreshed against the Archives of Nethys (`aonprd.com`,
 `2e.aonprd.com`) or Paizo (`paizo.com`), and it has no build tooling at all
 — no daemon socket, no mediated `nix`, no Go env, no cluster access. (The
 `HELM_*` env row above is not build tooling for that persona: it fixes
-helm's config location in the sandbox, and both profiles carry it because
-the sandbox `HOME` it derives from is the same for both — see "Helm in the
-sandbox" below.)
+helm's config location in the sandbox, and the shared base carries it
+because the sandbox `HOME` it derives from is the same for both — see
+"Helm in the sandbox" below.)
+
+The flake's checks resolve BOTH personas the way a launch does (base
+installed beside the generated profile) and assert the resulting policy
+with `nono profile show --json`: `work-profile` and `dm-profile` pin each
+persona's effective permissions, and `profile-inheritance` pins the split
+itself — that the shared base stays persona-neutral and that the DM
+persona's resolved profile never gains anything the work persona lacks.
+`nix build .#checks.<system>.agent-validate` runs them all (see
+IMPLEMENTERS.md's "Checks" for the full list).
 
 ```sh
 start-dm-agent                         # campaign folder: ~/Documents/Campaigns
@@ -140,8 +175,8 @@ Its `apiKey` is `$LLAMA_API_KEY`, environment interpolation, never a
 value in this repo: the host decrypts the `llama-server-key` agenix
 secret and injects it as `LLAMA_API_KEY` when `start-pi-agent` /
 `start-dm-agent` launch `pi` (the same `--secret` plumbing described
-under "Credentials / secrets"). Both personas' base profiles
-allow-list `big-boi-desktop.lan` and `192.168.86.40`, so reaching the
+under "Credentials / secrets"). The shared base profile
+allow-lists `big-boi-desktop.lan` and `192.168.86.40`, so reaching the
 router never needs an approval prompt.
 
 ## Quickstart
@@ -363,8 +398,9 @@ webhook backend itself 60s before giving up on the helper entirely — the
 and gets logged with a reason.
 
 Unlisted hosts always trigger an approval prompt; the static allowlist
-(`network.allow_domain` in `profiles/work.base.json`, and the shorter
-per-persona list in `profiles/dm.base.json`) never prompts.
+(`network.allow_domain` in the shared `profiles/common.base.json` plus the
+persona's own file, `profiles/work.base.json` or `profiles/dm.base.json`)
+never prompts.
 Grants from an approval are session-scoped only — there is no
 persistence of dynamic grants across launches. Metadata/link-local hosts
 are always denied outright, without ever asking the helper.
@@ -416,7 +452,7 @@ Each secret's NAME (never its value) is also allow-listed into that
 launch's generated nono profile (`environment.allow_vars`), so nono's own
 environment filtering doesn't strip it on the way into the sandbox. That
 list is per-launch: add a secret and its name is allow-listed automatically,
-without editing the flake-owned base profile. `--dry-run` prints the names
+without editing the flake-owned profile. `--dry-run` prints the names
 that would be allow-listed (values always redacted).
 
 `.env` has nothing to hold today (see `.env.example`) — secrets are never
@@ -548,9 +584,9 @@ temporary file `staging-cluster-setup` deletes again, and the sandbox file
 itself only ever carries the scoped ServiceAccount token.
 
 Inside the sandbox, `kubectl --context pi-sandbox-agent@staging-cluster ...`
-then works with no further setup: `profiles/work.base.json` already
-allow-lists `big-boi-desktop.lan` and `192.168.86.40`, and its
-`network.open_port: [6443]` covers the API server port.
+then works with no further setup: the shared base already
+allow-lists `big-boi-desktop.lan` and `192.168.86.40`, and the work
+persona's `network.open_port: [6443]` covers the API server port.
 
 ### Sandbox kubeconfig layout (multi-cluster)
 
@@ -585,7 +621,8 @@ via kind's `networking.apiServerAddress`/`networking.apiServerPort` in
 the `Cluster` manifest, so the generated kubeconfig's server URL is
 deterministic (`https://127.0.0.1:6443`) instead of a fresh random port
 per cluster creation. `profiles/work.base.json` carries the matching
-`network.open_port: [6443]` grant. Both entries carry the same port:
+`network.open_port: [6443]` grant (the DM persona has none). Both entries
+carry the same port:
 with domain filtering (`allow_domain`) active, nono
 restricts the child sandbox to the proxy's own localhost port, so a
 loopback API server is unreachable without an explicit `open_port`. If
@@ -607,13 +644,14 @@ in depth on top of this, not a substitute for it.
 
 helm matters inside a session because the validate workflow runs
 `helm dependency build` before `helm lint` for every chart that declares
-dependencies. Both profiles therefore hand helm a writable config/cache
+dependencies. Both personas therefore hand helm a writable config/cache
 location and a seeded chart-repository list, so this works in a fresh
 sandbox with nothing to remember from a previous session:
 
 - `HELM_CONFIG_HOME`, `HELM_CACHE_HOME`, `HELM_DATA_HOME` and
-  `HELM_REPOSITORY_CONFIG` are pinned to `/tmp/pi-helm/...` by each base
-  profile's `environment.set_vars`. helm otherwise derives them from
+  `HELM_REPOSITORY_CONFIG` are pinned to `/tmp/pi-helm/...` by the shared
+  base profile's `environment.set_vars`, so both personas resolve with all
+  four. helm otherwise derives them from
   `$HOME` — inside the sandbox that is the `pi` user's own home, and helm
   insists on writing both its config (`repositories.yaml`,
   `repositories.lock`) and its chart index cache.
@@ -629,7 +667,8 @@ sandbox with nothing to remember from a previous session:
   and `oci://` dependencies need no entry and get none.
 - The chart-repository hosts those dependencies live on
   (`bjw-s-labs.github.io`, `valkey.io`, plus `registry-1.docker.io` for the
-  `oci://` charts) are on both profiles' static allow-list, so a
+  `oci://` charts) are on both personas' static allow-list (the shared
+  base carries them), so a
   dependency build never triggers an approval prompt.
 
 Nothing here needs to be done by hand: it exists so that
@@ -801,14 +840,14 @@ One narrow sandbox grant exists for voice input, and nothing else:
 
 - **The socket bind.** `pi` binds the socket at
   `tmpdir()/picrophone/stt-<pid>-<time>.sock`; the app connects to it from
-  outside. Both base profiles therefore grant
+  outside. The shared base therefore grants
   `filesystem.unix_socket_dir_bind` on `/tmp/picrophone`, gated with
   `when: macos` — bind and connect on DIRECT children of that one directory,
   non-recursive, no other path, no Linux change. `/tmp` being read-write is
   not enough on its own: Seatbelt treats a pathname AF_UNIX `bind(2)` as a
   network operation, and the extension failed with `listen EPERM` while the
   same bind as `pi` succeeded outside nono. The grant implies read-write on
-  that directory, which both profiles already had for all of `/tmp`, so it
+  that directory, which both personas already had for all of `/tmp`, so it
   adds no path reach.
 - `start-agent.sh` creates `/tmp/picrophone` first (macOS only, both
   personas) as `pi`-owned mode `0700`, because `/tmp` is world-writable: a
@@ -1055,7 +1094,8 @@ decision:
    app's own callback works end to end from the user's GUI session — that part
    is only covered by the manual checklist below. `tmpdir()` for the sandboxed
    process is `/tmp` because `TMPDIR` is not in the profile's
-   `environment.allow_vars`, but that is not pinned anywhere.
+   `environment.allow_vars` (`work-profile` pins the shared base's list and
+   the work persona's additions exactly, which is what keeps `TMPDIR` out).
 4. **Signature survival.** The app bundle is copied through the Nix store and
    into `PI_CODING_AGENT_DIR`; if the copy or any store rewriting disturbs
    the bundle, Gatekeeper refuses it and TCC grants tied to the old signature
