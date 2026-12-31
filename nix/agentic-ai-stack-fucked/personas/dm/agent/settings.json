@@ -1,0 +1,19 @@
+{
+  "shellPath": "/run/current-system/sw/bin/bash",
+  "defaultProvider": "ollama-cloud",
+  "defaultModel": "glm-5.3-flash",
+  "thinking": {
+    "default": "medium"
+  },
+  "notifications": {
+    "cacheMisses": true,
+    "compaction": true,
+    "providerRecovery": true
+  },
+  "npmCommand": [
+    "npm"
+  ],
+  "compaction": {
+    "auto": true
+  }
+}

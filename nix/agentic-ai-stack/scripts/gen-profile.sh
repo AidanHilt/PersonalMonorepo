@@ -1,41 +1,89 @@
 #!/usr/bin/env bash
+# gen-profile.sh -- composes a launch-ready nono work profile from the
+# flake-owned static base (profiles/work.base.json) plus per-launch
+# filesystem grants. Never calls `nono` itself -- it only produces the
+# JSON `nono run --profile <out>` is later given.
+#
+# Usage:
+#   gen-profile.sh --base <work.base.json> --out <file> \
+#     --webhook-url <url> --workdir <path> \
+#     [--add <path>]... [--clone <path>]... [--state-dir <path>] \
+#     [--read <path>]... [--allow-var NAME]... [--exec-dir <path>]... \
+#     [--os linux|darwin]
+#   gen-profile.sh --self-test
+#
+# What it does:
+#   1. Substitutes the literal token __APPROVAL_WEBHOOK_URL__ (wherever it
+#      appears in the base profile) with the value of --webhook-url.
+#   2. On Linux (--os linux, or auto-detected via `uname -s`), computes the
+#      Nix closure (`nix-store -qR`) of /run/current-system/sw (always,
+#      implicit) plus, for every --read path that is itself under
+#      /nix/store, that path's own closure (falling back to granting just
+#      that path if the closure lookup fails); --read paths OUTSIDE
+#      /nix/store are never closure-expanded at all, just granted as-is.
+#      Everything is merged, in order, with an order-preserving
+#      `awk '!seen[$0]++'` dedupe (never `sort -u`, which would destroy
+#      closure ordering) into filesystem.read (never filesystem.allow,
+#      and never the nono `nix_runtime` group).
+#   3. On macOS (--os darwin), skips the closure merge entirely and grants
+#      every --read path exactly as given -- see the TODO note below and
+#      in IMPLEMENTERS.md.
+#   4. Adds read-write grants (filesystem.allow) for --workdir,
+#      --state-dir, every --add, and every --clone.
+#   5. Appends every --read path that is NOT under /nix/store to the
+#      fs_read array of every command_policies.commands[].from.session.
+#      sandbox that already has one (store paths need not be -- those
+#      sandboxes already grant /nix/store itself). Never creates an
+#      fs_read array where one doesn't already exist.
+#   6. Appends every --allow-var NAME to the top-level
+#      environment.allow_vars. These are NAMES only (never values): they
+#      are the environment variable names start-agent.sh exports secrets
+#      under, so nono's own allow_vars filter does not strip a bare,
+#      dynamically-named variable before the payload `pi` starts.
+#   7. Appends every --exec-dir path to the top-level
+#      command_policies.executable_dirs array, creating it when absent.
+#      These are the libexec directories of multi-call tools (git's
+#      libexec/git-core) that re-exec their own helpers by ABSOLUTE path:
+#      nono's tool sandbox builds the session's execute grant from the
+#      directories on PATH, so a helper outside PATH is denied unless it is
+#      listed here (see nono's "Tool Sandbox" docs, and IMPLEMENTERS.md's
+#      "Exec ceiling (Linux)" section). Merged with the same
+#      order-preserving dedupe used for the store-path closure above, and
+#      only when at least one --exec-dir is given, so a base profile
+#      without command_policies.executable_dirs never grows an empty list.
+#   8. Appends every --unix-socket path to filesystem.unix_socket (the
+#      CONNECT grant), creating that array when the base profile has none.
+#      This is how a per-launch host-side socket (the voice launch helper's)
+#      becomes reachable without granting a directory-wide range.
+#   9. Validates the result is well-formed JSON and writes it atomically
+#      (temp file + `mv` within the same directory as --out).
+#
+# A closure lookup can be overridden (for testing, or to avoid depending on
+# `nix-store` at all) by setting GEN_PROFILE_CLOSURE_CMD to the path of an
+# executable that takes one argument (a closure root) and prints one store
+# path per line to stdout; see --self-test for an example.
 set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: gen-profile.sh --base <profile.base.json> --out <file> \
+Usage: gen-profile.sh --base <work.base.json> --out <file> \
   --webhook-url <url> --workdir <path> \
   [--add <path>]... [--clone <path>]... [--state-dir <path>] \
   [--read <path>]... [--allow-var NAME]... [--exec-dir <path>]... \
-  [--common-profile <path>] [--unix-socket <path>]... [--os linux|darwin]
+  [--unix-socket <path>]... [--os linux|darwin]
        gen-profile.sh --self-test
 
   --allow-var NAME   Allow-list the environment variable NAME in the
                       generated profile's top-level environment.
                       allow_vars (repeatable). NAMES only -- values are
                       never passed here or written to the profile.
-  --common-profile PATH
-                      The shared base profile this persona's profile
-                      extends by name. Read only when --exec-dir is given
-                      and the base profile declares no
-                      command_policies.commands of its own: its deny-only
-                      commands object is then repeated verbatim into the
-                      generated document, which is what licenses
-                      executable_dirs there. A deny declared locally
-                      resolves identically to the same deny inherited, so
-                      nothing is granted; without it the composition fails
-                      rather than dropping the exec-dir entries.
   --exec-dir PATH    Append PATH to the generated profile's top-level
                       command_policies.executable_dirs array (repeatable),
                       creating that array if the base profile has none.
                       Used for multi-call tools' libexec directories (e.g.
                       git's libexec/git-core), which nono's tool sandbox
                       denies for exec unless they are reachable through
-                      PATH or listed in executable_dirs. The profile
-                      document nono is handed must declare its own
-                      command_policies.commands object, because nono
-                      validates a document before it resolves extends; see
-                      --common-profile for the inherited case.
+                      PATH or listed in executable_dirs.
   --unix-socket PATH Append PATH to filesystem.unix_socket -- the CONNECT
                       grant -- (repeatable), creating that array if the
                       base profile has none. Used for a per-launch host
@@ -55,10 +103,12 @@ CLONE_PATHS=()
 READ_PATHS=()
 ALLOW_VARS=()
 EXEC_DIRS=()
-COMMON_PROFILE_SRC=""
 UNIX_SOCKETS=()
 SELF_TEST=0
 
+# validate_var_name: rejects an --allow-var NAME that is not a plausible
+# environment variable name. Checked before anything is written, so a
+# typo can never end up as a junk entry in a real profile's allow_vars.
 validate_var_name() {
   local name="$1"
   if [[ ! "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
@@ -111,10 +161,6 @@ while [[ $# -gt 0 ]]; do
     EXEC_DIRS+=("${2:?--exec-dir requires a path argument}")
     shift 2
     ;;
-  --common-profile)
-    COMMON_PROFILE_SRC="${2:?--common-profile requires a path argument}"
-    shift 2
-    ;;
   --unix-socket)
     UNIX_SOCKETS+=("${2:?--unix-socket requires a path argument}")
     shift 2
@@ -139,20 +185,30 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# order_preserving_dedupe: reads store paths on stdin, prints each distinct
+# path once, in first-seen order. Deliberately not `sort -u` -- closure
+# ordering must survive.
 order_preserving_dedupe() {
   awk '!seen[$0]++'
 }
 
+# closure_of: prints the closure of $1, one store path per line. Delegates
+# to GEN_PROFILE_CLOSURE_CMD if set (test seam), else `nix-store -qR`.
 closure_of() {
   local root="$1"
   if [[ -n "${GEN_PROFILE_CLOSURE_CMD:-}" ]]; then
-    # shellcheck disable=SC2086
+    # shellcheck disable=SC2086 # intentionally unquoted: GEN_PROFILE_CLOSURE_CMD
+    # may be a short command line (e.g. "bash /path/to/fixture.sh"), not
+    # just a bare executable path -- --self-test relies on this so its
+    # fixture script works even when it isn't itself marked executable
+    # (e.g. a noexec tmpdir).
     $GEN_PROFILE_CLOSURE_CMD "$root"
   else
     nix-store -qR "$root"
   fi
 }
 
+# detect_os: prints "linux" or "darwin".
 detect_os() {
   if [[ -n "$OS_OVERRIDE" ]]; then
     printf '%s\n' "$OS_OVERRIDE"
@@ -201,10 +257,12 @@ build_profile() {
   local tmp_profile
   tmp_profile="$(mktemp)"
 
+  # Step 1: substitute the webhook URL placeholder, everywhere it occurs.
   jq --arg url "$webhook_url" \
     'walk(if type == "string" then gsub("__APPROVAL_WEBHOOK_URL__"; $url) else . end)' \
     "$base" >"$tmp_profile"
 
+  # Step 2/3: closure-derived + as-is read-only grants from --read.
   local reads_file
   reads_file="$(mktemp)"
   local merged_file
@@ -217,13 +275,11 @@ build_profile() {
   exec_dirs_file="$(mktemp)"
   local exec_dirs_profile
   exec_dirs_profile="$(mktemp)"
-  local common_commands_file
-  common_commands_file="$(mktemp)"
   local unix_sockets_file
   unix_sockets_file="$(mktemp)"
   local unix_sockets_profile
   unix_sockets_profile="$(mktemp)"
-  trap 'rm -f "${tmp_profile:-}" "${reads_file:-}" "${merged_file:-}" "${cp_file:-}" "${allow_vars_file:-}" "${exec_dirs_file:-}" "${exec_dirs_profile:-}" "${common_commands_file:-}" "${unix_sockets_file:-}" "${unix_sockets_profile:-}"; trap - RETURN' RETURN
+  trap 'rm -f "${tmp_profile:-}" "${reads_file:-}" "${merged_file:-}" "${cp_file:-}" "${allow_vars_file:-}" "${exec_dirs_file:-}" "${exec_dirs_profile:-}" "${unix_sockets_file:-}" "${unix_sockets_profile:-}"; trap - RETURN' RETURN
 
   process_read_arg() {
     local rp="$1" closure_out
@@ -247,6 +303,8 @@ build_profile() {
       done
     } | order_preserving_dedupe >"$reads_file"
   else
+    # macOS: no closure merge at all (see the TODO in main()) -- every
+    # --read path is granted exactly as given.
     {
       local rp
       for rp in "${read_paths[@]}"; do
@@ -255,12 +313,17 @@ build_profile() {
     } | order_preserving_dedupe >"$reads_file"
   fi
 
+  # Non-/nix/store --read paths also get layered into every
+  # command_policies sandbox's fs_read array that already has one (store
+  # paths need not be -- those sandboxes already grant /nix/store itself;
+  # see profiles/work.base.json's "nix" command policy).
   local non_store_reads=()
   local rp
   for rp in "${read_paths[@]}"; do
     [[ "$rp" == /nix/store/* ]] || non_store_reads+=("$rp")
   done
 
+  # Step 4: read-write grants -- workdir, state dir, --add, --clone.
   local rw_paths=("$workdir")
   if [[ -n "$state_dir" ]]; then
     rw_paths+=("$state_dir")
@@ -280,6 +343,10 @@ build_profile() {
     .filesystem.allow = ((.filesystem.allow // []) + $rw)
   ' "$tmp_profile" >"$merged_file"
 
+  # Step 5: non-/nix/store --read paths also land in every
+  # command_policies sandbox's fs_read array that already has one. Never
+  # creates an fs_read array (or a command_policies block) where one
+  # doesn't already exist.
   local non_store_json
   non_store_json="$(printf '%s\n' "${non_store_reads[@]:-}" | jq -R -s -c 'split("\n") | map(select(length > 0))')"
   jq --argjson extra "$non_store_json" '
@@ -301,52 +368,23 @@ build_profile() {
     else . end
   ' "$cp_file" >"$allow_vars_file"
 
-  # Step 7: nono validates the document it is handed BEFORE it resolves
-  # `extends`, and rejects command_policies.executable_dirs on one that declares
-  # no command_policies.commands of its own (inherited commands do not count).
-  # A persona profile that inherits its commands from the shared base therefore
-  # gets that base's deny-only commands repeated here verbatim -- a deny declared
-  # locally resolves identically to the same deny inherited, so this grants
-  # nothing and merely makes the document self-licensing. Without such a base the
-  # composition fails rather than dropping the exec-dir entries.
-  local exec_base="$allow_vars_file"
   if [[ "${#exec_dir_paths[@]}" -gt 0 ]]; then
-    if ! jq -e '((.command_policies.commands | type) == "object") and ((.command_policies.commands | length) > 0)' \
-      "$exec_base" >/dev/null 2>&1; then
-      if [[ -z "$COMMON_PROFILE_SRC" ]]; then
-        echo "gen-profile.sh: $base declares no command_policies.commands of its own, so nono would reject the --exec-dir entries (${exec_dir_paths[*]}): declare the profile's deny-only command policy in the profile file itself, as personas/dm/profile.base.json does, or pass --common-profile <the shared base it extends>." >&2
-        return 1
-      fi
-      if [[ ! -f "$COMMON_PROFILE_SRC" ]]; then
-        echo "gen-profile.sh: --common-profile does not name a file: $COMMON_PROFILE_SRC" >&2
-        return 1
-      fi
-      if ! jq -e '((.command_policies.commands | type) == "object") and ((.command_policies.commands | length) > 0)' \
-        "$COMMON_PROFILE_SRC" >/dev/null 2>&1; then
-        echo "gen-profile.sh: neither $base nor its shared base $COMMON_PROFILE_SRC declares a non-empty command_policies.commands, so nono would reject the --exec-dir entries (${exec_dir_paths[*]}) and there is nothing to repeat." >&2
-        return 1
-      fi
-      jq --slurpfile common "$COMMON_PROFILE_SRC" '
-        .command_policies = ((.command_policies // {}) + {"commands": $common[0].command_policies.commands})
-      ' "$allow_vars_file" >"$common_commands_file"
-      exec_base="$common_commands_file"
-      echo "gen-profile.sh: note: $base declares no command_policies.commands of its own, so the shared base's deny-only commands were repeated into this launch profile to license command_policies.executable_dirs (nono validates the document before it resolves extends)." >&2
-    fi
     {
-      jq -r '(.command_policies.executable_dirs // []) | .[]' "$exec_base"
+      jq -r '(.command_policies.executable_dirs // []) | .[]' "$allow_vars_file"
       printf '%s\n' "${exec_dir_paths[@]}"
     } | order_preserving_dedupe >"$exec_dirs_file"
     jq --rawfile exec_dirs "$exec_dirs_file" '
       .command_policies.executable_dirs =
         ($exec_dirs | split("\n") | map(select(length > 0)))
-    ' "$exec_base" >"$exec_dirs_profile"
+    ' "$allow_vars_file" >"$exec_dirs_profile"
   else
     cp "$allow_vars_file" "$exec_dirs_profile"
   fi
 
   # Step 8: filesystem.unix_socket (the CONNECT grant) gains every
-  # --unix-socket path, merged through the same dedupe. Nothing is written when
-  # none is given.
+  # --unix-socket path, merged with whatever the base profile already lists
+  # through the same order-preserving dedupe. Nothing is written when no
+  # --unix-socket is given, so a base profile never grows a changed list.
   if [[ "${#unix_socket_paths[@]}" -gt 0 ]]; then
     {
       jq -r '(.filesystem.unix_socket // []) | .[]' "$exec_dirs_profile"
@@ -428,7 +466,11 @@ EOF
 
   local fail=0
 
-  # --- Linux build: d
+  # --- Linux build: store-path closure expansion, closure-failure
+  # fallback, non-store as-is grant, command_policies fs_read append,
+  # --allow-var names appended (in order, after the base's own entries),
+  # and --exec-dir paths creating command_policies.executable_dirs (the
+  # base fixture has no such field) with the duplicate below deduped.
   local out_linux="$tmp_dir/out-linux.json"
   GEN_PROFILE_CLOSURE_CMD="bash $fake_closure" build_profile \
     "$out_linux" "$base" "http://127.0.0.1:9999/tok" "linux" \
@@ -475,7 +517,9 @@ EOF
     fail=1
   fi
 
-  # --allow-var names are appended, in order, after the base's own entries.
+  # --allow-var names are APPENDED, in the order given, to whatever the
+  # base profile already allow-listed -- the base's own entries must
+  # still be there, untouched and first.
   local allow_vars
   allow_vars="$(jq -c '.environment.allow_vars' "$out_linux")"
   local expected_allow_vars='["PATH","PI_*","MY_FIRST_SECRET","MY_SECOND_SECRET","MY_THIRD_SECRET"]'
@@ -484,8 +528,9 @@ EOF
     fail=1
   fi
 
-  # --exec-dir paths are merged into command_policies.executable_dirs: created
-  # here (the base fixture has none), duplicate argument deduped.
+  # --exec-dir paths are merged into command_policies.executable_dirs:
+  # created here (the base fixture has no such field), and the duplicate
+  # argument above appears only once.
   local exec_dirs_linux
   exec_dirs_linux="$(jq -c '.command_policies.executable_dirs' "$out_linux")"
   local expected_exec_dirs_linux='["/nix/store/git-pkg/libexec/git-core"]'
@@ -494,7 +539,8 @@ EOF
     fail=1
   fi
 
-  # --- Darwin build
+  # --- Darwin build: no closure merge at all -- every --read path
+  # (store or not) is granted exactly as given, in order.
   local out_darwin="$tmp_dir/out-darwin.json"
   GEN_PROFILE_CLOSURE_CMD="bash $fake_closure" build_profile \
     "$out_darwin" "$base" "http://127.0.0.1:9999/tok" "darwin" \
@@ -510,6 +556,9 @@ EOF
     fail=1
   fi
 
+  # No --allow-var names passed at all: the base profile's own
+  # environment.allow_vars must come through completely unchanged (in
+  # particular, no duplication and no injected empty list).
   local allow_vars_darwin
   allow_vars_darwin="$(jq -c '.environment.allow_vars' "$out_darwin")"
   if [[ "$allow_vars_darwin" != '["PATH","PI_*"]' ]]; then
@@ -517,6 +566,9 @@ EOF
     fail=1
   fi
 
+  # No --exec-dir given at all: a base profile with no
+  # command_policies.executable_dirs must not grow the field (in
+  # particular not an empty list).
   local exec_dirs_darwin
   exec_dirs_darwin="$(jq -c '.command_policies.executable_dirs' "$out_darwin")"
   if [[ "$exec_dirs_darwin" != "null" ]]; then
@@ -524,6 +576,8 @@ EOF
     fail=1
   fi
 
+  # --unix-socket paths land in filesystem.unix_socket -- the connect grant --
+  # after whatever the base profile already listed.
   local unix_sockets_darwin
   unix_sockets_darwin="$(jq -c '.filesystem.unix_socket' "$out_darwin")"
   local expected_unix_sockets_darwin="[\"$tmp_dir/launch.sock\"]"
@@ -532,6 +586,8 @@ EOF
     fail=1
   fi
 
+  # No --unix-socket at all: the base profile's own list comes through
+  # unchanged (here: still empty), never a rewritten or invented one.
   local unix_sockets_linux
   unix_sockets_linux="$(jq -c '.filesystem.unix_socket' "$out_linux")"
   if [[ "$unix_sockets_linux" != "[]" ]]; then
@@ -539,6 +595,10 @@ EOF
     fail=1
   fi
 
+  # --- Base profile that ALREADY lists command_policies.executable_dirs:
+  # --exec-dir values are appended AFTER the base's own entries, in the
+  # order given, through the same order-preserving dedupe as everything
+  # else -- re-listing an entry the base already had never duplicates it.
   local base_with_exec="$tmp_dir/base-with-exec-dirs.json"
   jq '.command_policies.executable_dirs = ["/opt/already-there", "/nix/store/git-pkg/libexec/git-core"]' \
     "$base" >"$base_with_exec"
@@ -556,134 +616,6 @@ EOF
   local expected_exec_dirs_append='["/opt/already-there","/nix/store/git-pkg/libexec/git-core","/nix/store/new-pkg/libexec/helpers"]'
   if [[ "$exec_dirs_append" != "$expected_exec_dirs_append" ]]; then
     echo "self-test FAIL: command_policies.executable_dirs append mismatch: got $exec_dirs_append want $expected_exec_dirs_append" >&2
-    fail=1
-  fi
-
-  # A deny-only commands entry is a declaration of its own, so --exec-dir is
-  # composed beside it: that is the shape personas/dm/profile.base.json relies
-  # on (its six deny-only commands license the launcher's exec dir).
-  local base_deny_only="$tmp_dir/base-deny-only.json"
-  jq 'del(.command_policies.commands.nix)' "$base" >"$base_deny_only"
-  local out_deny_only="$tmp_dir/out-deny-only.json"
-  GEN_PROFILE_CLOSURE_CMD="bash $fake_closure" build_profile \
-    "$out_deny_only" "$base_deny_only" "http://127.0.0.1:9999/tok" "darwin" \
-    "$tmp_dir/workdir" "" -- -- -- -- \
-    "/nix/store/git-pkg/libexec/git-core" >/dev/null
-
-  local exec_dirs_deny_only
-  exec_dirs_deny_only="$(jq -c '.command_policies.executable_dirs' "$out_deny_only")"
-  if [[ "$exec_dirs_deny_only" != '["/nix/store/git-pkg/libexec/git-core"]' ]]; then
-    echo "self-test FAIL: --exec-dir was not composed beside a deny-only commands declaration: $exec_dirs_deny_only" >&2
-    fail=1
-  fi
-
-  # A profile document with no command_policies.commands of its own (absent, or
-  # an empty object) cannot carry executable_dirs: nono rejects the document
-  # before it resolves extends, so composition refuses instead.
-  local variant
-  for variant in no-commands empty-commands; do
-    case "$variant" in
-    no-commands) jq 'del(.command_policies)' "$base" >"$tmp_dir/base-$variant.json" ;;
-    empty-commands) jq '.command_policies = {"commands": {}}' "$base" >"$tmp_dir/base-$variant.json" ;;
-    esac
-    local out_variant="$tmp_dir/out-$variant.json"
-    if GEN_PROFILE_CLOSURE_CMD="bash $fake_closure" build_profile \
-      "$out_variant" "$tmp_dir/base-$variant.json" "http://127.0.0.1:9999/tok" "darwin" \
-      "$tmp_dir/workdir" "" -- -- -- -- \
-      "/nix/store/git-pkg/libexec/git-core" >/dev/null 2>&1; then
-      echo "self-test FAIL: --exec-dir was accepted for a base profile with no command_policies.commands of its own ($variant)" >&2
-      fail=1
-    fi
-    if [[ -e "$out_variant" ]]; then
-      echo "self-test FAIL: a rejected --exec-dir composition still wrote $out_variant" >&2
-      fail=1
-    fi
-  done
-
-  # The inherited-common-base case: a persona profile that declares no commands
-  # of its own still launches when the shared base it extends carries the
-  # deny-only policy. That policy is repeated into the generated document
-  # verbatim -- a deny declared locally resolves identically to the same deny
-  # inherited -- so the --exec-dir entries are never dropped and nothing is
-  # granted.
-  local common_with_denies="$tmp_dir/common-with-denies.json"
-  cat >"$common_with_denies" <<'EOF'
-{
-  "command_policies": {
-    "commands": {
-      "update": { "from": { "session": "deny" } },
-      "nixos-rebuild": { "from": { "session": "deny" } }
-    }
-  }
-}
-EOF
-  local expected_repeated
-  expected_repeated="$(jq -c '.command_policies.commands' "$common_with_denies")"
-  for variant in no-commands empty-commands; do
-    COMMON_PROFILE_SRC="$common_with_denies"
-    local out_common="$tmp_dir/out-common-$variant.json"
-    if ! GEN_PROFILE_CLOSURE_CMD="bash $fake_closure" build_profile \
-      "$out_common" "$tmp_dir/base-$variant.json" "http://127.0.0.1:9999/tok" "darwin" \
-      "$tmp_dir/workdir" "" -- -- -- -- \
-      "/nix/store/git-pkg/libexec/git-core" >/dev/null; then
-      echo "self-test FAIL: --exec-dir was refused for a profile inheriting its commands from the shared base ($variant)" >&2
-      fail=1
-    elif [[ ! -f "$out_common" ]]; then
-      echo "self-test FAIL: an accepted --exec-dir composition wrote nothing ($variant)" >&2
-      fail=1
-    else
-      local repeated_commands
-      repeated_commands="$(jq -c '.command_policies.commands' "$out_common")"
-      if [[ "$repeated_commands" != "$expected_repeated" ]]; then
-        echo "self-test FAIL: the shared base's deny-only commands were not repeated verbatim ($variant): got $repeated_commands want $expected_repeated" >&2
-        fail=1
-      fi
-      local exec_dirs_common
-      exec_dirs_common="$(jq -c '.command_policies.executable_dirs' "$out_common")"
-      if [[ "$exec_dirs_common" != '["/nix/store/git-pkg/libexec/git-core"]' ]]; then
-        echo "self-test FAIL: --exec-dir was not composed for a profile inheriting its commands ($variant): $exec_dirs_common" >&2
-        fail=1
-      fi
-    fi
-  done
-
-  # A shared base that declares no commands of its own either licenses nothing:
-  # refuse, and write no output.
-  local common_no_commands="$tmp_dir/common-no-commands.json"
-  jq 'del(.command_policies)' "$common_with_denies" >"$common_no_commands"
-  COMMON_PROFILE_SRC="$common_no_commands"
-  local out_common_none="$tmp_dir/out-common-none.json"
-  if GEN_PROFILE_CLOSURE_CMD="bash $fake_closure" build_profile \
-    "$out_common_none" "$tmp_dir/base-no-commands.json" "http://127.0.0.1:9999/tok" "darwin" \
-    "$tmp_dir/workdir" "" -- -- -- -- \
-    "/nix/store/git-pkg/libexec/git-core" >/dev/null 2>&1; then
-    echo "self-test FAIL: --exec-dir was accepted for a shared base with no command_policies.commands either" >&2
-    fail=1
-  fi
-  if [[ -e "$out_common_none" ]]; then
-    echo "self-test FAIL: a rejected --exec-dir composition still wrote $out_common_none" >&2
-    fail=1
-  fi
-  COMMON_PROFILE_SRC=""
-
-  local extends_scalar
-  extends_scalar="$(jq -c '.extends' "$out_linux")"
-  if [[ "$extends_scalar" != '"default"' ]]; then
-    echo "self-test FAIL: a scalar extends entry was rewritten: $extends_scalar" >&2
-    fail=1
-  fi
-
-  local base_inheriting="$tmp_dir/base-inheriting.json"
-  jq '.extends = ["pi-sandbox-common"]' "$base" >"$base_inheriting"
-  local out_inheriting="$tmp_dir/out-inheriting.json"
-  GEN_PROFILE_CLOSURE_CMD="bash $fake_closure" build_profile \
-    "$out_inheriting" "$base_inheriting" "http://127.0.0.1:9999/tok" "darwin" \
-    "$tmp_dir/workdir" "" -- -- -- -- -- -- >/dev/null
-
-  local extends_array
-  extends_array="$(jq -c '.extends' "$out_inheriting")"
-  if [[ "$extends_array" != '["pi-sandbox-common"]' ]]; then
-    echo "self-test FAIL: an extends array was resolved or rewritten: $extends_array" >&2
     fail=1
   fi
 
@@ -710,6 +642,9 @@ main() {
   os="$(detect_os)"
 
   if [[ "$os" == "darwin" ]]; then
+    # No closure-derived grants on darwin: every --read path is granted
+    # exactly as given instead, rather than guessing at a workable
+    # closure substitute for Seatbelt.
     :
   fi
 

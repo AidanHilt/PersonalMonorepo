@@ -1,15 +1,6 @@
 #!/usr/bin/env bash
 # nix run $PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#stop [-- <name>]
-#
-# Built through the flake's assembler: the `#include` lines below are resolved
-# against scripts/libs/ at build time, so this checkout copy is not runnable on
-# its own -- use `nix run .#stop`.
 set -euo pipefail
-
-#include stack-paths
-#include session
-#include share
-#include session-bookkeeping
 
 print_help() {
   cat <<'EOF'
@@ -54,7 +45,7 @@ Environment variables:
                                 wrapper. Falls back to 'command -v nono'
                                 (with a warning) if run directly.
   PI_STACK_NONO_STATE_ROOT     Overrides the shared nono state root (see
-                                the session library's nono_state_dir).
+                                lib-common.sh's nono_state_dir).
 EOF
 }
 
@@ -68,6 +59,11 @@ if [ -n "${2:-}" ]; then
   echo "error: unexpected extra argument: $2 (name already given: $NAME)" >&2
   exit 1
 fi
+
+: "${PERSONAL_MONOREPO_LOCATION:?PERSONAL_MONOREPO_LOCATION must point at the monorepo checkout}"
+# shellcheck source=lib-common.sh
+# shellcheck disable=SC1091
+source "$PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack/scripts/lib-common.sh"
 
 NONO_BIN="$(resolve_stack_bin PI_STACK_NONO_BIN nono)"
 STATE_DIR="$(nono_state_dir)"
@@ -119,8 +115,10 @@ if [ ! -d "$RUN_DIR" ]; then
   RUN_DIR=""
 fi
 
-# Refuse if this run's shell session is still open: it shares the same
-# XDG_STATE_HOME, so deleting state here would pull it out from under it.
+# Refuse before touching anything if this run's shell session
+# (scripts/shell.sh, `nix run .#shell -- <name>`) is still open -- it
+# shares the same XDG_STATE_HOME, so stopping/deleting state here out
+# from under it would be surprising.
 SHELL_SESSION_NAME="${NAME}-shell"
 if nono_session_running "$NONO_BIN" "$STATE_DIR" "$SHELL_SESSION_NAME"; then
   echo "error: a shell session ($SHELL_SESSION_NAME) is still open for run $NAME; exit it first" >&2

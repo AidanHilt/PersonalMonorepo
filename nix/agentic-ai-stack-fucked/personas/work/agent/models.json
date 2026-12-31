@@ -1,0 +1,16 @@
+{
+  "$schema": "https://pi.dev/schemas/models.schema.json",
+  "providers": {
+    "bbd-local": {
+      "name": "Big Boi Desktop (llama.cpp)",
+      "baseUrl": "http://big-boi-desktop.lan:8010/v1",
+      "api": "openai-completions",
+      "apiKey": "$LLAMA_API_KEY",
+      "models": [
+        {
+          "id": "qwen3.5-35b-a3b"
+        }
+      ]
+    }
+  }
+}
