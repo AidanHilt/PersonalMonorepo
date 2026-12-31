@@ -1,9 +1,8 @@
 #!/usr/bin/env zsh
 set -e
 
-# Install Nix
 if [ ! -d /nix ]; then
-  curl --proto '=https' --tlsv1.2 -sSf -L https://install.determinate.systems/nix | sh -s -- install
+  curl --proto '=https' --tlsv1.2 -sSf -L https://nixos.org/nix/install | sh -s -- --daemon
 fi
 
 if [ ! -d /opt/homebrew ]; then
@@ -12,10 +11,11 @@ fi
 
 repo_owner="AidanHilt"
 repo_name="PersonalMonorepo"
-path="nix/mono-flake/machines/aarch64-darwin" # Optional path within the repository
-branch="${1:-main}"                           # Default branch is main
+flake_dir="nix/mono-flake"
+hosts_path="$flake_dir/machines/aarch64-darwin"
+branch="${1:-main}"
 
-hostnames_raw=$(/usr/bin/curl -s "https://api.github.com/repos/$repo_owner/$repo_name/contents/$path?ref=$branch" |
+hostnames_raw=$(/usr/bin/curl -s "https://api.github.com/repos/$repo_owner/$repo_name/contents/$hosts_path?ref=$branch" |
   /usr/bin/jq -r '.[] | select(.type=="dir") | .name')
 
 hostnames=("${(f)$(echo "$hostnames_raw")}")
@@ -32,15 +32,12 @@ for hostname in "$hostnames[@]"; do
   i=$((i + 1))
 done
 
-# Get user selection with input validation
 while true; do
   echo -n "\nSelect hostname (1-${#hostnames[@]}): "
   read selection
-  index=$((selection - 1))
 
-  # Check if input is a number and within valid range
   if [[ "$selection" =~ ^[0-9]+$ ]] && [ "$selection" -ge 1 ] && [ "$selection" -le ${#hostnames[@]} ]; then
-    selected_hostname=${hostnames[@]:0:1}
+    selected_hostname="${hostnames[selection]}"
     echo "\nYou selected: $selected_hostname"
     break
   else
@@ -60,7 +57,6 @@ if [ ! -f ~/Library/Application\ Support/Firefox/profiles.ini ]; then
   /usr/bin/touch ~/Library/Application\ Support/Firefox/profiles.ini
 fi
 
-#/usr/bin/sudo /nix/var/nix/profiles/default/bin/nix run nix-darwin#darwin-rebuild -- switch --flake "github:AidanHilt/PersonalMonorepo/project-appocalypse/knative-function-operator?dir=nix/mono-flake#$selected_hostname"
-/usr/bin/sudo /nix/var/nix/profiles/default/bin/nix run nix-darwin#darwin-rebuild -- switch --flake "./mono-flake#hyperion"
+/usr/bin/sudo /nix/var/nix/profiles/default/bin/nix run nix-darwin#darwin-rebuild -- switch --flake "github:$repo_owner/$repo_name/$branch?dir=$flake_dir#$selected_hostname"
 
 echo "Open a new terminal and run 'finish-setup' to finalize the setup"

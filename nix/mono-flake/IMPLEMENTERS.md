@@ -401,10 +401,10 @@ directly with `nix build .#checks.<system>.<name>`:
   which has no other automated coverage. Coverage is deliberately limited:
   the script is `zsh`, shellcheck has no zsh dialect, and the three excluded
   codes are artifacts of the zsh-only syntax it actually uses (`${(f)...}`
-  splitting, `"$array[@]"` loops, `${array[@]:0:1}`). Only error-severity
-  findings gate, and warning/style-level bash advice is not enforced —
-  enforcing it would mean rewriting the script for bash (see
-  [IMPROVEMENTS.md](IMPROVEMENTS.md)'s "Darwin install flow").
+  splitting and `"$array[@]"` loops). Only error-severity findings gate, and
+  warning/style-level bash advice is not enforced — enforcing it would mean
+  rewriting the script for bash (see [IMPROVEMENTS.md](IMPROVEMENTS.md)'s
+  "Darwin install flow").
 - `lua-config` — `stylua --check` plus `luacheck --no-color` over
   `home-manager/config-files`, which today holds only
   `hammerspoon-init.lua`. Nothing else in this flake (or `nix/scripts`) lints

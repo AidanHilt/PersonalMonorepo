@@ -6,28 +6,16 @@ why it matters. Nothing here is fixed by this document — it's a backlog.
 
 ## Darwin install flow (`darwin-install.sh`)
 
-- **Hostname selection is cosmetic only.** The script lists hostnames
-  from `machines/aarch64-darwin` and prompts for a selection, but always
-  rebuilds with `selected_hostname=${hostnames[@]:0:1}` — the first
-  hostname in the list — regardless of what the user picked. On a repo
-  with more than one Darwin host, this silently installs the wrong
-  machine's config.
-- **Rebuild flake reference is pinned to `staging-cluster-k8s-work`,**
-  not `main`/`master`, in the final `darwin-rebuild switch --flake
-  github:AidanHilt/PersonalMonorepo/staging-cluster-k8s-work?dir=nix/mono-flake#...`
-  invocation.
-- **Branch default/comment mismatch.** The `branch="${1:-master}"` line
-  (used only for listing hostnames via the GitHub API, not for the
-  rebuild itself) is commented `# Default branch is main` but actually
-  defaults to `master`.
-- **No shebang, `zsh`-only syntax, Determinate Nix installer.** The file
-  has no `#!/...` line and uses `zsh` array/glob syntax
-  (`"${(f)$(...)}"`), so it silently requires being run under `zsh`. It
-  also unconditionally installs Nix via the [Determinate Nix
-  installer](https://install.determinate.systems/), which conflicts with
-  the previous README text ("do NOT install determinate nix, it
-  breaks... something") — that note was never reconciled with the
-  script's actual behavior, and it's unclear which is correct.
+- **Installer script and installed config can come from different
+  branches.** The README's tl;dr fetches `darwin-install.sh` from
+  `staging-cluster-k8s-work`, while the script defaults to `main` for
+  both the hostname listing and the `darwin-rebuild switch` flake
+  reference. Point the tl;dr at the branch you actually want installed,
+  or pass that branch as the script's first argument.
+- **`zsh` script checked only as `bash`.** Its sole automated coverage is
+  `bash -n` plus `shellcheck --shell=bash` with three codes excluded for
+  the zsh-only constructs it uses (see IMPLEMENTERS.md, "Checks"), so
+  neither its zsh syntax nor its behaviour is verified anywhere.
 
 ## Discovery / lib-internal
 

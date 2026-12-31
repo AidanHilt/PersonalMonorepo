@@ -75,40 +75,30 @@ tell you so.
 tl;dr:
 `curl https://raw.githubusercontent.com/AidanHilt/PersonalMonorepo/refs/heads/staging-cluster-k8s-work/nix/mono-flake/darwin-install.sh -o /tmp/installer && /tmp/installer`
 
-This runs [`darwin-install.sh`](darwin-install.sh), which installs Nix
-(via the [Determinate Nix
-installer](https://install.determinate.systems/)) and Homebrew, lists the
-hostnames under `machines/aarch64-darwin` on GitHub, and runs
-`darwin-rebuild switch` against this flake. Afterwards, open a new
-terminal and run `finish-setup` (installed by
-`modules/roles/darwin/_guided-setup.nix`) to set up your Firefox profile,
-agenix secrets, and an rclone sync of a couple of personal directories.
+This runs [`darwin-install.sh`](darwin-install.sh), a `zsh` script that
+installs Nix (via the [official Nix
+installer](https://nixos.org/nix/), multi-user daemon mode) and Homebrew
+when they aren't already present, lists the hostnames under
+`machines/aarch64-darwin` on GitHub, and runs `darwin-rebuild switch` for
+the host you select. Selection and rebuild both come from the same place:
+the GitHub flake reference
+`github:AidanHilt/PersonalMonorepo/<branch>?dir=nix/mono-flake`, where
+`<branch>` is the script's first argument, defaulting to `main` (the same
+branch used to list hostnames). Afterwards, open a new terminal and run
+`finish-setup` (installed by `modules/roles/darwin/_guided-setup.nix`) to
+set up your Firefox profile, agenix secrets, and an rclone sync of a
+couple of personal directories.
 
 **Known issues** (see [IMPROVEMENTS.md](IMPROVEMENTS.md) for the full
 list and more detail):
 
-- The hostname selection prompt is cosmetic only — `darwin-install.sh`
-  always installs the *first* hostname returned by the GitHub API
-  (`${hostnames[@]:0:1}`) regardless of what you select.
-- The flake reference it rebuilds from is hardcoded to the
-  `staging-cluster-k8s-work` branch, not `main`/`master`.
-  `darwin-install.sh`'s own `branch` variable (used only for listing
-  hostnames) defaults to `master`, despite a comment next to it saying
-  "Default branch is main".
-- It has no shebang and uses `zsh`-only array syntax
-  (`"${(f)$(...)}"`), so it must be run with `zsh` even though nothing
-  marks that requirement.
-- It unconditionally installs Determinate Nix. The previous version of
-  this README said "do NOT install determinate nix, it breaks...
-  something" — that note was never reconciled with what the script
-  actually does; treat the note as unverified and the script's current
-  behavior (installing Determinate Nix) as what will actually happen if
-  you run it.
-
-Given the above, treat the tl;dr command as "this is what currently
-ships", not as a recommendation — read `darwin-install.sh` before running
-it on a new machine, and expect to need to edit the hostname/branch by
-hand.
+- The tl;dr command above fetches the script itself from
+  `staging-cluster-k8s-work`, while the script installs from `main`
+  unless you pass another branch — the installer revision and the
+  configuration it installs can come from different branches.
+- The rebuild resolves the GitHub flake reference, not a local checkout,
+  so the branch has to be pushed to GitHub for an install to work, and
+  uncommitted local edits are not picked up.
 
 ### Accelerated arrow-key repeat (Hammerspoon)
 
