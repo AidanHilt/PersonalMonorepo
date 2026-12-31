@@ -1,7 +1,6 @@
 package main
 
-// capabilityInfo mirrors the "request" object inside nono's unsigned
-// webhook v1 approval request body.
+// capabilityInfo mirrors the "request" object of nono's webhook v1 body.
 type capabilityInfo struct {
 	CapabilityType string   `json:"capability_type"`
 	RequestID      string   `json:"request_id"`
@@ -14,31 +13,26 @@ type capabilityInfo struct {
 	ChildPID       int      `json:"child_pid"`
 }
 
-// webhookRequest is the top-level body nono POSTs to the approval
-// webhook.
+// webhookRequest is the body nono POSTs to the approval webhook.
 type webhookRequest struct {
 	Backend string         `json:"backend"`
 	Request capabilityInfo `json:"request"`
 }
 
-// webhookResponse is this helper's reply. Decision is one of "granted",
-// "denied", or "granted_session"; Reason is only meaningful (and only
-// ever set) for "denied".
+// webhookResponse is the helper's reply; Reason is set only for "denied".
 type webhookResponse struct {
 	Decision string `json:"decision"`
 	Reason   string `json:"reason,omitempty"`
 }
 
-// decision is the internal result of resolving one approval request,
-// before it's serialized onto a webhookResponse.
+// decision is the internal result of one approval request.
 type decision struct {
 	Type   string // "granted", "denied", or "granted_session"
 	Reason string
 }
 
-// startupInfo is the one JSON line this helper prints to stdout (and
-// optionally writes to --info-file) once it's listening, so the launcher
-// can read back the webhook URL to embed in the generated nono profile.
+// startupInfo is the JSON line printed once listening, so the launcher can
+// read back the webhook URL for the generated nono profile.
 type startupInfo struct {
 	Port  int    `json:"port"`
 	Token string `json:"token"`

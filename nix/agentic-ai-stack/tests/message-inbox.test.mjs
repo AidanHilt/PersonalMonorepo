@@ -1,17 +1,14 @@
 /**
  * Behaviour of the message inbox (config/agent/extensions/message-inbox).
  *
- * Everything here runs against a real temporary directory and an injected
- * watcher, so no case depends on the filesystem delivering watch events. The
- * last case drives the real `fs.watch` through the protocol's
- * hidden-tempfile-then-rename sequence and skips where the filesystem delivers
- * no watch events at all. See nix/agentic-ai-stack/README.md, "Message inbox".
+ * Everything runs against a real temporary directory and an injected watcher,
+ * so no case depends on the filesystem delivering watch events; the last case
+ * drives the real `fs.watch` and skips where no events arrive. See
+ * nix/agentic-ai-stack/README.md, "Message inbox".
  *
- * The directory cases pin the permissions a real inbox needs: the pinned `pi`
- * gid, owner and group `rwx` with no access for others, setgid optional, and a
- * takeover only ever of an empty directory the session owns. A harness cannot
- * create a directory in the `pi` group, so it injects the owner the filesystem
- * really produces (`processOwner`) and the pinned gid is asserted on its own.
+ * A harness cannot create a directory in the `pi` group, so the directory cases
+ * inject the owner the filesystem really produces and assert the pinned gid on
+ * its own.
  */
 
 import assert from "node:assert/strict";
@@ -80,10 +77,7 @@ function setup(t, overrides = {}) {
 
 /**
  * The owner a fixture directory actually gets: this process's own uid and gid.
- * A harness cannot create a directory in the `pi` group, so it injects the
- * owner the filesystem will really produce and the group/mode rules are
- * exercised against that (the pinned `pi` gid is asserted separately, as a
- * pure expectation).
+ * The pinned `pi` gid is asserted separately, as a pure expectation.
  */
 function processOwner() {
 	return {
@@ -135,7 +129,7 @@ test("only non-hidden file names are message headers", () => {
 
 test("the expected owner pins the pi group, not the process group", () => {
 	// The group is the deployed `pi` group on both platforms; taking it from the
-	// process's own egid is what let a macOS session hand the inbox to `wheel`.
+	// process's own egid let a macOS session hand the inbox to `wheel`.
 	assert.equal(INBOX_GID, 10001);
 	assert.equal(INBOX_PERMISSIONS, 0o770);
 	assert.equal(INBOX_MODE, 0o2770);
@@ -149,14 +143,13 @@ test("directory validation pins ownership, group, mode and symlinks", () => {
 	const expected = { uid: 10001, gid: 10001 };
 
 	assert.deepEqual(validateDirectory(fakeStat(), expected), []);
-	// Setgid is requested on creation but is not part of the boundary: a
-	// directory that stores the permission bits without it is still usable.
+	// Setgid is requested on creation but not part of the boundary.
 	assert.deepEqual(validateDirectory(fakeStat({ mode: 0o40770 }), expected), []);
 
 	assert.deepEqual(validateDirectory(fakeStat({ uid: 7 }), expected), [
 		"is owned by uid 7, expected 10001",
 	]);
-	// gid 0 is `wheel`, the macOS group this check exists to keep out.
+	// gid 0 is `wheel`, the macOS group this check keeps out.
 	assert.deepEqual(validateDirectory(fakeStat({ gid: 0 }), expected), [
 		"belongs to gid 0, expected 10001",
 	]);

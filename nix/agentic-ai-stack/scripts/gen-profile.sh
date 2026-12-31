@@ -1,62 +1,17 @@
 #!/usr/bin/env bash
-# gen-profile.sh -- composes a launch-ready nono work profile from the
-# flake-owned static base (profiles/work.base.json) plus per-launch
-# filesystem grants. Never calls `nono` itself -- it only produces the
-# JSON `nono run --profile <out>` is later given.
+# LARGE-FILE: This file exceeds 500 lines.
+# gen-profile.sh -- composes a launch-ready nono profile from the flake-owned
+# static base (profiles/work.base.json or profiles/dm.base.json) plus per-launch
+# filesystem grants. Never calls `nono` itself -- it only produces the JSON
+# `nono run --profile <out>` is later given.
 #
 # Usage:
-#   gen-profile.sh --base <work.base.json> --out <file> \
+#   gen-profile.sh --base <base.json> --out <file> \
 #     --webhook-url <url> --workdir <path> \
 #     [--add <path>]... [--clone <path>]... [--state-dir <path>] \
 #     [--read <path>]... [--allow-var NAME]... [--exec-dir <path>]... \
-#     [--os linux|darwin]
+#     [--unix-socket <path>]... [--os linux|darwin]
 #   gen-profile.sh --self-test
-#
-# What it does:
-#   1. Substitutes the literal token __APPROVAL_WEBHOOK_URL__ (wherever it
-#      appears in the base profile) with the value of --webhook-url.
-#   2. On Linux (--os linux, or auto-detected via `uname -s`), computes the
-#      Nix closure (`nix-store -qR`) of /run/current-system/sw (always,
-#      implicit) plus, for every --read path that is itself under
-#      /nix/store, that path's own closure (falling back to granting just
-#      that path if the closure lookup fails); --read paths OUTSIDE
-#      /nix/store are never closure-expanded at all, just granted as-is.
-#      Everything is merged, in order, with an order-preserving
-#      `awk '!seen[$0]++'` dedupe (never `sort -u`, which would destroy
-#      closure ordering) into filesystem.read (never filesystem.allow,
-#      and never the nono `nix_runtime` group).
-#   3. On macOS (--os darwin), skips the closure merge entirely and grants
-#      every --read path exactly as given -- see the TODO note below and
-#      in IMPLEMENTERS.md.
-#   4. Adds read-write grants (filesystem.allow) for --workdir,
-#      --state-dir, every --add, and every --clone.
-#   5. Appends every --read path that is NOT under /nix/store to the
-#      fs_read array of every command_policies.commands[].from.session.
-#      sandbox that already has one (store paths need not be -- those
-#      sandboxes already grant /nix/store itself). Never creates an
-#      fs_read array where one doesn't already exist.
-#   6. Appends every --allow-var NAME to the top-level
-#      environment.allow_vars. These are NAMES only (never values): they
-#      are the environment variable names start-agent.sh exports secrets
-#      under, so nono's own allow_vars filter does not strip a bare,
-#      dynamically-named variable before the payload `pi` starts.
-#   7. Appends every --exec-dir path to the top-level
-#      command_policies.executable_dirs array, creating it when absent.
-#      These are the libexec directories of multi-call tools (git's
-#      libexec/git-core) that re-exec their own helpers by ABSOLUTE path:
-#      nono's tool sandbox builds the session's execute grant from the
-#      directories on PATH, so a helper outside PATH is denied unless it is
-#      listed here (see nono's "Tool Sandbox" docs, and IMPLEMENTERS.md's
-#      "Exec ceiling (Linux)" section). Merged with the same
-#      order-preserving dedupe used for the store-path closure above, and
-#      only when at least one --exec-dir is given, so a base profile
-#      without command_policies.executable_dirs never grows an empty list.
-#   8. Appends every --unix-socket path to filesystem.unix_socket (the
-#      CONNECT grant), creating that array when the base profile has none.
-#      This is how a per-launch host-side socket (the voice launch helper's)
-#      becomes reachable without granting a directory-wide range.
-#   9. Validates the result is well-formed JSON and writes it atomically
-#      (temp file + `mv` within the same directory as --out).
 #
 # A closure lookup can be overridden (for testing, or to avoid depending on
 # `nix-store` at all) by setting GEN_PROFILE_CLOSURE_CMD to the path of an
@@ -106,9 +61,8 @@ EXEC_DIRS=()
 UNIX_SOCKETS=()
 SELF_TEST=0
 
-# validate_var_name: rejects an --allow-var NAME that is not a plausible
-# environment variable name. Checked before anything is written, so a
-# typo can never end up as a junk entry in a real profile's allow_vars.
+# validate_var_name rejects an --allow-var NAME that is not a plausible
+# environment variable name, before anything is written.
 validate_var_name() {
   local name="$1"
   if [[ ! "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
@@ -185,30 +139,27 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# order_preserving_dedupe: reads store paths on stdin, prints each distinct
-# path once, in first-seen order. Deliberately not `sort -u` -- closure
-# ordering must survive.
+# order_preserving_dedupe: prints each distinct store path once, in first-seen
+# order. Deliberately not `sort -u`: closure ordering must survive.
 order_preserving_dedupe() {
   awk '!seen[$0]++'
 }
 
-# closure_of: prints the closure of $1, one store path per line. Delegates
-# to GEN_PROFILE_CLOSURE_CMD if set (test seam), else `nix-store -qR`.
+# closure_of prints the closure of $1, one store path per line: through
+# GEN_PROFILE_CLOSURE_CMD if set (test seam), else `nix-store -qR`.
 closure_of() {
   local root="$1"
   if [[ -n "${GEN_PROFILE_CLOSURE_CMD:-}" ]]; then
     # shellcheck disable=SC2086 # intentionally unquoted: GEN_PROFILE_CLOSURE_CMD
-    # may be a short command line (e.g. "bash /path/to/fixture.sh"), not
-    # just a bare executable path -- --self-test relies on this so its
-    # fixture script works even when it isn't itself marked executable
-    # (e.g. a noexec tmpdir).
+    # may be a short command line (e.g. "bash /path/to/fixture.sh"), and
+    # --self-test relies on that for a fixture in a noexec tmpdir.
     $GEN_PROFILE_CLOSURE_CMD "$root"
   else
     nix-store -qR "$root"
   fi
 }
 
-# detect_os: prints "linux" or "darwin".
+# detect_os prints "linux" or "darwin".
 detect_os() {
   if [[ -n "$OS_OVERRIDE" ]]; then
     printf '%s\n' "$OS_OVERRIDE"
@@ -303,8 +254,7 @@ build_profile() {
       done
     } | order_preserving_dedupe >"$reads_file"
   else
-    # macOS: no closure merge at all (see the TODO in main()) -- every
-    # --read path is granted exactly as given.
+    # macOS: no closure merge, every --read path is granted as given.
     {
       local rp
       for rp in "${read_paths[@]}"; do
@@ -314,9 +264,7 @@ build_profile() {
   fi
 
   # Non-/nix/store --read paths also get layered into every
-  # command_policies sandbox's fs_read array that already has one (store
-  # paths need not be -- those sandboxes already grant /nix/store itself;
-  # see profiles/work.base.json's "nix" command policy).
+  # command_policies sandbox's fs_read array that already has one.
   local non_store_reads=()
   local rp
   for rp in "${read_paths[@]}"; do
@@ -343,10 +291,9 @@ build_profile() {
     .filesystem.allow = ((.filesystem.allow // []) + $rw)
   ' "$tmp_profile" >"$merged_file"
 
-  # Step 5: non-/nix/store --read paths also land in every
-  # command_policies sandbox's fs_read array that already has one. Never
-  # creates an fs_read array (or a command_policies block) where one
-  # doesn't already exist.
+  # Step 5: the same paths land in every command_policies sandbox's fs_read
+  # array that already has one; never creates an fs_read array or a
+  # command_policies block.
   local non_store_json
   non_store_json="$(printf '%s\n' "${non_store_reads[@]:-}" | jq -R -s -c 'split("\n") | map(select(length > 0))')"
   jq --argjson extra "$non_store_json" '
@@ -382,9 +329,8 @@ build_profile() {
   fi
 
   # Step 8: filesystem.unix_socket (the CONNECT grant) gains every
-  # --unix-socket path, merged with whatever the base profile already lists
-  # through the same order-preserving dedupe. Nothing is written when no
-  # --unix-socket is given, so a base profile never grows a changed list.
+  # --unix-socket path, merged through the same dedupe. Nothing is written when
+  # none is given.
   if [[ "${#unix_socket_paths[@]}" -gt 0 ]]; then
     {
       jq -r '(.filesystem.unix_socket // []) | .[]' "$exec_dirs_profile"
@@ -466,11 +412,10 @@ EOF
 
   local fail=0
 
-  # --- Linux build: store-path closure expansion, closure-failure
-  # fallback, non-store as-is grant, command_policies fs_read append,
-  # --allow-var names appended (in order, after the base's own entries),
-  # and --exec-dir paths creating command_policies.executable_dirs (the
-  # base fixture has no such field) with the duplicate below deduped.
+  # --- Linux build: store-path closure expansion, closure-failure fallback,
+  # non-store as-is grant, command_policies fs_read append, --allow-var names
+  # appended after the base's own entries, and --exec-dir paths creating
+  # command_policies.executable_dirs with the duplicate deduped.
   local out_linux="$tmp_dir/out-linux.json"
   GEN_PROFILE_CLOSURE_CMD="bash $fake_closure" build_profile \
     "$out_linux" "$base" "http://127.0.0.1:9999/tok" "linux" \
@@ -517,9 +462,7 @@ EOF
     fail=1
   fi
 
-  # --allow-var names are APPENDED, in the order given, to whatever the
-  # base profile already allow-listed -- the base's own entries must
-  # still be there, untouched and first.
+  # --allow-var names are appended, in order, after the base's own entries.
   local allow_vars
   allow_vars="$(jq -c '.environment.allow_vars' "$out_linux")"
   local expected_allow_vars='["PATH","PI_*","MY_FIRST_SECRET","MY_SECOND_SECRET","MY_THIRD_SECRET"]'
@@ -528,9 +471,8 @@ EOF
     fail=1
   fi
 
-  # --exec-dir paths are merged into command_policies.executable_dirs:
-  # created here (the base fixture has no such field), and the duplicate
-  # argument above appears only once.
+  # --exec-dir paths are merged into command_policies.executable_dirs: created
+  # here (the base fixture has none), duplicate argument deduped.
   local exec_dirs_linux
   exec_dirs_linux="$(jq -c '.command_policies.executable_dirs' "$out_linux")"
   local expected_exec_dirs_linux='["/nix/store/git-pkg/libexec/git-core"]'
@@ -539,8 +481,8 @@ EOF
     fail=1
   fi
 
-  # --- Darwin build: no closure merge at all -- every --read path
-  # (store or not) is granted exactly as given, in order.
+  # --- Darwin build: no closure merge -- every --read path (store or not) is
+  # granted exactly as given, in order.
   local out_darwin="$tmp_dir/out-darwin.json"
   GEN_PROFILE_CLOSURE_CMD="bash $fake_closure" build_profile \
     "$out_darwin" "$base" "http://127.0.0.1:9999/tok" "darwin" \
@@ -556,9 +498,8 @@ EOF
     fail=1
   fi
 
-  # No --allow-var names passed at all: the base profile's own
-  # environment.allow_vars must come through completely unchanged (in
-  # particular, no duplication and no injected empty list).
+  # No --allow-var names: the base's environment.allow_vars comes through
+  # unchanged (no duplication, no injected empty list).
   local allow_vars_darwin
   allow_vars_darwin="$(jq -c '.environment.allow_vars' "$out_darwin")"
   if [[ "$allow_vars_darwin" != '["PATH","PI_*"]' ]]; then
@@ -566,9 +507,8 @@ EOF
     fail=1
   fi
 
-  # No --exec-dir given at all: a base profile with no
-  # command_policies.executable_dirs must not grow the field (in
-  # particular not an empty list).
+  # No --exec-dir: the base's absent command_policies.executable_dirs must not
+  # grow the field, in particular not an empty list.
   local exec_dirs_darwin
   exec_dirs_darwin="$(jq -c '.command_policies.executable_dirs' "$out_darwin")"
   if [[ "$exec_dirs_darwin" != "null" ]]; then
@@ -576,8 +516,8 @@ EOF
     fail=1
   fi
 
-  # --unix-socket paths land in filesystem.unix_socket -- the connect grant --
-  # after whatever the base profile already listed.
+  # --unix-socket paths land in filesystem.unix_socket (the connect grant) after
+  # whatever the base already listed.
   local unix_sockets_darwin
   unix_sockets_darwin="$(jq -c '.filesystem.unix_socket' "$out_darwin")"
   local expected_unix_sockets_darwin="[\"$tmp_dir/launch.sock\"]"
@@ -586,8 +526,8 @@ EOF
     fail=1
   fi
 
-  # No --unix-socket at all: the base profile's own list comes through
-  # unchanged (here: still empty), never a rewritten or invented one.
+  # No --unix-socket: the base's own list comes through unchanged (still
+  # empty here), never a rewritten or invented one.
   local unix_sockets_linux
   unix_sockets_linux="$(jq -c '.filesystem.unix_socket' "$out_linux")"
   if [[ "$unix_sockets_linux" != "[]" ]]; then
@@ -596,9 +536,8 @@ EOF
   fi
 
   # --- Base profile that ALREADY lists command_policies.executable_dirs:
-  # --exec-dir values are appended AFTER the base's own entries, in the
-  # order given, through the same order-preserving dedupe as everything
-  # else -- re-listing an entry the base already had never duplicates it.
+  # --exec-dir values are appended after the base's own entries, in order,
+  # through the same dedupe, so re-listing an entry never duplicates it.
   local base_with_exec="$tmp_dir/base-with-exec-dirs.json"
   jq '.command_policies.executable_dirs = ["/opt/already-there", "/nix/store/git-pkg/libexec/git-core"]' \
     "$base" >"$base_with_exec"
@@ -642,9 +581,8 @@ main() {
   os="$(detect_os)"
 
   if [[ "$os" == "darwin" ]]; then
-    # No closure-derived grants on darwin: every --read path is granted
-    # exactly as given instead, rather than guessing at a workable
-    # closure substitute for Seatbelt.
+    # No closure-derived grants on darwin: every --read path is granted as
+    # given rather than guessing at a Seatbelt closure substitute.
     :
   fi
 

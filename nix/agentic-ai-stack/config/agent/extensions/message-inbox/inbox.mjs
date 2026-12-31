@@ -3,7 +3,7 @@
  *
  * A producer in the `pi` group writes one file per message into the inbox
  * directory: the filename is the header, the UTF-8 contents are the body. The
- * protocol, its security boundary and its operational limits are documented in
+ * protocol and its security boundary are documented in
  * nix/agentic-ai-stack/README.md, "Message inbox".
  */
 
@@ -17,7 +17,7 @@ export const INBOX_DIRECTORY = "/tmp/pi-agent-messages";
  * The `pi` group's gid (`users.groups.pi` in nix/mono-flake: 10001 on both
  * platforms). Pinned rather than read off the process, because a session whose
  * primary group is something else would otherwise hand the directory to that
- * group, which on macOS is typically `wheel`.
+ * group (on macOS typically `wheel`).
  */
 export const INBOX_GID = 10001;
 
@@ -25,11 +25,10 @@ export const INBOX_GID = 10001;
 export const INBOX_PERMISSIONS = 0o770;
 
 /**
- * Mode requested for a session's own inbox: owner rwx, group rws, no access
- * for anyone else. Setgid is group-inheritance machinery for entries producers
- * create, not part of the security boundary, and is not storable everywhere
- * (it is dropped again by some platforms and filesystems), so it is requested
- * here but never required by `validateDirectory`.
+ * Mode requested for a session's own inbox: owner rwx, group rws, no access for
+ * anyone else. Setgid is group-inheritance machinery for entries producers
+ * create, not part of the security boundary, so it is requested here but never
+ * required by `validateDirectory`.
  */
 export const INBOX_MODE = 0o2770;
 
@@ -75,8 +74,7 @@ export function validateDirectory(stat, expected) {
 		problems.push(`belongs to gid ${stat.gid}, expected ${expected.gid}`);
 	}
 	// Only the permission bits are compared: setgid is requested on creation but
-	// is not part of the boundary, and neither it nor the sticky bit can be
-	// relied on across platforms.
+	// is not part of the boundary.
 	const mode = stat.mode & MODE_MASK;
 	if ((mode & 0o777) !== INBOX_PERMISSIONS) {
 		problems.push(
@@ -207,12 +205,10 @@ function readMessage(file) {
  * Watches an inbox directory and hands each published message to `send` once.
  *
  * `send` receives a `createMessage()` payload and may be async; a message is
- * removed only after `send` resolved. Nothing is replayed: files that appear
- * while the session is busy are delivered as events arrive, and a file this
- * session already handled (delivered, or given up on) is never handed over
- * twice. `watch` defaults to `fs.watch`; tests inject their own so the watcher
- * itself is not an environment dependency. `expected` is the uid/gid the
- * directory must have (`expectedOwner()`: the session's uid, the `pi` group).
+ * removed only after `send` resolved. A file this session already handled
+ * is never handed over twice. `watch` defaults to `fs.watch`; tests inject
+ * their own so the watcher is not an environment dependency. `expected` is the
+ * uid/gid the directory must have (the session's uid, the `pi` group).
  */
 export function createMessageInbox(options = {}) {
 	const directory = options.directory ?? INBOX_DIRECTORY;

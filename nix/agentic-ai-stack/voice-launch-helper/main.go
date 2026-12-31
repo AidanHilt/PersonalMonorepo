@@ -1,15 +1,12 @@
-// Command voice-launch-helper is the host-side launcher for picrophone's
-// macOS voice app. It runs as the invoking host user, outside the nono
-// sandbox, on a per-session Unix socket in an owner-only directory that
-// exactly one other account (the sandboxed `pi`) reaches through two ACL
-// entries. It authenticates each request with one per-session bearer token and
-// serves two of them: a picrophone stt launch, run through /usr/bin/open on the
-// pinned pi-extra-extensions Picrophone.app bundle, and a bounded tts playback,
-// run through the picrophone CLI in that same bundle with the text on its stdin
-// and a validated voice and speaking rate, the rate translated from the one
-// factor a request names into the units the engine behind it takes.
-// It never runs a shell and never takes an executable, an app path, an argument
-// or an input file from a request.
+// LARGE-FILE: This file exceeds 500 lines.
+
+// Command voice-launch-helper is the host-side launcher for picrophone's macOS
+// voice app. It serves two requests on a per-session Unix socket in an
+// owner-only directory that the sandboxed `pi` account reaches through two ACL
+// entries: a picrophone stt launch through /usr/bin/open on the pinned
+// Picrophone.app bundle, and a bounded tts playback through the picrophone CLI
+// beside it, with the text on its stdin. It never runs a shell and never takes
+// an executable, an app path, an argument or an input file from a request.
 package main
 
 import (
@@ -416,10 +413,8 @@ func validateOpenBinary(path string) error {
 	return nil
 }
 
-// validateTTSBinary resolves the picrophone CLI that ships beside the pinned
-// app and refuses anything the sandboxed account could have written: it has to
-// be the named binary, inside storeRoot, symlink-free, executable, and not
-// group- or other-writable.
+// validateTTSBinary resolves the picrophone CLI beside the pinned app and
+// refuses anything the sandboxed account could have written.
 func validateTTSBinary(path, storeRoot string) (string, error) {
 	if path == "" {
 		return "", errors.New("the picrophone tts binary was not named")
@@ -482,11 +477,8 @@ var runCommand = func(binary string, argv []string) (string, error) {
 // ipcAccessRule is one macOS ACL entry the helper applies to its own IPC path:
 // a named account and the single permission it is granted.
 type ipcAccessRule struct {
-	// path is the directory or socket the entry is applied to.
-	path string
-	// account is the one user the entry names.
-	account string
-	// permission is the one ACL permission the entry grants.
+	path       string
+	account    string
 	permission string
 }
 
@@ -766,14 +758,9 @@ func (o ttsOptions) argv() []string {
 }
 
 // nativeRate translates one request's rate factor into the value the named
-// engine's own --rate takes, and reports whether that engine takes one at all.
-//
-// The factor is the only scale a request names, because the engines behind
-// picrophone's --rate do not share one: av takes an absolute AVSpeechUtterance
-// rate, where the default is 0.5 and macOS clamps to 0..1, and say takes whole
-// words per minute, where the default is 175. qwen has no rate control, and an
-// unpinned (or auto) engine may resolve to any of them, so neither is handed a
-// number in units nothing there defined -- the engine keeps its own default.
+// engine's own --rate takes. The engines do not share a scale: av takes an
+// absolute AVSpeechUtterance rate (default 0.5, clamped to 0..1), say whole words
+// per minute (default 175). qwen and an unpinned engine take no rate at all.
 func nativeRate(engine string, factor float64) (string, bool) {
 	if factor <= 0 {
 		return "", false
@@ -875,8 +862,7 @@ type ttsInvocation struct {
 	text   string
 }
 
-// The causes that can end one playback. context.Cause reports whichever one
-// cancelled the playback's context first.
+// The causes that can end one playback.
 var (
 	errPlaybackSettled = errors.New("the playback already finished")
 	errClientGone      = errors.New("the client closed the connection")

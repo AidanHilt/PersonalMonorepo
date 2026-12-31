@@ -1,8 +1,6 @@
-// Command approval-helper is the host-side process the nono launcher
-// starts before each `nono run`, implementing nono's unsigned webhook v1
-// approval protocol over a loopback-only HTTP listener (never the
-// `unix://` transport, which fails client-side in nono 0.81.0). It never
-// runs inside the sandbox itself.
+// Command approval-helper implements nono's unsigned webhook v1 approval
+// protocol on a loopback HTTP listener. It runs on the host, never inside the
+// sandbox.
 package main
 
 import (
@@ -32,8 +30,7 @@ func main() {
 	}
 }
 
-// run contains all of main's logic other than the process exit itself,
-// so it can be driven by a test with fake stdout/stderr writers.
+// run holds main's logic so a test can drive it with fake stdout/stderr.
 func run(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("approval-helper", flag.ContinueOnError)
 	uiMode := fs.String("ui", "auto", "UI backend: auto|osascript|kdialog|tmux|deny-all")
@@ -45,11 +42,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	// Create the logger before prompter selection so BOTH a selection
-	// failure and (on success) the chosen prompter get logged to stderr --
-	// a misconfigured host (e.g. over SSH with no tmux) must fail loudly
-	// here, before binding the listener or writing --info-file, rather
-	// than silently falling back to denying every approval later.
+	// Both a selection failure and the chosen prompter log to stderr.
 	logger := log.New(stderr, "approval-helper: ", log.LstdFlags)
 
 	promptUI, uiDesc, err := selectPrompter(*uiMode, runtime.GOOS, exec.LookPath, os.Getenv)

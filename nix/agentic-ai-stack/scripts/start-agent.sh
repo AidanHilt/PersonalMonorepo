@@ -1,22 +1,13 @@
 #!/usr/bin/env bash
+# LARGE-FILE: This file exceeds 500 lines.
 # nix run $PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#start-agent
 set -euo pipefail
 
 # --- PERSONAL_MONOREPO_LOCATION / lib-common.sh ----------------------------
-# gen-profile.sh, profiles/*.base.json, and config/agent*/ are all read
-# directly from the checkout (not re-packaged into the Nix store the way
-# this script itself is, via flake.nix's writeShellApplication). gen-profile.sh
-# and the base profiles are read directly off disk by this script (running as
-# the invoking user), so no `pi`-readability is needed for those two.
-# config/agent*/ is instead streamed in via a tar pipe (see tar_copy_to_pi
-# below), so it doesn't need to be `pi`-readable in place either.
-#
-# Sources lib-common.sh for STACK_DIR/SESSIONS_ROOT/FIXED_AGENT_DIR/
-# PI_USER_HOME/NIX_COMMAND_HOME/HELM_CHARTS_DIR and the
-# resolve_or_die/resolve_stack_bin/
-# validate_run_name/nono_state_dir/nono_state_wipe_preserving_audit/
-# resolve_ca_bundle/agent_dir_for/share_*/profile_flag_write/
-# git_safe_dir_env/git_author_identity_env/helm_seed_repositories helpers.
+# gen-profile.sh, profiles/*.base.json and config/agent*/ are read straight from
+# the checkout (running as the invoking user) rather than re-packaged into the
+# store the way this script itself is; config/agent*/ is streamed in through a
+# tar pipe (tar_copy_to_pi below), so it need not be `pi`-readable in place.
 : "${PERSONAL_MONOREPO_LOCATION:?PERSONAL_MONOREPO_LOCATION must point at the monorepo checkout}"
 # shellcheck source=lib-common.sh
 # shellcheck disable=SC1091
@@ -25,28 +16,23 @@ source "$PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack/scripts/lib-common.sh"
 # source above, not a misspelling of STATE_DIR (defined much further
 # down in this script).
 GEN_PROFILE_SH="$STACK_DIR/scripts/gen-profile.sh"
-# BASE_PROFILE/CONFIG_AGENT_DIR/AGENT_DIR are PER-PROFILE and are resolved
-# together, from PROFILE_FLAG, in the single case block after argument
-# parsing below -- so the four things that differ between profiles (nono
-# base profile, agent config tree, agent dir, and the DM-specific skips
-# further down) are all keyed off one validated flag.
+# BASE_PROFILE/CONFIG_AGENT_DIR/AGENT_DIR are per-profile and resolved together
+# from PROFILE_FLAG in the case block after argument parsing.
 CONFIG_WEB_SEARCH="$STACK_DIR/config/web-search.json"
 GO_CACHE_DIR="/var/lib/pi/Library/Caches"
 GO_PATH_DIR="$FIXED_PI_HOME/go"
 # picrophone's voice socket directory: the extension binds
-# <tmpdir>/picrophone/stt-<pid>-<time>.sock and Picrophone.app connects to it
-# from outside the sandbox. Both base profiles grant bind on DIRECT children
-# of this one directory, macOS only (filesystem.unix_socket_dir_bind), which
-# is why the directory itself has to exist, pi-owned, before nono starts.
+# <tmpdir>/picrophone/stt-<pid>-<time>.sock and Picrophone.app connects from
+# outside the sandbox. Both base profiles grant bind on DIRECT children of this
+# directory (macOS only), so it must exist pi-owned before nono starts.
 PICROPHONE_SOCKET_DIR="/tmp/picrophone"
 
 PROFILE_FLAG="work"
 AUDIT_FLAG=0
 DETACHED_FLAG=0
-# picrophone's voice opt-in: macOS only, foreground only, and DEFAULT OFF.
-# The sandbox cannot launch Picrophone.app at all; this flag starts the
-# host-side voice-launch-helper and grants the generated profile connect
-# access to exactly one per-session socket (see print_help's --voice note).
+# The voice opt-in: macOS only, foreground only, DEFAULT OFF. It starts the
+# host-side voice-launch-helper and grants the generated profile connect access
+# to one per-session socket (see print_help's --voice note).
 VOICE_FLAG=0
 NAME_FLAG=""
 RESUME_FLAG=0
@@ -490,9 +476,8 @@ GIT_IDENTITY_MODE=""
 git_author_identity_env "$WORKDIR" $GIT_IDENTITY_MODE
 
 # --- Secrets: namespace scan first, then --secret flags (flags win) -------
-# Collected as real exported env vars on THIS process (never as `-e`/argv
-# tokens anywhere), then threaded through `sudo --preserve-env=<names>`
-# below -- never via argv, since that is visible via `ps`.
+# Collected as exported env vars on THIS process, then threaded through
+# `sudo --preserve-env=<names>` -- never argv, which `ps` would expose.
 SECRET_NAMES=()
 # `${!PREFIX@}` instead of `compgen -v`: writeShellApplication's bash is
 # bashNonInteractive (no readline), which has no compgen builtin.
@@ -547,10 +532,8 @@ for extra_pkg in $EXTRA_PKGS; do
 done
 EXTRA_PATH="${PI_STACK_EXTRA_PATH:-}"
 
-# CA bundle: the sandbox has no default CA trust store reachable inside
-# it -- see resolve_ca_bundle above. Its PARENT directory (not the bundle
-# file itself) is granted via --read, since it's unverified whether nono
-# profiles accept single-file grants (see IMPLEMENTERS.md).
+# CA bundle: the sandbox has no default CA trust store. Its PARENT directory
+# (not the bundle file) is granted via --read.
 CA_MODE=""
 [ "$DRY_RUN" = "1" ] && CA_MODE="dry-run"
 CA_BUNDLE="$(resolve_ca_bundle "$CA_MODE")"
@@ -578,9 +561,9 @@ for exec_dir in "${EXEC_DIRS[@]:-}"; do
 done
 
 PRESERVE_LIST="$PRESERVE_LIST,SSL_CERT_FILE,NIX_SSL_CERT_FILE,NODE_EXTRA_CA_CERTS"
-# GOCACHE/GOPATH are exported (and preserved) for the work profile only --
-# the DM profile declares no Go toolchain at all, so it gets neither the
-# directories, the --add grant below, nor these env entries.
+# GOCACHE/GOPATH are exported and preserved for the work profile only: DM
+# declares no Go toolchain, so it gets neither the directories, the --add grant
+# below, nor these env entries.
 if [ "$PROFILE_FLAG" != "dm" ]; then
   PRESERVE_LIST="$PRESERVE_LIST,GOCACHE,GOPATH"
 fi
@@ -670,11 +653,9 @@ tar_copy_to_pi() {
   fi
 }
 
-# seed_bundle_as_pi: lays a built bundle (pi-extra-extensions,
-# pi-extra-skills) into a pi-owned directory, keeping the source's file modes
-# -- the store's exec bits are what make picrophone's helper and
-# Picrophone.app's binary runnable once seeded (see IMPLEMENTERS.md, "Voice
-# input (picrophone, macOS only)").
+# seed_bundle_as_pi lays a built bundle (pi-extra-extensions, pi-extra-skills)
+# into a pi-owned directory, keeping the source's file modes: the store's exec
+# bits are what make picrophone's helper and Picrophone.app's binary runnable.
 seed_bundle_as_pi() {
   local src="$1" dest="$2"
   sudo -u pi mkdir -p "$dest"
@@ -688,32 +669,26 @@ seed_bundle_as_pi() {
   sudo -u pi chmod -R u+w "$dest"
 }
 
-# write_as_pi: pipes $2's contents into a pi-owned file at $1 (the
-# invoking user never needs write access into /var/lib/pi for this --
-# only `tee`, running as `pi`, does).
+# write_as_pi pipes $2's contents into a pi-owned file at $1: the invoking
+# user never needs write access into /var/lib/pi, only `tee` running as `pi`.
 write_as_pi() {
-  # shellcheck disable=SC2024 # intentional: the invoking user's shell
-  # opens $2 for reading before exec'ing sudo -- `pi` never needs read
-  # access to it, only `tee`'s write to $1 runs as `pi`.
+  # The invoking user's shell opens $2 before exec'ing sudo; `pi` never needs
+  # read access to it.
+  # shellcheck disable=SC2024
   sudo -u pi tee "$1" <"$2" >/dev/null
 }
 
 # --- picrophone's socket directory (macOS only) -------------------------
-# Picrophone.app runs OUTSIDE the nono profile, in the invoking user's GUI
-# session, and the socket `pi` binds in this directory carries no
-# authentication. So the directory stays pi-owned mode 0700 -- nothing else
-# may create a socket there or reach one -- plus, for a voice launch,
-# EXACTLY two macOS ACL entries for the invoking user: search on the
-# directory, and write inherited by (only) the children created in it, since
-# the app's connect(2) needs write on the socket itself. Mode 0700 alone can
-# never be enough: those bits describe the owner (pi), and the invoking user
-# is somebody else.
+# Picrophone.app runs OUTSIDE the profile, in the invoking user's GUI session, and
+# the socket `pi` binds here carries no authentication. The directory therefore
+# stays pi-owned mode 0700 -- mode bits describe pi, not the invoking user, so a
+# voice launch adds EXACTLY two macOS ACL entries for that user: search on the
+# directory, and write inherited by (only) the children created in it, which is
+# what the app's connect(2) needs on the socket itself.
 #
-# Both ACL primitives go through `sudo -u pi` (the directory's owner, so the
-# only identity that may change its ACL without root) and use absolute /bin
-# paths: only macOS's own chmod speaks -a/+a/-a#, and only macOS's own ls
-# prints entries in the "<index>: <principal> allow|deny <perms>" form parsed
-# below. GNU variants on PATH differ.
+# Both ACL primitives go through `sudo -u pi` (the directory's owner) and use
+# absolute /bin paths: only macOS's chmod speaks -a/+a/-a#, and only macOS's ls
+# prints the "<index>: <principal> allow|deny <perms>" form parsed below.
 
 # picrophone_socket_dir_acl_list DIR: DIR's ACL entries, one per line.
 picrophone_socket_dir_acl_list() {
@@ -726,8 +701,7 @@ picrophone_socket_dir_acl() {
 }
 
 # picrophone_socket_dir_acl_normalize PERMS: PERMS' permission tokens, sorted
-# and comma-joined, so an entry's own token order never decides whether it
-# already matches the shape this launcher wants.
+# and comma-joined, so an entry's own token order never decides a match.
 picrophone_socket_dir_acl_normalize() {
   local perms="${1:-}" token normalized=""
   while IFS= read -r token; do
@@ -738,17 +712,16 @@ picrophone_socket_dir_acl_normalize() {
 }
 
 # picrophone_socket_dir_acl_specs: the two permission lists the app's side of
-# the socket needs, and nothing else. `search` traverses the directory;
+# the socket needs. `search` traverses the directory;
 # `write,file_inherit,only_inherit` puts an inherited write ACE on every child
-# `pi` creates in it (the only thing making the unauthenticated socket
-# reachable) while only_inherit keeps that write off the directory itself.
+# `pi` creates (the only thing making the unauthenticated socket reachable)
+# while only_inherit keeps that write off the directory itself.
 picrophone_socket_dir_acl_specs() {
   printf '%s\n' "search"
   printf '%s\n' "write,file_inherit,only_inherit"
 }
 
-# picrophone_socket_dir_acl_desired: the specs above, normalized and sorted --
-# the exact shape the invoking user's entries on DIR must have.
+# picrophone_socket_dir_acl_desired: the specs above, normalized and sorted.
 picrophone_socket_dir_acl_desired() {
   local spec
   while IFS= read -r spec; do
@@ -758,8 +731,8 @@ picrophone_socket_dir_acl_desired() {
 }
 
 # picrophone_socket_dir_acl_current DIR INVOKER: INVOKER's entries on DIR,
-# normalized and sorted (a duplicated entry therefore shows up twice, which is
-# exactly what makes a repeat run detectable as not-yet-idempotent).
+# normalized and sorted (a duplicated entry shows up twice, which is what makes
+# a repeat run detectable as not-yet-idempotent).
 picrophone_socket_dir_acl_current() {
   local dir="$1" invoker="$2" entry principal perms
   while IFS= read -r entry; do
@@ -774,8 +747,7 @@ picrophone_socket_dir_acl_current() {
 }
 
 # picrophone_socket_dir_acl_strip DIR INVOKER: deletes every ACL entry DIR
-# carries for INVOKER (there should be none, or exactly the two this launcher
-# adds) and leaves every other principal alone. Descending index order,
+# carries for INVOKER, leaving other principals alone. Descending index order,
 # because deleting an entry renumbers the ones after it.
 picrophone_socket_dir_acl_strip() {
   local dir="$1" invoker="$2" index
@@ -788,9 +760,9 @@ picrophone_socket_dir_acl_strip() {
 }
 
 # picrophone_socket_dir_acl_apply DIR: makes DIR carry exactly the entries
-# picrophone_socket_dir_acl_specs lists for the invoking user. A repeat run is
-# a no-op rather than another pair of entries, so successive and concurrent
-# sessions converge on the same grant instead of accumulating duplicates.
+# picrophone_socket_dir_acl_specs lists for the invoking user. A repeat run is a
+# no-op, so successive and concurrent sessions converge instead of accumulating
+# duplicates.
 picrophone_socket_dir_acl_apply() {
   local dir="$1" invoker current spec
   invoker="$(id -un)"
@@ -807,13 +779,11 @@ picrophone_socket_dir_acl_apply() {
   done < <(picrophone_socket_dir_acl_specs)
 }
 
-# picrophone_socket_dir_acl_conflict DIR INVOKER: prints every allow entry
-# that would give anyone other than 'pi' or INVOKER reach into DIR --
-# traversal (list/search/execute), a write-ish grant, or inheritance into the
-# children created there. A file_inherit entry applies to future children
-# generally, so such an entry is refused rather than chmod'd: DIR has to stay
-# a dedicated single-user directory for the grant above to mean what this
-# launcher thinks it means.
+# picrophone_socket_dir_acl_conflict DIR INVOKER: prints every allow entry that
+# would give anyone other than 'pi' or INVOKER reach into DIR -- traversal, a
+# write-ish grant, or inheritance into the children created there. Such an entry
+# is refused rather than chmod'd: DIR has to stay a dedicated single-user
+# directory for the grant above to mean what this launcher thinks it means.
 picrophone_socket_dir_acl_conflict() {
   local dir="$1" invoker="$2" entry principal perms token
   local -a tokens=()
@@ -842,13 +812,10 @@ picrophone_socket_dir_acl_conflict() {
 }
 
 # prepare_picrophone_socket_dir DIR [VOICE]: creates DIR (pi-owned, mode 0700)
-# and, when VOICE is 1 (this launch carries --voice), grants
-# the invoking user the two ACL entries above. Every failure says what to do
-# about it; a VOICE launch then returns non-zero so the caller refuses to
-# start voice input on a socket Picrophone.app could never reach, while a
-# non-voice launch keeps the older warn-and-continue behaviour and never
-# touches DIR's ACLs at all -- so a session that needs no voice can neither
-# add nor remove the entries a concurrent voice session depends on.
+# and, when VOICE=1, grants the invoking user the two ACL entries above. A VOICE
+# launch returns non-zero on failure so the caller refuses to start voice input
+# on a socket Picrophone.app could never reach; a non-voice launch warns and
+# continues, and never touches DIR's ACLs at all.
 prepare_picrophone_socket_dir() {
   local dir="$1" voice="${2:-0}" conflict
   local prefix="warning" consequence=""
@@ -925,28 +892,12 @@ if [ "$(uname -s)" = "Darwin" ]; then
   fi
 fi
 
-# helm's own config/cache/data dirs (the HELM_* set_vars in BOTH base
-# profiles -- see lib-common.sh's constants) plus, on a first launch, the
-# repositories.yaml that gives helm a repository definition for every
-# http(s) repo this repository's Chart.lock files name. Without it, `helm
-# dependency build` (which agent-validate runs for every chart that
-# declares dependencies) fails with "no repository definition for ..." for
-# a chart whose subchart lives on a chart repo, e.g. the bjw-s library
-# chart. Idempotent: an existing repositories.yaml is never rewritten.
-# Persona-independent on purpose -- what breaks without it (helm deriving
-# its config from the sandbox's $HOME) is a property of the sandbox, not
-# of a profile, so there is no dm skip here.
 helm_seed_repositories "$HELM_CHARTS_DIR"
 
 # --- Live file sharing: grant, then record what was granted ---------------
-# Every path in $SHARE_PATHS was already checked (share_path_check, see
-# above) before any per-run state was even created. Granted in order
-# (workdir first); if any grant fails partway through, everything
-# granted so far this launch is released again (best-effort,
-# interactive sudo allowed -- this launcher still has a controlling
-# terminal at this point in both foreground and detached mode) before
-# exiting non-zero, so a failed launch never leaves a half-shared
-# workdir/extra behind.
+# Every path in $SHARE_PATHS passed share_path_check before any per-run state
+# existed. Grants happen in order (workdir first); a partial failure releases
+# everything this launch granted before exiting non-zero.
 echo "==> Live-sharing ${#SHARE_PATHS[@]} path(s) with 'pi': ${SHARE_PATHS[*]}" >&2
 GRANTED_PATHS=()
 for share_path in "${SHARE_PATHS[@]}"; do
@@ -960,16 +911,13 @@ for share_path in "${SHARE_PATHS[@]}"; do
   fi
   GRANTED_PATHS+=("$share_path")
 done
-# Recorded AFTER every grant succeeds (merging -- deduping -- with
-# whatever was already recorded for this run name, e.g. across a
-# `--resume` relaunch), so a run's shared-paths file never lists a path
-# that didn't actually get granted.
+# Recorded only after every grant succeeds (merged and deduped with what the
+# run name already recorded, e.g. across a --resume relaunch), so the file never
+# lists a path that was not actually granted.
 share_record_paths "$RUN_DIR" "${SHARE_PATHS[@]}"
 share_write_workdir_path "$RUN_DIR" "$WORKDIR"
-# The profile flag is recorded alongside the paths so sibling scripts that
-# reuse this run's setup (shell.sh) resolve the SAME per-profile agent dir
-# and make the same profile-specific decisions instead of assuming work
-# (lib-common.sh's profile_flag_read falls back to "work" when absent).
+# The profile flag is recorded alongside the paths so shell.sh resolves the
+# SAME per-profile agent dir instead of assuming work.
 profile_flag_write "$RUN_DIR" "$PROFILE_FLAG"
 
 echo "    building pi-extra-extensions/pi-extra-skills..." >&2
@@ -1008,16 +956,15 @@ for clone_path in "${CLONE_PATHS[@]:-}"; do
   [ -n "$clone_path" ] || continue
   EXTRA_GEN_ARGS+=(--add "$clone_path")
 done
-# Secret NAMES (never values) -- see ALLOW_VAR_ARGS's own comment above.
-# Guarded on a non-empty array so an empty launch never slips a stray empty
-# argument into gen-profile.sh's argv.
+# Secret NAMES (never values), guarded on a non-empty array so an empty launch
+# never slips a stray empty argument into gen-profile.sh's argv.
 if [ "${#ALLOW_VAR_ARGS[@]}" -gt 0 ]; then
   EXTRA_GEN_ARGS+=("${ALLOW_VAR_ARGS[@]}")
 fi
 
 if [ "$DETACHED_FLAG" != "1" ]; then
   # --- Foreground mode: approval helper and nono share this process's
-  # lifetime. ---------------------------------------------------------
+  # lifetime.
   INFO_FILE="$(mktemp -u)"
   HELPER_PID=""
   VOICE_HELPER_PID=""
@@ -1044,10 +991,10 @@ if [ "$DETACHED_FLAG" != "1" ]; then
   trap stop_helper EXIT
 
   # --- Voice: the host-side launch helper (macOS, --voice only) ---------
-  # Picrophone.app cannot be started from inside the sandbox, so the helper
-  # runs as the invoking user on a private per-session socket, and the
-  # generated profile gets connect access to exactly that socket. Its token
-  # reaches `pi` through the environment only -- never argv, never a log.
+  # The sandbox cannot start Picrophone.app, so the helper runs as the invoking
+  # user on a private per-session socket and the generated profile gets connect
+  # access to exactly that socket. Its token reaches `pi` through the environment
+  # only -- never argv, never a log.
   if [ "$VOICE_FLAG" = "1" ]; then
     VOICE_LAUNCH_HELPER_BIN="$(resolve_stack_bin PI_STACK_VOICE_LAUNCH_HELPER_BIN voice-launch-helper)"
     VOICE_APP_BUNDLE="$EXTRA_EXT_PATH/node_modules/picrophone-darwin/bin/Picrophone.app"
@@ -1083,10 +1030,9 @@ if [ "$DETACHED_FLAG" != "1" ]; then
   HELPER_PID=$!
   for _ in $(seq 1 50); do
     [ -s "$INFO_FILE" ] && break
-    # The helper now fails loudly (non-zero exit, no silent deny-all
-    # fallback) when `--ui auto` can't find a usable prompter -- most
-    # commonly over SSH with no tmux session to talk to. Detect that exit
-    # immediately instead of waiting out the whole poll loop first.
+    # The helper exits non-zero when `--ui auto` finds no usable prompter,
+    # most commonly over SSH with no tmux. Detect that exit instead of waiting
+    # out the poll loop.
     if ! kill -0 "$HELPER_PID" 2>/dev/null; then
       echo "error: approval helper (pid $HELPER_PID) exited before writing its startup info file -- see its stderr output above for why. Over SSH/headless, it requires tmux: start tmux first (e.g. 'tmux new -s pi'), then run this command from inside that tmux session (so \$TMUX is set)." >&2
       exit 1
@@ -1101,9 +1047,8 @@ if [ "$DETACHED_FLAG" != "1" ]; then
 
   echo "==> Generating the nono profile..." >&2
   TMP_PROFILE="$(mktemp)"
-  # $FIXED_PI_HOME, /tmp, and every resolved shell-environment grant are
-  # already in EXTRA_GEN_ARGS, above -- shared with the --detached branch
-  # further down, nothing hardcoded or foreground-only left here.
+  # $FIXED_PI_HOME, /tmp and every shell-environment grant are already in
+  # EXTRA_GEN_ARGS, shared with the --detached branch below.
   "$GEN_PROFILE_SH" --base "$BASE_PROFILE" --out "$TMP_PROFILE" \
     --webhook-url "$WEBHOOK_URL" --workdir "$WORKDIR" --state-dir "$STATE_DIR" \
     "${EXTRA_GEN_ARGS[@]}" "${READ_ROOT_ARGS[@]}" "${EXEC_DIR_ARGS[@]}" "${VOICE_GEN_ARGS[@]}"
@@ -1128,11 +1073,10 @@ if [ "$DETACHED_FLAG" != "1" ]; then
   [ "$RESUME_FLAG" = "1" ] && PAYLOAD_ARGS+=(--resume)
 
   echo "==> Starting nono as 'pi' (session: $SESSION_NAME, nono HOME: $HOME, payload HOME: $PI_USER_HOME)..." >&2
-  # The outer wrapper deliberately does NOT touch HOME: `sudo -u pi` does
-  # not reset $HOME on its own, so nono inherits whatever HOME this
-  # launcher has (the invoking user's -- host-side code above still needs
-  # it, and nono's own protected roots must stay where they already are).
-  # Only the payload's HOME is rewritten, inside PAYLOAD_ARGS above.
+  # The outer wrapper deliberately does NOT touch HOME: `sudo -u pi` does not
+  # reset it, so nono inherits the invoking user's, which host-side code needs
+  # and which keeps nono's own protected roots where they already are. Only the
+  # payload's HOME is rewritten, in PAYLOAD_ARGS above.
   sudo -u pi --preserve-env="$PRESERVE_LIST" -- \
     sh -c "cd \"\$1\"; shift; export PATH=\"${EXTRA_PATH:+$EXTRA_PATH:}\$PATH\"; exec \"\$@\"" sh "$WORKDIR" \
     "$NONO_BIN" "${NONO_ARGS[@]}" "${PAYLOAD_ARGS[@]}"
@@ -1145,18 +1089,14 @@ sudo -v
 SUPERVISOR_SCRIPT="$RUN_DIR/supervisor.sh"
 TMP_SUPERVISOR="$(mktemp)"
 GEN_ARGS_QUOTED="$(printf '%q ' "${EXTRA_GEN_ARGS[@]}" "${READ_ROOT_ARGS[@]}" "${EXEC_DIR_ARGS[@]}")"
-# Precomputed as plain strings (rather than inline conditionals inside the
-# heredoc below) so the generated script never needs a conditional
-# line-continuation -- much easier to get right than juggling printf/
-# backslash escaping inside an already-escaped heredoc.
+# Precomputed as plain strings so the generated supervisor heredoc never needs
+# a conditional line-continuation.
 NONO_RUN_EXTRA_FLAGS=""
 [ "$AUDIT_FLAG" = "1" ] && NONO_RUN_EXTRA_FLAGS=" --audit-integrity"
 PI_RESUME_SUFFIX=""
 [ "$RESUME_FLAG" = "1" ] && PI_RESUME_SUFFIX=" --resume"
-# GO_ENV_EXPORTS: the Go toolchain env lines for the generated supervisor,
-# empty under --profile dm (which declares no Go toolchain at all -- same
-# work-only condition as this script's own foreground exports above), so
-# both modes stay consistent.
+# GO_ENV_EXPORTS: Go toolchain env lines for the generated supervisor, empty
+# under --profile dm (no Go toolchain), same condition as the foreground path.
 GO_ENV_EXPORTS=""
 if [ "$PROFILE_FLAG" != "dm" ]; then
   GO_ENV_EXPORTS="export GOCACHE=\"$GO_CACHE_DIR\"
@@ -1174,16 +1114,13 @@ TMP_PROFILE="\$(mktemp)"
 cp "\$TMP_PROFILE" "$RUN_DIR/profile.json"
 rm -f "\$TMP_PROFILE"
 
-# NOTE: HOME is deliberately NOT assigned here (unlike
-# PI_CODING_AGENT_DIR/XDG_STATE_HOME/... below). This nono process must
-# keep inheriting the invoking user's HOME, because nono protects BOTH
-# its legacy \$HOME/.nono root and its current \$XDG_STATE_HOME/nono root:
-# exporting HOME="$PI_USER_HOME" here would create the legacy protected
-# root /var/lib/pi/.nono (/private/var/lib/pi/.nono on macOS), which
-# overlaps system_read_macos' /private/var grant and makes nono refuse to
-# initialize. The payload wrapper on the nono command below assigns
-# HOME="$PI_USER_HOME" to the pi process itself only -- see
-# IMPLEMENTERS.md's "Sandbox HOME and the Go toolchain env" section.
+# NOTE: HOME is deliberately NOT assigned here (unlike the exports below).
+# This nono process must keep inheriting the invoking user's HOME, because nono
+# protects BOTH its legacy \$HOME/.nono root and its current
+# \$XDG_STATE_HOME/nono root: exporting HOME="$PI_USER_HOME" here would create
+# the legacy protected root /var/lib/pi/.nono, which overlaps
+# system_read_macos' /private/var grant and makes nono refuse to initialize. The
+# payload wrapper on the nono command below assigns HOME to the pi process only.
 export PATH="${EXTRA_PATH:+$EXTRA_PATH:}\$PATH"
 export PI_CODING_AGENT_DIR="$AGENT_DIR"
 export XDG_STATE_HOME="$NONO_STATE_DIR"
@@ -1204,16 +1141,14 @@ sudo -u pi chmod +x "$SUPERVISOR_SCRIPT"
 rm -f "$TMP_SUPERVISOR"
 
 # --- 2. wrapper.sh (invoking-user-owned, runs as the invoking user) ----
-# HELPER_STATE_DIR: a fresh, invoking-user-owned, invoking-user-writable
-# scratch dir for the helper's --info-file (contains the bearer token --
-# removed again once the helper is stopped). Deliberately NOT under
-# $RUN_DIR (pi-owned, not writable by the invoking user).
+# HELPER_STATE_DIR: a fresh, invoking-user-owned scratch dir for the helper's
+# --info-file (which holds the bearer token, removed once the helper stops).
+# Deliberately NOT under $RUN_DIR, which is pi-owned.
 HELPER_STATE_DIR="$(mktemp -d "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/pi-sandbox-helper.XXXXXX")"
 HELPER_INFO_FILE="$HELPER_STATE_DIR/approval-helper-info.json"
 WRAPPER_FAIL_MARKER="$HELPER_STATE_DIR/wrapper.failed"
-# WRAPPER_LOG lives OUTSIDE HELPER_STATE_DIR (which gets rm -rf'd by the
-# wrapper once the helper is stopped) so it survives for the user to
-# inspect after the detached session ends.
+# WRAPPER_LOG lives OUTSIDE HELPER_STATE_DIR (rm -rf'd by the wrapper) so it
+# survives for the user to inspect after the detached session ends.
 WRAPPER_LOG="$(mktemp --suffix=.log "${TMPDIR:-/tmp}/pi-sandbox-wrapper-$SESSION_NAME.XXXXXX")"
 WRAPPER_SCRIPT="$HELPER_STATE_DIR/wrapper.sh"
 
@@ -1246,13 +1181,9 @@ sudo -u pi --preserve-env="$PRESERVE_LIST" -- \\
   bash -c 'exec bash "\$1" "\$2" >"\$3" 2>&1 </dev/null' bash \\
   "$SUPERVISOR_SCRIPT" "\$WEBHOOK_URL" "$RUN_DIR/supervisor.log"
 
-# Release every live-shared path recorded for this run, now that the
-# supervisor (and so the nono session it started) has exited --
-# --noninteractive, since this wrapper has no controlling terminal to
-# prompt on at this point (it was started via setsid, detached from the
-# launcher). A failure here is logged to this wrapper's own log (not
-# fatal to the wrapper itself) and points at \`nix run .#stop\` to finish
-# the job.
+# Release every live-shared path recorded for this run, now that the session
+# has exited --noninteractive, since this wrapper has no controlling terminal to
+# prompt on. A failure is logged and points at $(nix run .#stop).
 export PERSONAL_MONOREPO_LOCATION="$PERSONAL_MONOREPO_LOCATION"
 # shellcheck source=lib-common.sh
 # shellcheck disable=SC1091

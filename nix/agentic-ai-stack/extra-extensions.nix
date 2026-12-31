@@ -1,3 +1,4 @@
+# LARGE-FILE: This file exceeds 500 lines.
 {
   pkgs,
   # Extensions to run autoPatchelf on (see "Native binaries" above). Names are
@@ -8,11 +9,9 @@
 let
   inherit (pkgs) lib;
 
-  # autoPatchelf rewrites ELF interpreters/RPATHs, so it only makes sense
-  # (and only works: on Darwin its "dynamic linker" is /usr/lib/dyld, a
-  # Mach-O file, which fails with "ELFError: Magic number does not match")
-  # when building for Linux. On Darwin the npm install already selects
-  # darwin prebuilds, so the whole patching step is skipped.
+  # autoPatchelf rewrites ELF interpreters/RPATHs, so it only applies to Linux
+  # (on Darwin its "dynamic linker" is a Mach-O file, which fails with
+  # "ELFError: Magic number does not match"); darwin prebuilds need no patching.
   isLinux = pkgs.stdenv.hostPlatform.isLinux;
 
   npmDepsHash = "sha256-mmSwZLvNOPuRzsrHvjFOilGS4q3x3WurN41pqEKjHKc=";
@@ -366,13 +365,11 @@ let
     }
   '';
 
-  # picrophone's `picrophone tts` playback diagnostics. speak() pipes the text to
-  # the synth on stdin and treated exit, close and error alike as success while
-  # ignoring stderr, so a silent engine failure read as a reply that played. The
-  # installPhase below writes this file beside picrophone's mac.ts, which wires it
-  # to the tts child; the `picrophone-tts-diagnostics` check runs this exact text.
-  # No imports and no template literals: mac.ts injects the sinks, so the decision
-  # logic stays deterministic under `node --test`.
+  # picrophone's `picrophone tts` playback diagnostics. The installPhase writes
+  # this file beside picrophone's mac.ts, which wires it to the tts child; the
+  # `picrophone-tts-diagnostics` check runs this exact text. No imports and no
+  # template literals: mac.ts injects the sinks, so the decision logic stays
+  # deterministic under `node --test`.
   picrophoneTtsDiagnostics = ''
     // Playback diagnostics for the `picrophone tts` child. The spoken text travels
     // on stdin, so the exit status, a signal and a bounded stderr tail are the only
@@ -556,14 +553,13 @@ let
     }
   '';
 
-  # picrophone's wake phrases. Each spoken utterance has to carry one of them
-  # before it reaches the agent; the words after it are the utterance. The
-  # installPhase below writes this file beside mac.ts, and the
-  # `picrophone-wake-phrases` check runs this exact text under `node --test`.
+  # picrophone's wake phrases. Each spoken utterance carries one of them before
+  # it reaches the agent; the words after it are the utterance. The installPhase
+  # writes this file beside mac.ts, and the `picrophone-wake-phrases` check runs
+  # this exact text under `node --test`.
   #
-  # Nothing here knows about pi, the socket or the audio: it is the decision
-  # logic alone, which is what makes it testable without a process.
-  # No template literals or `${` anywhere, so nothing here needs Nix escaping.
+  # Nothing here knows about pi, the socket or the audio: it is the decision logic
+  # alone. No template literals or `${` anywhere, so nothing needs Nix escaping.
   picrophoneWakePhrases = ''
     // Wake-phrase detection for spoken utterances.
     //
@@ -704,14 +700,12 @@ let
     }
   '';
 
-  # picrophone's one spoken acknowledgment per thinking turn. Upstream looped a
-  # hum for the whole wait; a single short word does the same job without an
-  # endless sound. The installPhase below writes this file beside mac.ts, and
-  # the `picrophone-ack-timer` check runs this exact text under `node --test`.
+  # picrophone's one spoken acknowledgment per thinking turn. The installPhase
+  # writes this file beside mac.ts, and the `picrophone-ack-timer` check runs this
+  # exact text under `node --test`.
   #
-  # The phrase itself is spoken by the caller through the same queue as the
-  # reply, which is what keeps two sounds from overlapping; this module owns only
-  # the race between the timer and the reply.
+  # The caller speaks the phrase through the same queue as the reply; this module
+  # owns only the race between the timer and the reply.
   # No template literals or `${` anywhere, so nothing here needs Nix escaping.
   picrophoneAckTimer = ''
     // One spoken acknowledgment per thinking turn.
@@ -794,15 +788,12 @@ let
   '';
 
   # picrophone's conversational follow-up window. Ordinary speech needs no wake
-  # phrase for one minute after a reply's playback finished, because a
-  # conversational follow-up is the common next utterance. The installPhase
-  # below writes this file beside mac.ts, and the
-  # `picrophone-follow-up-window` check runs this exact text under `node --test`.
+  # phrase for one minute after a reply's playback finished. The installPhase
+  # writes this file beside mac.ts, and the `picrophone-follow-up-window` check runs
+  # this exact text under `node --test`.
   #
-  # The module owns only when the window is open; what opens it (a reply, never
-  # an acknowledgment) and what closes it (a new turn, a barge-in, voice off) is
-  # index.ts's business.
-  # No template literals or `${` anywhere, so nothing here needs Nix escaping.
+  # The module owns only when the window is open; index.ts decides what opens and
+  # closes it. No template literals or `${` anywhere, so nothing needs Nix escaping.
   picrophoneFollowUpWindow = ''
     // The window after a reply in which spoken input needs no wake phrase.
     //
@@ -884,11 +875,10 @@ let
   # picrophone's system-engine voice settings. `picrophone.json`'s `tts.system`
   # carries the AVSpeech voice identifier and the speaking rate as a factor of the
   # engine's own default; this resolves them (and the wake phrases) so an older or
-  # hand-edited file keeps working, and nothing here ever trusts a value the
-  # schema would have rejected. The
-  # installPhase below writes this file beside mac.ts, and the
-  # `picrophone-voice-settings` check runs this exact text under `node --test`.
-  # No template literals or `${` anywhere, so nothing here needs Nix escaping.
+  # hand-edited file keeps working. The installPhase writes this file beside
+  # mac.ts, and the `picrophone-voice-settings` check runs this exact text under
+  # `node --test`. No template literals or `${` anywhere, so nothing needs Nix
+  # escaping.
   picrophoneVoiceConfig = ''
     // Voice settings resolved from picrophone.json.
     //
@@ -1001,17 +991,15 @@ let
     }
   '';
 
-  # picrophone's speech output. A sandboxed `pi` cannot run the synth, so
-  # speak() asks the launcher's host helper to run `picrophone tts` as the
-  # invoking user with the text on the child's stdin. The installPhase below
-  # writes this file beside picrophone's mac.ts, which drives it exactly like the
-  # child process it replaces; the `picrophone-tts-playback` check runs this exact
-  # text under `node --test`.
+  # picrophone's speech output. A sandboxed `pi` cannot run the synth, so speak()
+  # asks the launcher's host helper to run `picrophone tts` as the invoking user
+  # with the text on the child's stdin. The installPhase writes this file beside
+  # mac.ts, which drives it like the child process it replaces; the
+  # `picrophone-tts-playback` check runs this exact text under `node --test`.
   #
   # The spoken text leaves the process in exactly one place, the authenticated
-  # request body: it is never in argv, never in the helper's environment, never
-  # in a log line and never in an error.
-  # No template literals anywhere, so nothing here needs Nix escaping.
+  # request body: never argv, never the environment, never a log line, never an
+  # error. No template literals anywhere, so nothing needs Nix escaping.
   picrophoneTtsPlayback = ''
     // Speech output through the host-side voice helper.
     //
@@ -1237,21 +1225,18 @@ let
 
       # ---- Source patches -------------------------------------------------
       # Applied to the RESOLVED package, after the copy above: entirely
-      # post-cache, so npmDepsHash and package-lock.json are untouched (only a
-      # dependency change moves them). Each patch is followed by a grep
-      # assertion on the patched text, so an extension version bump that
-      # changes the source fails this build rather than silently no-op-ing.
+      # post-cache, so npmDepsHash and package-lock.json are untouched. Each patch
+      # is followed by a grep assertion on the patched text, so an extension version
+      # bump that changes the source fails this build rather than silently no-op-ing.
 
       # @gotgenes/pi-subagents-worktrees: cleanupWorktree() commits a subagent
-      # worktree with `git add -A`, which respects .gitignore. This repo
-      # gitignores .agent/ (agent-validate's bookkeeping), so the validation
-      # artifact .agent/validated.json never made it into the branch commit --
-      # and agent-stage reads that artifact FROM the branch, so its own checks
-      # could never pass. Force-add it directly after stageAll(), before the
-      # commit. runGit throws on a non-zero git exit, hence the try/catch:
-      # absent is fine (a no-changes worktree is removed without committing).
-      # The needle appears exactly once at v0.3.3 -- commitStaged's hook-retry
-      # path uses stageAll(worktreePath), a different parameter name.
+      # worktree with `git add -A`, which respects .gitignore. This repo gitignores
+      # .agent/, so agent-validate's validated.json never reached the branch commit
+      # and agent-stage reads that artifact FROM the branch. Force-add it after
+      # stageAll(), before the commit. runGit throws on a non-zero exit, hence the
+      # try/catch: absent is fine (a no-changes worktree is removed uncommitted).
+      # The needle appears once at v0.3.3 -- commitStaged's hook-retry path uses
+      # stageAll(worktreePath).
       #
       # NOTE: the insertion below sits 2 spaces deeper than the file it lands
       # in. Nix strips this phase's own indentation from every line, so the
@@ -1280,10 +1265,9 @@ let
 
       # ---- picrophone: startup diagnostics for the `open` launch -----------
       # `open` detaches Picrophone.app and exits at once, so a Launch Services
-      # refusal, a spawn failure or an app that never dials back left voice mode
+      # refusal, a spawn failure or an app that never dials back leaves voice mode
       # on "starting…" with no reason. The module comes from
-      # picrophoneOpenDiagnostics above (run by the `picrophone-open-diagnostics`
-      # check); mac.ts only gets the one-line wiring edits below.
+      # picrophoneOpenDiagnostics above; mac.ts only gets the wiring edits below.
       macDir="$out/node_modules/picrophone/extension/voice/native"
       macTs="$macDir/mac.ts"
       cp ${pkgs.writeText "open-diagnostics.mjs" picrophoneOpenDiagnostics} "$macDir/open-diagnostics.mjs"
@@ -1392,15 +1376,11 @@ let
       }
 
       # ---- picrophone: playback diagnostics for the tts child --------------
-      # The synth used to run INSIDE the sandbox and its stderr was ignored, so a
-      # synth that exits nonzero, dies on a signal or wedges until the safety cap
-      # read as a reply that had played. The playback itself now belongs to the
-      # host helper (see the tts-playback patch below): what stays here is the
-      # outcome reporting, one warning per failed utterance. The module comes from
-      # picrophoneTtsDiagnostics above (run by the `picrophone-tts-diagnostics`
-      # check); mac.ts only gets the wiring edits below, and the warning travels
-      # back through the TTS provider that started the utterance
-      # (SpeakOptions.warn) to Pi's UI.
+      # The playback belongs to the host helper (see the tts-playback patch below);
+      # what stays here is the outcome reporting, one warning per failed utterance.
+      # The module comes from picrophoneTtsDiagnostics above; mac.ts only gets the
+      # wiring edits below, and the warning travels back through the TTS provider
+      # that started the utterance (SpeakOptions.warn) to Pi's UI.
       cp ${pkgs.writeText "tts-diagnostics.mjs" picrophoneTtsDiagnostics} "$macDir/tts-diagnostics.mjs"
 
       substituteInPlace "$macTs" \
@@ -1527,8 +1507,7 @@ let
         exit 1
       }
 
-      # The synth itself never runs in the sandbox any more: speak() builds no
-      # command line of its own.
+      # The synth never runs in the sandbox: speak() builds no command line.
       ! grep -Fq 'args.push("--voice", opts.voiceId);' "$macTs" || {
         echo "ERROR: extra-extensions.nix: mac.ts still builds the tts command line inside the sandbox." >&2
         exit 1
@@ -1664,7 +1643,7 @@ let
         }
       done
 
-      # The hum is gone, not merely unused: nothing starts or stops one any more.
+      # Nothing starts or stops a hum.
       ! grep -Fq 'cues?.hum()' "$indexTs" || {
         echo "ERROR: extra-extensions.nix: index.ts still starts the hum." >&2
         exit 1

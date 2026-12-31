@@ -12,18 +12,14 @@ import (
 )
 
 const (
-	// defaultPromptTimeout must stay comfortably BELOW the
-	// `network.approval_backends.dialog.timeout_secs` value the nono
-	// profile sets for the webhook backend (see profiles/work.base.json)
-	// -- 55s here, 60s there -- so the helper
-	// always resolves (even to a deny) and logs a reason before nono's own
-	// webhook call times out and gives up waiting on it.
+	// defaultPromptTimeout stays below the profiles' dialog timeout_secs
+	// (60s), so the helper always logs a reason before nono gives up.
 	defaultPromptTimeout = 55 * time.Second
 	defaultDenyCacheTTL  = 30 * time.Second
 )
 
 // inflightPrompt lets concurrent requests for the same host:port share one
-// in-progress prompt instead of each popping their own dialog.
+// prompt.
 type inflightPrompt struct {
 	done   chan struct{}
 	result decision
@@ -43,10 +39,8 @@ type approvalServer struct {
 	denyExpiry    map[string]time.Time
 	sessionGrants map[string]bool
 
-	// onJoinInFlight, if non-nil, is invoked (test-only hook) immediately
-	// after releasing s.mu and right before blocking on <-existing.done,
-	// i.e. once a caller has observed it is joining an already in-flight
-	// prompt rather than starting its own. No effect on behaviour when nil.
+	// onJoinInFlight is a test-only hook run when a caller joins an in-flight
+	// prompt instead of starting its own.
 	onJoinInFlight func()
 }
 
@@ -70,8 +64,7 @@ func (s *approvalServer) expectedPath() string {
 }
 
 func (s *approvalServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// Wrong path: 404 and log nothing at all -- this path segment IS the
-	// bearer token, so even an access-log line would risk leaking it.
+	// A 404 logs nothing: this path segment IS the bearer token.
 	if r.URL.Path != s.expectedPath() {
 		w.WriteHeader(http.StatusNotFound)
 		return
@@ -109,11 +102,6 @@ func hostPortKey(host string, port int) string {
 	return fmt.Sprintf("%s:%d", host, port)
 }
 
-// decide resolves one approval request to a decision, applying (in
-// order): the per-host granted_session cache (kept for the helper's whole
-// lifetime), the per-host:port deny cache (expires after denyCacheTTL),
-// and in-flight prompt dedupe, before falling back to showing a new
-// prompt.
 func (s *approvalServer) decide(ctx context.Context, info capabilityInfo) decision {
 	key := hostPortKey(info.Host, info.Port)
 
@@ -160,18 +148,14 @@ func (s *approvalServer) decide(ctx context.Context, info capabilityInfo) decisi
 	return result
 }
 
-// promptAndResolve shows one prompt, bounded by promptTimeout, and maps
-// the user's choice (or a UI failure/timeout) onto a decision. Never
-// returns "granted"/"granted_session" on error -- fail closed.
 func (s *approvalServer) promptAndResolve(parentCtx context.Context, info capabilityInfo) decision {
 	ctx, cancel := context.WithTimeout(parentCtx, s.promptTimeout)
 	defer cancel()
 
 	choice, err := s.prompter.Prompt(ctx, info)
 	if err != nil {
-		// Never log the token -- hostPortKey/info/err here never include it
-		// (the token only ever appears in the URL path, which ServeHTTP
-		// never passes into this method).
+		// Fail closed. Nothing logged here carries the token: it lives only
+		// in the URL path, which never reaches this method.
 		reason := "approval UI error"
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			reason = "approval UI timed out"

@@ -197,10 +197,8 @@ if [ "$DRY_RUN" = "1" ]; then
   exit 0
 fi
 
-# PROFILE_FLAG/AGENT_DIR: follow the run's own recorded profile (see this
-# script's header comment). Read here -- after the --dry-run exit --
-# because it is a `sudo -u pi cat` behind lib-common.sh's
-# profile_flag_read.
+# Follow the run's own recorded profile. Read after the --dry-run exit,
+# since profile_flag_read is a `sudo -u pi cat`.
 PROFILE_FLAG="$(profile_flag_read "$RUN_DIR")"
 AGENT_DIR="$(agent_dir_for "$PROFILE_FLAG")"
 
@@ -208,14 +206,9 @@ if [ "$PROFILE_FLAG" != "dm" ]; then
   sudo -u pi mkdir -p "$NIX_COMMAND_HOME"
 fi
 
-# helm's config/cache/data dirs and (only if absent) the seeded
-# repositories.yaml -- the same helm_seed_repositories call start-agent.sh
-# makes, repeated here for the same /tmp-sweep reason as
-# NIX_COMMAND_HOME above: a shell whose helm has nowhere writable to keep
-# its config (and no repository definition for this repository's charts)
-# can't run `helm dependency build` either. Persona-INDEPENDENT, unlike
-# NIX_COMMAND_HOME above: both base profiles carry the HELM_* set_vars,
-# so there is no dm skip for it.
+# helm's config/cache/data dirs and the seeded repositories.yaml, repeated
+# here so a /tmp sweep can't leave this shell's helm without a config. No dm
+# skip: both base profiles carry the HELM_* set_vars.
 helm_seed_repositories "$HELM_CHARTS_DIR"
 
 if ! sudo -u pi test -f "$RUN_PROFILE"; then
@@ -228,10 +221,8 @@ if nono_session_running "$NONO_BIN" "$STATE_DIR" "$SESSION_NAME"; then
   exit 1
 fi
 
-# --- Live file sharing: re-share this run's recorded workdir/--add/
-# --clone paths for the lifetime of this shell session too -- share_grant
-# is idempotent, so this is harmless even while the run's own main
-# session already has the same paths granted. --------------------------
+# Re-share this run's recorded workdir/--add/--clone paths for the shell's
+# lifetime; share_grant is idempotent alongside the run's own main session.
 WORKDIR="$(share_read_workdir_path "$RUN_DIR")"
 if [ -z "$WORKDIR" ]; then
   echo "error: run '$NAME' has no recorded workdir (missing $RUN_DIR/workdir-path) -- start it with start-agent first" >&2
@@ -271,10 +262,8 @@ for shared_path in "${SHARED_PATHS[@]}"; do
   GRANTED_PATHS+=("$shared_path")
 done
 
-# --- Approval helper: this shell gets its OWN helper, independent of the
-# run's own pi session/helper -- started exactly like start-agent.sh's
-# foreground mode, as you (the invoking user), so --ui auto's
-# tmux fallback can reach your terminal. -----------------------------
+# This shell gets its own approval helper, started like start-agent.sh's
+# foreground mode, so --ui auto's tmux fallback can reach your terminal.
 INFO_FILE="$(mktemp -u)"
 HELPER_PID=""
 # shellcheck disable=SC2329
@@ -295,10 +284,9 @@ trap stop_helper EXIT
 HELPER_PID=$!
 for _ in $(seq 1 50); do
   [ -s "$INFO_FILE" ] && break
-  # The helper fails loudly (non-zero exit, no silent deny-all fallback)
-  # when `--ui auto` can't find a usable prompter -- most commonly over
-  # SSH with no tmux session to talk to. Detect that exit immediately
-  # instead of waiting out the whole poll loop first.
+  # The helper exits non-zero when `--ui auto` finds no usable prompter,
+  # most commonly over SSH with no tmux. Detect that exit instead of
+  # waiting out the poll loop.
   if ! kill -0 "$HELPER_PID" 2>/dev/null; then
     echo "error: approval helper (pid $HELPER_PID) exited before writing its startup info file -- see its stderr output above for why. Over SSH/headless, it requires tmux: start tmux first (e.g. 'tmux new -s pi'), then run this command from inside that tmux session (so \$TMUX is set)." >&2
     exit 1
@@ -311,27 +299,21 @@ if [ ! -s "$INFO_FILE" ]; then
 fi
 WEBHOOK_URL="$("$JQ_BIN" -r .url "$INFO_FILE")"
 
-# write_as_pi: pipes $2's contents into a pi-owned file at $1 -- mirrors
-# start-agent.sh's own helper of the same name/shape
-# (duplicated minimally here rather than factored into lib-common.sh,
-# matching their own precedent of keeping this kind of per-script
-# duplication local).
+# write_as_pi pipes $2's contents into a pi-owned file at $1, mirroring
+# start-agent.sh's helper of the same name.
 write_as_pi() {
   # shellcheck disable=SC2024
   sudo -u pi tee "$1" <"$2" >/dev/null
 }
 
 RUN_PROFILE_JSON="$(mktemp)"
-# shellcheck disable=SC2024 # intentional: the redirect (opening
-# RUN_PROFILE_JSON for writing) runs as the invoking user, who already
-# has write access to this mktemp-created scratch file -- only `cat`'s
-# read of the pi-owned $RUN_PROFILE needs to run as `pi`.
+# The redirect runs as the invoking user, who owns this mktemp file; only
+# `cat`'s read of the pi-owned $RUN_PROFILE runs as `pi`.
+# shellcheck disable=SC2024
 sudo -u pi cat "$RUN_PROFILE" >"$RUN_PROFILE_JSON"
 
-# bash path fallback (see this script's --help): if the
-# resolved bash path isn't covered by any of the run's own profile.json
-# filesystem.read grants, fall back to the system bash instead of
-# launching a session that would immediately hit a sandbox exec denial.
+# bash path fallback (see --help): a bash outside the run's own
+# filesystem.read grants would hit a sandbox exec denial.
 BASH_COVERED=0
 while IFS= read -r read_root; do
   [ -n "$read_root" ] || continue
@@ -366,9 +348,8 @@ export NIX_SSL_CERT_FILE="$CA_BUNDLE"
 export NODE_EXTRA_CA_CERTS="$CA_BUNDLE"
 
 echo "==> Starting a bash shell inside nono as 'pi' (session: $SESSION_NAME, nono HOME: $HOME, payload HOME: $PI_USER_HOME)..." >&2
-# A shell session never carries voice: the voice launch helper is tied to
-# the launcher process that started it, so `/voice` here reports the
-# actionable "relaunch with --voice" warning instead.
+# A shell session never carries voice: the voice launch helper is tied to the
+# launcher process that started it, so `/voice` reports the relaunch warning.
 NONO_ARGS=(run --profile "$SHELL_PROFILE" --allow-cwd)
 NONO_ARGS+=(--name "$SESSION_NAME" --)
 sudo -u pi --preserve-env="$PRESERVE_LIST" -- \

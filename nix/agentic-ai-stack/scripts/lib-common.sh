@@ -1,22 +1,11 @@
 #!/usr/bin/env bash
+# LARGE-FILE: This file exceeds 500 lines.
 # lib-common.sh -- shared helpers for the session-wrapper scripts (ps.sh,
-# attach.sh, stop.sh, shell.sh, start-agent.sh): resolve_or_die/
-# resolve_stack_bin/validate_run_name/nono_state_dir/resolve_ca_bundle/
-# agent_dir_for, plus the live-file-sharing primitives (share_path_check,
-# share_grant, share_release and helpers,
-# git_safe_dir_env/git_author_identity_env, the helm config/cache seeding
-# helpers (helm_repositories_yaml/helm_seed_repositories), and the
-# RUN_DIR/shared-paths + RUN_DIR/workdir-path + RUN_DIR/profile-flag
-# bookkeeping helpers) used to share -- and later release -- the invoking
-# user's workdir and every
-# --add/--clone extra LIVE at its real host path via ACLs, instead of
-# copying it into a pi-owned location. See each function's own comment
-# below, and IMPLEMENTERS.md's "Live file sharing" section for the full
-# model.
-#
-# Must be `source`d (not executed) by a caller that has already run
-# `set -euo pipefail` and defines PERSONAL_MONOREPO_LOCATION (same
-# convention as every script that sources this file).
+# attach.sh, stop.sh, shell.sh, start-agent.sh): stack-bin/path resolution, run
+# names, the shared nono state dir, CA bundle resolution, per-profile agent
+# dirs, and the live-file-sharing, git-env, helm-seeding and RUN_DIR
+# bookkeeping helpers. Must be `source`d by a caller that has already run
+# `set -euo pipefail` and defines PERSONAL_MONOREPO_LOCATION.
 #
 # shellcheck shell=bash
 
@@ -34,30 +23,13 @@ PI_USER_HOME="/var/lib/pi"
 # shellcheck disable=SC2034 # used by scripts that `source` this file
 NIX_COMMAND_HOME="/tmp/pi-nix-home"
 
-# HELM_HOME_ROOT and the HELM_* locations below: helm's config, cache and
-# data directories, plus the repositories.yaml the launcher seeds, for
-# every sandboxed session. helm derives all of them from $HOME by default
-# ($HOME/Library/Preferences/helm, $HOME/Library/Caches/helm and
-# $HOME/Library/helm on macOS; $HOME/.config/helm and friends on Linux),
-# so inside the sandbox they would land under the `pi` user's own home --
-# and helm insists on being able to WRITE its config (repositories.yaml,
-# repositories.lock) and its index cache, which is exactly why `helm
-# dependency build` fails inside the sandbox. It also refuses to resolve
-# an `http(s)://` dependency that has no matching entry in that
-# repositories.yaml ("Error: no repository definition for https://..."),
-# which a fresh session never has -- see helm_repositories_yaml below for
-# how one is derived from this repository's own Chart.lock files.
-#
-# Pinned to one fixed, pi-owned scratch root under /tmp (already granted
-# read-write by both base profiles) rather than anything derived from
-# $HOME, and shared across sessions so the repo index cache is reused.
-# profiles/work.base.json and profiles/dm.base.json carry the SAME four
-# values in `environment.set_vars` (the `work-profile` flake check asserts
-# they match these constants), which is how they reach helm: set_vars is
-# injected into the payload AFTER nono's allow_vars filtering, so --
-# unlike GOCACHE/GOPATH -- nothing here is exported, preserved, or
-# allow-listed by the launcher. NOT overridable via env: flake-owned paths,
-# like PI_USER_HOME/NIX_COMMAND_HOME.
+# helm's config, cache and data dirs plus the repositories.yaml the launcher
+# seeds. helm derives them from $HOME and insists on writing its config and
+# index cache, which the sandbox's pi-owned home cannot usefully hold. Pinned
+# to one fixed, shared pi-owned scratch root under /tmp instead. Both base
+# profiles carry the SAME four values in `environment.set_vars`, injected after
+# nono's allow_vars filtering, so the launcher neither exports nor
+# allow-lists them. NOT overridable via env.
 HELM_HOME_ROOT="/tmp/pi-helm"
 # shellcheck disable=SC2034 # used by the scripts that `source` this file
 # (start-agent.sh, shell.sh) and by the helm_* helpers below, not by this
@@ -67,34 +39,21 @@ HELM_CACHE_HOME="$HELM_HOME_ROOT/cache"
 HELM_DATA_HOME="$HELM_HOME_ROOT/data"
 HELM_REPOSITORY_CONFIG="$HELM_CONFIG_HOME/repositories.yaml"
 
-# HELM_CHARTS_DIR: this repository's helm charts, scanned at launch for
-# Chart.lock files so helm_seed_repositories below can derive the chart
-# repository definitions those charts need (see that function's own
-# comment). Monorepo-relative, but resolved from the same
-# PERSONAL_MONOREPO_LOCATION as STACK_DIR above.
+# This repository's helm charts, scanned at launch for Chart.lock files so
+# helm_seed_repositories can derive the repository definitions those charts
+# need.
 # shellcheck disable=SC2034 # used by the scripts that `source` this file
 # (start-agent.sh, shell.sh), not by this file itself.
 HELM_CHARTS_DIR="$PERSONAL_MONOREPO_LOCATION/kubernetes/helm-charts"
 
-# FIXED_AGENT_DIR / FIXED_PI_HOME: the persistent, per-profile
-# PI_CODING_AGENT_DIR trees -- replaces the old per-run
-# <RUNS_ROOT>/<name>/pi/agent tree. There is one per PROFILE (see
-# agent_dir_for below): FIXED_AGENT_DIR is the WORK profile's
-# ($FIXED_PI_HOME/agent) and the DM profile gets its own sibling,
-# $FIXED_PI_HOME/agent-dm. Every session of a given profile shares that
-# profile's agent dir, whatever its --name, and NEITHER is ever deleted
-# by any script in this stack (only ever added/overwritten -- see
-# start-agent.sh's seeding step); that is what makes `pi --resume` keep
-# working across launches now that sessions no longer each get their own
-# state tree. Both live under FIXED_PI_HOME so the launcher's single
-# --add "$FIXED_PI_HOME" grant covers either one, and so both profiles
-# share the one web-search.json below. Mirrors pi's own default
-# ($HOME/.pi/agent) under the `pi` user's actual home ($PI_USER_HOME,
-# i.e. /var/lib/pi), on the theory that this is the path pi's own code
-# (e.g. the web-search feature) most likely assumes a sibling
-# web-search.json lives next to -- an inference, since pi's own source
-# isn't vendored in this checkout. NOT overridable via env -- these are
-# flake-owned, fixed locations, not a per-launch choice.
+# FIXED_PI_HOME holds the persistent per-profile PI_CODING_AGENT_DIR trees:
+# FIXED_AGENT_DIR for work ($FIXED_PI_HOME/agent) and agent-dm for DM. Every
+# session of a profile shares its profile's agent dir, whatever its --name, and
+# no script ever deletes either (only adds/overwrites), which is what makes
+# `pi --resume` work across launches. Both sit under FIXED_PI_HOME so the single
+# --add "$FIXED_PI_HOME" grant covers either, and they share the one
+# web-search.json. The layout mirrors pi's own default ($HOME/.pi/agent) under
+# $PI_USER_HOME, an inference from pi's own defaults. NOT overridable via env.
 FIXED_PI_HOME="/var/lib/pi/.pi"
 # shellcheck disable=SC2034 # used by scripts that `source` this file
 # (start-agent.sh, shell.sh), not by this file itself.
@@ -116,8 +75,8 @@ agent_dir_for() {
   esac
 }
 
-# resolve_or_die: resolves $1 to an absolute, symlink-free path via
-# `command -v`, or exits with an error if it isn't found on PATH.
+# resolve_or_die resolves $1 to an absolute, symlink-free path via
+# `command -v`, or exits if it isn't on PATH.
 resolve_or_die() {
   local name="$1" path
   if ! path="$(command -v "$name" 2>/dev/null)"; then
@@ -137,9 +96,8 @@ resolve_stack_bin() {
   resolve_or_die "$name"
 }
 
-# validate_run_name: a run/session name must be a plain path-segment-safe
-# token -- rejects anything that could traverse out of $SESSIONS_ROOT
-# (e.g. "..", "/", or a leading "-" that a tool might misread as a flag).
+# validate_run_name rejects anything that could traverse out of $SESSIONS_ROOT
+# ("..", "/", a leading "-").
 validate_run_name() {
   local name="$1"
   if ! [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]]; then
@@ -195,10 +153,8 @@ nono_list_live_sessions() {
     awk '{print $2}' | grep -E '^[A-Za-z0-9._-]+$' | grep -v "NAME" || true
 }
 
-# nono_list_live_main_sessions NONO_BIN STATE_DIR: nono_list_live_sessions,
-# minus any "<name>-shell" entries (shell.sh's own session suffix) -- used
-# by attach.sh/shell.sh/stop.sh's no-name auto-select (see
-# resolve_name_or_auto below).
+# nono_list_live_main_sessions NONO_BIN STATE_DIR: live sessions minus any
+# "<name>-shell" entries, for the no-name auto-select.
 nono_list_live_main_sessions() {
   local nono_bin="$1" state_dir="$2"
   nono_list_live_sessions "$nono_bin" "$state_dir" | grep -v -- '-shell$' || true
@@ -278,8 +234,8 @@ nono_session_running() {
   sudo -u pi env XDG_STATE_HOME="$state_dir" "$nono_bin" ps 2>/dev/null | grep -q "$session_name"
 }
 
-# share_stat_uid PATH: prints PATH's owning uid, Linux (`stat -c`) or
-# macOS (`stat -f`) flavoured, whichever works.
+# share_stat_uid PATH: prints PATH's owning uid, Linux (`stat -c`) or macOS
+# (`stat -f`) flavoured.
 share_stat_uid() {
   local path="$1"
   stat -c '%u' "$path" 2>/dev/null || stat -f '%u' "$path" 2>/dev/null
@@ -381,18 +337,15 @@ share_grant() {
   Linux)
     setfacl -R -m "u:pi:rwX" "$path"
     if [ -d "$path" ]; then
-      # `d:` (default) entries only apply to directories -- setfacl
-      # errors if asked to set one on a plain file, hence the -type d
-      # filter here rather than a single blanket -R call.
+      # `d:` entries only apply to directories -- setfacl errors on a plain
+      # file, hence the -type d filter.
       find "$path" -type d -exec setfacl -m "d:u:pi:rwX" {} +
       find "$path" -type d -exec setfacl -m "d:u:${invoking_user}:rwX" {} +
     fi
     ;;
   Darwin)
-    # `-a` before `+a` on each entry keeps this idempotent (best effort)
-    # rather than accumulating duplicate ACEs on repeated launches.
-    # See share_darwin_acl for why directories and files get different
-    # entries.
+    # `-a` before `+a` keeps this idempotent (best effort) instead of
+    # accumulating duplicate ACEs on repeated launches.
     local acl_user
     for acl_user in pi "$invoking_user"; do
       share_darwin_acl -a "$path" "$acl_user" 2>/dev/null || true
@@ -407,8 +360,8 @@ share_grant() {
   share_ensure_parent_traverse "$path"
 }
 
-# share_file_lists_path FILE PATH: true (0) if FILE (one realpath per
-# line) contains PATH itself, a parent of PATH, or a child of PATH.
+# share_file_lists_path FILE PATH: true (0) if FILE (one realpath per line)
+# contains PATH itself, a parent of PATH, or a child of PATH.
 share_file_lists_path() {
   local file="$1" path="$2" line
   [ -f "$file" ] || return 1
@@ -424,27 +377,23 @@ share_file_lists_path() {
   return 1
 }
 
-# share_release_blocked PATH SELF_RUN TREAT_SELF_MAIN_LIVE: true (0) if
-# some OTHER run (not SELF_RUN) has a live session (its main "<run>" or
-# its "<run>-shell") that lists PATH (or a parent/child of it) in its
-# own shared-paths file, OR (when TREAT_SELF_MAIN_LIVE=1) SELF_RUN's own
-# main "<name>" session is itself still live and lists it.
+# share_release_blocked PATH SELF_RUN TREAT_SELF_MAIN_LIVE: true (0) if some
+# OTHER run has a live main or shell session that lists PATH (or a
+# parent/child of it), OR (TREAT_SELF_MAIN_LIVE=1) SELF_RUN's own main session
+# is live and lists it.
 share_release_blocked() {
   local path="$1" self_run="$2" treat_self_main_live="$3"
   local nono_bin run_dir run_name state_dir shared_file is_live
   nono_bin="$(resolve_stack_bin PI_STACK_NONO_BIN nono)"
-  # All sessions now share ONE nono XDG_STATE_HOME (see nono_state_dir) --
-  # computed once here rather than per-iteration, unlike the old
-  # per-run nono_state_dir_for(run_name).
+  # Every session shares ONE nono XDG_STATE_HOME; computed once here.
   state_dir="$(nono_state_dir)"
   for run_dir in "$SESSIONS_ROOT"/*/; do
     [ -d "$run_dir" ] || continue
     run_name="$(basename "$run_dir")"
     shared_file="${run_dir%/}/shared-paths"
     sudo -u pi test -f "$shared_file" || continue
-    # Process substitution (not a temp file) -- `pi` owns $shared_file,
-    # so reading it still has to run as `pi`, but there's nothing left
-    # here for shellcheck to flag about reading/writing the same file.
+    # Process substitution, not a temp file: `pi` owns $shared_file, so reading
+    # it still runs as `pi`.
     if ! share_file_lists_path <(sudo -u pi cat "$shared_file" 2>/dev/null) "$path"; then
       continue
     fi
@@ -465,8 +414,7 @@ share_parent_still_needed() {
   local parent="$1" self_run="$2" treat_self_main_live="$3"
   local nono_bin run_dir run_name state_dir shared_file line is_live
   nono_bin="$(resolve_stack_bin PI_STACK_NONO_BIN nono)"
-  # All sessions now share ONE nono XDG_STATE_HOME -- see
-  # share_release_blocked's identical comment above.
+  # All sessions share ONE nono XDG_STATE_HOME.
   state_dir="$(nono_state_dir)"
   for run_dir in "$SESSIONS_ROOT"/*/; do
     [ -d "$run_dir" ] || continue
@@ -574,8 +522,8 @@ share_release() {
   done
 }
 
-# profile_flag_write RUN_DIR FLAG: records FLAG in RUN_DIR/profile-flag
-# (written as `pi`). Callers pass a flag they have already validated.
+# profile_flag_write RUN_DIR FLAG: records FLAG in RUN_DIR/profile-flag (as
+# `pi`). Callers pass an already-validated flag.
 profile_flag_write() {
   local run_dir="$1" flag="$2"
   printf '%s\n' "$flag" | sudo -u pi tee "$run_dir/profile-flag" >/dev/null
@@ -597,9 +545,6 @@ profile_flag_read() {
 
 # share_record_paths RUN_DIR PATH...: appends every PATH (deduped,
 # order-preserving, one realpath per line) to RUN_DIR/shared-paths.
-# Used by start-agent.sh (recording workdir + every --add/--clone extra)
-# and shell.sh (recording whatever it granted on start, which today is
-# just the already-recorded set it re-grants).
 share_record_paths() {
   local run_dir="$1"
   shift
@@ -611,46 +556,40 @@ share_record_paths() {
     local p
     for p in "$@"; do printf '%s\n' "$p"; done
   } | awk '!seen[$0]++' >"$tmp"
-  # shellcheck disable=SC2024 # intentional, same idiom as write_as_pi
-  # above: $tmp is already readable by the invoking user (no sudo
-  # needed to open it for reading), only `tee`'s write to the pi-owned
-  # destination runs as `pi`.
+  # The redirect runs as the invoking user, who owns $tmp; only `tee`'s write
+  # to the pi-owned destination runs as `pi`.
+  # shellcheck disable=SC2024
   sudo -u pi tee "$run_dir/shared-paths" <"$tmp" >/dev/null
   rm -f "$tmp"
 }
 
-# share_read_paths RUN_DIR: prints every path recorded in
-# RUN_DIR/shared-paths, one per line (nothing at all if the file
-# doesn't exist yet).
+# share_read_paths RUN_DIR: prints every path recorded in RUN_DIR/shared-paths,
+# one per line (nothing if the file doesn't exist yet).
 share_read_paths() {
   local run_dir="$1"
   sudo -u pi cat "$run_dir/shared-paths" 2>/dev/null || true
 }
 
-# share_write_workdir_path RUN_DIR PATH: records RUN_DIR's live-shared
-# workdir path (written as `pi`, same as shared-paths).
+# share_write_workdir_path RUN_DIR PATH: records RUN_DIR's live-shared workdir
+# path (as `pi`, same as shared-paths).
 share_write_workdir_path() {
   local run_dir="$1" path="$2"
   printf '%s\n' "$path" | sudo -u pi tee "$run_dir/workdir-path" >/dev/null
 }
 
-# share_read_workdir_path RUN_DIR: prints RUN_DIR's recorded workdir
-# path (empty if none has been recorded -- callers must treat that as
-# an error, not a default).
+# share_read_workdir_path RUN_DIR: prints RUN_DIR's recorded workdir path
+# (empty if none -- callers must treat that as an error, not a default).
 share_read_workdir_path() {
   local run_dir="$1"
   sudo -u pi cat "$run_dir/workdir-path" 2>/dev/null || true
 }
 
-# GIT_SAFE_DIR_ENV_VARS: every GIT_CONFIG_* variable name exported by the
-# helpers below (deduped), so callers can fold them into a
-# `sudo --preserve-env=...` list. Despite the name (kept for its original,
-# safe.directory-only purpose), it now tracks the identity pairs too.
+# GIT_SAFE_DIR_ENV_VARS: every GIT_CONFIG_* name the helpers below export, so
+# callers can fold them into a `sudo --preserve-env=...` list.
 GIT_SAFE_DIR_ENV_VARS=()
 
-# _git_env_var_track VAR: appends VAR to GIT_SAFE_DIR_ENV_VARS unless it's
-# already listed -- more than one config pair tracks GIT_CONFIG_COUNT, and
-# a preserve-env list gains nothing from repeating a name.
+# _git_env_var_track VAR: appends VAR to GIT_SAFE_DIR_ENV_VARS unless already
+# listed.
 _git_env_var_track() {
   local var="$1" seen
   for seen in "${GIT_SAFE_DIR_ENV_VARS[@]:-}"; do
@@ -659,11 +598,9 @@ _git_env_var_track() {
   GIT_SAFE_DIR_ENV_VARS+=("$var")
 }
 
-# _git_config_env_pair KEY VALUE: exports one GIT_CONFIG_KEY_i=KEY /
-# GIT_CONFIG_VALUE_i=VALUE pair, i being the CURRENT GIT_CONFIG_COUNT -- so
-# successive calls (and any GIT_CONFIG_* state the caller already exported)
-# append instead of clobbering each other -- bumps GIT_CONFIG_COUNT, and
-# tracks every exported name via _git_env_var_track.
+# _git_config_env_pair KEY VALUE: exports one GIT_CONFIG_KEY_i/GIT_CONFIG_VALUE_i
+# pair, i being the current GIT_CONFIG_COUNT, bumps the count and tracks every
+# exported name.
 _git_config_env_pair() {
   local key="$1" value="$2" idx="${GIT_CONFIG_COUNT:-0}"
   export "GIT_CONFIG_KEY_${idx}=$key"
@@ -713,24 +650,16 @@ git_author_identity_env() {
 
 # --- helm chart-repository seeding (HELM_*) ----------------------------
 #
-# helm will not build a chart's dependencies unless every http(s)://
-# repository URL its Chart.lock names has a matching entry in helm's
-# repositories.yaml, and a fresh sandbox has none (see the HELM_*
-# constants' own comment above). Leaving that to a remembered `helm repo
-# add` per chart is what broke agent-validate on every applications/ chart
-# whose Chart.lock pulls the bjw-s library chart, so instead the two
-# helpers below derive the needed repo definitions from the repository's
-# OWN Chart.lock files, once per session, at launch: committing a chart
-# with an http(s):// dependency is then all it takes for that chart to
-# resolve in a fresh sandbox.
+# helm will not build a chart's dependencies unless every http(s):// repository
+# URL its Chart.lock names has an entry in helm's repositories.yaml, which a
+# fresh sandbox has none of. Rather than a remembered `helm repo add` per chart,
+# the helpers below derive the definitions from the repository's own Chart.lock
+# files, once per session, at launch.
 
-# helm_repository_slug URL: prints the helm repo NAME used for URL. helm
-# resolves a Chart.lock dependency by URL (`urlutil.Equal`, which
-# normalizes trailing slashes plus host/scheme case), never by repo name,
-# so a name only has to be a stable, unique, CLI-friendly label. Derive it
-# from the URL by collapsing every run of non-alphanumeric characters into
-# one "-": https://bjw-s-labs.github.io/helm-charts/ becomes
-# bjw-s-labs-github-io-helm-charts.
+# helm_repository_slug URL: the helm repo NAME used for URL. helm resolves a
+# Chart.lock dependency by URL, never by repo name, so the name only has to be
+# a stable, unique label: every run of non-alphanumeric characters collapsed
+# into one "-".
 helm_repository_slug() {
   local url="${1:?helm_repository_slug requires a URL}"
   local slug="${url#*://}"
@@ -742,20 +671,15 @@ helm_repository_slug() {
   printf '%s\n' "$slug"
 }
 
-# helm_repositories_yaml CHARTS_DIR: prints a complete helm
-# repositories.yaml document covering every http(s):// chart repository
-# named by a Chart.lock anywhere under CHARTS_DIR. Deduped by URL with
-# trailing slashes normalized (helm's own URL comparison does the same), in
-# first-seen order over a path-sorted Chart.lock scan so the document is
-# stable, and with a fixed `generated` timestamp so repeated runs are
-# byte-identical.
+# helm_repositories_yaml CHARTS_DIR: a complete helm repositories.yaml
+# covering every http(s):// chart repository named by a Chart.lock under
+# CHARTS_DIR. Deduped by URL with trailing slashes normalized, in first-seen
+# order over a path-sorted scan, with a fixed `generated` timestamp so repeated
+# runs are byte-identical.
 #
-# `file://` dependencies (this repository's own lib/ charts) and `oci://`
-# ones (e.g. oci://registry-1.docker.io/cloudpirates) are skipped
-# deliberately: helm resolves both directly, and neither has anything to
-# look up in repositories.yaml. A CHARTS_DIR that doesn't exist (a session
-# opened against a checkout with no charts) prints an empty document rather
-# than failing the launch.
+# `file://` and `oci://` dependencies are skipped: helm resolves both directly
+# and neither is looked up in repositories.yaml. A missing CHARTS_DIR prints an
+# empty document rather than failing the launch.
 helm_repositories_yaml() {
   local charts_dir="${1:?helm_repositories_yaml requires a CHARTS_DIR}"
   local -a urls=()
@@ -795,13 +719,11 @@ helm_repositories_yaml() {
   done
 }
 
-# helm_seed_repositories CHARTS_DIR: create helm's pi-owned config/cache/
-# data directories and, if $HELM_REPOSITORY_CONFIG does not exist yet, seed
-# it from helm_repositories_yaml CHARTS_DIR. Both steps are idempotent and
-# neither is destructive: an existing repositories.yaml -- including one
-# the agent itself extended with `helm repo add` -- is left exactly as it
-# is, so a relaunch (or `--resume`) can never clobber it. Every write runs
-# as the `pi` user, like every other write into pi-owned paths.
+# helm_seed_repositories CHARTS_DIR: create helm's pi-owned config/cache/data
+# dirs and, if $HELM_REPOSITORY_CONFIG does not exist yet, seed it from
+# helm_repositories_yaml CHARTS_DIR. Idempotent and non-destructive: an existing
+# repositories.yaml -- including one the agent extended with `helm repo add` --
+# is left exactly as it is.
 helm_seed_repositories() {
   local charts_dir="${1:?helm_seed_repositories requires a CHARTS_DIR}"
   sudo -u pi mkdir -p "$HELM_CONFIG_HOME" "$HELM_CACHE_HOME" "$HELM_DATA_HOME"

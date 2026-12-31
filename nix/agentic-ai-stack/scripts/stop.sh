@@ -115,10 +115,8 @@ if [ ! -d "$RUN_DIR" ]; then
   RUN_DIR=""
 fi
 
-# Refuse before touching anything if this run's shell session
-# (scripts/shell.sh, `nix run .#shell -- <name>`) is still open -- it
-# shares the same XDG_STATE_HOME, so stopping/deleting state here out
-# from under it would be surprising.
+# Refuse if this run's shell session is still open: it shares the same
+# XDG_STATE_HOME, so deleting state here would pull it out from under it.
 SHELL_SESSION_NAME="${NAME}-shell"
 if nono_session_running "$NONO_BIN" "$STATE_DIR" "$SHELL_SESSION_NAME"; then
   echo "error: a shell session ($SHELL_SESSION_NAME) is still open for run $NAME; exit it first" >&2

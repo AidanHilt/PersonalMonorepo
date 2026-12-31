@@ -1,3 +1,4 @@
+# LARGE-FILE: This file exceeds 500 lines.
 {
   description = "Pi sandbox stack: nono (Landlock/Seatbelt)-based sandboxed Pi coding agent -- work profile, launcher, approval helper, ps/attach/stop/shell wrappers, and the nono-sandbox extension/skill";
 
@@ -6,7 +7,7 @@
     flake-utils.url = "github:numtide/flake-utils";
 
     # This stack flake -- not nix/mono-flake -- owns provisioning `pi` and
-    # `nono`: plain nixpkgs-unstable, no overlay, >= 0.81.0.
+    # `nono` from plain nixpkgs-unstable.
     nixpkgs-unstable.url = "github:NixOS/nixpkgs/nixos-unstable";
 
     scripts = {
@@ -19,25 +20,22 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
-    # Build-time skill source: samber/cc-skills-golang, a collection of Go
-    # skills under skills/. Not a flake -- fetched as plain source and
-    # pinned by flake.lock like any other `flake = false` input.
+    # Build-time skill source: samber/cc-skills-golang, skills under skills/.
+    # Not a flake: fetched as plain source, pinned by flake.lock.
     skills-golang = {
       url = "github:samber/cc-skills-golang";
       flake = false;
     };
 
-    # Build-time skill source: LukasNiessen/kubernetes-skill. SKILL.md lives
-    # at the repo root (alongside references/, docs/, etc.), not under a
-    # skills/ subdirectory.
+    # Build-time skill source: LukasNiessen/kubernetes-skill, whose SKILL.md
+    # sits at the repo root rather than under skills/.
     skills-kubernetes = {
       url = "github:LukasNiessen/kubernetes-skill";
       flake = false;
     };
 
-    # Build-time skill source: michalzubkowicz/nixos-management-skill. The
-    # actual skill directory is nixos-managing/ one level below the repo
-    # root.
+    # Build-time skill source: michalzubkowicz/nixos-management-skill, whose
+    # skill directory is nixos-managing/ one level below the repo root.
     skills-nixos = {
       url = "github:michalzubkowicz/nixos-management-skill";
       flake = false;
@@ -63,10 +61,8 @@
           inherit system;
         };
 
-        # Plain, un-overlaid nixpkgs-unstable -- see the nixpkgs-unstable
-        # input comment above. Only `nono` and `pi-coding-agent` are drawn
-        # from here; everything else in this flake stays on the pinned
-        # `nixpkgs` (nixos-26.05) input.
+        # Plain, un-overlaid nixpkgs-unstable. Only `nono` and
+        # `pi-coding-agent` come from here; everything else stays on `nixpkgs`.
         pkgsUnstable = import nixpkgs-unstable {
           inherit system;
         };
@@ -83,10 +79,8 @@
             inherit drv;
           };
 
-        # Test for picrophone's `open`-launch diagnostics, whose payload is
-        # extra-extensions.nix's picrophoneOpenDiagnostics. Every path is driven
-        # by a fake clock and a fake child, so nothing here spawns a process or
-        # opens a socket.
+        # Test for extra-extensions.nix's picrophoneOpenDiagnostics: a fake
+        # clock and a fake child, so nothing spawns a process or opens a socket.
         picrophoneOpenDiagnosticsTest = ''
           import assert from "node:assert/strict";
           import { test } from "node:test";
@@ -321,10 +315,8 @@
           });
         '';
 
-        # Test for the host-helper launch request, whose payload is
-        # extra-extensions.nix's picrophoneVoiceLaunch. Every path is driven by a
-        # fake clock and a fake socket, so nothing here opens a connection or
-        # starts a process.
+        # Test for extra-extensions.nix's picrophoneVoiceLaunch: a fake clock and
+        # a fake socket, so nothing opens a connection or starts a process.
         picrophoneVoiceLaunchTest = ''
           import assert from "node:assert/strict";
           import { EventEmitter } from "node:events";
@@ -538,10 +530,9 @@
           });
         '';
 
-        # Test for picrophone's wake phrases, whose payload is
-        # extra-extensions.nix's picrophoneWakePhrases. Every case goes through
-        # the payload's own decision logic; nothing here talks to pi, a socket or
-        # an audio device.
+        # Test for extra-extensions.nix's picrophoneWakePhrases: every case goes
+        # through the payload's own decision logic, with no pi, socket or audio
+        # device.
         picrophoneWakePhrasesTest = ''
           import assert from "node:assert/strict";
           import { test } from "node:test";
@@ -640,9 +631,8 @@
           });
         '';
 
-        # Test for picrophone's one spoken acknowledgment per thinking turn, whose
-        # payload is extra-extensions.nix's picrophoneAckTimer. Every case runs on a
-        # fake clock with an injected pick, so nothing here waits or speaks.
+        # Test for extra-extensions.nix's picrophoneAckTimer: a fake clock with an
+        # injected pick, so nothing waits or speaks.
         picrophoneAckTimerTest = ''
           import assert from "node:assert/strict";
           import { test } from "node:test";
@@ -772,9 +762,8 @@
           });
         '';
 
-        # Test for picrophone's conversational follow-up window, whose payload is
-        # extra-extensions.nix's picrophoneFollowUpWindow. Every case runs on a
-        # fake clock, so nothing here waits, speaks or talks to pi.
+        # Test for extra-extensions.nix's picrophoneFollowUpWindow: a fake clock,
+        # so nothing waits, speaks or talks to pi.
         picrophoneFollowUpWindowTest = ''
           import assert from "node:assert/strict";
           import { test } from "node:test";
@@ -911,9 +900,8 @@
           });
         '';
 
-        # Test for picrophone's system voice settings, whose payload is
-        # extra-extensions.nix's picrophoneVoiceConfig. The cases are the on-disk
-        # shapes a session can meet: a file written before `tts.system` and `wake`
+        # Test for extra-extensions.nix's picrophoneVoiceConfig: the on-disk shapes
+        # a session can meet -- a file written before `tts.system` and `wake`
         # existed, one the agent edited, and one the schema would have rejected.
         picrophoneVoiceConfigTest = ''
           import assert from "node:assert/strict";
@@ -1023,10 +1011,8 @@
           });
         '';
 
-        # Test for picrophone's `picrophone tts` playback diagnostics, whose
-        # payload is extra-extensions.nix's picrophoneTtsDiagnostics. Every path is
-        # driven by a fake child and an explicit timeout, so nothing here spawns a
-        # process or waits on a real one.
+        # Test for extra-extensions.nix's picrophoneTtsDiagnostics: a fake child and
+        # an explicit timeout, so nothing spawns or waits on a real process.
         picrophoneTtsDiagnosticsTest = ''
           import assert from "node:assert/strict";
           import { test } from "node:test";
@@ -1193,10 +1179,8 @@
           });
         '';
 
-        # Test for picrophone's helper-hosted speech output, whose payload is
-        # extra-extensions.nix's picrophoneTtsPlayback. Every path is driven by a
-        # fake clock and a fake socket, so nothing here opens a connection or
-        # starts a process.
+        # Test for extra-extensions.nix's picrophoneTtsPlayback: a fake clock and a
+        # fake socket, so nothing opens a connection or starts a process.
         picrophoneTtsPlaybackTest = ''
           import assert from "node:assert/strict";
           import { EventEmitter } from "node:events";
@@ -1478,14 +1462,12 @@
         '';
 
         fixtureChecks = {
-          # approval-helper's package build runs `go test ./...` (see its
-          # doCheck/checkPhase above); this named check keeps that tested
-          # derivation in the aggregate even if `packages` ever drops it.
+          # approval-helper's build runs `go test ./...`; this named check keeps
+          # that tested derivation in the aggregate.
           approval-helper-tests = self.packages.${system}.approval-helper;
 
-          # Same for the voice launch helper: its behavioural tests (token
-          # auth, socket ownership/symlink handling, option and app pins) run as
-          # part of the package build.
+          # Same for the voice launch helper's behavioural tests (token auth,
+          # socket ownership/symlink handling, option and app pins).
           voice-launch-helper-tests = self.packages.${system}.voice-launch-helper;
 
           gen-profile-self-test =
@@ -1541,14 +1523,14 @@
                 sb='.command_policies.commands.nix.from.session.sandbox'
                 cmds='.command_policies.commands'
 
-                # 1. The mediated `nix` command runs with its own scratch HOME --
+                # 1. The mediated `nix` command runs with its own scratch HOME,
                 #    never the payload's real pi home.
                 got_home="$(jq -r "$sb.environment.set_vars.HOME" "$profile")"
                 [ "$got_home" = "/tmp/pi-nix-home" ] ||
                   fail "nix sandbox HOME is '$got_home', expected '/tmp/pi-nix-home'"
 
-                # 2. Dynamic worktree grants must stay LITERAL tokens: nono expands
-                #    @git:toplevel/@git:common-dir itself at mediated-command launch.
+                # 2. Dynamic worktree grants stay LITERAL tokens: nono expands
+                #    @git:toplevel/@git:common-dir at mediated-command launch.
                 jq -e "$sb.fs_read | index(\"@git:toplevel\") != null" "$profile" >/dev/null ||
                   fail "@git:toplevel is missing from the nix sandbox fs_read"
                 jq -e "$sb.fs_write | index(\"@git:toplevel\") != null" "$profile" >/dev/null ||
@@ -1569,16 +1551,13 @@
                 done
 
                 # 5. The nix invocation allow list carries the exact prefix
-                #    [--version] that agent-validate's read-only version probe
-                #    needs (see IMPLEMENTERS.md, "Nix daemon access").
+                #    [--version] that agent-validate's version probe needs.
                 jq -e "$cmds.nix.from.session.invocation_policy.allow | map(select(.argv.prefix == [\"--version\"])) | length == 1" "$profile" >/dev/null ||
                   fail "the nix invocation allow list is missing the exact prefix [\"--version\"]"
 
-                # 6. The helm config/cache/data locations the launcher seeds into
-                #    (lib-common.sh's HELM_* constants) are exactly the ones this
-                #    profile hands helm through environment.set_vars -- the two
-                #    halves of the helm fix can never drift apart, and helm never
-                #    falls back to deriving them from the sandbox's $HOME.
+                # 6. The helm config/cache/data locations are exactly the ones
+                #    lib-common.sh seeds, so the two halves can never drift apart
+                #    and helm never derives them from the sandbox's $HOME.
                 export PERSONAL_MONOREPO_LOCATION="$PWD/monorepo"
                 . ${./scripts/lib-common.sh}
                 for helm_var in HELM_CONFIG_HOME HELM_CACHE_HOME HELM_DATA_HOME HELM_REPOSITORY_CONFIG; do
@@ -1591,10 +1570,7 @@
 
                 # 7. picrophone's voice socket is the ONLY place bind is granted,
                 #    and only for DIRECT children of one directory, on macOS
-                #    (seatbelt treats unix-socket bind as a network operation;
-                #    /tmp being read-write does not imply it). Anything wider --
-                #    unix_socket_dir, a subtree grant -- would let the session
-                #    bind sockets anywhere under those roots.
+                #    (seatbelt treats unix-socket bind as a network operation).
                 jq -e '(.filesystem.unix_socket_dir_bind // []) == [{"path":"/tmp/picrophone","when":"macos"}]' "$profile" >/dev/null ||
                   fail "the work profile's unix_socket_dir_bind is not the single macOS-only /tmp/picrophone direct-child directory"
                 jq -e '((.filesystem.unix_socket_dir // []) + (.filesystem.unix_socket_subtree // []) + (.filesystem.unix_socket_subtree_bind // [])) | length == 0' "$profile" >/dev/null ||
@@ -1605,16 +1581,10 @@
                 touch $out
               '';
 
-          # scripts/lib-common.sh's helm chart-repository seeding, exercised
-          # hermetically against a fixture chart tree: the repositories.yaml a
-          # directory's Chart.lock files are derived into is pinned
-          # byte-for-byte (first-seen ordering over a path-sorted scan,
-          # dedupe of a trailing-slash variant of the same URL, oci:// and
-          # file:// dependencies skipped, stable URL-derived repo names, and
-          # an empty document for a chart tree with no lock files). Nothing
-          # here touches host state, sudo, a network, or the helm binary --
-          # helm_seed_repositories (the part that writes, as `pi`) is
-          # deliberately not exercised, only the pure derivation it feeds.
+          # lib-common.sh's helm chart-repository seeding, exercised hermetically
+          # against a fixture chart tree: repositories.yaml is pinned byte-for-byte.
+          # Only the pure derivation runs -- not helm_seed_repositories (the part
+          # that writes, as `pi`) -- and nothing touches host state or the network.
           helm-repositories =
             pkgs.runCommand "helm-repositories-check"
               {
@@ -1687,13 +1657,10 @@
                 touch $out
               '';
 
-          # The message inbox extension (config/agent/extensions/message-inbox;
-          # see IMPLEMENTERS.md and README.md, "Message inbox"). Its logic is
-          # plain .mjs, so `node --test` drives it without a TypeScript
-          # toolchain: directory validation and takeover, entry filtering, one
-          # delivery per publication, removal only after delivery, failure
-          # reporting, lifecycle cleanup and the delivery options. index.ts is
-          # then asserted to be wired to the payload the tests ran.
+          # The message inbox extension (config/agent/extensions/message-inbox).
+          # Its logic is plain .mjs, so `node --test` drives it without a
+          # TypeScript toolchain; index.ts is then asserted to be wired to the
+          # payload the tests ran.
           message-inbox =
             pkgs.runCommand "message-inbox-check"
               {
@@ -1725,8 +1692,7 @@
 
                 log="$work/test.log"
                 if ! (cd "$work" && node --test message-inbox.test.mjs) >"$log" 2>&1; then
-                  # Counters first, then one line per failure, so the tail of a
-                  # long build log still names every failing test.
+                  # Counters first, then one line per failure.
                   grep -E '^[[:space:]]*(ℹ|# )' "$log" | head -8 || true
                   awk '
                     /^(✖|not ok)/ && !/failing tests/ { name = $0 }
@@ -1747,8 +1713,7 @@
                 grep -Fq 'inbox?.stop();' "$index" ||
                   fail "index.ts no longer closes the watcher on session_shutdown"
 
-                # Inbox messages are custom messages: they must never masquerade
-                # as input the human operator typed.
+                # Inbox messages are custom messages: never user input.
                 if grep -Fq 'sendUserMessage' "$index"; then
                   fail "index.ts delivers inbox messages as user input"
                 fi
@@ -1757,23 +1722,16 @@
               '';
 
           # A REAL profile generated from profiles/dm.base.json through
-          # scripts/gen-profile.sh, in the same Darwin/no-closure mode and
-          # with the same jq-assertion approach as work-profile above. The
-          # DM (Pathfinder 2e planning assistant) profile is the one place
-          # in this flake that deliberately has LESS access than work, so
-          # these assertions pin the reductions that must survive any
-          # future edit to dm.base.json: no Nix daemon socket, no mediated
-          # `nix` command policy, only the six deny-only system commands,
-          # PF2 reference-domain egress instead of the work allowlist, no
-          # Kubernetes open_port, and no Go toolchain environment. It also
-          # pins the one thing that is deliberately NOT persona-specific
-          # here: the HELM_* set_vars every profile carries (see
-          # work-profile, which additionally ties them to lib-common.sh's
-          # constants).
+          # scripts/gen-profile.sh, in the same Darwin/no-closure mode as
+          # work-profile. The DM (Pathfinder 2e) profile deliberately has LESS
+          # access than work, and these assertions pin the reductions: no Nix
+          # daemon socket, no mediated `nix` policy, only the six deny-only system
+          # commands, PF2 egress instead of the work allowlist, no Kubernetes
+          # open_port, and no Go toolchain environment -- plus the
+          # persona-independent HELM_* set_vars every profile carries.
           #
-          # What it can NOT assert: the DM persona's config tree
-          # (config/agent-dm/) is laid down by the launcher, not
-          # gen-profile.sh, so it is not visible to this check.
+          # What it can NOT assert: the DM config tree (config/agent-dm/) is laid
+          # down by the launcher, not gen-profile.sh.
           dm-profile =
             pkgs.runCommand "dm-profile-check"
               {
@@ -1808,13 +1766,9 @@
 
                 cmds='.command_policies.commands'
 
-                # 1. No Nix daemon access at all -- no connect-only unix_socket
-                #    grant for the daemon, so nothing here can talk to it even
-                #    if a nix binary were reachable. The one socket grant the
-                #    persona does carry is picrophone's voice socket, and it is
-                #    only bind/connect on DIRECT children of a single macOS
-                #    directory -- a property worth pinning as such rather than
-                #    by forbidding socket grants wholesale.
+                # 1. No Nix daemon access at all. The one socket grant the persona
+                #    carries is picrophone's voice socket: bind/connect on DIRECT
+                #    children of a single macOS directory.
                 jq -e '((.filesystem.unix_socket // []) | length) == 0' "$profile" >/dev/null ||
                   fail "the DM profile still grants filesystem.unix_socket (connect) access"
                 jq -e '(.filesystem.unix_socket_dir_bind // []) == [{"path":"/tmp/picrophone","when":"macos"}]' "$profile" >/dev/null ||
@@ -1822,10 +1776,8 @@
                 jq -e '((.filesystem.unix_socket_dir // []) + (.filesystem.unix_socket_subtree // []) + (.filesystem.unix_socket_subtree_bind // [])) | length == 0' "$profile" >/dev/null ||
                   fail "the DM profile grants a Unix socket directory/subtree range wider than direct children of /tmp/picrophone"
 
-                # 2. Exactly the six system-mutating commands, each deny-only,
-                #    and NO mediated `nix` command policy (there is no socket
-                #    to mediate it through, and the DM persona has no business
-                #    evaluating flakes).
+                # 2. Exactly the six system-mutating commands, each deny-only, and
+                #    NO mediated `nix` command policy.
                 jq -e --argjson want '["darwin-rebuild","home-manager","nix-channel","nix-env","nixos-rebuild","update"]' \
                   "$cmds | keys | sort == \$want" "$profile" >/dev/null ||
                   fail "command_policies.commands is not exactly the six deny-only system commands"
@@ -1838,8 +1790,7 @@
                 done
 
                 # 3. Egress is the PF2 reference sites plus the model/search
-                #    providers -- no GitHub/Go/Nix-cache hosts, which the DM
-                #    persona has no use for.
+                #    providers -- no GitHub/Go/Nix-cache hosts.
                 for host in aonprd.com 2e.aonprd.com paizo.com; do
                   jq -e --arg h "$host" '.network.allow_domain | index($h) != null' "$profile" >/dev/null ||
                     fail "network.allow_domain is missing $host"
@@ -1849,9 +1800,8 @@
                     fail "network.allow_domain still lists $host"
                 done
 
-                # 4. No Kubernetes API-server port grant (the work profile
-                #    carries 6443 for kind; the DM profile has no cluster
-                #    access and must not carry it by inheritance).
+                # 4. No Kubernetes API-server port grant, which must not arrive by
+                #    inheritance from the work profile.
                 jq -e '((.network.open_port // []) | index(6443)) == null' "$profile" >/dev/null ||
                   fail "network.open_port still grants 6443"
 
@@ -1859,8 +1809,7 @@
                 jq -e '[.environment.allow_vars[] | select(startswith("GO"))] | length == 0' "$profile" >/dev/null ||
                   fail "environment.allow_vars still carries a GO* entry"
 
-                # 6. The approval webhook placeholder was substituted with
-                #    this check's own URL, everywhere it appears.
+                # 6. The approval webhook placeholder was substituted everywhere.
                 jq -e '[.. | strings | select(contains("__APPROVAL_WEBHOOK_URL__"))] | length == 0' "$profile" >/dev/null ||
                   fail "the __APPROVAL_WEBHOOK_URL__ placeholder was not substituted"
                 got_url="$(jq -r '.network.approval_backends.dialog.url' "$profile")"
@@ -1869,11 +1818,8 @@
 
                 # 7. helm's config/cache/data locations come from the
                 #    persona-independent HELM_* set_vars instead of helm's own
-                #    $HOME-derived defaults (which the sandbox's pi-owned home
-                #    makes unusable). work-profile above pins the same block
-                #    against lib-common.sh's constants; this only has to prove
-                #    the DM profile carries it at all, so a DM session's helm
-                #    doesn't silently regress to the unwritable default.
+                #    $HOME-derived defaults; work-profile additionally ties them to
+                #    lib-common.sh's constants.
                 for helm_var in HELM_CONFIG_HOME HELM_CACHE_HOME HELM_DATA_HOME HELM_REPOSITORY_CONFIG; do
                   got="$(jq -r --arg v "$helm_var" '.environment.set_vars[$v] // "<missing>"' "$profile")"
                   case "$got" in
@@ -1886,11 +1832,10 @@
               '';
 
           # picrophone's voice socket needs TWO halves to line up: the profiles
-          # grant bind on direct children of one directory (macOS only), and the
-          # launcher has to have that same directory existing, pi-owned and mode
-          # 0700, before nono starts. work-profile/dm-profile never run the
-          # launcher, so the cross-check (launcher constant against both base
-          # profiles) and the directory preparation itself are exercised here.
+          # grant bind on direct children of one macOS directory, and the launcher
+          # must have that same directory existing, pi-owned and mode 0700, before
+          # nono starts. Neither profile check runs the launcher, so the cross-check
+          # and the directory preparation are exercised here.
           picrophone-socket-dir =
             pkgs.runCommand "picrophone-socket-dir-check"
               {
@@ -1913,10 +1858,8 @@
                   exit 1
                 }
 
-                # 1. One directory, one name: the launcher's constant and both
-                #    base profiles' grant have to agree, or the directory the
-                #    launcher prepares is not the one the sandbox lets `pi` bind
-                #    in.
+                # 1. One directory, one name: the launcher's constant and both base
+                #    profiles' grant have to agree.
                 sock_dir="$(awk -F'"' '/^PICROPHONE_SOCKET_DIR=/ { print $2; exit }' "$launcher")"
                 case "$sock_dir" in
                   /*) ;;
@@ -1931,15 +1874,14 @@
                     fail "the $name profile's '$sock_dir' socket grant is not gated to macOS"
                 done
 
-                # 2. The preparation is macOS-gated (picrophone has no Linux
-                #    implementation and the grant is macOS-only) and runs for
-                #    whichever persona launched, since both share one bundle.
+                # 2. The preparation is macOS-gated and runs for whichever persona
+                #    launched, since both share one bundle.
                 grep -B3 -F 'prepare_picrophone_socket_dir "$PICROPHONE_SOCKET_DIR"' "$launcher" > gate.txt ||
                   fail "start-agent.sh no longer calls prepare_picrophone_socket_dir for \$PICROPHONE_SOCKET_DIR"
                 grep -Fq 'Darwin' gate.txt ||
                   fail "prepare_picrophone_socket_dir is no longer gated to macOS"
 
-                # 3. The extracted function, run with `sudo -u pi` reduced to the
+                # 3. The extracted function runs with `sudo -u pi` reduced to the
                 #    command itself (this build user owns every path here).
                 awk '/^prepare_picrophone_socket_dir\(\)/ { infn = 1 } infn { print } infn && /^}/ { exit }' "$launcher" > fn.sh
                 grep -Fq 'sudo -u pi test -O' fn.sh ||
@@ -1974,13 +1916,12 @@
               '';
 
           # The other half of that directory: Picrophone.app runs OUTSIDE the
-          # sandbox, in the invoking user's GUI session, so the pi-owned 0700
-          # directory also has to let that one user through -- exactly two macOS
-          # ACL entries, granted only for a voice launch, kept across sessions,
-          # idempotent, never widened. macOS's own ACL engine is not available to
-          # this build, so the launcher's two ACL primitives (/bin/ls listing,
-          # /bin/chmod mutation) are replaced with a simulated entry list and the
-          # launcher's REAL decision logic is what runs.
+          # sandbox, so the pi-owned 0700 directory also has to let the invoking
+          # user through -- exactly two macOS ACL entries, granted only for a voice
+          # launch, kept across sessions, idempotent, never widened. macOS's own ACL
+          # engine is unavailable to this build, so the launcher's two ACL
+          # primitives (/bin/ls listing, /bin/chmod mutation) are replaced with a
+          # simulated entry list and the launcher's REAL decision logic runs.
           picrophone-socket-acl =
             pkgs.runCommand "picrophone-socket-acl-check"
               {
@@ -2117,9 +2058,8 @@
                   fail "the stale wider entry for $invoker is still present"
                 fi
 
-                # 4. A launch WITHOUT --voice neither adds nor
-                #    removes anything, on a granted directory or a fresh one, so a
-                #    concurrent voice session keeps the socket it is serving.
+                # 4. A launch WITHOUT --voice neither adds nor removes anything, so
+                #    a concurrent voice session keeps the socket it is serving.
                 : > "$acl_ops"
                 prepare_picrophone_socket_dir "$work/sock" 0 ||
                   fail "a launch without --voice failed on a granted directory"
@@ -2138,9 +2078,9 @@
                   fail "a non-voice launch invented ACL entries: $(cat "$acl_ops")"
                 fi
 
-                # 5. Another principal's entry that reaches the directory or its
-                #    future children is refused, and nothing is modified: hard
-                #    failure for a voice launch, warning-and-continue otherwise.
+                # 5. Another principal's entry reaching the directory or its future
+                #    children is refused and nothing is modified: hard failure for a
+                #    voice launch, warning-and-continue otherwise.
                 for unsafe in \
                   "user:everyone allow read,search" \
                   "user:everyone allow write,file_inherit,only_inherit" \
@@ -2166,8 +2106,7 @@
                   fi
                 done
 
-                # 6. A deny entry grants nothing, so it is not a conflict and is
-                #    preserved.
+                # 6. A deny entry grants nothing, so it is not a conflict.
                 reset_acl "user:everyone deny delete"
                 prepare_picrophone_socket_dir "$work/sock" 1 ||
                   fail "a deny entry for everyone was treated as an unsafe grant"
@@ -2176,9 +2115,8 @@
                 [ "$(invoker_entries)" = 2 ] ||
                   fail "the voice launch did not grant the two entries alongside a deny entry"
 
-                # 7. A directory that is not pi-owned is left alone, and a symlink
-                #    at that path is never followed (no mkdir through it, no ACL
-                #    change behind it).
+                # 7. A directory that is not pi-owned is left alone, and a symlink at
+                #    that path is never followed.
                 before="$(cat "$acl_file")"
                 if foreign=1 prepare_picrophone_socket_dir "$work/sock" 1 2>"$work/acl/err"; then
                   fail "a voice launch accepted a socket directory that is not owned by 'pi'"
@@ -2199,11 +2137,8 @@
                 [ "$(cat "$acl_file")" = "$before" ] ||
                   fail "a symlinked socket directory had its ACLs changed"
 
-                # 8. Persistence: the entries outlive every session, so only this
-                #    launcher's voice path may change them. A non-voice launch
-                #    leaves them in place (above), and no shutdown path -- the
-                #    release/stop wrappers or the shared library they use -- even
-                #    knows the directory's name.
+                # 8. Persistence: no shutdown path -- the release/stop wrappers or
+                #    the shared library they use -- even knows the directory's name.
                 [ "$(grep -Fc 'picrophone_socket_dir_acl_apply "' "$launcher")" = 1 ] ||
                   fail "the ACL grant is applied from somewhere other than prepare_picrophone_socket_dir"
                 for other in "$common" "$stop" "$shell"; do
@@ -2220,15 +2155,13 @@
                 touch $out
               '';
 
-          # --voice is the launcher's ONLY path to picrophone's voice input, and
-          # it has to stay explicit, platform-gated and foreground-only: the
-          # sandbox gets NO LaunchServices access at all, the host-side helper
-          # launches the app instead. --dry-run prints the resolved nono command
-          # without running sudo/nono/the helpers, so the real launcher can be
-          # invoked here for the default, enabled and refused cases; its `uname`
-          # is shimmed so BOTH platform branches are covered on either build
-          # host. The helper's own launch path is only reachable after the
-          # dry-run exit, so that half is pinned at the source level.
+          # --voice is the launcher's ONLY path to picrophone's voice input: the
+          # sandbox gets NO LaunchServices access, the host-side helper launches the
+          # app instead. --dry-run prints the resolved command without running
+          # sudo/nono/the helpers, so the real launcher runs for the default, enabled
+          # and refused cases, with `uname` shimmed so BOTH platform branches are
+          # covered. The helper's launch path sits after the dry-run exit, so that
+          # half is pinned at the source level.
           voice-flag =
             pkgs.runCommand "voice-flag-check"
               {
@@ -2258,14 +2191,13 @@
                 export HOME="$work/home"
                 export TMPDIR="$work/tmp"
 
-                # A stand-in monorepo root: the launcher sources lib-common.sh
-                # from $PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack/scripts
-                # and resolves gen-profile.sh against the same path.
+                # A stand-in monorepo root: the launcher sources lib-common.sh from
+                # $PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack/scripts.
                 ln -s "$stack" "$work/mono/nix/agentic-ai-stack"
                 export PERSONAL_MONOREPO_LOCATION="$work/mono"
 
-                # Stub tool paths: resolve_stack_bin only needs absolute,
-                # resolvable paths, and --dry-run invokes none of them.
+                # Stub tool paths: resolve_stack_bin only needs absolute, resolvable
+                # paths, and --dry-run invokes none of them.
                 for tool in nono pi jq approval-helper voice-launch-helper; do
                   printf '#!/bin/sh\nexit 1\n' > "$work/bin/$tool"
                   chmod +x "$work/bin/$tool"
@@ -2278,18 +2210,16 @@
                 printf 'ca\n' > "$work/ca-bundle.pem"
                 export PI_STACK_CA_BUNDLE="$work/ca-bundle.pem"
 
-                # --dry-run still resolves the workdir's git author identity
-                # (the work profile hard-fails without one), so the workdir is
-                # a repository that carries it.
+                # --dry-run still resolves the workdir's git author identity (the work
+                # profile hard-fails without one), so the workdir is a repository
+                # that carries it.
                 git -C "$work/repo" init -q
                 git -C "$work/repo" config user.name "Voice Flag Check"
                 git -C "$work/repo" config user.email "check@example.invalid"
                 cd "$work/repo"
 
-                # Per-platform `uname` shims (see the comment above the check).
-                # The shim's shebang is this flake's own bash rather than
-                # /bin/sh, which a sandboxed Linux build does not necessarily
-                # have.
+                # Per-platform `uname` shims. The shebang is this flake's own bash
+                # rather than /bin/sh, which a sandboxed Linux build need not have.
                 for pair in linux:Linux darwin:Darwin; do
                   plat="''${pair%%:*}"
                   name="''${pair#*:}"
@@ -2298,9 +2228,8 @@
                   chmod +x "$work/uname-$plat/uname"
                 done
 
-                # resolved_nono_line LABEL PLATFORM ARGS...: runs the real
-                # launcher's --dry-run under the given uname shim and prints the
-                # resolved nono command line it would have run.
+                # resolved_nono_line LABEL PLATFORM ARGS...: runs the real launcher's
+                # --dry-run under the given uname shim and prints the nono command.
                 resolved_nono_line() {
                   label="$1"
                   plat="$2"
@@ -2322,8 +2251,7 @@
                     fail "$label: the launcher's --dry-run failed (see above)"
                 }
 
-                # 1. Default: voice is off, so no host helper is involved and
-                #    nothing on the nono command line hands out LaunchServices.
+                # 1. Default: voice is off, so no host helper is involved.
                 default_out="$(dry_run "default" darwin)"
                 printf '%s\n' "$default_out" | grep -Fq -- 'off (no host-side launch helper' ||
                   fail "--dry-run does not report voice as off by default: $default_out"
@@ -2331,8 +2259,8 @@
                   fail "the launcher still passes nono's LaunchServices opt-in"
                 fi
 
-                # 2. --voice is reported, and the sandbox still gets NO
-                #    LaunchServices access: the host helper launches the app.
+                # 2. --voice is reported, and the sandbox still gets NO LaunchServices
+                #    access.
                 voice_out="$(dry_run "voice" darwin --voice)"
                 printf '%s\n' "$voice_out" | grep -Fq -- 'ON (macOS) -- would start the host-side voice-launch-helper' ||
                   fail "--dry-run does not report the voice helper with --voice: $voice_out"
@@ -2340,8 +2268,8 @@
                   fail "--voice handed the sandbox LaunchServices access: $voice_out"
                 fi
 
-                # 3. OS behavior: any non-Darwin host refuses --voice outright,
-                #    before any grant/sudo work.
+                # 3. Any non-Darwin host refuses --voice outright, before any
+                #    grant/sudo work.
                 set +e
                 dry_out="$(PATH="$work/uname-linux:$PATH" bash "$launcher" --dry-run --voice 2>&1)"
                 status=$?
@@ -2353,8 +2281,7 @@
                 *) fail "the non-Darwin refusal does not say --voice is macOS-only: $dry_out" ;;
                 esac
 
-                # 4. --voice cannot be combined with --detached: the helper is
-                #    torn down with this launcher process.
+                # 4. --voice cannot be combined with --detached.
                 set +e
                 dry_out="$(PATH="$work/uname-darwin:$PATH" bash "$launcher" --dry-run --voice --detached 2>&1)"
                 status=$?
@@ -2366,8 +2293,7 @@
                 *) fail "the --voice/--detached refusal does not name --detached: $dry_out" ;;
                 esac
 
-                # 5. --detached without voice still resolves, and carries no
-                #    voice wiring at all.
+                # 5. --detached without voice still resolves, with no voice wiring.
                 detached_line="$(resolved_nono_line "detached" darwin --detached | grep -F -- '--detached')" ||
                   fail "--dry-run --detached printed no --detached nono command line"
                 if printf '%s\n' "$detached_line" | grep -Fq -- 'allow-launch-services'; then
@@ -2376,7 +2302,7 @@
 
                 # 6. The widened option and its per-run record are gone from every
                 #    script that carried them, and neither profile opens nono's
-                #    LaunchServices gate any more.
+                #    LaunchServices gate.
                 for script in "$launcher" "$shell_sh" "$common_sh"; do
                   if grep -Fq -- '--allow-launch-services' "$script"; then
                     fail "$(basename "$script") still passes nono's LaunchServices opt-in"
@@ -2391,9 +2317,9 @@
                   fi
                 done
 
-                # 7. The voice helper is started from the FOREGROUND path only,
-                #    with the store app bundle, before the profile that grants its
-                #    socket is generated, and with the token never on argv.
+                # 7. The voice helper starts from the FOREGROUND path only, with the
+                #    store app bundle, before the profile that grants its socket is
+                #    generated, and with the token never on argv.
                 block_line="$(grep -n -F '# --- Voice: the host-side launch helper' "$launcher" | cut -d: -f1)"
                 [ -n "$block_line" ] || fail "start-agent.sh no longer has a voice helper block"
                 fg_line="$(grep -n -F 'if [ "$DETACHED_FLAG" != "1" ]; then' "$launcher" | cut -d: -f1)"
@@ -2419,13 +2345,11 @@
                 touch $out
               '';
 
-          # picrophone's win32 placeholder (see extensions/README.md): 0.10.3
-          # declares an optional dependency that was never published, so the
-          # lockfile has to carry a placeholder `npm ci` accepts and lockfile
-          # regeneration has to put it back. Regenerating for real needs npm
-          # plus the registry, so the re-add side is pinned by asserting the
-          # update script still contains it; everything else is checked against
-          # the real lockfile/manifest.
+          # picrophone's win32 placeholder (extensions/README.md): 0.10.3 declares
+          # an optional dependency that was never published, so the lockfile carries
+          # a placeholder `npm ci` accepts and regeneration has to put it back.
+          # Regenerating for real needs npm and the registry, so the re-add side is
+          # pinned by asserting the update script still contains it.
           picrophone-lockfile =
             pkgs.runCommand "picrophone-lockfile-check"
               {
@@ -2454,8 +2378,8 @@
                 [ "$want" != "<missing>" ] ||
                   fail "extensions/package.json does not declare picrophone"
 
-                # The declared version, the root lock entry and the resolved
-                # package entry have to agree, or `npm ci` sees a stale tree.
+                # The declared version, the root lock entry and the resolved package
+                # entry have to agree, or `npm ci` sees a stale tree.
                 got_root="$(jq -r '.packages[""].dependencies.picrophone // "<missing>"' "$lock")"
                 [ "$got_root" = "$want" ] ||
                   fail "lockfile root dependency for picrophone is '$got_root', package.json says '$want'"
@@ -2463,10 +2387,9 @@
                 [ "$got_pkg" = "$want" ] ||
                   fail "lockfile picrophone entry is '$got_pkg', package.json says '$want'"
 
-                # picrophone-win32 is declared optional but was never
-                # published: the placeholder has to exist, be optional, carry
-                # the same version, and resolve/verify nothing -- a resolved or
-                # integrity field would send the npm cache fetch after a 404.
+                # picrophone-win32 is optional but was never published: the placeholder
+                # must exist, be optional, carry the same version, and resolve/verify
+                # nothing -- a resolved or integrity field would send npm after a 404.
                 jq -e --arg k "$key" --arg v "$want" \
                   '.packages[$k] | .optional == true and .version == $v' "$lock" >/dev/null ||
                   fail "missing optional placeholder entry $key at version $want"
@@ -2478,18 +2401,17 @@
                 jq -e '.packages["node_modules/picrophone-darwin"] | .optional == true and (.os == ["darwin"])' "$lock" >/dev/null ||
                   fail "node_modules/picrophone-darwin is not an os-gated optional dependency"
 
-                # Regeneration drops the placeholder, so the update script has
-                # to re-add it (see extensions/README.md).
+                # Regeneration drops the placeholder, so the update script re-adds it.
                 grep -Fq "$key" "$update_script" ||
                   fail "scripts/update-pi-extensions.sh no longer re-adds $key after lockfile regeneration"
 
                 touch $out
               '';
 
-          # The two name-keyed gates that keep picrophone honest: dropping
-          # either regresses silently (Linux would discover a /voice that cannot
-          # record, or the .d.ts trim would de-sign Picrophone.app). Asserted at
-          # eval time because a Linux bundle cannot be built on Darwin.
+          # The two name-keyed gates that keep picrophone honest: dropping either
+          # regresses silently (Linux would discover a /voice that cannot record, or
+          # the .d.ts trim would de-sign Picrophone.app). Asserted at eval time
+          # because a Linux bundle cannot be built on Darwin.
           picrophone-platform-gating =
             assert pkgs.lib.assertMsg
               (builtins.elem "picrophone" self.packages.${system}.pi-extra-extensions.linuxOmittedExtensions)
@@ -2502,16 +2424,11 @@
             '';
 
           # The picrophone helper and Picrophone.app's binary have to be
-          # EXECUTABLE at both ends of their trip: in the built bundle (where
-          # Nix normalizes modes) and in the pi-owned agent dir the launcher
-          # reseeds on every launch. Both were 0644 on a real deployment, so
-          # `picrophone version` failed with EACCES and the extension reported
-          # "failed to read version". The seeding half runs the launcher's OWN
-          # seed_bundle_as_pi (extracted from start-agent.sh, with a `sudo`
-          # shim) against a store-like source and a destination that already
-          # lost the exec bit, so it covers both platforms; the built bundle's
-          # own modes are only asserted on Darwin, where picrophone-darwin is
-          # installed.
+          # EXECUTABLE at both ends of their trip: in the built bundle (where Nix
+          # normalizes modes) and in the pi-owned agent dir the launcher reseeds.
+          # The seeding half runs the launcher's own seed_bundle_as_pi against a
+          # store-like source and a destination that already lost the exec bit; the
+          # built bundle's own modes are only asserted on Darwin.
           extension-bundle-modes =
             pkgs.runCommand "extension-bundle-modes-check"
               {
@@ -2534,11 +2451,8 @@
 
                 launcher=${./scripts/start-agent.sh}
 
-                # 1. Both bundles are seeded through the mode-preserving
-                #    function, and nothing copies with --no-preserve=mode again
-                #    (`--no-preserve=mode` creates each destination file with
-                #    the default 0666/0777 masked by the umask, dropping the
-                #    exec bits).
+                # 1. Both bundles are seeded through the mode-preserving function,
+                #    and nothing copies with --no-preserve=mode again.
                 seeded="$(grep -Fc 'seed_bundle_as_pi "' "$launcher" || true)"
                 [ "$seeded" = 2 ] ||
                   fail "start-agent.sh seeds $seeded bundle(s) through seed_bundle_as_pi, expected 2 (extensions and skills)"
@@ -2557,8 +2471,8 @@
                   done
                 fi
 
-                # 3. Seeding: a read-only store-like source over a destination
-                #    that an earlier mode-dropping copy already flattened.
+                # 3. Seeding: a read-only store-like source over a destination an
+                #    earlier mode-dropping copy already flattened.
                 work="$PWD/work"
                 mkdir -p "$work/src/bin/Picrophone.app/Contents/MacOS" "$work/dest/bin"
                 printf 'helper\n' > "$work/src/bin/picrophone"
@@ -2602,20 +2516,16 @@
                 [ -x "$work/dest/bin/picrophone" ] ||
                   fail "a second seeding run lost the exec bit"
 
-                # 5. The read-only source (a stand-in for the store) is never
-                #    rewritten.
+                # 5. The read-only source is never rewritten.
                 [ "$(stat -c '%a' "$work/src/bin/picrophone")" = 555 ] ||
                   fail "seeding changed the source tree's modes"
 
                 touch $out
               '';
 
-          # Startup diagnostics for picrophone's `open` launch (see
-          # extra-extensions.nix's picrophoneOpenDiagnostics and IMPLEMENTERS.md
-          # "Voice input (`picrophone`, macOS only)"). The payload's decision
-          # logic runs deterministically under `node --test` with a fake clock
-          # and a fake child, and the source the build actually ships is asserted
-          # to be wired to it.
+          # Startup diagnostics for extra-extensions.nix's
+          # picrophoneOpenDiagnostics: deterministic under `node --test` with a fake
+          # clock and a fake child, plus the source the build ships wired to it.
           picrophone-open-diagnostics =
             pkgs.runCommand "picrophone-open-diagnostics-check"
               {
@@ -2645,8 +2555,7 @@
                 printf '%s' "$diagnostics" > "$work/open-diagnostics.mjs"
                 printf '%s' "$diagnosticsTest" > "$work/open-diagnostics.test.mjs"
 
-                # Failure, timeout, connection, stop and cleanup decisions, with
-                # no process, socket, or host launcher involved.
+                # Failure, timeout, connection, stop and cleanup decisions.
                 (cd "$work" && node --test open-diagnostics.test.mjs) ||
                   fail "the open-launch diagnostics tests failed"
 
@@ -2657,8 +2566,8 @@
                 cmp -s "$work/open-diagnostics.mjs" "$native/open-diagnostics.mjs" ||
                   fail "the module beside mac.ts is not the payload this check ran"
 
-                # One single-line wiring call carries both the failure sink and
-                # the socket release, and the timeout is the module's own bound.
+                # One single-line wiring call carries the failure sink and the
+                # socket release; the timeout is the module's own bound.
                 grep -Fq 'createOpenLaunch({ timeoutMs: OPEN_CONNECT_TIMEOUT_MS, log, onMessage, cleanup })' "$mac" ||
                   fail "mac.ts does not wire the diagnostics to open, the warn sink and cleanup"
 
@@ -2689,12 +2598,9 @@
                 touch $out
               '';
 
-          # Playback diagnostics for picrophone's `picrophone tts` child (see
-          # extra-extensions.nix's picrophoneTtsDiagnostics and IMPLEMENTERS.md
-          # "Voice input (picrophone, macOS only)"). The payload's decision logic
-          # runs deterministically under `node --test` against a fake child, and the
-          # source the build actually ships is asserted to be wired to it, all the
-          # way out to Pi's UI.
+          # Playback diagnostics for extra-extensions.nix's
+          # picrophoneTtsDiagnostics: deterministic under `node --test` against a fake
+          # child, plus the source the build ships wired to it out to Pi's UI.
           picrophone-tts-diagnostics =
             pkgs.runCommand "picrophone-tts-diagnostics-check"
               {
@@ -2724,8 +2630,8 @@
                 printf '%s' "$ttsDiagnostics" > "$work/tts-diagnostics.mjs"
                 printf '%s' "$ttsDiagnosticsTest" > "$work/tts-diagnostics.test.mjs"
 
-                # Success, exit statuses, a signal, a stop, a timeout, the stderr
-                # tail and the scrubber, with no process involved.
+                # Success, exit statuses, a signal, a stop, a timeout, the stderr tail
+                # and the scrubber.
                 (cd "$work" && node --test tts-diagnostics.test.mjs) ||
                   fail "the tts playback diagnostics tests failed"
 
@@ -2738,7 +2644,7 @@
                   fail "the module beside mac.ts is not the payload this check ran"
 
                 # The synth itself never runs in the sandbox: speak() asks the host
-                # helper instead (see the picrophone-tts-playback check).
+                # helper instead.
                 if grep -Fq 'spawn(BIN, args, { stdio: ["pipe", "ignore", "ignore"] });' "$mac"; then
                   fail "speak() still spawns the tts binary inside the sandbox"
                 fi
@@ -2789,13 +2695,10 @@
                 touch $out
               '';
 
-          # picrophone's speech output goes to the host helper instead of a
-          # sandboxed `picrophone tts` child (see extra-extensions.nix's
-          # picrophoneTtsPlayback and IMPLEMENTERS.md "Voice input (picrophone,
-          # macOS only)"). The payload's decision logic runs deterministically
-          # under `node --test` with a fake clock and a fake socket, and the source
-          # the build actually ships is asserted to be wired to it, with the spoken
-          # text confined to the request body.
+          # picrophone's speech output goes to the host helper instead of a sandboxed
+          # `picrophone tts` child (extra-extensions.nix's picrophoneTtsPlayback):
+          # deterministic under `node --test` with a fake clock and socket, plus the
+          # shipped source wired to it with the spoken text confined to the request.
           picrophone-tts-playback =
             pkgs.runCommand "picrophone-tts-playback-check"
               {
@@ -2826,8 +2729,7 @@
                 printf '%s' "$ttsPlaybackTest" > "$work/tts-playback.test.mjs"
 
                 # No helper, one request, a finished playback, a refusal, a broken
-                # transport, a barge-in and the no-second-outcome rule, all with no
-                # process or socket involved.
+                # transport, a barge-in and the no-second-outcome rule.
                 (cd "$work" && node --test tts-playback.test.mjs) ||
                   fail "the tts playback request tests failed"
 
@@ -2867,11 +2769,9 @@
               '';
 
           # picrophone's launch request goes to the host helper instead of `open`
-          # (see extra-extensions.nix's picrophoneVoiceLaunch and
-          # IMPLEMENTERS.md "Voice input (picrophone, macOS only)"). The payload's
-          # decision logic runs deterministically under `node --test` with a fake
-          # clock and a fake socket, and the source the build actually ships is
-          # asserted to be wired to it with no direct-open fallback.
+          # (extra-extensions.nix's picrophoneVoiceLaunch): deterministic under
+          # `node --test` with a fake clock and socket, plus the shipped source wired
+          # to it with no direct-open fallback.
           picrophone-voice-launch =
             pkgs.runCommand "picrophone-voice-launch-check"
               {
@@ -2919,9 +2819,8 @@
                     fail "mac.ts is not wired to the host helper ('$needle' absent)"
                 done
 
-                # The sandbox never hands an app to LaunchServices itself, and the
-                # app bundle/executable are the helper's to choose -- never
-                # picrophone's to send.
+                # The sandbox never hands an app to LaunchServices itself: the app
+                # bundle and executable are the helper's to choose.
                 if grep -Fq 'spawn("open"' "$mac"; then
                   fail "mac.ts still spawns open directly"
                 fi
@@ -2932,12 +2831,9 @@
                 touch $out
               '';
 
-          # picrophone's wake phrases (see extra-extensions.nix's
-          # picrophoneWakePhrases and IMPLEMENTERS.md "Voice input"). The payload's
-          # decision logic runs under `node --test`, and the index.ts the build
-          # actually ships is asserted to gate every utterance through it -- for a
-          # fresh utterance, for an interruption over our own audio, and without
-          # swallowing the bare stop and mute words.
+          # picrophone's wake phrases (extra-extensions.nix's picrophoneWakePhrases):
+          # `node --test` on the payload, plus the shipped index.ts gating every
+          # utterance through it without swallowing the bare stop and mute words.
           picrophone-wake-phrases =
             pkgs.runCommand "picrophone-wake-phrases-check"
               {
@@ -2993,9 +2889,8 @@
                     fail "index.ts is not wired to the wake phrases ('$needle' absent)"
                 done
 
-                # A bare stop or mute word is still heard without a wake phrase:
-                # the wake gate sits after both, so "stop" and "mute" keep working
-                # as they always did.
+                # A bare stop or mute word is still heard without a wake phrase: the
+                # wake gate sits after both.
                 stop_line=$(grep -n 'if (muted ? containsStopWord(text) : isStopWord(text)) {' "$index" | head -1 | cut -d: -f1)
                 mute_line=$(grep -n 'if (isMuteWord(text)) {' "$index" | head -1 | cut -d: -f1)
                 gate_line=$(grep -n 'const wake = detectWake(' "$index" | head -1 | cut -d: -f1)
@@ -3009,10 +2904,10 @@
                 touch $out
               '';
 
-          # picrophone's one spoken acknowledgment per thinking turn (see
-          # extra-extensions.nix's picrophoneAckTimer): the timer's state machine
-          # runs under `node --test` on a fake clock, and index.ts is asserted to
-          # replace upstream's hum with it and to cancel it on every outcome.
+          # picrophone's one spoken acknowledgment per thinking turn
+          # (extra-extensions.nix's picrophoneAckTimer): the state machine under
+          # `node --test` on a fake clock, plus index.ts replacing upstream's hum
+          # with it and cancelling it on every outcome.
           picrophone-ack-timer =
             pkgs.runCommand "picrophone-ack-timer-check"
               {
@@ -3065,8 +2960,8 @@
                     fail "index.ts is not wired to the acknowledgment ('$needle' absent)"
                 done
 
-                # The phrase is spoken through the reply queue, which is what keeps
-                # one sound from starting on top of another.
+                # The phrase is spoken through the reply queue, which keeps one sound
+                # from starting on top of another.
                 [ "$(grep -Fc 'stopAcknowledgment("the reply started speaking");' "$index")" -ge 2 ] ||
                   fail "a reply no longer cancels the pending acknowledgment"
 
@@ -3081,11 +2976,10 @@
                 touch $out
               '';
 
-          # picrophone's system voice settings (see extra-extensions.nix's
-          # picrophoneVoiceConfig): the config-compatibility rules run under
-          # `node --test`, and the built index.ts, mac.ts and system.ts are asserted
-          # to carry the voice and the rate out to the host helper -- never to a
-          # local process.
+          # picrophone's system voice settings (extra-extensions.nix's
+          # picrophoneVoiceConfig): the config-compatibility rules under
+          # `node --test`, plus the built index.ts, mac.ts and system.ts carrying the
+          # voice and the rate out to the host helper, never to a local process.
           picrophone-voice-settings =
             pkgs.runCommand "picrophone-voice-settings-check"
               {
@@ -3148,9 +3042,9 @@
                     fail "index.ts does not carry the voice settings ('$needle' absent)"
                 done
 
-                # The stack's own default voice is a named constant, it is what the
-                # seeded file carries, and the host helper accepts it: its pattern
-                # allows letters, digits, space and . _ : - up to 64 characters.
+                # The stack's own default voice is a named constant, is what the seeded
+                # file carries, and is accepted by the host helper's pattern (letters,
+                # digits, space and . _ : - up to 64 characters).
                 grep -Fq 'DEFAULT_TTS_VOICE = "com.apple.voice.compact.en-GB.Daniel"' "$work/voice-config.mjs" ||
                   fail "the stack no longer defaults to the installed compact en-GB voice"
                 printf '%s' 'com.apple.voice.compact.en-GB.Daniel' |
@@ -3169,10 +3063,9 @@
                   fail "mac.ts still builds a tts command line inside the sandbox"
                 fi
 
-                # The window the extension normalizes a rate into is the window the
-                # host helper accepts: the two are written in different languages,
-                # and a rate the extension allows must never be refused on the way
-                # through the helper.
+                # The window the extension normalizes a rate into is the window the host
+                # helper accepts: a rate the extension allows must never be refused on
+                # the way through.
                 grep -Fq 'TTS_RATE_MIN = 0.5' "$work/voice-config.mjs" ||
                   fail "the extension's rate window no longer starts at 0.5"
                 grep -Fq 'TTS_RATE_MAX = 2.0' "$work/voice-config.mjs" ||
@@ -3311,16 +3204,13 @@
         packages = {
           inherit (pkgsUnstable) nono pi-coding-agent;
 
-          # Standalone, opt-in convenience path for pre-built npm/git
-          # extensions (see extra-extensions.nix, extensions/README.md).
-          # Not wired into any image/profile build here -- exposed only so
-          # it's inspectable via `nix build .#pi-extra-extensions` /
-          # `nix eval`. Consumed by the launcher at run time.
+          # Standalone, opt-in convenience path for pre-built npm/git extensions
+          # (extra-extensions.nix, extensions/README.md). Not wired into any
+          # profile build; consumed by the launcher at run time.
           pi-extra-extensions = import ./extra-extensions.nix { inherit pkgs; };
 
-          # Standalone, opt-in convenience path for the build-time pinned
-          # agent skills bundle (see extra-skills.nix). Same status as
-          # pi-extra-extensions above.
+          # The same for the build-time pinned agent skills bundle
+          # (extra-skills.nix).
           pi-extra-skills = import ./extra-skills.nix {
             inherit pkgs;
             agentSkills = agent-skills;
@@ -3343,9 +3233,9 @@
             '';
           };
 
-          # Host-side launcher for picrophone's macOS voice app (see
-          # voice-launch-helper/main.go). Started only by a --voice foreground
-          # launch; stdlib-only, so there is nothing to vendor.
+          # Host-side launcher for picrophone's macOS voice app
+          # (voice-launch-helper/main.go). Started only by a --voice foreground
+          # launch; stdlib-only.
           voice-launch-helper = pkgs.buildGoModule {
             pname = "voice-launch-helper";
             version = "0.1.0";
@@ -3366,10 +3256,8 @@
             # TODO(scripts-lib): migrate to scripts.lib.mkScript (nix/scripts flake) so shared libs/#include can be used
             drv = pkgs.writeShellApplication {
               name = "start-agent";
-              # lib-common.sh's share_grant/share_release use `setfacl` on
-              # Linux (POSIX ACLs) and `find` (ownership-normalization
-              # sweep on release); macOS's `chmod +a` equivalent is plain
-              # coreutils/system `chmod`, no extra package needed there.
+              # lib-common.sh's share_grant/share_release use `setfacl` and `find`
+              # on Linux; macOS's `chmod +a` equivalent needs no extra package.
               runtimeInputs = [
                 pkgs.jq
                 pkgs.git
@@ -3393,11 +3281,8 @@
             };
           };
 
-          # nix run .#ps -> scripts/ps.sh: lists every live nono session --
-          # every session in this stack now shares ONE nono XDG_STATE_HOME
-          # (see lib-common.sh's nono_state_dir and IMPLEMENTERS.md's
-          # "Single nono state dir" section), so this is a single `nono ps`
-          # call, not a loop over per-run state dirs.
+          # nix run .#ps -> scripts/ps.sh: lists every live nono session. Every
+          # session shares ONE nono XDG_STATE_HOME, so this is a single `nono ps`.
           ps = mkAppWithDrv {
             drv = pkgs.writeShellApplication {
               name = "pi-sandbox-ps";
@@ -3412,9 +3297,8 @@
             };
           };
 
-          # nix run .#attach [-- <name>] -> scripts/attach.sh: attaches to
-          # pi's own TUI session for an existing run. <name> is optional
-          # when exactly one MAIN session is live (see attach.sh --help).
+          # nix run .#attach [-- <name>] -> scripts/attach.sh: attaches to an
+          # existing session. <name> is optional when exactly one MAIN session is live.
           attach = mkAppWithDrv {
             drv = pkgs.writeShellApplication {
               name = "pi-sandbox-attach";
@@ -3430,16 +3314,14 @@
           };
 
           # nix run .#stop [-- <name>] -> scripts/stop.sh: stops a run and
-          # releases its live-shared paths. <name> is optional when exactly
-          # one candidate (live session, or leftover crashed-launch
-          # bookkeeping dir) exists (see stop.sh --help).
+          # releases its live-shared paths. <name> is optional when exactly one
+          # candidate (live session, or leftover crashed-launch bookkeeping)
+          # exists.
           stop = mkAppWithDrv {
             drv = pkgs.writeShellApplication {
               name = "pi-sandbox-stop";
-              # lib-common.sh's share_release (undoes start-agent.sh's
-              # live file sharing) needs `setfacl` on Linux plus `find`
-              # for its ownership-normalization sweep -- see
-              # apps.start-agent's own comment above.
+              # lib-common.sh's share_release undoes start-agent.sh's live file
+              # sharing: `setfacl` plus `find` on Linux.
               runtimeInputs = [
                 pkgs.jq
                 pkgs.coreutils
@@ -3456,11 +3338,8 @@
           shell = mkAppWithDrv {
             drv = pkgs.writeShellApplication {
               name = "pi-sandbox-shell";
-              # lib-common.sh's share_grant/share_release (re-shares the
-              # run's workdir/--add/--clone paths for this shell's
-              # lifetime, then releases them) need `setfacl` on Linux
-              # plus `find` for the ownership-normalization sweep -- see
-              # apps.start-agent's own comment above.
+              # lib-common.sh's share_grant/share_release re-share this run's paths
+              # and release them: `setfacl` plus `find` on Linux.
               runtimeInputs = [
                 pkgs.jq
                 pkgs.coreutils
@@ -3493,9 +3372,8 @@
           };
 
           # nix run .#update-pi-extensions -> refreshes extensions/package-lock.json
-          # and fills in unset hashes in extensions/git-extensions.nix for the
-          # extensions build pipeline (see extra-extensions.nix,
-          # extensions/README.md). Requires network access.
+          # and fills in unset hashes in extensions/git-extensions.nix.
+          # Requires network access.
           update-pi-extensions = mkAppWithDrv {
             # TODO(scripts-lib): migrate to scripts.lib.mkScript (nix/scripts flake) so shared libs/#include can be used
             drv = pkgs.writeShellApplication {
@@ -3518,9 +3396,8 @@
         };
 
         devShells.default = pkgs.mkShell {
-          # yq-go (mikefarah/yq) sits alongside jq -- chosen over the
-          # Python-based kislyuk/yq to avoid pulling Python into the
-          # environment.
+          # yq-go (mikefarah/yq) sits alongside jq, chosen over the Python-based
+          # kislyuk/yq to avoid pulling Python into the environment.
           packages = [
             pkgs.nodejs-slim_24
             pkgs.jq

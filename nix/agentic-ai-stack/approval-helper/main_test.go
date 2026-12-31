@@ -13,9 +13,8 @@ import (
 	"time"
 )
 
-// fakePrompter is the injectable test double for prompter: it records how
-// many times it was called, can block until released (to deterministically
-// test in-flight dedupe), and returns a fixed choice/error.
+// fakePrompter is a prompter test double: it counts calls, can block until
+// released (for in-flight dedupe tests), and returns a fixed result.
 type fakePrompter struct {
 	mu      sync.Mutex
 	calls   int
@@ -150,7 +149,7 @@ func TestPromptAndResolve_LogsErrorButNeverTheToken(t *testing.T) {
 
 func TestPromptAndResolve_LogsTimeoutDistinctly(t *testing.T) {
 	var logBuf bytes.Buffer
-	block := make(chan struct{}) // never closed: forces the prompter to hang until ctx expires
+	block := make(chan struct{}) // never closed: the prompter hangs until ctx expires
 	fp := &fakePrompter{block: block}
 	s := newApprovalServer("tok", fp, log.New(&logBuf, "", 0))
 	s.promptTimeout = 10 * time.Millisecond
@@ -165,11 +164,8 @@ func TestPromptAndResolve_LogsTimeoutDistinctly(t *testing.T) {
 }
 
 func TestDefaultPromptTimeout_BelowWebhookTimeouts(t *testing.T) {
-	// profiles/work.base.json sets
-	// network.approval_backends.dialog.timeout_secs to 60 -- the helper's
-	// own default prompt timeout must stay comfortably below that so it
-	// always resolves (even to a deny) and logs a reason before nono's own
-	// webhook call gives up waiting on it.
+	// The profiles set dialog timeout_secs to 60, so the helper must resolve
+	// first and log a reason.
 	if defaultPromptTimeout >= 60*time.Second {
 		t.Fatalf("defaultPromptTimeout = %s, want it below the 60s webhook timeout_secs used by the nono profiles", defaultPromptTimeout)
 	}
@@ -185,8 +181,7 @@ func TestDecide_SessionGrantCachedPerHost(t *testing.T) {
 		t.Fatalf("first decision = %q, want granted_session", d1.Type)
 	}
 
-	// A second request to the SAME HOST on a DIFFERENT PORT must reuse the
-	// session grant without prompting again.
+	// A different port on the same host reuses the session grant.
 	info2 := capabilityInfo{Host: "example.com", Port: 8443}
 	d2 := s.decide(context.Background(), info2)
 	if d2.Type != "granted_session" {
@@ -249,17 +244,11 @@ func TestDecide_InFlightDedupe(t *testing.T) {
 	result2 := make(chan decision, 1)
 
 	go func() { result1 <- s.decide(context.Background(), info) }()
-	<-started // the first call is now inside Prompt(), blocked on `block`.
+	<-started // the first call is now blocked inside Prompt.
 
 	go func() { result2 <- s.decide(context.Background(), info) }()
-	// Unlike relying on happens-before reasoning about when goroutine 2
-	// reaches its s.mu.Lock() (which is NOT guaranteed to happen before
-	// goroutine 1 finishes and deletes the in-flight entry), we wait for
-	// an explicit signal -- onJoinInFlight -- fired only once goroutine 2
-	// has actually observed and is about to wait on the shared in-flight
-	// entry. Only once that's confirmed do we unblock the prompt, so
-	// goroutine 1 cannot finish (and clear the entry) before goroutine 2
-	// has joined it.
+	// Wait for the join signal rather than guessing when goroutine 2 takes
+	// s.mu; only then unblock, so the in-flight entry cannot be cleared first.
 	select {
 	case <-joined:
 	case <-time.After(5 * time.Second):
@@ -293,14 +282,12 @@ func TestDecide_InFlightDedupe_ManyJoiners(t *testing.T) {
 	results := make(chan decision, joiners+1)
 
 	go func() { results <- s.decide(context.Background(), info) }()
-	<-started // the first call is now inside Prompt(), blocked on `block`.
+	<-started // the first call is now blocked inside Prompt.
 
 	for i := 0; i < joiners; i++ {
 		go func() { results <- s.decide(context.Background(), info) }()
 	}
-	// Wait for all `joiners` goroutines to have joined the single
-	// in-flight prompt before releasing it, so none of them can race
-	// ahead and start a second prompt of their own.
+	// Release only once every joiner is waiting on the in-flight prompt.
 	for i := 0; i < joiners; i++ {
 		select {
 		case <-joined:
@@ -416,8 +403,7 @@ func TestSelectPrompter_UnknownModeErrors(t *testing.T) {
 }
 
 func TestSelectPrompter_ExplicitDenyAllNeverErrors(t *testing.T) {
-	// deny-all stays available, but only via this explicit opt-in -- never
-	// as auto's silent fallback any more.
+	// deny-all is only reachable through an explicit opt-in.
 	p, desc, err := selectPrompter("deny-all", "linux", func(string) (string, error) { return "", errors.New("not found") }, func(string) string { return "" })
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)

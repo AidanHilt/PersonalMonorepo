@@ -1,3 +1,5 @@
+// LARGE-FILE: This file exceeds 500 lines.
+
 package main
 
 import (
@@ -23,7 +25,7 @@ import (
 )
 
 // shortTempDir keeps a temporary directory's path short enough for a Unix
-// socket address, which is what every socket fixture here needs.
+// socket address.
 func shortTempDir(t *testing.T) string {
 	t.Helper()
 	if dir, err := os.MkdirTemp("/tmp", "vlt-"); err == nil {
@@ -63,10 +65,8 @@ type fakeAddr struct{}
 func (fakeAddr) Network() string { return "fake" }
 func (fakeAddr) String() string  { return "fake" }
 
-// fakeConn is one request/response exchange with no socket behind it: the
-// helper reads the request bytes and writes its answer into a buffer. That
-// keeps every handle() test independent of accept loops, of connect(2), and of
-// whether the test host lets one process reach another's socket.
+// fakeConn is one request/response exchange with no socket behind it, so
+// handle() tests need no accept loop or connect(2).
 type fakeConn struct {
 	in     *bytes.Reader
 	out    bytes.Buffer
@@ -82,9 +82,8 @@ func (c *fakeConn) SetDeadline(time.Time) error      { return nil }
 func (c *fakeConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *fakeConn) SetWriteDeadline(time.Time) error { return nil }
 
-// harness serves one request through a server whose app launch and playback
-// are stubbed, capturing the argv the helper would have handed to /usr/bin/open,
-// the invocation a playback would have run, and everything the helper logged.
+// harness serves one request through a server with app launch and playback
+// stubbed, capturing the argv, the invocation and the logs.
 type harness struct {
 	srv      *server
 	ctx      context.Context
@@ -127,16 +126,14 @@ func (h *harness) sttSocket(t *testing.T, name string) string {
 	return path
 }
 
-// pipe is one request served over a real duplex socket pair: the client side
-// stays open, and under the test's control, for as long as the helper is
-// watching it for a hang-up.
+// pipe is one request served over a real duplex socket pair, so the client side
+// stays open under the test's control while the helper watches it for a hang-up.
 type pipe struct {
 	client net.Conn
 	sent   chan struct{}
 	done   chan struct{}
 }
 
-// servePipe starts one request on a pipe and returns its client side.
 func (h *harness) servePipe(t *testing.T, request string) *pipe {
 	t.Helper()
 	client, server := net.Pipe()
@@ -260,8 +257,7 @@ func TestParseSttArgvBoundsTheArgumentCount(t *testing.T) {
 	}
 }
 
-// The client can never hand this helper an executable: the only argv it
-// accepts is picrophone's own stt command line, and open's argv is built here.
+// The only argv accepted is picrophone's own stt command line.
 func TestOpenArgvPinsTheExecutableAndApp(t *testing.T) {
 	if openBinary != "/usr/bin/open" {
 		t.Fatalf("openBinary = %q, want the fixed /usr/bin/open", openBinary)
@@ -770,7 +766,6 @@ func TestHandleReportsAFailedLaunch(t *testing.T) {
 	}
 }
 
-// ttsRate returns a pointer to v, the shape ttsRequest.Rate takes.
 func ttsRate(v float64) *float64 { return &v }
 
 func TestParseTTSRequestAcceptsAllowListedOptions(t *testing.T) {
@@ -857,8 +852,7 @@ func TestParseTTSRequestRejectsEverythingElse(t *testing.T) {
 	}
 }
 
-// The text is spoken through stdin only: no request can put it in the argv the
-// helper builds, and the helper never runs an executable a request named.
+// The text travels on stdin only, never in the argv the helper builds.
 func TestTTSArgvPinsTheSubcommandAndKeepsTheTextOffIt(t *testing.T) {
 	if ttsBinaryName != "picrophone" {
 		t.Fatalf("ttsBinaryName = %q, want the fixed picrophone CLI", ttsBinaryName)
@@ -882,9 +876,8 @@ func TestTTSArgvPinsTheSubcommandAndKeepsTheTextOffIt(t *testing.T) {
 	}
 }
 
-// The one rate a request names is a multiple of each engine's own default, and
-// the engines do not share a scale: av takes an absolute AVSpeechUtterance rate
-// (clamped to 0..1), say takes whole words per minute, and qwen takes neither.
+// The one rate a request names is a multiple of each engine's own default; the
+// engines do not share a scale.
 func TestTTSArgvSpeaksEachEngineAtItsOwnRate(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -913,8 +906,7 @@ func TestTTSArgvSpeaksEachEngineAtItsOwnRate(t *testing.T) {
 		})
 	}
 
-	// No engine scale to translate into means no --rate at all, rather than a
-	// number in units the engine never defined.
+	// No scale to translate into means no --rate at all.
 	for _, tc := range []struct {
 		name   string
 		engine string
@@ -1053,8 +1045,7 @@ func waitFor[T any](t *testing.T, ch <-chan T, what string) T {
 	return zero
 }
 
-// One playback runs the pinned binary with the request's options, keeps the
-// connection open until the audio has played, and answers only then.
+// One playback keeps the connection open until the audio has played.
 func TestHandleTTSPlaysThroughThePinnedBinary(t *testing.T) {
 	h := newHarness(t, "session-token")
 	const spoken = "the deployment finished at noon"
@@ -1104,8 +1095,7 @@ func TestHandleTTSPlaysThroughThePinnedBinary(t *testing.T) {
 	waitFor(t, p.done, "the request to finish")
 }
 
-// A rate the named engine cannot take is dropped, and the log says so: a
-// playback must never read as having used a rate it could not.
+// A rate the named engine cannot take is dropped and logged.
 func TestHandleTTSDropsARateTheEngineHasNoScaleFor(t *testing.T) {
 	for _, engine := range []string{"qwen", "auto", ""} {
 		t.Run(engineName(engine), func(t *testing.T) {
@@ -1227,8 +1217,7 @@ func TestHandleTTSRefusesBadRequests(t *testing.T) {
 	}
 }
 
-// A client that hangs up is barge-in: the host process behind the playback is
-// cancelled with it.
+// A client hang-up is barge-in: the playback is cancelled with it.
 func TestHandleTTSCancelsOnClientDisconnect(t *testing.T) {
 	h := newHarness(t, "session-token")
 	const spoken = "a spoken secret"
@@ -1261,8 +1250,7 @@ func TestHandleTTSTimesOut(t *testing.T) {
 	}
 }
 
-// A helper shutting down takes the playback with it instead of leaving a synth
-// running on the host.
+// A shutdown takes the playback with it instead of leaving a synth running.
 func TestHandleTTSCancelsOnSessionShutdown(t *testing.T) {
 	h := newHarness(t, "session-token")
 	started, causes := h.gatePlay(t)
@@ -1317,8 +1305,7 @@ func TestRunRequiresAnInfoFile(t *testing.T) {
 	}
 }
 
-// A bad --app is refused before anything is bound, so a misconfigured launch
-// leaves no listener behind.
+// A bad --app is refused before anything is bound.
 func TestRunRefusesAnUnpinnedApp(t *testing.T) {
 	var stdout, stderr strings.Builder
 	err := run([]string{"--app", "/Applications/" + appBundleName, "--info-file", filepath.Join(shortTempDir(t), "info.json")}, &stdout, &stderr)
@@ -1327,8 +1314,7 @@ func TestRunRefusesAnUnpinnedApp(t *testing.T) {
 	}
 }
 
-// A pinned app without its sibling picrophone CLI stops startup: the playback
-// binary is never taken from anywhere else, and never from a request.
+// A pinned app without its sibling picrophone CLI stops startup.
 func TestRunRefusesAnUnpinnedTTSBinary(t *testing.T) {
 	store := shortTempDir(t)
 	binDir := filepath.Join(store, "abc-pi-extra-extensions", "node_modules", "picrophone-darwin", "bin")
