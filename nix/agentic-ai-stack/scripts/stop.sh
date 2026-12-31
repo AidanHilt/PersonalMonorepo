@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
-# nix run $PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#stop [-- <name>]
 set -euo pipefail
+
+#include stack-paths
+#include session
+#include share
+#include session-bookkeeping
 
 print_help() {
   cat <<'EOF'
@@ -40,12 +44,16 @@ Flags:
 
 Environment variables:
   PERSONAL_MONOREPO_LOCATION   Path to the monorepo checkout (required).
+  PI_STACK_INSTANCE            The stack instance this app was built from
+                                (its own source tree), set automatically by
+                                flake.nix's app wrapper; only needed by hand
+                                when running a script directly.
   PI_STACK_NONO_BIN            Absolute store path for nono, set
                                 automatically by flake.nix's apps.stop
                                 wrapper. Falls back to 'command -v nono'
                                 (with a warning) if run directly.
   PI_STACK_NONO_STATE_ROOT     Overrides the shared nono state root (see
-                                lib-common.sh's nono_state_dir).
+                                the session library's nono_state_dir).
 EOF
 }
 
@@ -59,11 +67,6 @@ if [ -n "${2:-}" ]; then
   echo "error: unexpected extra argument: $2 (name already given: $NAME)" >&2
   exit 1
 fi
-
-: "${PERSONAL_MONOREPO_LOCATION:?PERSONAL_MONOREPO_LOCATION must point at the monorepo checkout}"
-# shellcheck source=lib-common.sh
-# shellcheck disable=SC1091
-source "$PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack/scripts/lib-common.sh"
 
 NONO_BIN="$(resolve_stack_bin PI_STACK_NONO_BIN nono)"
 STATE_DIR="$(nono_state_dir)"
@@ -115,10 +118,6 @@ if [ ! -d "$RUN_DIR" ]; then
   RUN_DIR=""
 fi
 
-# Refuse before touching anything if this run's shell session
-# (scripts/shell.sh, `nix run .#shell -- <name>`) is still open -- it
-# shares the same XDG_STATE_HOME, so stopping/deleting state here out
-# from under it would be surprising.
 SHELL_SESSION_NAME="${NAME}-shell"
 if nono_session_running "$NONO_BIN" "$STATE_DIR" "$SHELL_SESSION_NAME"; then
   echo "error: a shell session ($SHELL_SESSION_NAME) is still open for run $NAME; exit it first" >&2

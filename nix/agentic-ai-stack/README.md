@@ -2,9 +2,52 @@
 
 A Nix-built sandbox for running the [Pi coding agent](https://github.com/earendil-works/pi)
 against real projects, isolated by [nono](https://github.com/nolabs-ai/nono)
-(Landlock on Linux, Seatbelt on macOS) rather than a container boundary. See
-[IMPLEMENTERS.md](IMPLEMENTERS.md) for the design rationale and threat
-model; this README is the practical "how do I run it" summary.
+(Landlock on Linux, Seatbelt on macOS) rather than a container boundary. This
+README is the "how do I run it" summary; [IMPLEMENTERS.md](IMPLEMENTERS.md) is
+the design and threat-model writeup.
+
+## The actual security boundary
+
+Pi's own permission prompts
+(`personas/work/agent/extensions/pi-permission-system/config.json`) are a
+habit-forming guardrail, not the boundary. The real boundary is nono
+(Landlock/Seatbelt) plus the untrusted `pi` user: the session runs as `pi`, each
+project reaches it only through an explicit ACL grant, and a host that is not on
+the profile's static allow-list needs an approval answered on the host. None of
+this defends against an actor who already has local code execution on the
+machine — it contains "the agent did something dumb or was manipulated", which
+is the risk this stack is built for. See IMPLEMENTERS.md's "Threat model".
+
+## Quickstart
+
+```sh
+nix run .#start-agent     # from this directory: one nono-sandboxed pi session
+start-agent               # the same launch through nix/scripts' host wrapper
+```
+
+`.#start-agent` resolves inside `nix/agentic-ai-stack` only, so name the flake
+explicitly when launching from a project checkout:
+
+```sh
+nix run "$PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#start-agent"
+```
+
+The `nix/scripts` `start-agent` wrapper delegates to exactly that app, so either
+route applies the same per-persona launch settings. Every script has a full
+`--help`.
+
+Wrappers for a running session (`<name>` may be omitted when exactly one main
+session is live):
+
+```sh
+nix run .#ps                 # list live sessions
+nix run .#attach -- <name>   # attach to pi's TUI (detached runs only)
+nix run .#shell  -- <name>   # a separate interactive shell into the same run
+nix run .#stop   -- <name>   # stop a run and release its live shares
+```
+
+`--dry-run` prints the resolved command, the secret NAMES (values redacted) and
+the live-share/ACL actions without running anything.
 
 ## Layout
 
@@ -13,1163 +56,347 @@ flake.nix               # packages: nono, pi-coding-agent, pi-extra-extensions,
                          # pi-extra-skills, approval-helper; apps: start-agent,
                          # attach, ps, stop, shell, gen-kubeconfig,
                          # update-pi-extensions
-approval-helper/         # host-side Go process implementing nono's webhook
-                         # approval protocol (see "Approvals" below)
-profiles/
-  work.base.json         # flake-owned base nono profile: coding sessions
-  dm.base.json           # flake-owned base nono profile: DM/PF2e persona
-scripts/
-  start-agent.sh, attach.sh, ps.sh, stop.sh, shell.sh
-  lib-common.sh          # shared helpers (sourced, not run directly)
-  gen-profile.sh         # composes a launch-ready profile from a base +
-                         # per-launch filesystem grants
-  gen-kubeconfig.sh      # generates an RBAC-scoped kubeconfig
-  update-pi-extensions.sh
-config/                  # 1:1 mirror of ~/.pi/, layered onto each run's
-  agent/                 # PI_CODING_AGENT_DIR at launch -- config only,
-  agent-dm/              # never a secret (one tree per persona)
-  web-search.json        # shared by both personas
-extensions/, extra-extensions.nix   # pre-built npm/git extensions pipeline
-                         # (one bundle, laid into both personas' agent dirs)
-extra-skills.nix          # build-time pinned agent skills bundle (same)
+approval-helper/         # host-side Go process for nono's approval protocol
+personas/                # one directory per persona, plus the shared one
+  README.md              # the convention: what makes a directory a persona
+  shared/common.base.json # flake-owned nono base every persona extends
+  shared/web-search.json  # web-search config shared by every persona
+  work/, dm/             # the two personas: profile.base.json, runtime.json,
+                         # launch.json, agent/ (the pi config tree, a 1:1 mirror
+                         # of PI_CODING_AGENT_DIR, layered at launch)
+scripts/                 # start-agent.sh, attach.sh, ps.sh, stop.sh, shell.sh,
+                         # gen-profile.sh, gen-kubeconfig.sh,
+                         # update-pi-extensions.sh, lib-common.sh, libs/
+                         # (the assemble-at-build-time shell libraries)
+extensions/, extra-extensions.nix   # pre-built npm/git extension pipeline
+extra-skills.nix         # build-time pinned agent skills bundle
 ```
 
-## Two personas: work and DM
+Both bundles are built once and laid into every persona's agent dir; a launch
+only ever resolves stack-owned files from the flake instance the apps were built
+from.
 
-This stack runs two independent, separately-launched personas. They are
-separate **configurations** on top of one shared runtime — same flake, same
-`pi`/`nono` builds, same extension/skill bundle, same `auth.json` — and each
-has its own nono base profile, its own agent config tree, and its own
-persistent agent dir under `/var/lib/pi/.pi/`.
+## Personas
 
-| | work | DM |
-|---|---|---|
-| launcher (`nix/scripts`) | `start-pi-agent` | `start-dm-agent` |
-| `start-agent.sh --profile` | `work` (default) | `dm` |
-| base nono profile | `profiles/work.base.json` | `profiles/dm.base.json` |
-| agent config tree | `config/agent/` | `config/agent-dm/` |
-| agent dir (`PI_CODING_AGENT_DIR`) | `/var/lib/pi/.pi/agent/` | `/var/lib/pi/.pi/agent-dm/` |
-| workdir | your cwd (a repo checkout) | a campaign folder |
-| Nix daemon / mediated `nix` | yes | **no** |
-| Go toolchain env (`GOCACHE`/`GOPATH`) | yes | **no** |
-| helm config/cache (`HELM_*`) | `/tmp/pi-helm`, seeded from this repo's `Chart.lock` files | same — see "Helm in the sandbox" (persona-independent) |
-| Kubernetes API `open_port` | 6443 | **none** |
-| allow-listed egress | Ollama Cloud, GitHub, Go proxy, exa.ai, Nix caches, LAN, helm chart repos | Ollama Cloud, exa.ai, `auth.openai.com`, `aonprd.com`, `2e.aonprd.com`, `paizo.com`, helm chart repos, LAN (`big-boi-desktop.lan`) |
+A persona is one complete configuration over one shared runtime — same flake,
+same `pi`/`nono` builds, same extension and skill bundle, one optional shared
+OAuth store — carrying its own nono profile, its own pi agent config tree, its
+own persistent agent dir under `/var/lib/pi/.pi/agent-<name>`, and its own
+launcher runtime and launch settings, all in one directory under `personas/`.
+The directories are DISCOVERED, never listed: `--profile <name>` derives
+everything from the name, every valid persona launches, and a broken one fails
+the launch rather than being skipped. What differs is the persona's
+`runtime.json` (git identity, Go toolchain, mediated `nix`, OAuth store) and the
+grants in its profile; [personas/README.md](personas/README.md) has the field
+table, the defaults and the validation rules.
 
-The work persona is unchanged: coding sessions in the monorepo, with the Nix
-daemon, the mediated `nix` command, GitHub/Go egress and the plan/dispatch/
-validate workflow. The DM persona is a Pathfinder 2e planning assistant: its
-workdir is a **campaign folder** (markdown notes, encounters, stat blocks)
-where it may create and organize files, its rules answers come from its own
-PF2 knowledge refreshed against the Archives of Nethys (`aonprd.com`,
-`2e.aonprd.com`) or Paizo (`paizo.com`), and it has no build tooling at all
-— no daemon socket, no mediated `nix`, no Go env, no cluster access. (The
-`HELM_*` env row above is not build tooling for that persona: it fixes
-helm's config location in the sandbox, and both profiles carry it because
-the sandbox `HOME` it derives from is the same for both — see "Helm in the
-sandbox" below.)
+Two ship today: [work](personas/work/README.md), the default coding persona,
+with the Nix daemon, the mediated `nix` command, GitHub/Go egress and the
+plan/dispatch/validate workflow; and [dm](personas/dm/README.md), a Pathfinder
+2e planning assistant whose workdir is a campaign folder, with no build tooling,
+no cluster access and only its PF2 reference sites added to the allow-list. Both
+profiles extend the flake-owned shared base
+(`personas/shared/common.base.json`, installed beside each generated launch
+profile as `pi-sandbox-common.json`), which holds everything they have in
+common, so a grant added there widens BOTH personas. The `work-profile`,
+`dm-profile` and `profile-inheritance` checks pin the resolved split.
 
 ```sh
-start-dm-agent                         # campaign folder: ~/Documents/Campaigns
-start-dm-agent --campaign ~/Documents/RiseOfTheRunelords
+start-agent --profile dm   # campaign folder: ~/Documents/Campaigns, created if missing
+start-agent --profile dm --workdir ~/Documents/RiseOfTheRunelords
 ```
 
-Both launchers accept extra `start-agent.sh` flags after their own (e.g.
-`--dry-run`, `--detached`, `--add`). `start-agent.sh` itself takes
-`--profile work|dm` plus an optional **`--workdir PATH`** that replaces the
-invoking shell's `$PWD` as the session's live-shared workdir — that flag is
-what lets `start-dm-agent` run nix from the stack flake's directory while
-`pi` still opens in the campaign folder. See
-the "Idempotent per-run seeding / --resume" note below for how the two
-agent dirs relate to each other.
-
-## Models and providers
-
-The work persona starts on a router virtual model, `codex-failover/auto`
-(`config/agent/settings.json`), backed by ChatGPT Plus through Pi's
-own `openai-codex` provider. The DM persona keeps
-`ollama-cloud/glm-5.3-flash`.
-
-`config/agent/extensions/codex-failover-router/` registers that virtual
-model (auto-discovered from the agent dir's `extensions/`) and routes
-each turn to `openai-codex/gpt-6.1-terra`, falling back to
-`ollama-cloud/glm-5.3-flash` while ChatGPT's usage window is exhausted:
-
-- The fallback opens on the retry that follows a `You have hit your
-  ChatGPT usage limit` response, and lasts the `Try again in ~X min.`
-  the provider states (5 hours when it states none).
-- Every request inside an open window goes to `glm-5.3-flash` with no
-  contact with the Codex endpoint at all, continuation and tool-follow-up
-  requests included.
-- Once the window closes, the next user turn probes `gpt-6.1-terra`
-  exactly once: success clears the fallback for good, another usage-limit
-  response opens a fresh window. At most one failed probe per usage
-  window.
-- Without Codex credentials the router goes straight to
-  `glm-5.3-flash`; without Ollama Cloud credentials it stays on Codex.
-
-`enabledModels` scopes startup selection and `/model` cycling to the
-router plus the physical models it can reach:
-`openai-codex/gpt-6.1-terra`, `openai-codex/gpt-6.1-sol`,
-`openai-codex/gpt-6-luna`, `ollama-cloud/glm-5.3-flash`.
-
-### Codex login (one time per OAuth store)
-
-`/login` → `OpenAI (ChatGPT Plus/Pro)` asks for a login method. Take
-**Device code login (headless)**: it shows a user code plus
-`https://auth.openai.com/codex/device` to open wherever you like, and
-completes by polling, so nothing has to reach the sandbox. The default
-browser method is what `open_urls` brokering hands to the host browser
-(macOS: Safari) and it only completes if the loopback callback on
-`127.0.0.1:1455` reaches `pi` inside the sandbox — when it can't, paste
-the final redirect URL or authorization code back at the prompt.
-
-### `bbd-local` (llama.cpp on big-boi-desktop)
-
-`config/agent/models.json` (and the identical
-`config/agent-dm/models.json`) adds one custom OpenAI-compatible
-provider, `bbd-local`, pointing at the `llama-server` router on
-`http://big-boi-desktop.lan:8010/v1` with the single model alias
-`qwen3.5-35b-a3b`. It sits deliberately outside `enabledModels` — it is
-not part of model cycling, it is chosen per dispatch, with
-`agent-plan-create --model bbd-local/qwen3.5-35b-a3b` (the dispatch's
-agent definition is `locked: true`, so the `subagent` tool's own `model`
-parameter cannot override it).
-
-Its `apiKey` is `$LLAMA_API_KEY`, environment interpolation, never a
-value in this repo: the host decrypts the `llama-server-key` agenix
-secret and injects it as `LLAMA_API_KEY` when `start-pi-agent` /
-`start-dm-agent` launch `pi` (the same `--secret` plumbing described
-under "Credentials / secrets"). Both personas' base profiles
-allow-list `big-boi-desktop.lan` and `192.168.86.40`, so reaching the
-router never needs an approval prompt.
-
-## Quickstart
-
-```sh
-nix run .#start-agent       # starts one nono-sandboxed pi session
-```
-
-If using OAuth, trigger `pi`'s own `/login` command once inside that
-session instead of a separate login flow — see "Credentials / secrets"
-below.
+A caller `--workdir` overrides a persona's default and is never created.
 
 ## Giving `pi` something to work on
 
-Your current working directory and every `--add`/`--clone` extra are
-shared **live and read-write at their real host path** with `pi` — never
-copied anywhere:
+Your working directory and every `--add`/`--clone` extra are shared **live and
+read-write at their real host path** — never copied — via ACLs plus a traverse
+grant on the parent directories that need one:
 
 ```sh
-# Your cwd, shared live as nono's own "workdir":
-cd ~/code/my-project && nix run .#start-agent
+# Your cwd becomes the session's workdir
+cd ~/code/my-project && start-agent
 
-# One or more existing paths, each shared live (repeatable):
-nix run .#start-agent -- --add ~/code/my-project --add ~/notes/todo.md
+# Existing paths, each shared live (repeatable), and a clone made on the HOST
+start-agent --add ~/code/my-project --add ~/notes/todo.md
+start-agent --clone git@github.com:me/my-project.git
 
-# A fresh/cached clone (on the HOST, using your own git credentials),
-# then shared live exactly like --add:
-nix run .#start-agent -- --clone git@github.com:me/my-project.git
+# The same launch without the wrapper, from anywhere
+nix run "$PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#start-agent" -- --add ~/code/my-project
 ```
 
-A path is **refused outright** — before anything is shared, for any of
-the paths involved — if it's `/`, your entire `$HOME`, or not owned by
-you. Sharing is implemented with ACLs (POSIX ACLs/`setfacl` on Linux;
-NFSv4-style ACLs/`chmod +a` on macOS), plus a bare traverse (`x`/`search`)
-grant on every parent directory up to (excluding) `/` so `pi` can
-actually reach the shared path — but only where that's actually needed
-and actually yours to grant: a parent `pi` can already traverse (e.g. a
-world-traversable `/home` at 755) is left alone; a parent `pi` can't
-already traverse that you also don't own (e.g. a root-owned `/home` at
-750) makes the whole share **fail outright** with a clear error instead
-of ever escalating with `sudo` on your behalf — fix that directory's
-permissions as its actual owner (e.g. `chmod o+x`), or share a path
-elsewhere.
-
-At shutdown — `start-agent.sh`'s own exit in foreground mode, its
-detached-mode wrapper once the session ends, or `nix run .#stop --
-<name>` — every shared path has any file ownership `pi` left behind
-normalized back to you and its ACL entries removed. This needs an
-**interactive `sudo` prompt** (skipped, with a logged note, for any path
-another still-running run or shell session also shares). If a launch is
-interrupted before that teardown runs (a crash, a killed terminal), run
-`nix run .#stop -- <name>` afterwards to finish restoring ownership/ACLs
-— safe to run even if nothing needs restoring. `nix run .#shell --
-<name>` re-shares the same paths for its own lifetime and releases them
-again on its own exit, except it never releases a path while the run's
-own main session is still live.
-
-A git repository shared this way is also registered as a
-`safe.directory` for both you and `pi` (via `GIT_CONFIG_*` environment
-variables passed through `sudo --preserve-env`, never a written
-`.gitconfig`), since git refuses to operate inside a directory it
-doesn't own by default.
+A path is refused outright — before anything is granted, for any of the paths
+involved — if it is `/`, your entire `$HOME`, or not owned by you, and a parent
+directory `pi` cannot traverse that you do not own fails the share rather than
+being widened with `sudo`. At shutdown — the launcher's own exit, the detached
+wrapper, or `nix run .#stop` — `pi`'s leftover file ownership is normalized back
+to you and the ACL entries are removed, which needs an interactive `sudo` prompt
+(a path another live session still shares is skipped with a logged note). After
+a crash, `nix run .#stop -- <name>` finishes that teardown. A shared git
+repository is also registered as a `safe.directory` and your effective author
+identity is forwarded, both through `GIT_CONFIG_*` environment variables rather
+than a written `.gitconfig`.
 
 ## The workflow this is designed around
 
-This stack is one piece of a broader plan/dispatch/validate workflow, not
-just a place to run `pi` interactively:
+This stack is one piece of a plan/dispatch/validate workflow, not just a place
+to run `pi` interactively:
 
-1. The user works with the sandboxed, read-only planning agent (`pi`,
-   running here) to turn a request into a concrete plan. Any tool the
-   plan's validation will need must be added to `nix/mono-flake` and the
-   host rebuilt — there is no runtime package-install path inside the
-   sandbox.
-2. The planning agent writes the full plan with `agent-plan-create` (to
-   `/tmp/pi-agent-plans/IMPLEMENT-<n>.md`, a path shared with the sandboxed
-   worktree) and dispatches an `IMPLEMENT-n` subagent with a short prompt
-   telling it to read that file first. The subagent works in an isolated git
-   worktree and validates its own work with `agent-validate`.
-3. `agent-stage` squash-stages the subagent's validated branch onto the
-   current branch for review, WITHOUT committing; `--slot <n>` also removes
-   that dispatch's per-dispatch agent definition and plan file.
-4. The user reviews the staged diff and commits themselves (`kommit`).
-   Planning/dispatch agents never commit.
+1. The read-only planning agent (this sandbox) turns a request into a concrete
+   plan. Any tool the plan's validation needs must be added to `nix/mono-flake`
+   and the host rebuilt — there is no runtime package-install path here.
+2. The planning agent writes the plan with `agent-plan-create` and dispatches an
+   `IMPLEMENT-<n>` subagent with a short prompt pointing at the plan file. The
+   subagent works in an isolated git worktree and validates its own work with
+   `agent-validate`.
+3. `agent-stage` squash-stages the validated branch onto the current branch
+   WITHOUT committing, and `--slot <n>` frees that dispatch's agent definition
+   and plan file.
+4. You review the staged diff and commit it yourself (`kommit`).
 
-See [config/agent/README.md](config/agent/README.md) and
-`config/agent/AGENTS.md` (layered onto every run) for the full
-dispatch/validate/stage mechanics.
+See [personas/work/agent/README.md](personas/work/agent/README.md) and
+`personas/work/agent/AGENTS.md` (layered onto every run) for the mechanics.
+
+## Host command handoff (`agent-command-suggest` / `agent-command-run`)
+
+Work that belongs outside the sandbox — an ssh to a homelab host, a rebuild, a
+`git` command the session denies — goes through a reviewable handoff rather than
+copy-pasted shell:
+
+1. The session writes the commands with
+   `agent-command-suggest --description "<one line>" --body "<script>"`, which
+   only creates `/tmp/pi-agent-commands/<NNN>-<slug>.sh` (mode `0755`, lowest
+   free number) and runs nothing.
+2. You run `agent-command-run <NNN>`; it prints the complete script and asks for
+   confirmation before executing it.
+3. The session reads `/tmp/pi-agent-commands/<NNN>-<slug>.out` (mode `0644`),
+   which ends with an `EXIT STATUS: <code>` line.
+
+The trust model is SUGGEST → REVIEW → EXECUTE: nothing an agent writes reaches
+the host unread.
 
 ## Message inbox (`/tmp/pi-agent-messages`)
 
-The inverse direction — HOST to AGENT — is a directory, not a command
-channel. `/tmp/pi-agent-messages` is a shared drop point every work
-session watches:
+The reverse direction needs no command: a producer in the `pi` group writes a
+hidden file and renames it to a non-hidden header under
+`/tmp/pi-agent-messages`, and the main session of a work run delivers it as a
+`message-inbox` custom message (header, body, path), labelled as written by a
+`pi`-group producer and never as your instruction. Delivery is best-effort, not
+a queue: the file is removed once handed to `pi`, nothing missed while no
+session runs is replayed beyond a start-up scan, subagent children never watch
+(so they cannot race the main session), and two main sessions can both receive
+the same file. The directory is validated rather than trusted — owned by the
+session's own uid, group `pi`, `rwx` for owner and group, nothing for others —
+and one that fails is corrected only when the session owns it and it is empty,
+otherwise refused and reported. The fix for a refusal is
+`sudo rm -rf /tmp/pi-agent-messages` and letting the next session create it;
+never `chown`/`chmod` one by hand.
 
-```
-/tmp/pi-agent-messages/     owner pi, group pi, mode 2770 (setgid where storable)
-  <header>                  one message: the filename IS the header
-                            (mode-agnostic; the UTF-8 contents are the body)
-  .<tmp>                    a producer's in-progress file, never delivered
-```
+## Models and providers
 
-Protocol: a producer in the `pi` group writes a HIDDEN temporary file in
-that directory and then `rename`s it to a unique non-hidden header. The
-rename is atomic, so an observed non-hidden file is a complete message. A
-producer is anything running as a member of the `pi` group on the host —
-in practice the handoff scripts the user runs, never a process inside the
-sandbox (see "The actual security boundary" below).
+Each persona's `agent/settings.json` picks the default provider and model plus
+`enabledModels` (startup selection and `/model` cycling), and `agent/models.json`
+in the same tree adds custom OpenAI-compatible providers. The persona READMEs
+say what each ships: [work](personas/work/README.md),
+[dm](personas/dm/README.md).
 
-Sending one by hand is two commands:
-
-```sh
-printf 'rebuild finished: ok\n' | sudo -u pi tee /tmp/pi-agent-messages/.tmp-$$
-sudo -u pi mv /tmp/pi-agent-messages/.tmp-$$ /tmp/pi-agent-messages/rebuild-finished
-```
-
-What the agent sees is a custom (`message-inbox`) message in its
-transcript, carrying the header, the body, and the file's path. It is
-labeled as written by a `pi`-group producer rather than by the human
-operator, and the agent is told to treat its contents as untrusted input —
-a host message is NOT an authenticated instruction from the user.
-
-Delivery semantics are best-effort, and deliberately not a queue:
-
-- A session that is idle starts a run to handle the message; one that is
-  mid-turn is steered with it after the current turn's tool calls.
-- The file is removed after the message was handed to `pi`, so a file that
-  is still there afterwards was NOT delivered (a rejected send is left in
-  place and reported, and a file that could not be removed is reported too).
-- Nothing is replayed. Events that happen while no session runs are not
-  recovered beyond a start-up scan of whatever is already in the directory,
-  there is no per-session routing, and two sessions watching the directory
-  can both receive (and race to remove) the same file.
-- The directory is validated, not trusted. A session requires it to be owned
-  by its own uid, to belong to the `pi` group (gid 10001 on both platforms),
-  and to give the owner and the group `rwx` with nothing at all for other
-  users. Setgid is requested when the directory is created (so entries
-  producers create stay group `pi`) but is not required, because not every
-  platform or filesystem stores it. A missing directory is created that way by
-  the first session that starts. An existing directory that fails the checks
-  is only taken over when this session owns it and it is empty (its group and
-  mode are corrected and the session says so); a directory owned by someone
-  else, or one with anything in it, is refused and reported instead, never
-  repaired.
-- Errors (directory rejected, watch failed, message unreadable, send
-  rejected, file unremovable) surface as a Pi notification/error, never
-  silently.
-
-If a session reports that it is refusing the directory, the fix is to remove
-it and let the next session create it:
-
-```sh
-sudo rm -rf /tmp/pi-agent-messages
-```
-
-Do not create it by hand and do not `chown`/`chmod` an existing one: a
-hand-made directory keeps the creating process's group — under `sudo` on
-macOS that is `wheel`, not `pi` — and is exactly the state a session refuses.
-If the session instead reports that it cannot create the directory in the `pi`
-group, the `pi` user's primary group on that host is not `pi` (gid 10001);
-that is host provisioning (`nix/mono-flake`), not something the session can or
-should fix.
-
-Manual fallback when nothing arrives (extension disabled, directory
-rejected, session predates the extension): read the file yourself and give
-it to the agent directly, e.g. `cat /tmp/pi-agent-messages/<header>`, and
-remove it afterwards. Nothing else depends on the directory, so a message
-that is never picked up is just a file — there is no lost-queue state to
-recover.
-
-## Approvals over SSH / headless hosts (READ THIS if approvals seem to never show up)
-
-`start-agent.sh` starts a host-side `approval-helper` process
-outside the sandbox that pops a dialog (or a tmux prompt) every time `pi`
-needs to reach a network host not already on the profile's static
-allowlist. **If you are connected over SSH, you MUST start a `tmux`
-session first and run `nix run .#start-agent` from
-inside it:**
-
-```sh
-ssh your-host
-tmux new -s pi      # start tmux BEFORE launching -- this sets $TMUX
-nix run .#start-agent
-```
-
-The helper's `--ui auto` selection never silently falls back to denying
-every approval when it can't find a usable UI. Concretely, on Linux:
-
-- A desktop dialog (`kdialog`) is only tried when `DISPLAY`/
-  `WAYLAND_DISPLAY` is set AND you are **not** in an SSH session
-  (`SSH_CONNECTION`/`SSH_TTY` unset).
-- A `tmux` command-prompt (`y`=allow once / `n`=deny / `s`=allow for the
-  rest of the session) is only tried when `$TMUX` is already set, i.e.
-  you launched from inside an existing tmux session on the same tmux
-  server the helper itself ends up running on.
-- If neither applies, the helper refuses to start at all — a loud,
-  non-zero failure with an actionable message, both from the helper
-  itself (stderr) and from `start-agent.sh` (which detects the
-  helper exiting early and stops immediately rather than silently waiting
-  out a timeout). `--ui deny-all` remains available as an explicit,
-  intentional opt-in to fail-closed-always, but is never the automatic
-  fallback.
-
-macOS uses a native `osascript` dialog instead.
-
-In `--detached` mode specifically, the approval helper runs as **you**
-(the invoking user), not as `pi` — this is what lets it inherit your
-`$TMUX` at all; a helper started as `pi` can never reach a tmux server it
-doesn't own. `start-agent.sh --detached` prints the approval helper's own
-log location (a `pi-sandbox-wrapper-<name>.*.log` file under `$TMPDIR`/
-`/tmp`) alongside the supervisor's `supervisor.log`, under this session's
-own `/tmp/pi-sessions/<name>-<timestamp>/` bookkeeping directory — check
-both if a detached session's approvals don't seem to be happening.
-
-Timeouts: the helper waits up to 55s for you to answer a prompt before
-failing that one request closed (logged, never silently); the nono
-profile (`profiles/work.base.json`) gives the
-webhook backend itself 60s before giving up on the helper entirely — the
-5s of headroom is intentional, so the helper's own timeout always wins
-and gets logged with a reason.
-
-Unlisted hosts always trigger an approval prompt; the static allowlist
-(`network.allow_domain` in `profiles/work.base.json`, and the shorter
-per-persona list in `profiles/dm.base.json`) never prompts.
-Grants from an approval are session-scoped only — there is no
-persistence of dynamic grants across launches. Metadata/link-local hosts
-are always denied outright, without ever asking the helper.
-
-## TLS / CA trust store (`.#start-agent`)
-
-The nono sandbox has no default CA trust store reachable inside it, which
-breaks TLS verification for anything `pi` talks to over HTTPS (OAuth
-token exchange included) unless a CA bundle is explicitly resolved and
-granted. `scripts/start-agent.sh` does this
-automatically on every launch — see `IMPLEMENTERS.md`'s "Credentials"
-section for the full mechanism. If it can't find a usable bundle on its
-own, or you need to point it at a non-default one (e.g. a custom
-corporate CA), set:
-
-```sh
-export PI_STACK_CA_BUNDLE=/path/to/your/ca-bundle.crt
-nix run .#start-agent
-```
-
-Resolution order (first existing, readable-by-`pi` file wins):
-`$PI_STACK_CA_BUNDLE`, then the invoking shell's own `$NIX_SSL_CERT_FILE`/
-`$SSL_CERT_FILE` (so an existing custom-CA setup is preserved), then the
-usual system bundle paths (`/etc/ssl/certs/ca-certificates.crt`,
-`/etc/pki/tls/certs/ca-bundle.crt`, `/etc/ssl/cert.pem`).
+The work persona starts on the `codex-failover/auto` virtual model, registered
+by the local extension `personas/work/agent/extensions/codex-failover-router/`
+(auto-discovered from the agent dir, so no settings entry). It is routing, not a
+provider: each turn goes to the primary model, and while that provider reports
+its usage window exhausted every request in the window — continuation and
+tool-follow-up turns included — goes to the fallback with no contact with the
+primary endpoint. The window opens on the retry that follows a usage-limit
+response and lasts as long as the provider states; the first user turn after it
+closes probes the primary exactly once, so there is at most one failed probe per
+window. A side without credentials stops being a candidate, so the router runs
+primary-only or fallback-only instead of failing.
 
 ## Credentials / secrets
 
-`start-agent.sh` never retrieves or decrypts secrets itself — it only
-accepts already-decrypted values and injects them into the `pi` process
-as environment variables, never via argv (never visible via `ps`). Two
-ways to supply a secret, usable interchangeably and together:
+`start-agent.sh` never decrypts anything and never passes a retrieved value
+through argv: a secret reaches `pi` as an environment variable, from the
+persona's own `launch.json` `secrets` entries (retrieved on the host from
+exactly one of two pinned sources — KeePass through `keepass-retrieve-secret`,
+or `cat` on a host-readable file), from a repeatable
+`--secret NAME=VALUE` flag, or from a `PI_SANDBOX__SECRET__<NAME>` host variable.
+A caller `--secret` wins per NAME, the prefix is stripped before export so the
+session sees the bare name, and each NAME is allow-listed into that launch's
+generated profile so nono's environment filter keeps it. Prefer the environment
+routes over `--secret NAME=VALUE`: the value is in the launcher's own argv and
+in your shell history (it is not passed on to `nono`/`pi`, and `--dry-run` shows
+names only). A retrieval tool's stderr lands in a private mode-`0600`
+`/tmp/start-agent-secret-<NAME>-XXXXXX` file that is kept after success and
+failure alike — its path, never its contents, is reported, and it may hold
+sensitive host detail, so delete it afterwards. OAuth login is `pi`'s own
+`/login` once inside the session; `auth.json` then persists in that persona's
+agent dir, or, for a persona whose runtime settings say `"auth": "shared"`, in
+the one shared store at `/var/lib/pi/.pi/auth.json`. The schema, the two
+permitted sources and the caller precedence are in
+[personas/README.md](personas/README.md).
+
+## Approvals over SSH / headless hosts
+
+`start-agent.sh` starts a host-side `approval-helper` that pops a dialog (or a
+tmux command prompt) for every host not on the profile's static allow-list, and
+`--ui auto` never silently falls back to denying: a desktop `kdialog` is used
+only with `DISPLAY`/`WAYLAND_DISPLAY` set outside an SSH session, a tmux prompt
+only when `$TMUX` is already set, and with neither the helper refuses to start
+with an actionable error (macOS uses an `osascript` dialog). So over SSH, start
+tmux first and launch from inside it — the helper prompts for up to 55s, below
+the profile's 60s webhook timeout, and a session-scoped grant from one answer is
+never persisted across launches. Metadata and link-local hosts are denied
+outright, without ever asking the helper. In `--detached` mode the helper runs
+as you, so it inherits `$TMUX`, and its log file under `$TMPDIR` (or `/tmp`) —
+printed alongside `supervisor.log` — is where to look when approvals do not
+appear.
+
+## Kubernetes access
+
+`cluster-setup`/`cluster-teardown` (`nix/mono-flake`) create and destroy a local
+`kind` dev cluster explicitly named `qa-cluster`, rename kind's
+`kind-qa-cluster` kubeconfig entries to the bare cluster name, and (re)write the
+sandbox's RBAC-scoped kubeconfig for it with
+`gen-kubeconfig` — one read-only ServiceAccount, per-cluster files plus a merged
+view, under `${PI_SANDBOX__KUBECONFIG_DIR:-~/.config/pi-sandbox/kubeconfigs}`
+(the work persona's `launch.json` grants that directory and sets `KUBECONFIG` to
+the merged file, so a regeneration propagates into a running session):
 
 ```sh
-# 1. Repeatable --secret NAME=VALUE flags on start-agent.sh
-nix run .#start-agent -- --secret ANTHROPIC_API_KEY=sk-... --secret EXA_API_KEY=...
-
-# 2. Host env vars namespaced PI_SANDBOX__SECRET__<NAME>
-export PI_SANDBOX__SECRET__GITHUB_TOKEN=ghp_...
-nix run .#start-agent
+nix run "$PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#gen-kubeconfig" -- qa-cluster --yes
 ```
 
-If both are set for the same name, the `--secret` flag wins. Inside the
-session every secret is visible under its **bare** name — `GITHUB_TOKEN`,
-not `PI_SANDBOX__SECRET__GITHUB_TOKEN` — because the launcher strips that
-prefix before exporting it.
-
-Each secret's NAME (never its value) is also allow-listed into that
-launch's generated nono profile (`environment.allow_vars`), so nono's own
-environment filtering doesn't strip it on the way into the sandbox. That
-list is per-launch: add a secret and its name is allow-listed automatically,
-without editing the flake-owned base profile. `--dry-run` prints the names
-that would be allow-listed (values always redacted).
-
-`.env` has nothing to hold today (see `.env.example`) — secrets are never
-read from it.
-
-OAuth: run `nix run .#start-agent` (or a `start-*-agent` wrapper) as
-normal, then trigger `pi`'s own
-`/login` command once inside that session — there is no separate login
-flow or flake app. `auth.json` lands straight in that persona's own
-persistent agent dir (`/var/lib/pi/.pi/agent/auth.json` for work,
-`/var/lib/pi/.pi/agent-dm/auth.json` for DM), which persists across
-every future launch of that persona (and every `--name`), so OAuth only
-needs to be done once.
-
-Both personas share ONE OAuth store: the DM agent dir's `auth.json` is a
-symlink to the shared file at `/var/lib/pi/.pi/auth.json` (created on the
-first DM launch if absent, pi-owned, mode 0600), so logging in once is
-the intent for both. A work-profile `auth.json` that already exists as a
-real file is left exactly where it is — the symlink is never created
-over it, so an existing work login keeps working unchanged (and a DM
-session then needs its own `/login` once).
-
-> **Migration note**: `/var/lib/pi/login` and `/var/lib/pi/auth` are
-> artifacts of an old, separate login flow and are no longer used — they
-> can be deleted.
-
-Tear down a run: `nix run .#stop [-- <name>]`.
-
-## Session naming, resuming, and other wrappers
-
-Every `start-agent.sh` launch picks a session name ROOT (`--name`,
-default `pi`; the actual nono session name is always
-`<name>-<unix-timestamp>`) and a **transient**, per-session bookkeeping
-directory under `/tmp/pi-sessions/<name>-<timestamp>/` (override the
-root with `PI_STACK_SESSIONS_ROOT`) — nothing in this stack relies on
-that directory surviving a reboot or a `/tmp` cleaner sweep. What
-actually makes `--resume` (forwarded to `pi` itself) meaningful across
-launches is that **every** session of a given profile, whatever its
-`--name`, shares that profile's own fixed, persistent
-`PI_CODING_AGENT_DIR` — `/var/lib/pi/.pi/agent/` for work,
-`/var/lib/pi/.pi/agent-dm/` for DM — never deleted, only ever
-added/overwritten on each launch (idempotent
-seeding — see IMPLEMENTERS.md).
-
-```sh
-nix run .#ps                     # list every live session
-nix run .#attach [-- <name>]     # attach to pi's own TUI session
-nix run .#shell [-- <name>]      # a separate interactive shell into the
-                                  # same run (works even if the run's own
-                                  # pi session/approval helper isn't up)
-nix run .#stop [-- <name>]       # stop a run and release its live shares
-```
-
-`<name>` is optional on `attach`/`shell`/`stop`: when exactly one MAIN
-session is live, it's auto-selected; otherwise (zero or several live, or
-— for `stop` only — more than one leftover `/tmp/pi-sessions/<name>`
-bookkeeping directory from a crashed launch when nothing is live) these
-error, listing the candidates, so you can pass `<name>` explicitly (see
-each wrapper's own `--help`). `shell --dry-run` always requires an
-explicit `<name>` (auto-select needs a live `sudo -u pi nono ps` call,
-which `--dry-run` must never make).
-
-`nix run .#attach -- <name>` fails for a foreground (non-`--detached`)
-run, since there's no free PTY to attach a second client to ("Session
-<name> already has an active attached client"). Use `nix run .#shell --
-<name>` for a plain shell instead — it opens its own nono session
-(`<name>-shell`) with its own approval helper, reusing the run's own
-filesystem grants (a copy of its `profile.json`, with only the webhook
-URL rewritten). Only one shell session is allowed per run at a time, and
-`nix run .#stop -- <name>` refuses to stop a run while its shell session
-is still open.
-
-`--detached` (on `start-agent.sh`) starts both the session and its
-approval helper in the background; `--audit` passes `--audit-integrity`
-to `nono run`; `--voice` (macOS only, foreground only, off by default)
-turns on picrophone's `/voice` by starting the host-side
-`voice-launch-helper` — see "Voice input" below for what it does and
-what it grants; `--dry-run` prints the resolved command
-and planned
-ACL/share actions without running anything. Run any script with
-`--help` for its full flag reference.
-
-## Kubernetes access against a local `kind` cluster
-
-`cluster-setup`/`cluster-teardown` (`nix/mono-flake/modules/roles/
-universal/kubernetes-admin.nix`) create/destroy a local `kind` dev
-cluster explicitly named `qa-cluster` and rename kind's own
-`kind-qa-cluster` kubeconfig entries to the bare cluster name, so the
-kubectl context is `qa-cluster`. `cluster-setup` also (re)writes the
-sandbox's scoped kubeconfig for that cluster, by running:
-
-```sh
-nix run "$PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#gen-kubeconfig" -- \
-  qa-cluster --yes
-```
-
-`PERSONAL_MONOREPO_LOCATION` must be set for `cluster-setup` to find this
-flake. No address overrides are passed: the generated kubeconfig uses the
-target context's own API server address, which is host-resolvable and
-whose certificate SANs already cover loopback. `gen-kubeconfig.sh` still
-supports `--server`/`--tls-server-name` (see
-`scripts/gen-kubeconfig.sh --help`) as optional generic overrides of the
-generated kubeconfig's cluster address/SAN, but `cluster-setup` does not
-use them. `--yes` skips the interactive dev/staging confirmation prompt.
-
-## Kubernetes access against the RKE2 `staging-cluster`
-
-`staging-cluster-setup` (`nix/scripts`) runs the same app for the RKE2
-staging cluster after the node reports `Ready`, with two differences that
-both come from where that cluster's credentials live:
-
-```sh
-nix run "$PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#gen-kubeconfig" -- \
-  --yes \
-  --kubeconfig-file <admin kubeconfig fetched from the host> \
-  --server https://big-boi-desktop.lan:6443 \
-  staging-cluster
-```
-
-The cluster's admin kubeconfig is root-only on the host and names
-`127.0.0.1:6443` as its API server. `--kubeconfig-file` makes kubectl read
-that file -- its own current-context (`default`, for RKE2), its CA and its
-client credentials -- instead of the ambient kubeconfig, while `--server`
-replaces the address a sandbox cannot reach with the LAN one. Both names on
-that address are SANs the staging-rke2 module always adds (`tlsSan`, and the
-host's own address), so no `--tls-server-name` is needed. Nothing outside
-`$PI_SANDBOX__KUBECONFIG_DIR` is written: the fetched admin kubeconfig is a
-temporary file `staging-cluster-setup` deletes again, and the sandbox file
-itself only ever carries the scoped ServiceAccount token.
-
-Inside the sandbox, `kubectl --context pi-sandbox-agent@staging-cluster ...`
-then works with no further setup: `profiles/work.base.json` already
-allow-lists `big-boi-desktop.lan` and `192.168.86.40`, and its
-`network.open_port: [6443]` covers the API server port.
+The clusters differ only in where their credentials come from.
+`staging-cluster-setup` runs the same app against the RKE2 staging cluster after
+its node reports `Ready`, adding `--kubeconfig-file` (the root-only admin
+kubeconfig names `127.0.0.1:6443`) and `--server https://big-boi-desktop.lan:6443`
+(a LAN address whose names the staging-rke2 module's SANs cover); nothing
+outside `$PI_SANDBOX__KUBECONFIG_DIR` is written, and the file it holds carries
+only the scoped ServiceAccount token. Inside the sandbox select a cluster with
+`kubectl --context pi-sandbox-agent@<context>`; the API port needs the work
+persona's `network.open_port: [6443]` granted against kind's pinned loopback API
+server, while DM has neither the port nor any cluster access. Token refresh is
+re-running `gen-kubeconfig` (the scoped token lasts 1h), widening RBAC means
+editing the Role deliberately, and the permission extension's `deny` rules on
+`kubectl apply`/`delete`/`exec` are defense in depth on top of deny-by-default
+RBAC, not a replacement for it.
 
 ### Sandbox kubeconfig layout (multi-cluster)
 
-The sandbox holds one kubeconfig **file per cluster** plus a merged view,
-all under `${PI_SANDBOX__KUBECONFIG_DIR:-~/.config/pi-sandbox/kubeconfigs}`:
-
-- `kubeconfig-<context>.yaml` — that cluster's scoped credentials.
-  `gen-kubeconfig` overwrites only this file, so setting up a second
-  cluster (e.g. a remote `staging-cluster`) adds to the sandbox's view
-  instead of replacing the first one.
-- `agent-kubeconfig.yaml` — the merged `kubectl config view --flatten`
-  view over every `kubeconfig-*.yaml` in the directory, rebuilt at the
-  end of every `gen-kubeconfig` run with `current-context` set to the
-  cluster that run just generated. This is the file the sandbox's
-  `kubectl` reads (`KUBECONFIG`), and `start-pi-agent` grants the whole
-  directory, so a post-launch regeneration propagates into a running
-  session without a relaunch.
-
-Per-cluster context and user entry names are uniquified as
-`pi-sandbox-agent@<context>` (the cluster entry keeps the bare `<context>`
-name) so several clusters can coexist in the merged view — inside the
-sandbox, select one with
-`kubectl --context pi-sandbox-agent@qa-cluster ...`. The ServiceAccount
-created in-cluster is still plain `pi-sandbox-agent`. On first use the
-directory is seeded from the legacy single-file path
-(`${PI_SANDBOX__KUBECONFIG_PATH:-~/.config/pi-sandbox/agent-kubeconfig.yaml}`)
-by copying it in as `kubeconfig-legacy-migrated.yaml`; the legacy file
-itself is left untouched.
-
-`cluster-setup` also pins the cluster's API server to `127.0.0.1:6443`
-via kind's `networking.apiServerAddress`/`networking.apiServerPort` in
-the `Cluster` manifest, so the generated kubeconfig's server URL is
-deterministic (`https://127.0.0.1:6443`) instead of a fresh random port
-per cluster creation. `profiles/work.base.json` carries the matching
-`network.open_port: [6443]` grant. Both entries carry the same port:
-with domain filtering (`allow_domain`) active, nono
-restricts the child sandbox to the proxy's own localhost port, so a
-loopback API server is unreachable without an explicit `open_port`. If
-the port ever moves, change the kind `networking` stanza and the
-profile's `open_port` together; dropping the `networking` stanza makes
-kind random-pick the port again, which breaks the pairing and regresses
-sandboxed `kubectl` access.
-
-Token refresh/RBAC widening are explicitly out of scope here — re-run
-`gen-kubeconfig` (directly, or via `cluster-setup`) to refresh the 1h
-token; widen the Role in `scripts/gen-kubeconfig.sh` deliberately if an
-operator workflow needs more than its narrow read-only default. Deny-by-
-default at the RBAC layer is the real backstop — the permission-
-extension `deny` rules on `kubectl apply`/`delete`/`exec`
-(`config/agent/extensions/pi-permission-system/config.json`) are defense
-in depth on top of this, not a substitute for it.
-
-## Helm in the sandbox (`HELM_*`)
-
-helm matters inside a session because the validate workflow runs
-`helm dependency build` before `helm lint` for every chart that declares
-dependencies. Both profiles therefore hand helm a writable config/cache
-location and a seeded chart-repository list, so this works in a fresh
-sandbox with nothing to remember from a previous session:
-
-- `HELM_CONFIG_HOME`, `HELM_CACHE_HOME`, `HELM_DATA_HOME` and
-  `HELM_REPOSITORY_CONFIG` are pinned to `/tmp/pi-helm/...` by each base
-  profile's `environment.set_vars`. helm otherwise derives them from
-  `$HOME` — inside the sandbox that is the `pi` user's own home, and helm
-  insists on writing both its config (`repositories.yaml`,
-  `repositories.lock`) and its chart index cache.
-- At launch, `helm_seed_repositories` (`scripts/lib-common.sh`) writes
-  `/tmp/pi-helm/config/repositories.yaml` from this repository's own
-  `Chart.lock` files — one entry per distinct `http(s)://` chart repo
-  (`https://bjw-s-labs.github.io/helm-charts/` and
-  `https://valkey.io/valkey-helm/` today), with each repo NAME derived
-  from its URL. It only writes the file when it does not exist yet, so
-  anything you or `pi` added with `helm repo add` survives across
-  launches; delete that file (or the whole `/tmp/pi-helm`) to have it
-  re-derived on the next launch. `file://` (this repo's own `lib/` charts)
-  and `oci://` dependencies need no entry and get none.
-- The chart-repository hosts those dependencies live on
-  (`bjw-s-labs.github.io`, `valkey.io`, plus `registry-1.docker.io` for the
-  `oci://` charts) are on both profiles' static allow-list, so a
-  dependency build never triggers an approval prompt.
-
-Nothing here needs to be done by hand: it exists so that
-`helm dependency build kubernetes/helm-charts/applications/<chart>` — and
-anything `agent-validate` runs — just works inside the sandbox.
+- `kubeconfig-<context>.yaml` — that cluster's scoped credentials; a second
+  cluster adds to the view instead of replacing the first.
+- `agent-kubeconfig.yaml` — the flattened view over every `kubeconfig-*.yaml`,
+  rebuilt per `gen-kubeconfig` run with `current-context` set to the cluster that
+  run just generated. This is the file the sandbox's `kubectl` reads.
+- `kubeconfig-legacy-migrated.yaml` — a one-time seed from the old single-file
+  path, left untouched at its original location.
 
 ## Voice input (`/voice`, macOS trial)
 
-Voice input comes from [picrophone](https://github.com/zenyui/picrophone),
-pinned as an ordinary npm extension in `extensions/package.json`
-(`picrophone` 0.10.3; its `picrophone-darwin` helper-app package comes in as
-upstream's optional dependency), so it builds into the same
-`pi-extra-extensions` bundle as everything else. It is a **macOS-first
-trial**: Linux gets no voice implementation at all (see "Linux" below), and
-nothing about the macOS path has been validated on hardware yet (see
-"Unverified"). Bump the pin by editing that one file and re-running the
-extension update tooling, like any other extension.
+Voice input comes from [picrophone](https://github.com/zenyui/picrophone), pinned
+as an npm extension and built into the shared bundle. It is a **trial**: macOS
+13+ only, unverified on hardware, Linux has no implementation at all (the
+extension is omitted there, so `/voice` does not exist). It is opt-in per launch
+with `--voice` — refused on any other OS, refused with `--detached`, never
+carried by `nix run .#shell` — and `/voice` cycles through off (the startup
+state), auto (record until you pause, send the transcript, speak the reply) and
+push-to-talk (hold to record; the transcript is left in the editor unsent), with
+WhisperKit's `base` model inside **Picrophone.app** and `AVSpeechSynthesizer` for
+speech.
 
-Upstream also declares an optional dependency on `picrophone-win32`, which
-was never published; the lockfile carries a placeholder for it so the
-bundle's `npm ci` accepts the tree (see
-[extensions/README.md](extensions/README.md) "`picrophone` (voice) and its
-win32 placeholder").
-
-### Upstream behaviour (retained as-is)
-
-Per upstream's README for 0.10.3 — claimed, not verified here — `/voice`
-cycles through three states, so run it repeatedly to select one:
-
-- **off** — voice input disabled (the startup state).
-- **auto** — records until you pause, transcribes on the pause, sends the
-  transcript as your next turn, and speaks the reply aloud.
-- **push-to-talk** — hold to record, release, and the transcript is placed
-  in the editor unsent, for you to edit and submit with Enter (nothing is
-  spoken).
-
-Transcription defaults to upstream's WhisperKit `base` model; replies use
-`AVSpeechSynthesizer`. Upstream's `docs/engines.md` is the reference for
-swapping engines. macOS 13 or newer is required.
-
-### Wake phrase, voice and speaking rate
-
-Three session settings live in `PI_CODING_AGENT_DIR/picrophone.json` (inside
-the sandbox that is `/var/lib/pi/.pi/agent/picrophone.json`), the file
-picrophone seeds on its first `/voice`. Both new sections are optional, so a
-file written before they existed still loads and simply gets the defaults.
+`PI_CODING_AGENT_DIR/picrophone.json` (`/var/lib/pi/.pi/agent-work/picrophone.json`
+for work) is seeded on the first `/voice`; every section is optional and absent
+ones keep these defaults:
 
 ```json
 {
-  "version": 2,
-  "stt": { "engine": "whisper", "whisper": { "model": "base" } },
-  "tts": {
-    "engine": "av",
-    "system": { "voice": "com.apple.voice.compact.en-GB.Daniel", "rate": 1.3 },
-    "qwen": { "voice": "aiden" }
-  },
+  "tts": { "system": { "voice": "com.apple.voice.compact.en-GB.Daniel", "rate": 1.3 } },
   "wake": { "phrases": ["jarvis"] }
 }
 ```
 
-- **`wake.phrases`** — the spoken wake phrases, default `jarvis`. A fresh
-  utterance has to *open* with one of them (case, spacing and surrounding
-  punctuation do not matter, and whole words only, so `jarvisonic` is not
-  `jarvis`); everything after the phrase is the request, word for word. A phrase
-  on its own is not a request: it plays a short earcon and nothing is sent. Set
-  it to what you actually say — `["hey jarvis"]` is a different phrase from
-  `["jarvis"]`. `/wake` shows them, `/wake hey jarvis, computer` sets them for
-  this session (at most four, 40 characters each) and `/wake reset` goes back
-  to the file. The file itself is re-read per utterance, so editing it applies
-  without restarting voice mode.
-- **The bare control words are unaffected.** `stop`/`cancel`/`wait` still
-  interrupt with no wake phrase (strict when nothing is playing, loose while we
-  speak), and `mute`/`unmute` still work bare. While our own reply is playing
-  the transcript is our echo, so only a wake phrase is heard there — and it may
-  sit anywhere in the garbled line: the words after it become the new utterance
-  and the playback is cut. See "Unverified" for how reliable that is on
-  hardware.
-- **Conversational follow-ups need no wake phrase.** For one minute after a
-  reply finishes playing, ordinary speech goes straight through, so you can just
-  answer back ("and the second one?"). Each finished reply restarts that minute;
-  a new turn, a `stop`, `mute` or `/voice` off ends it immediately. Only a reply
-  opens it — the thinking acknowledgment never does — and the short echo tail
-  right after playback still wants a wake phrase. Outside the window a fresh
-  utterance has to open with a wake phrase as before.
-- **`tts.system.voice`** — the AVSpeech voice identifier used when `tts.engine`
-  is `av` or `auto`. It is one `--voice` on this session's own synth, never a
-  system-wide macOS voice setting. The default is the compact en-GB voice
-  `com.apple.voice.compact.en-GB.Daniel`: leave the field out (or blank) and
-  that is what speaks, and put another `voices` id here to override it for this
-  Pi session. A configured voice always wins, and a file written before this
-  section existed keeps working — it simply gets the default.
-- **`tts.system.rate`** — the speaking rate as a multiple of the engine's own
-  default, `1.3` unless you say otherwise; the accepted range is `0.5`–`2.0` and
-  anything else falls back to `1.3`. It is a factor, never a rate in the synth's
-  own units, because the engines behind picrophone do not share one. The host
-  helper translates it per engine: `av` takes an absolute `AVSpeechUtterance`
-  rate, where the voice's default is `0.5` and macOS clamps to `0`–`1`, so `1.3`
-  arrives as `--rate 0.65`; `say` takes whole words per minute, where the default
-  is `175`, so `1.3` arrives as `--rate 228`. `qwen` has no rate control at all,
-  and an `auto` (or unpinned) engine may resolve to one that has none, so neither
-  is handed a rate: they speak at their own default and the `/voice` notice says
-  so. The extension normalizes into the same window the helper validates, so a
-  rate the extension allows is never refused on the way to the synth.
+- `wake.phrases` — a fresh utterance must open with one of them; the words after
+  it are the request, and a phrase alone only plays an earcon. `/wake` shows
+  them, `/wake hey jarvis, computer` sets them for the session, `/wake reset`
+  returns to the file, and the file is re-read per utterance.
+- `tts.system.voice`/`rate` — the AVSpeech voice id and a rate factor between
+  `0.5` and `2.0` (default `1.3`) for this session's synth, read when voice mode
+  starts (so `/voice` off and on again applies a change). Audition voices first
+  on the host, where `--rate` is the engine's own unit rather than this factor:
+  `"$BIN" voices` lists ids and `"$BIN" tts --voice <id> --rate 0.65 <<< text`
+  speaks, with `$BIN` at
+  `/var/lib/pi/.pi/agent-work/extensions/node_modules/picrophone-darwin/bin/picrophone`.
+- A follow-up needs no wake phrase for one minute after a reply finishes
+  playing, and the bare `stop`/`cancel`/`wait`/`mute`/`unmute` never need one.
+  Saying the wake phrase, or `stop`, while a reply is playing cuts the speech
+  and the turn short as soon as it is recognised — the phrase never waits for
+  the utterance to end, and the words after it are still sent as the request —
+  and starts that minute, so the request that follows needs no wake phrase
+  either.
 
-Settings are read when voice mode starts (`/voice` off, then on) — except the
-wake phrases, which are read per utterance.
+The app is started by a host-side `voice-launch-helper` run as **you**, never by
+the sandbox, so macOS shows the Microphone and Speech Recognition prompts for
+Picrophone.app on first launch (they follow its signature, so a version bump can
+re-prompt) and the WhisperKit model downloads into `~/Library/Caches/picrophone`
+on the first utterance.
 
-**Auditioning voices.** Do not take anyone's word for which voice is best:
-listen to them. From the host, as yourself (the pinned binary is readable):
+A voice launch keeps one narrow grant and nothing else. `pi` binds its socket
+under `/tmp/picrophone`, which the launcher creates `pi`-owned mode `0700` and
+the shared base allows `unix_socket_dir_bind` on (macOS only, direct children,
+non-recursive); a `--voice` launch adds exactly two **persistent** ACL entries
+for you there — `search` on the directory plus `write,file_inherit,only_inherit`
+on the sockets created in it — because the app connects from outside the sandbox,
+and that encodes the trust that you are as trusted as `pi` for a socket with no
+authentication of its own. The helper's own socket is `0600` in a `0700`
+directory with two matching ACL entries for `pi` and a per-session token
+(`PI_VOICE_LAUNCH_SOCKET`/`PI_VOICE_LAUNCH_TOKEN`); the profile grants connect on
+exactly that socket, and the helper takes one bounded JSON request per
+connection, runs `/usr/bin/open` on the pinned app bundle with an argv it builds
+itself, and plays replies through the same binary with the text on stdin.
 
-```sh
-BIN=/var/lib/pi/.pi/agent/extensions/node_modules/picrophone-darwin/bin/picrophone
-"$BIN" voices                                   # one JSON line per installed voice
-# av: an absolute AVSpeechUtterance rate, 0..1, where 0.5 is the default
-"$BIN" tts --voice 'com.apple.voice.compact.en-US.Samantha' --rate 0.65 <<< "This is the reply you would hear."
-# say: whole words per minute, where 175 is the default
-"$BIN" tts --engine say --voice Samantha --rate 228 <<< "This is the reply you would hear."
-```
+`/voice` reports failures instead of hanging, naming the reason:
 
-The `--rate` here is the engine's own unit, not the `tts.system.rate` factor: a
-configured `1.3` is `0.65` for `av` and `228` for `say`.
+- `failed to launch Picrophone.app (the voice launch helper refused …)` — the
+  helper rejected the request (bad token, a socket that is not this session's,
+  an option outside picrophone's list); `could not start the launch: …` and
+  `could not reach the voice launch helper: …` mean there was nothing to ask
+  (usually a session without `--voice`) or nothing accepted on its socket.
+- `nothing connected within 30s` — the app was launched but never dialled back
+  (a TCC prompt nobody saw, a Gatekeeper refusal, an unreachable socket).
+- `picrophone tts (av) exited with status 1` / `was killed by SIGSEGV` /
+  `produced no completion within 15s` / `was cancelled: the client closed the
+  connection` — playback failed, died, hit its length-scaled cap (`15s` to
+  `120s`), or was cut by a barge-in, `/voice` off or a dead session.
 
-Each `voices` line carries `id`, `name`, `language` and `quality`. The default
-`com.apple.voice.compact.en-GB.Daniel` is one of them; put the `id` you like into
-`tts.system.voice`, run `/voice` off and on again, and that voice speaks the
-replies.
-
-**The thinking acknowledgment.** Upstream played a looping hum while the agent
-worked. This stack plays one short preprogrammed acknowledgment instead
-("Mm-hm.", "On it.", "One moment.", picked at random) once the turn has been
-silent for two seconds, and not at all if a reply starts speaking first. It
-travels through the same playback queue as the reply, so the two never overlap,
-and a barge-in, a stop, `/voice` off or the end of the turn cancels it.
-
-### First use: app, permissions, model
-
-The extension is a thin client: recording and transcription happen in a
-separately launched **Picrophone.app**, and speech output is produced by the
-pinned `picrophone` binary through the same host-side helper (see "Playback
-failures are reported" below). Because nothing in the
-sandbox may reach macOS LaunchServices, the app is started for the session by
-a small **host-side helper** (`voice-launch-helper`, run as you, from the
-`--voice` launch — see "What this stack does" below): the extension sends it
-one token-authenticated request over a private socket, and the helper runs
-`/usr/bin/open` on the pinned `Picrophone.app` bundle for the socket `pi`
-binds under the temp directory (`tmpdir()/picrophone`). So:
-
-1. **Microphone and Speech Recognition prompts (`TCC`) are shown for
-   Picrophone.app, on first launch** — grant them in whatever GUI session
-   the app ends up in. They are tied to the app's signature, so a
-   `picrophone-darwin` version bump can re-prompt.
-2. **The WhisperKit model downloads on first use**, inside the app process,
-   into `~/Library/Caches/picrophone`. That is the app's own home, not
-   `pi`'s sandbox home (`/var/lib/pi`), and the download is outbound from
-   the app rather than from the sandbox — no nono approval is involved.
-   Expect a one-time delay and some network on the first utterance.
-
-### Linux
-
-No voice implementation. `extra-extensions.nix`'s `linuxOmittedExtensions`
-skips the flat per-extension copy of `picrophone` on Linux, so `pi` never
-discovers it and `/voice` does not exist there. The dependency itself stays
-declared on every platform, so there is still one lockfile and one
-`npmDepsHash`: Linux builds resolve it into `node_modules` and ignore it.
-
-### What this stack does — and deliberately does not do
-
-One narrow sandbox grant exists for voice input, and nothing else:
-
-- **The socket bind.** `pi` binds the socket at
-  `tmpdir()/picrophone/stt-<pid>-<time>.sock`; the app connects to it from
-  outside. Both base profiles therefore grant
-  `filesystem.unix_socket_dir_bind` on `/tmp/picrophone`, gated with
-  `when: macos` — bind and connect on DIRECT children of that one directory,
-  non-recursive, no other path, no Linux change. `/tmp` being read-write is
-  not enough on its own: Seatbelt treats a pathname AF_UNIX `bind(2)` as a
-  network operation, and the extension failed with `listen EPERM` while the
-  same bind as `pi` succeeded outside nono. The grant implies read-write on
-  that directory, which both profiles already had for all of `/tmp`, so it
-  adds no path reach.
-- `start-agent.sh` creates `/tmp/picrophone` first (macOS only, both
-  personas) as `pi`-owned mode `0700`, because `/tmp` is world-writable: a
-  directory another user created first could let them connect to the socket.
-  A foreign-owned directory there is reported and left alone rather than
-  chmod'd (`pi` then can't bind, which fails closed).
-- **Two ACL entries, and only for a voice launch.** `0700` keeps every other
-  user out — including you: Picrophone.app runs outside the sandbox in your own
-  GUI session, and connecting to a socket in a `pi`-owned `0700` directory
-  fails with `EACCES` for a non-owner. So when the launch carries
-  `--voice`, the launcher adds exactly two macOS ACL entries
-  on `/tmp/picrophone`, for the invoking user:
-
-  ```sh
-  /bin/chmod +a "user:$USER allow search" /tmp/picrophone
-  /bin/chmod +a "user:$USER allow write,file_inherit,only_inherit" /tmp/picrophone
-  ```
-
-  `search` lets you traverse the directory. The second entry is inherited by
-  the children created in it (`file_inherit`) and applies to nothing else
-  (`only_inherit`), so every socket `pi` binds there arrives with a `write`
-  ACE for you — the app needs `write` to `connect(2)`, and the directory
-  itself gains no write. Nothing else is inherited, and no other principal is
-  granted anything.
-
-  Both entries are **persistent, not per-session**:
-
-  - No launch removes them — not the session's own shutdown, not
-    `nix run .#stop`, and not a launch *without* `--voice`,
-    which does not touch the ACLs at all. That is what a second, concurrent
-    Pi session relies on.
-  - Re-applying is idempotent: re-running the launcher strips the invoking
-    user's existing entries before adding these two, so repeated launches
-    neither accumulate duplicates nor leave an older, wider grant in place.
-  - Any *other* principal's entry that would let it traverse the directory or
-    reach its future children is refused rather than worked around. Without
-    `--voice` that is a warning and the launch continues with
-    voice unavailable; with the flag it is a hard error and the session does
-    not start. A directory that is not `pi`-owned, or a symlink at that path,
-    is handled the same way.
-  - The trust this encodes: **the invoking user is as trusted as `pi` for this
-    socket**. The extension's socket has no authentication, so whoever can
-    reach it can speak for the app. That is acceptable because this stack
-    assumes exactly one logged-in host user (multiple concurrent Pi sessions
-    are fine — they share the same two entries), and it is the reason the
-    directory stays dedicated, `pi`-owned and `0700` instead of being widened
-    generally.
-- **The app is launched by a host helper, never by the sandbox.** The
-  sandbox keeps NO LaunchServices access at all — `open_urls` brokering is
-  untouched, and nothing in the session can hand an app, file or URL to macOS
-  LaunchServices. `--voice` (macOS only, refused on any other OS, refused
-  together with `--detached` since the helper lives exactly as long as the
-  launcher) starts `voice-launch-helper`, a small stdlib-only Go binary, as
-  **you**:
-
-  ```sh
-  nix run .#start-agent -- --voice
-  # or, through the wrapper that injects secrets:
-  start-pi-agent -- --voice
-  ```
-
-  The helper binds a Unix socket in a fresh `0700` directory under `/tmp`
-  and leaves both owner-only (`0600` socket), then grants exactly the
-  sandboxed `pi` account the two entries it needs — `search` on that
-  directory and `write` (what `connect(2)` checks) on the socket:
-
-  ```sh
-  /bin/chmod +a "user:pi allow search" <session directory>
-  /bin/chmod +a "user:pi allow write"  <session directory>/launch.sock
-  ```
-
-  No group or world bit is ever involved, and no other principal is named.
-  Both entries are applied after `bind(2)` and re-read with `/bin/ls -lde`
-  before the helper announces anything; if either one cannot be applied and
-  verified, the helper exits instead of publishing a socket the session could
-  never reach. That ordering is what makes the launcher's "the info file
-  exists" gate also mean "the access is in place". The helper then writes its
-  socket path and a 256-bit random per-session token to a `0600` info file
-  (created exclusively, so a file already at that path is never written into)
-  and prints neither to any log. The launcher reads that file, exports
-  `PI_VOICE_LAUNCH_SOCKET`/`PI_VOICE_LAUNCH_TOKEN` into the session
-  (environment only — never argv), and passes `--unix-socket <path>` to
-  `gen-profile.sh`, so the generated profile grants
-  `filesystem.unix_socket` (connect) on exactly that socket and nothing else.
-  The helper is killed, and its socket and directory removed, by the
-  launcher's own `EXIT` trap — the same teardown that covers every startup
-  failure.
-- **The request, and what the helper refuses.** One newline-terminated JSON
-  object per connection, carrying exactly one of a launch
-  (`{"token": ..., "argv": [...]}`) or a playback
-  (`{"token": ..., "tts": {"text": ..., "engine": ..., "voice": ..., "rate": ...}}`). The
-  helper refuses a request that carries both or neither. For a launch it
-  (a) compares the token in constant time, (b) accepts only picrophone's own
-  `stt` option list — `--socket`, `--silence-ms`, `--locale`, `--on-device`,
-  `--engine apple|whisper`, `--model` — each value validated and every other
-  token refused, (c) requires the `--socket` path to be a direct child of
-  `/tmp/picrophone` named `stt-<pid>-<time>.sock`, a **real** socket (not a
-  symlink, and not reached through one) owned by `pi`, and (d) runs the fixed
-  `/usr/bin/open` with an argv it builds itself — never a shell, never an
-  executable or an app path from the request. The app bundle is the launcher's
-  choice: the read-only `pi-extra-extensions` store output, refused unless it
-  is inside `/nix/store`, named `Picrophone.app` and not group/other-writable.
-  Launch failures come back as one bounded message quoting `open`'s stderr.
-  A playback is bounded to 32 KiB of text, an engine from `auto|av|say|qwen`,
-  a voice identifier and a rate factor between `0.5` and `2.0` that the helper
-  translates into the named engine's own units, and runs the `picrophone` binary
-  from that same bundle with the text on stdin; it answers after the audio
-  finished, reports only a status or signal, and is killed as a process group if
-  the connection closes, the bound expires or the helper shuts down.
-  Without `--voice` there is no helper and no fallback: `/voice` reports that
-  voice input is not enabled for this session and that it should be relaunched
-  with `start-agent.sh --voice`, which is also what a `nix run .#shell`
-  session reports (shells never carry voice).
-- **What the token does not buy.** It authenticates a request; it does not
-  isolate anything else running as the same `pi` identity, which can read the
-  same environment and speak for the session. The trust boundary is
-  `pi`-as-session, exactly as it is for picrophone's own unauthenticated
-  callback socket.
-- The helper app runs OUTSIDE the nono profile — the helper starts it as you,
-  so it inherits neither the Seatbelt/Landlock grants nor `pi`'s restricted
-  home.
-- `picrophone-darwin` is excluded from the bundle's `.d.ts`/`.map` trim
-  (`trimImmuneDirs`), because deleting files out of a code-signed `.app`
-  invalidates its signature.
-- `extra-extensions.nix` patches picrophone's macOS transport
-  (`extension/voice/native/mac.ts`) at build time and writes small diagnostics
-  modules beside it, so a refused `open`, an app that never connects back, or a
-  spoken reply that never played is reported instead of passing silently (see
-  "Launch failures are reported" and "Playback failures are reported" above,
-  and IMPLEMENTERS.md).
-
-If the trial turns out to need a grant that is still missing, add the
-narrowest one to the profile (or `gen-profile.sh` for a per-launch path) and
-record the evidence there — do not widen the sandbox wholesale, and do not add
-a host-side privilege bridge.
-
-### Executable bits
-
-Both binaries — `picrophone-darwin/bin/picrophone` and
-`Picrophone.app/Contents/MacOS/Picrophone` — have to stay executable: the
-extension reads the helper's version by running `picrophone version`, and the
-app is started through `open`. The bundle in the Nix store ships them `0555`;
-the launcher's seeding copy is what carries that mode into the agent dir
-(`agent/` for work, `agent-dm/` under `--profile dm`), so the copy preserves
-modes and then restores owner write, because that directory is reseeded in
-place on every launch. If `/voice` reports `picrophone: failed to read
-version; rebuild the binary.`, check the deployed modes first:
-
-```sh
-ls -l /var/lib/pi/.pi/agent/extensions/node_modules/picrophone-darwin/bin/
-```
-
-A relaunch repairs an already-flattened `0644` file. Changing a file's mode
-does not disturb the `.app` signature or its TCC grants — a code signature
-covers file contents, not POSIX modes.
-
-### Launch failures are reported
-
-The helper runs `open -n` and answers with its outcome; the app then connects
-back over the socket. Things that used to leave `/voice` stuck on "starting…"
-now surface as one notification:
-
-- `picrophone: failed to launch Picrophone.app (the voice launch helper refused
-  the launch: …)` — the helper refused the request (bad token, a socket that is
-  not this session's, an option outside picrophone's list). The quoted reason is
-  what to capture in a report.
-- `… (could not start the launch: …)` — the request itself could not be made
-  (most often: no `--voice`, so there is no helper to ask).
-- `… (could not reach the voice launch helper: …)` — nothing accepted the
-  connection on the helper's socket.
-- `… (nothing connected within 30s)` — the helper launched the app but it never
-  dialled back (the TCC prompt the `pi` user cannot see, a re-sign gatekeeper
-  refusal, or a socket the app cannot reach).
-
-Each of those also closes the socket server and removes its `.sock` file, so
-there is no stale path for the next attempt. Turning voice off, a session
-shutdown, or a normal accepted launch must never produce any of these.
-`/tmp/picrophone-ext.log` keeps a trace of the launch, of STT message types
-and of each `tts` child's exit code and signal — never of the text itself.
-
-### Playback failures are reported
-
-A reply is spoken by `picrophone tts` on the HOST: the sandboxed process cannot
-start the synth itself (as `pi`, both `tts say` and `tts av` exited 0 and
-produced no audio, while the same commands were audible as the invoking user),
-so `speak()` asks the same host helper that launches the app, and the helper
-runs the pinned `picrophone` binary from the app's own bundle as you. The text
-travels on the child's stdin, never in an argument, an environment variable, a
-file or a log.
-
-The request's connection stays open until the audio has finished, so the
-helper's answer is the real outcome, and a failed one is reported, naming the
-engine (`auto` when the config picks none):
-
-- `picrophone: picrophone tts (av) exited with status 1` — the synth failed.
-  The text itself never comes back: an engine may echo it, so the helper
-  discards the synth's output and reports only its status.
-- `… was killed by SIGSEGV` — the synth died on a signal nobody sent.
-- `… could not start: …` — the helper refused the request or could not run the
-  pinned binary (an option outside picrophone's own list, a text past the
-  32 KiB bound, no `--voice` in this session).
-- `… produced no completion within 15s` — the safety cap killed it. That bound
-  scales with the reply, from 15s up to 120s; the helper applies its own
-  backstop of 40s to 3min.
-- `… was cancelled: the client closed the connection` — barge-in, `/voice` off
-  or a dead session took the playback with it (the helper kills the whole
-  process group it started, so a forked synth cannot survive).
-
-Barge-in, `/voice` off, a session shutdown and every normal reply stay silent.
-Anything stderr echoes back from the reply is scrubbed to `[spoken text]`
-before it is shown, and the reply itself is never written to
-`/tmp/picrophone-ext.log`.
-
-### Unverified (validate by hand)
-
-None of the following has been exercised on hardware. Each is a plausible
-failure point, and any one of them failing blocks the trial pending a design
-decision:
-
-1. **The host helper's own socket.** The sandboxed `pi` account reaches the
-   helper's socket as a different uid, through a `0700` directory and a `0600`
-   socket in `/tmp`, reached only through the two per-user ACL entries the
-   helper applies and re-reads (`user:pi allow search` on the directory,
-   `user:pi allow write` on the socket) and authenticated by the per-session
-   token. The token half and the ACL mechanics are pinned by the helper's own
-   tests; still unverified on hardware is whether nono's exact
-   `filesystem.unix_socket` connect grant is what `connect(2)` needs for a
-   path outside `/nix/store`.
-2. **TCC.** Microphone / Speech Recognition consent needs a foreground GUI
-   session owned by the user the app runs as. A prompt the `pi` user can
-   never see fails closed: no recording, no transcript.
-3. **Socket reachability.** The extension binds
-   `tmpdir()/picrophone/stt-<pid>-<time>.sock` and the app must connect to it
-   from outside the sandbox. That bind path is granted on both personas
-   (macOS only, direct children of `/tmp/picrophone`, see "What this stack
-   does" above), and the launcher creates the directory `pi`-owned mode
-   `0700` and grants the invoking user the two ACL entries described there.
-   The ACL half was established on a macOS host: with only a `search` entry
-   the connect still failed `EACCES`, and with the inheriting `write` entry a
-   freshly created socket connected successfully. Still unverified: whether
-   that bind grant is what the original `listen EPERM` needed
-   (`nono why --unix-socket <path> --socket-op bind` reports macOS socket
-   binds as unrestricted under nono 0.82.0's default policy), and whether the
-   app's own callback works end to end from the user's GUI session — that part
-   is only covered by the manual checklist below. `tmpdir()` for the sandboxed
-   process is `/tmp` because `TMPDIR` is not in the profile's
-   `environment.allow_vars`, but that is not pinned anywhere.
-4. **Signature survival.** The app bundle is copied through the Nix store and
-   into `PI_CODING_AGENT_DIR`; if the copy or any store rewriting disturbs
-   the bundle, Gatekeeper refuses it and TCC grants tied to the old signature
-   stop applying.
-5. **Speech output through the helper.** A reply's audio is produced by the
-   pinned `picrophone` binary run by the host helper as you (the sandboxed
-   synth produced no sound while both `tts say` and `tts av` exited 0). That
-   the helper runs it, streams the text on stdin and reports the real status is
-   pinned by its own tests and the extension's, but whether audio actually
-   reaches the speakers this way has not been exercised on hardware.
-6. **Wake detection while we speak.** The transcript captured over our own
-   playback is our echo mixed with the user, so the wake phrase is accepted
-   anywhere in it and the words after it are taken as the new utterance. Nobody
-   has measured how often that fires on a false positive (our own reply saying
-   the phrase) or loses the start of the user's sentence. Nothing here depends
-   on it for safety: a bare `stop`/`cancel`, `/voice` off and `/mute` all work
-   without it, and the wake gate applies only to spoken utterances — never to a
-   typed message or a slash command.
-7. **Resource cleanup.** The microphone is held by the app, not by `pi`. If a
-   session dies mid-recording, or you change `--name` with a recording open,
-   quit the helper (`osascript -e 'quit app "Picrophone"'`) and remove any
-   stale socket left under the payload's `tmpdir()/picrophone` before
-   retrying, or the next launch may talk to a dead app. Errors inside a
-   `/voice` turn surface as pi command/tool errors in the transcript rather
-   than being swallowed — that is the intended visibility, and what to
-   capture in a report.
-
-### Manual macOS validation checklist
-
-Run these in order and record the outcome of each:
-
-1. `nix run .#start-agent -- --voice` (work persona) — the opt-in is required
-   for voice, see "What this stack does" above — then
-   `ls -ld /tmp/picrophone` → the directory exists, is owned by `pi`, mode
-   `0700`; `ls -le /tmp/picrophone` → exactly two ACL entries for you
-   (`allow search` and `allow write,file_inherit,only_inherit`).
-2. `/voice` → the command exists and reports its (off) state.
-3. `/voice` again → auto mode, and Picrophone.app is running
-   (`pgrep -fl Picrophone`). While a recording is open, `ls -l /tmp/picrophone`
-   should show the live `stt-*.sock` — if it never appears, the bind grant is
-   not what the extension needs and the transcript will report the error.
-4. Grant microphone and Speech Recognition when prompted, then say
-   "Jarvis, what time is it" → the wake phrase is stripped, `what time is it`
-   is sent, and the reply is spoken by `com.apple.voice.compact.en-GB.Daniel`
-   (the default voice) at 1.3 times that voice's default rate.
-   `/wake` reports `jarvis`; say "what time is it" on its own from a cold start →
-   nothing is sent, but the same words said within a minute of the reply
-   finishing are sent with no wake phrase.
-5. While the reply is speaking, say "stop" (or "Jarvis, stop") → the playback
-   is cut. Say a bare "mute", then "unmute" → dictation pauses and resumes
-   without leaving voice mode.
-6. Start a turn that takes more than two seconds ("Jarvis, read the file and
-   summarise it") → one short acknowledgment is spoken, once, and the reply
-   takes over from it.
-7. `ls ~/Library/Caches/picrophone` → the WhisperKit model is cached there
-   after the first successful transcription.
-8. End the session, then confirm no `Picrophone` process survives and no
-   socket is left behind.
-9. Relaunch and repeat step 3 → the app starts without re-prompting for
-   permissions and without re-downloading the model.
+`picrophone: failed to read version; rebuild the binary.` means the deployed
+files lost their executable bit; a relaunch repairs it. Check the modes with
+`ls -l /var/lib/pi/.pi/agent-work/extensions/node_modules/picrophone-darwin/bin/`,
+and after a session dies mid-recording quit the app
+(`osascript -e 'quit app "Picrophone"'`) and clear stale sockets under
+`/tmp/picrophone` before retrying. `/tmp/picrophone-ext.log` keeps a trace of
+launches and each playback child's exit status — never the spoken text.
 
 ## Agent skills (build-time, pinned)
 
-Like extensions (`extra-extensions.nix`, `extensions/README.md`), skills
-are **build-time flake inputs**, not something `pi` fetches or installs
-at runtime. `extra-skills.nix` pulls in a curated set of third-party
-[SKILL.md](https://github.com/Kyure-A/agent-skills-nix)-style skill
-directories, pinned by `flake.lock` like any other input; `start-agent.sh`
-builds `pi-extra-skills` and copies it into each run's
-`PI_CODING_AGENT_DIR/skills/` at launch.
+Like extensions, skills are **build-time flake inputs**: `extra-skills.nix`
+pulls a curated set of third-party
+[SKILL.md](https://github.com/Kyure-A/agent-skills-nix)-style skill directories,
+pinned by `flake.lock`, selected with that project's library (`discoverCatalog`,
+`allowlistFor`, `selectSkills`, `mkBundle`) and copied into each run's
+`PI_CODING_AGENT_DIR/skills/`. Only a skill's name and description sit in the
+system prompt (~100 tokens each) and the body is read on demand, which is why
+the enabled list stays a deliberately curated subset.
 
-Selection/filtering of which skills from each source actually ship is
-done with [Kyure-A/agent-skills-nix](https://github.com/Kyure-A/agent-skills-nix)'s
-**library only** (`lib.agent-skills`: `discoverCatalog` / `allowlistFor` /
-`selectSkills` / `mkBundle`) — its home-manager module and install apps
-are deliberately unused, since this stack has no persistent `$HOME` for
-home-manager to manage and nothing here should run an installer at build
-time.
+Adding one:
 
-**Lazy loading**: `pi` only puts each skill's name + description in the
-system prompt (~100 tokens each); the full `SKILL.md` body is read on
-demand when the skill is actually invoked. This is why the enabled list
-in `extra-skills.nix` is a deliberately curated subset rather than
-everything a source offers — every extra enabled skill is a permanent
-system-prompt cost even if it's never used.
-
-**Adding a skill**:
-
-1. Add a `flake = false` input for its source repo to `flake.nix` (pinned
-   by `flake.lock` after running `nix flake lock`), and thread it into
-   `extra-skills.nix`'s inputs.
-2. Add a `sources.<name>` entry in `extra-skills.nix` (`path`, optionally
-   `subdir`) and add the skill's id to the `enable` list — or, if the
-   source doesn't fit `agent-skills-nix`'s discovery (e.g. a repo with
-   `SKILL.md` at its root instead of nested under a scanned subdir), copy
-   it by hand with a small `pkgs.runCommand`, as `extra-skills.nix` does
-   for `kubernetes-skill`. Either way, the final directory name inside
-   the bundle **must** equal the skill's `SKILL.md` frontmatter `name` —
-   `pi` warns on a mismatch.
-3. Set its permission: add it to `permission.skill` in
-   `config/agent/extensions/pi-permission-system/config.json` (shared
-   planner+implementer policy) and/or to the `skill:` block in
-   `config/agent/agents/IMPLEMENT.md`'s frontmatter (implementer-only).
-4. Before enabling anything, read its `SKILL.md` and any bundled
-   scripts/assets for anything malicious or that needs a tool not
-   already provisioned.
-
-## The actual security boundary
-
-Pi's own permission prompts
-(`config/agent/extensions/pi-permission-system/config.json`) are a
-habit-forming guardrail, not the boundary. The real boundary is nono
-(Landlock/Seatbelt) plus the untrusted `pi` user — see IMPLEMENTERS.md's
-"Threat model" section for the full writeup. None of this defends
-against a fully malicious actor with local code execution already on the
-host — it contains "agent did something dumb or was manipulated," which
-is the actual risk this stack is built for.
+1. Add a `flake = false` input for its source repo to `flake.nix` and thread it
+   into `extra-skills.nix`.
+2. Add a `sources.<name>` entry plus the skill id in `enable` — or copy it by
+   hand with a small `pkgs.runCommand` when the source does not fit the
+   discovery layout. The bundle directory name must equal the skill's `SKILL.md`
+   frontmatter `name`.
+3. After reading its `SKILL.md` and any bundled scripts for anything malicious
+   or needing a tool that is not provisioned, add its permission to
+   `personas/work/agent/extensions/pi-permission-system/config.json` and/or to
+   the `skill:` block in `personas/work/agent/agents/IMPLEMENT.md`.

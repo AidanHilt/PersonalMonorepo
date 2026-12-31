@@ -22,6 +22,17 @@
 # UNKNOWN_PATHS and warning "No checks generated for:". Everything genuinely
 # unrecognized still lands in UNKNOWN_PATHS.
 #
+# JavaScript (*.js, *.mjs, *.cjs) has no profile of its own, because nothing in
+# this repo's tooling lints or tests it: there is no node toolchain here to
+# claim. What it does have is an owner. Inside a flake root the enclosing
+# flake's checks.<system>.agent-validate aggregate is what covers the change
+# (the JavaScript test suites under nix/agentic-ai-stack are built by that
+# flake), so such a file is recorded in FLAKE_OWNED_ASSETS and is neither
+# reported as unknown nor given a check it never runs. Outside a flake there is
+# no such owner and no check, so it stays in UNKNOWN_PATHS exactly as before.
+# Flake ownership is recorded before the extension case runs, so a single-file
+# selection already knows it is flake-owned.
+#
 # Flake ownership is tracked separately from file type. AFFECTED_FLAKE_DIRS
 # holds the nearest flake.nix root (inside the repo) enclosing every
 # classified path, discovered independently of file extension -- a changed
@@ -77,6 +88,10 @@ AFFECTED_FLAKE_DIRS=()
 # as the array's only appearance.
 #shellcheck disable=SC2034
 DOCS_FILES=()
+# Only ever written by the lib (callers read it), so shellcheck would see this
+# as the array's only appearance.
+#shellcheck disable=SC2034
+FLAKE_OWNED_ASSETS=()
 FLAKE_CHECK_DIRS=()
 NIX_SYSTEM=""
 #shellcheck disable=SC2034
@@ -299,6 +314,17 @@ classify_file() {
     add_unique DOCS_FILES "$f"
     return
     ;;
+  *.js | *.mjs | *.cjs)
+    # JavaScript: no tool here checks it, so it only has a profile when a flake
+    # owns it (see the header). record_flake_ownership above already ran, so the
+    # ownership question can be asked of this file directly.
+    if path_is_flake_owned "$f"; then
+      add_unique FLAKE_OWNED_ASSETS "$f"
+    else
+      add_unique UNKNOWN_PATHS "$f"
+    fi
+    return
+    ;;
   *)
     # Fall back to shebang sniffing for extensionless scripts.
     if [[ -f "$f" ]] && head -c 64 -- "$f" 2>/dev/null | head -1 | grep -qE '^#!.*\b(bash|sh)\b'; then
@@ -370,7 +396,7 @@ relativize_array() {
 #shellcheck disable=SC2329
 relativize_paths() {
   local repo_root="$1" name
-  for name in BASH_FILES GO_MODULE_DIRS YAML_FILES HELM_TEMPLATE_FILES HELM_CHART_DIRS NIX_FILES LUA_FILES AFFECTED_FLAKE_DIRS TF_DIRS HCL_FILES DOCKERFILES DOCS_FILES; do
+  for name in BASH_FILES GO_MODULE_DIRS YAML_FILES HELM_TEMPLATE_FILES HELM_CHART_DIRS NIX_FILES LUA_FILES AFFECTED_FLAKE_DIRS TF_DIRS HCL_FILES DOCKERFILES DOCS_FILES FLAKE_OWNED_ASSETS; do
     relativize_array "$name" "$repo_root"
   done
 }

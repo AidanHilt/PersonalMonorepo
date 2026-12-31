@@ -1,0 +1,67 @@
+rules:
+  - message_type: message-inbox
+    phrases: |
+      A message has arrived.
+      We have an update.
+      Something just came in.
+      There is news to review.
+      An update awaits.
+      A report has arrived.
+      Let me check that update.
+      We have incoming information.
+      Another message for your consideration.
+      The inbox has something for us.
+      A fresh dispatch, it seems.
+      Our correspondence continues.
+      A new development has arrived.
+      I will take a look at the report.
+      Something has come through.
+      A notification, if I may.
+      The latest update is in.
+      We have a new arrival.
+      A message has found its way to us.
+      Let us see what has arrived.
+fallback:
+  question: |
+    Let me look into that.
+    An interesting question.
+    I will investigate.
+    Let us find out.
+    Allow me a moment to check.
+    I will see what I can establish.
+    I will have a look.
+    Let us examine the possibilities.
+    I shall consult the evidence.
+    A worthwhile question.
+    Let me consider that carefully.
+    I will see what the facts suggest.
+    Allow me to investigate.
+    I suspect we can find an answer.
+    Let us find out, shall we?
+    I will have an answer shortly.
+    An excellent point to investigate.
+    Let me check before I speculate.
+    I will do some digging.
+    I shall see what I can uncover.
+  period: |
+    At once.
+    I am on it.
+    Consider it underway.
+    I will take care of that.
+    Getting started.
+    Let me see to it.
+    I will handle the details.
+    Understood. One moment.
+    Certainly. I will begin.
+    Very well. Let us proceed.
+    I will attend to that.
+    Leave the details with me.
+    I am looking into it.
+    I will see it through.
+    One moment while I get to work.
+    I shall make the necessary arrangements.
+    A sensible next step.
+    Let us see what can be done.
+    I will proceed with due care.
+    Nothing like a little productive work.
+    Are you sure that's a good idea?

@@ -187,6 +187,30 @@
       # Libs are addressed globally by directory name, regardless of group.
       libByName = lib.listToAttrs (map (e: lib.nameValuePair e.name e) libEntries);
 
+      # Discovers an external library directory, laid out like scripts/libs/:
+      # one subdirectory per library, each holding a lib.sh. Non-directory
+      # entries are ignored, so a README can sit next to the libs, and
+      # discovery is deterministic because builtins.readDir's attributes are
+      # sorted by name. `name` only labels errors. Entries are the same shape
+      # as libByName's (`dir`), so both kinds resolve through one lookup.
+      discoverLibraryDir =
+        name: dir:
+        let
+          libNames = builtins.attrNames (
+            lib.filterAttrs (_: type: type == "directory") (builtins.readDir dir)
+          );
+          mkLib =
+            libName:
+            let
+              libDir = dir + "/${libName}";
+            in
+            if builtins.pathExists (libDir + "/lib.sh") then
+              lib.nameValuePair libName { dir = libDir; }
+            else
+              throw "scripts/${name}: custom library directory ${dir}: entry '${libName}' is not a lib (a custom lib is a directory holding a lib.sh)";
+        in
+        lib.listToAttrs (map mkLib libNames);
+
       # Pulls `#include <name>` directives out of a script's text, in order.
       # Must start the line at column 0 -- no leading whitespace and no "# "
       # prefix -- so prose referencing "#include" inside an ordinary comment
@@ -223,9 +247,19 @@
       # script, in dependency-first (post-order) order, each lib emitted at
       # most once, and checks for cycles and duplicate function definitions
       # along the way. `name` is the owning script's name (used only for
-      # error messages); `runText` is its already-read run.sh/lib.sh text
-      # (lib texts for included libs are read internally via
-      # readDirScriptOfKind, which keeps the existing `./` rewrite).
+      # error messages); `text` is its already-read run.sh/lib.sh text (lib
+      # texts for included libs are read internally via readDirScriptOfKind,
+      # which keeps the existing `./` rewrite).
+      #
+      # This is also the flake's exported assembler (lib.assembleScript, see
+      # README.md), so it takes one extra optional argument for consumers
+      # outside this flake: `customLibraryDir`, a directory of extra libs in
+      # the scripts/libs/ layout (<library-name>/lib.sh, one directory per
+      # lib). Those libs join the built-in set for that call only, and may
+      # `#include` built-in libs as well as each other. A custom lib may not
+      # reuse a built-in lib's name: that throws, naming both directories,
+      # rather than silently overriding a built-in lib. Omitted or null means
+      # built-in libs only -- exactly the internal build behaviour.
       #
       # Implemented as a pure depth-first walk via a left fold over each
       # node's own includes, threading a `state = { done, order, funcs }`
@@ -235,8 +269,37 @@
       # visited, for cycle detection) through the recursion. `pure`,
       # independent of `pkgs` -- works on text only.
       assembleScript =
-        { name, runText }:
+        {
+          name,
+          text,
+          customLibraryDir ? null,
+        }:
         let
+          customLibraryDir' = if customLibraryDir == null then null else toString customLibraryDir;
+
+          # Libs visible to this call: the built-in set, plus the custom
+          # directory's libs when one was given. Validated eagerly by the
+          # `builtins.seq` below, so a malformed custom directory or a name
+          # collision fails even when `text` includes nothing.
+          librarySet =
+            if customLibraryDir' == null then
+              libByName
+            else
+              let
+                customLibs = discoverLibraryDir name customLibraryDir';
+                collisions = builtins.attrNames (lib.intersectAttrs libByName customLibs);
+              in
+              if collisions != [ ] then
+                throw "scripts/${name}: custom library directory ${customLibraryDir'} defines name(s) that are already built-in libs; a custom lib may not override a built-in one:\n  ${
+                  lib.concatStringsSep "\n  " (
+                    map (
+                      n: "'${n}': built-in ${toString libByName.${n}.dir} vs. custom ${toString customLibs.${n}.dir}"
+                    ) collisions
+                  )
+                }"
+              else
+                libByName // customLibs;
+
           # Finds the index of `x` in list `l`, or null if absent.
           indexOf =
             l: x:
@@ -256,7 +319,7 @@
           # throwing if any was already defined by a different source.
           # `sourceId` is null for the top-level script, or a lib name.
           addFuncs =
-            state: sourceId: text:
+            state: sourceId: sourceText:
             let
               sourceDesc = if sourceId == null then "script" else "lib '${sourceId}'";
               step =
@@ -277,7 +340,7 @@
                     ];
                   };
             in
-            lib.foldl' step state (parseFunctionNames text);
+            lib.foldl' step state (parseFunctionNames sourceText);
 
           # Depth-first, post-order visit of one included lib: resolves its
           # own `#include`s first (dependencies before dependents), then
@@ -298,8 +361,12 @@
             else
               let
                 libEntry =
-                  libByName.${libName}
-                    or (throw "scripts/${name}: ${includerDesc} includes '${libName}' which does not match any lib.sh directory");
+                  librarySet.${libName}
+                    or (throw "scripts/${name}: ${includerDesc} includes '${libName}' which does not match any lib.sh directory${
+                      lib.optionalString (
+                        customLibraryDir' != null
+                      ) " (searched the built-in scripts/ libs and ${customLibraryDir'})"
+                    }");
                 libText = readDirScriptOfKind "lib.sh" libEntry.dir;
                 deps = parseIncludes libText;
                 newPath = path ++ [ libName ];
@@ -317,11 +384,13 @@
             order = [ ];
             funcs = [ ];
           };
-          topIncludes = parseIncludes runText;
+          topIncludes = parseIncludes text;
           stateAfterIncludes = lib.foldl' (st: d: visitLib st [ ] "the script" d) initState topIncludes;
-          finalState = addFuncs stateAfterIncludes null runText;
+          finalState = addFuncs stateAfterIncludes null text;
         in
-        lib.concatStrings finalState.order + runText;
+        # seq validates the library set (custom directory layout, name
+        # collisions) before any assembled text is handed back.
+        builtins.seq librarySet (lib.concatStrings finalState.order + text);
 
       # ---- Runtime dependency placeholders -------------------------------
       # Resolves a `${PKG_<name>}` / `${EXE_<name>}` placeholder's `<name>` to
@@ -385,6 +454,11 @@
       # `name` is the owning script, used only for error messages. Returns
       # `{ text; packages }`, where `packages` is the de-duplicated list of
       # every package referenced by a placeholder (for `runtimeInputs`).
+      # `overrides` maps a placeholder name to the package it resolves to
+      # INSTEAD of the nixpkgs attribute of that name: that is how a harness
+      # gets a build-time variant of a script wired to fixture stubs (see
+      # `mkTest`), while the shipped script keeps its real dependencies and
+      # offers no runtime override at all.
       # Pulled out as its own small function (independent of `assembleScript`,
       # which stays pure text) so it can be exported for other flakes later.
       substitutePackages =
@@ -392,6 +466,7 @@
           pkgs,
           name,
           text,
+          overrides ? { },
         }:
         let
           placeholderRegex = "[$][{](PKG|EXE)_([A-Za-z0-9_]+)[}]";
@@ -402,7 +477,11 @@
               let
                 kind = builtins.elemAt part 0;
                 placeholderName = builtins.elemAt part 1;
-                pkg = resolvePlaceholderPackage pkgs name placeholderName;
+                pkg =
+                  if builtins.hasAttr placeholderName overrides then
+                    overrides.${placeholderName}
+                  else
+                    resolvePlaceholderPackage pkgs name placeholderName;
                 replacement = if kind == "PKG" then "${pkg}" else getExeChecked name placeholderName pkg;
               in
               {
@@ -458,10 +537,9 @@
           mkShell =
             e:
             let
-              runText = readDirScriptOfKind "run.sh" e.dir;
               assembled = assembleScript {
                 name = e.name;
-                inherit runText;
+                text = readDirScriptOfKind "run.sh" e.dir;
               };
               substituted = substitutePackages {
                 inherit pkgs;
@@ -517,6 +595,37 @@
             ) sourceEntries
           );
 
+          # Fixture stubs for the one leaf whose harness has to control the
+          # external process its script runs: `start-agent`, which delegates the
+          # whole launch to the stack app and so runs exactly one `nix`. They are
+          # wired in at BUILD time only, into the harness's own variant of the
+          # script (`mkTest`'s SCRIPT_UNDER_TEST); the shipped package keeps its
+          # real dependency and reads no environment variable to pick an
+          # executable, so nothing in a host environment can redirect it.
+          #
+          # `placeholders` maps a `${PKG_x}`/`${EXE_x}` placeholder name to the
+          # package it resolves to instead of the nixpkgs attribute of that name.
+          startAgentHarnessStubs = {
+            placeholders = {
+              nix = pkgs.writeShellApplication {
+                name = "start-agent-test-nix";
+                runtimeInputs = [ pkgs.coreutils ];
+                text = ''
+                  printf '%s\n' "$@" >> "''${STUB_NIX_ARGV:?}"
+                  if [ -n "''${FAKE_NIX_STATUS:-}" ]; then
+                    printf '%s\n' 'start-agent-test-nix: forced failure' >&2
+                    exit "$FAKE_NIX_STATUS"
+                  fi
+                '';
+              };
+            };
+          };
+
+          # Per-leaf harness stubs; every other leaf has none, so its harness
+          # exercises its own shipped package.
+          harnessStubsFor =
+            name: if name == "start-agent" then startAgentHarnessStubs else { placeholders = { }; };
+
           # Optional per-leaf harness, for every leaf kind. A sibling test.sh is
           # both the opt-in marker (`hasTest` on the entry) and the harness
           # source: it is read verbatim (no implicit "./" rewrite -- a harness
@@ -533,7 +642,7 @@
             let
               assembled = assembleScript {
                 name = e.name;
-                runText = builtins.readFile (e.dir + "/test.sh");
+                text = builtins.readFile (e.dir + "/test.sh");
               };
               substituted = substitutePackages {
                 inherit pkgs;
@@ -550,13 +659,46 @@
                 "shell"
                 "go"
               ];
+              stubs = harnessStubsFor e.name;
+              # The build the harness exercises: its own package, unless it
+              # needs an external process its script runs stubbed. Those stubs
+              # are substituted into a separate build of the SAME assembled
+              # text, so the harness still runs the real script.
+              underTest =
+                if !isRunnable then
+                  ""
+                else if builtins.attrNames stubs.placeholders == [ ] then
+                  "${leaves.${e.name}}"
+                else
+                  "${pkgs.writeShellApplication {
+                    # Same script name as the leaf, so the harness invokes the
+                    # test build exactly the way it would invoke the shipped
+                    # one (`bin/start-agent`).
+                    name = e.name;
+                    text =
+                      (substitutePackages {
+                        inherit pkgs;
+                        name = e.name;
+                        text = assembleScript {
+                          name = e.name;
+                          text = readDirScriptOfKind "run.sh" e.dir;
+                        };
+                        overrides = stubs.placeholders;
+                      }).text;
+                    runtimeInputs = [
+                      pkgs.coreutils
+                      pkgs.jq
+                    ];
+                  }}";
               args = {
                 nativeBuildInputs = [ harness ];
-                # The harness's two documented entry points: where its leaf's
-                # sources live (always set), and the built leaf package (only
-                # for runnable kinds -- lib/source leaves have no package).
+                # The harness's documented entry points: where its leaf's
+                # sources live (always set), the built leaf package and the
+                # build it should actually run (both empty for lib/source
+                # leaves, which have no package).
                 SCRIPT_SOURCE_DIR = "${e.dir}";
                 SCRIPT_PACKAGE = if isRunnable then "${leaves.${e.name}}" else "";
+                SCRIPT_UNDER_TEST = underTest;
               };
             in
             pkgs.runCommand "${e.name}-test" args ''
@@ -575,6 +717,45 @@
           testChecks = lib.listToAttrs (
             map (e: lib.nameValuePair "${e.name}-test" (mkTest e)) (lib.filter (e: e.hasTest) entries)
           );
+
+          # One check per case of the exported assembler's own tests
+          # (tests/assemble-script.nix). Each case is an eval-time assertion
+          # wrapped in an empty derivation, so a wrong assembly fails
+          # checks.<system>.agent-validate like any other check, and nothing
+          # here needs the network, a fixture tree on disk outside the flake,
+          # or a sub-process.
+          mkAssembleScriptCheck =
+            caseName:
+            let
+              case = assembleScriptTestCases.${caseName};
+              attempt = builtins.tryEval case.actual;
+              label = "assemble-script test '${caseName}'";
+              name = "assemble-script-${caseName}";
+            in
+            if case.expectThrow or false then
+              pkgs.runCommand name { } (
+                assert lib.assertMsg (
+                  !attempt.success
+                ) "${label}: expected the call to throw, but it returned text";
+                ''
+                  touch $out
+                ''
+              )
+            else
+              pkgs.runCommand name { } (
+                assert lib.assertMsg attempt.success "${label}: expected assembled text, but the call threw";
+                assert lib.assertMsg (attempt.value == case.expect)
+                  "${label}: assembled text differs\n--- expected ---\n${case.expect}\n--- actual ---\n${attempt.value}";
+                ''
+                  touch $out
+                ''
+              );
+
+          assembleScriptChecks = lib.listToAttrs (
+            map (caseName: lib.nameValuePair "assemble-script-${caseName}" (mkAssembleScriptCheck caseName)) (
+              builtins.attrNames assembleScriptTestCases
+            )
+          );
         in
         assert checkGlobalUnique;
         {
@@ -585,6 +766,7 @@
             libChecks
             sourceChecks
             testChecks
+            assembleScriptChecks
             ;
           packages = leaves // groups;
         };
@@ -592,6 +774,17 @@
       interactiveShellInit = lib.concatMapStrings (
         e: (readDirScriptOfKind "source.sh" e.dir) + "\n"
       ) sourceEntries;
+
+      # Cases for the exported `lib.assembleScript` interface. They are
+      # evaluated through the flake output (`self.lib.assembleScript`), not the
+      # let binding next to this one, so they double as the test that the
+      # interface is usable from outside this flake.
+      assembleScriptTestCases = import ./tests/assemble-script.nix {
+        inherit lib;
+        assembleScript = self.lib.assembleScript;
+        scriptsDir = ./scripts;
+        fixtures = ./tests/fixtures;
+      };
     in
     flake-utils.lib.eachSystem
       (builtins.filter (s: s != "x86_64-darwin") flake-utils.lib.defaultSystems)
@@ -607,11 +800,17 @@
             paths = builtins.attrValues built.leaves;
           };
 
-          # Every individual leaf package, every lib/source shellcheck, and
-          # every optional test harness. Group bundles (symlinkJoins) are
-          # intentionally excluded, and `baseChecks` is where the original
-          # agent-validate *package* stays under its own name.
-          baseChecks = built.leaves // built.libChecks // built.sourceChecks // built.testChecks;
+          # Every individual leaf package, every lib/source shellcheck, every
+          # optional test harness, and every exported-assembler test case.
+          # Group bundles (symlinkJoins) are intentionally excluded, and
+          # `baseChecks` is where the original agent-validate *package* stays
+          # under its own name.
+          baseChecks =
+            built.leaves
+            // built.libChecks
+            // built.sourceChecks
+            // built.testChecks
+            // built.assembleScriptChecks;
 
           # Test harnesses that wait on operational timeouts, so they are kept
           # out of the agent-validate aggregate. They stay exported as
@@ -653,8 +852,9 @@
 
           # Group bundles (symlinkJoins) are intentionally excluded here --
           # only individual packages, lib/source shellcheck checks, optional
-          # test harnesses, and the aggregate run. Every harness is exported
-          # here, including the ones the aggregate skips.
+          # test harnesses, exported-assembler test cases, and the aggregate
+          # run. Every harness is exported here, including the ones the
+          # aggregate skips.
           checks = baseChecks // {
             agent-validate = aggregateCheck;
           };
@@ -673,6 +873,15 @@
       )
     // {
       inherit interactiveShellInit;
+
+      # Public interface for other flakes (see README.md, "Assembling script
+      # text from another flake"): `lib.assembleScript` resolves `#include`
+      # directives against this flake's libs, plus an optional custom library
+      # directory. System-independent -- it only reads text.
+      lib = {
+        inherit assembleScript;
+      };
+
       overlays.default = final: _prev: {
         # Nested under `ahilt-scripts` to avoid shadowing real nixpkgs names.
         # `all` is deliberately left out here; it's a packaging convenience,

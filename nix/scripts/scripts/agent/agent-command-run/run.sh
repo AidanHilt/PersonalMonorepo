@@ -81,11 +81,13 @@ itself is never modified, and it is never run with a shell other than bash.
 Once that result file is complete, ONE completion message is published into the
 Pi message inbox __MESSAGE_INBOX_DIR__, which the Pi extension watches: every
 non-hidden regular file there is a message, its name is the header and its UTF-8
-contents are the body. The name is derived from the result file and the exit
-status, and the body says the command completed and names the exact result file
-to read. It is written to a hidden temporary file in the inbox and renamed into
-place, so a reader never sees a partial message and an existing message is never
-replaced. Publication is announced on the status lines.
+contents are the body. The name is derived from the result file, the exit
+status and the UTC completion time, so a rerun of the same command with the
+same status publishes under a fresh name; the body says the command completed
+and names the exact result file to read. It is written to a hidden temporary
+file in the inbox and renamed into place, so a reader never sees a partial
+message and an existing message is never replaced. Publication is announced on
+the status lines.
 
 The inbox belongs to the extension -- this script never creates it -- so a
 missing or unwritable inbox only produces a warning naming the manual fallback
@@ -215,12 +217,21 @@ completion_stem() {
   printf '%s\n' "$stem"
 }
 
+# Prints the completion time as it appears in a completion header: UTC, second
+# resolution, and free of ':' so the header is a portable file name everywhere.
+completion_timestamp() {
+  printf '%sZ\n' "$(date -u +%Y-%m-%dT%H-%M-%S)"
+}
+
 # Prints the completion header for <out_file> at <status>, i.e. the name the
 # published message starts from: the file name IS the header a reader sees, so
-# it names the finished command and how it finished.
+# it names the finished command, how it finished, and when it finished. The
+# completion time is what keeps a rerun with the same exit status from reusing a
+# name a reader has already handled.
 completion_header() {
   local out_file="$1" status="$2"
-  printf 'command-complete-%s-exit-%s\n' "$(completion_stem "$out_file")" "$status"
+  printf 'command-complete-%s-exit-%s-%s\n' \
+    "$(completion_stem "$out_file")" "$status" "$(completion_timestamp)"
 }
 
 # Publishes one completion message into MESSAGE_INBOX_DIR: <body> is written in

@@ -1,0 +1,6 @@
+{
+  "gitIdentity": "required",
+  "go": true,
+  "mediatedNix": true,
+  "auth": "local"
+}

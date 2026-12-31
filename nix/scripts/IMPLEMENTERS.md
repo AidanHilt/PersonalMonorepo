@@ -44,6 +44,13 @@ both colliding paths.
   `args-and-help`, `printing-and-output`, `env-checks`). Never place a
   lib by who happens to use it; place it by whether its own name shares
   a group's prefix.
+- `tests/` next to `flake.nix`, not under `scripts/` — the flake's own
+  tests for things that are not a leaf's behaviour: today one file,
+  `tests/assemble-script.nix`, holding the cases
+  for the exported `lib.assembleScript` interface (see "Exported assembler"
+  below), plus `tests/fixtures/` for the custom library directories those
+  cases read. Nothing here is discovered as a script, so it never becomes a
+  package, group, devShell, or overlay entry.
 - Per-script `README.md` files are optional and uncommon; only a couple
   of scripts (e.g. `agent-stage`, `sync-cog-packages`) currently have
   one.
@@ -83,6 +90,8 @@ both colliding paths.
   only, not part of the global package set). `source.sh` functions are
   also concatenated (verbatim, no `#include` support) into the
   top-level `interactiveShellInit` output, regardless of grouping.
+  `lib.assembleScript` is the one system-independent function output
+  (see "Exported assembler" below).
 - **`#include` inlining**: a `run.sh` (or `lib.sh`) may contain
   `#include <lib-name>` lines — a whole line starting at column 0
   (optionally followed by trailing whitespace; no leading whitespace and
@@ -110,6 +119,28 @@ both colliding paths.
   leading whitespace) — indented or conditionally-defined functions
   aren't reliably detected, and a column-0 line inside a heredoc can
   even false-positive as a function definition.
+- **Exported assembler**: `assembleScript` is also the flake output
+  `lib.assembleScript`, documented for consumers in
+  [README.md](README.md#assembling-script-text-from-another-flake). Its
+  signature is `{ name, text, customLibraryDir ? null }`, where `text` is
+  the script text to assemble (the flake's own call sites pass the leaf's
+  `run.sh` / `test.sh` text read through `readDirScriptOfKind` /
+  `readFile`) and the optional `customLibraryDir` adds a directory of
+  extra libs, laid out like `scripts/libs/` — one subdirectory per lib,
+  each with a `lib.sh` (`discoverLibraryDir`, which ignores
+  non-directory entries and throws for a subdirectory without a
+  `lib.sh`). Custom libs are merged into `libByName` for that call only,
+  as `{ dir }` entries, so they are read (and `./`-rewritten) by the same
+  `readDirScriptOfKind "lib.sh"` path as built-in libs, and a
+  built-in include keeps working unchanged when the argument is absent.
+  A custom name that already exists as a built-in lib throws, naming both
+  directories, rather than overriding it; `builtins.seq librarySet` in
+  the function body forces that validation (and custom-directory
+  discovery) even when the text includes nothing. The export is the same
+  function the flake builds its own packages with, so there is no second
+  implementation to keep in step — and no `pkgs` argument, which is why
+  `${PKG_...}` / `${EXE_...}` substitution (below) stays a separate
+  step the consumer runs.
 - **`./` rewrite** (`rewriteLocalPaths`): if a script directory contains
   files besides its one classified file (e.g. this one has `run.sh` +
   `run.sh.tmpl`), that dir's script text is rewritten so every `./`
@@ -139,12 +170,22 @@ both colliding paths.
   and built with `writeShellApplication`, so it is shellchecked at build
   time like any other script. The check then runs it once, from a
   writable sandbox working directory with writable `HOME`/`TMPDIR` and no
-  network access, with two environment variables:
+  network access, with three environment variables:
   - `SCRIPT_SOURCE_DIR` — the absolute store path of the leaf's own
     source directory (always set).
   - `SCRIPT_PACKAGE` — the built `leaves.<name>` package path for runnable
     (`run.sh`/Go) leaves, and the empty string for `lib.sh`/`source.sh`
     leaves, which have no package.
+  - `SCRIPT_UNDER_TEST` — the build the harness should exercise: normally
+    the same package as `SCRIPT_PACKAGE`, but a leaf whose harness has to
+    control the external processes its script runs gets a BUILD-TIME
+    variant instead (`harnessStubsFor`/`startAgentHarnessStubs` in
+    `flake.nix`, today only `start-agent`, whose one external process is
+    `nix`). That variant is the leaf's own assembled text with some
+    `${PKG_...}`/`${EXE_...}` placeholders resolved to fixture stubs via
+    `substitutePackages`' `overrides`. The shipped package keeps its real
+    dependencies, and offers no runtime override, so a host environment
+    cannot redirect it.
 
   `touch $out` happens only after the harness exits 0, so a failing
   assertion fails the check. Tests are opt-in and never mocked: a harness
@@ -153,27 +194,34 @@ both colliding paths.
   `scripts/agent/agent-plan-create/test.sh`,
   `scripts/agent/agent-slot-cleanup/test.sh`,
   `scripts/agent/agent-command-run/test.sh` and
-  `scripts/app-creator/app-creator-add-postgres-config/test.sh`) build
+  `scripts/app-creator/app-creator-add-postgres-config/test.sh`, plus
+  `scripts/agent/agent-migrate-persona-state/test.sh`) build
   temporary fixture trees with `mktemp -d`, and none of them calls Nix, Git,
   `agent-validate`, or a project formatter/linter: the classify harness only
   calls the classification/emission functions, the plan-create and
   slot-cleanup harnesses run the built script against a fixture agents dir
   and a fixture plan dir, the command-run harness runs the built runner
   against fixture command scripts in a fixture handoff directory and publishes
-  into a fixture inbox, and the app-creator harness runs the built script
+  into a fixture inbox, the migrate-persona-state harness runs the built script
+  against a fixture state tree with a fixture `nono` stub, and the app-creator
+  harness runs the built script
   against a fixture values file below a throwaway
   `PERSONAL_MONOREPO_LOCATION`. Nothing a harness does touches live state: the
   agents dir is redirected with `PI_CODING_AGENT_DIR`, the plan dir with the
-  `AGENT_PLAN_DIR` override both scripts honor, and the command-run harness
+  `AGENT_PLAN_DIR` override both scripts honor, the command-run harness
   redirects the handoff directory with `AGENT_COMMAND_DIR` and the message
-  inbox with `AGENT_MESSAGE_INBOX_DIR`, so the LIVE
+  inbox with `AGENT_MESSAGE_INBOX_DIR`, and the migrate-persona-state harness
+  redirects the pi state tree with `PI_STACK_PI_HOME` and the nono state dir
+  with `PI_STACK_NONO_STATE_ROOT`, so the LIVE
   `/tmp/pi-agent-plans` (0600, owned by whoever dispatched) is never read,
   written, displaced or removed by a build, and neither are the live
   `/tmp/pi-agent-commands` or `/tmp/pi-agent-messages`. Every harness therefore
   stays runnable by a build user in a sandbox that has no access to another
   user's files.
-  Native Go `_test.go` discovery is **not** implemented: a Go leaf's
-  tests have to be a `test.sh` harness too.
+  Native Go `_test.go` discovery is **not** implemented, so no
+  `<name>-test` check is derived from one: a Go leaf's own `_test.go` files run
+  inside `checks.<name>` itself (the Go package build runs `go test ./...`),
+  and anything beyond them has to be a `test.sh` harness too.
 - **Check dependency graph**: `leaves.<name>` never references a test;
   `checks.<name>-test` may reference `leaves.<name>`; and
   `checks.<system>.agent-validate` references all of them except the
@@ -192,6 +240,25 @@ both colliding paths.
   `nix eval` and then builds with
   `nix build ./<flake>#checks.<system>.agent-validate` for any change
   inside `nix/scripts/`; see "Agent dispatch scripts" below.
+- **Exported-assembler checks**: `tests/assemble-script.nix` returns one case
+  per behaviour of `lib.assembleScript`, and `mkScripts` turns each into
+  `checks.<system>.assemble-script-<case>` (`assembleScriptChecks`), which is
+  part of `baseChecks` and therefore of the `agent-validate` aggregate. A case
+  is either `{ actual; expect; }` (exact assembled-text comparison) or
+  `{ actual; expectThrow = true; }`; both are evaluated at eval time by
+  `mkAssembleScriptCheck`, through `builtins.tryEval` and `lib.assertMsg`
+  inside an otherwise empty `runCommand`, so a wrong assembly fails the build
+  with the expected and actual text printed and the check itself does no
+  work, needs no network and no fixture tree outside the flake. The cases are
+  evaluated through `self.lib.assembleScript` — the flake output, not the let
+  binding — which is what makes them cover "usable from another flake" too.
+  The custom library directories they read live in `tests/fixtures/`;
+  `tests/fixtures/files-only/` (only a README, so no libs at all) and
+  `tests/fixtures/no-lib-sh/` (a subdirectory with no `lib.sh`) cover
+  discovery, `tests/fixtures/colliding-libs/` covers the built-in name
+  collision, `tests/fixtures/cycle-libs/` the cycle, and
+  `tests/fixtures/rewrite-libs/` the `./` rewrite (one lib with an extra
+  file, one without).
 - **`aggregateExcludedChecks`**: the list in `flake.nix` of check names the
   aggregate skips, for harnesses too slow or too operational to gate a
   change. `backup-stack-tests-test` is the only entry today, because it
@@ -350,9 +417,14 @@ scaffolder, and nothing else needs declaring anywhere. The builder
 assembles it exactly like a `run.sh`, so `#include <lib>` works, and
 `${PKG_...}`/`${EXE_...}` placeholders are substituted the same way. It
 is then run once, in a writable sandbox directory with no network, with
-`SCRIPT_SOURCE_DIR` set to the leaf's source store path and
-`SCRIPT_PACKAGE` set to the built package (`run.sh`/Go leaves) or to the
-empty string (`lib.sh`/`source.sh` leaves).
+`SCRIPT_SOURCE_DIR` set to the leaf's source store path, `SCRIPT_PACKAGE`
+set to the built package (`run.sh`/Go leaves) or to the empty string
+(`lib.sh`/`source.sh` leaves), and `SCRIPT_UNDER_TEST` set to the build the
+harness should run — normally that same package. A leaf whose harness must
+control the external processes its script executes gets a build-time stub
+variant there instead, declared next to `mkTest` in `flake.nix`
+(`startAgentHarnessStubs` for `start-agent`); the shipped package never
+offers a runtime override for those.
 
 Keep a harness readable and self-contained: small local assertion helpers
 that count failures instead of aborting, `mktemp -d` fixture trees rather
@@ -380,6 +452,13 @@ worktree validates the leaf's `run.sh` and skips the harness it just added.
 discovery is Git-based and does include untracked files -- but nothing builds
 it.) It is covered from the next run after it is staged, or immediately with
 `nix build .#checks.<system>.<name>-test`.
+
+The same tracked-files rule covers everything under `tests/`: those cases and
+their fixtures are read at evaluation time, so a new file there only exists
+for a flake build once it is staged (`git add -- nix/scripts/tests`). Unlike
+the `test.sh` case above this one fails loudly instead of being skipped — the
+`builtins.readDir` / `builtins.readFile` of an untracked fixture directory
+throws while the flake is evaluated.
 
 ### Naming conventions
 
@@ -501,6 +580,24 @@ scripts:
   is unchanged. Directory overrides are unaffected: `classify_dir`'s `find`
   visits only the check-bearing extensions, so Markdown below a directory is
   neither classified as docs nor reported as unknown.
+- **JavaScript has no check of its own, only an owner.** `.js`, `.mjs` and
+  `.cjs` files classify into `FLAKE_OWNED_ASSETS` when a flake root owns them,
+  and `agent-plan-create` reports them as `flake-owned JavaScript (covered by
+  the enclosing flake's agent-validate aggregate): <list>`. There is no
+  JavaScript profile: nothing in this repo lints or tests JavaScript on its
+  own (there is no node toolchain in `required_tools_for_profiles`), so
+  claiming a `node --test` or eslint check would name a check that never runs.
+  What covers this repo's JavaScript — the `*.test.mjs` suites under
+  `nix/agentic-ai-stack` — is that flake's `checks.<system>.agent-validate`
+  aggregate, which is selected because `record_flake_ownership` runs for every
+  file before the extension `case`: a JavaScript-only change therefore still
+  requires `nix` and still builds the owning flake's aggregate. Outside a flake
+  there is neither an aggregate nor a check, so such a file stays in
+  `UNKNOWN_PATHS` and keeps its warning. Directory overrides behave as for
+  Markdown: `classify_dir`'s `find` visits only the check-bearing extensions,
+  so JavaScript below a directory is neither classified as a flake-owned asset
+  nor reported as unknown (the flake roots under the directory are still
+  discovered by the separate `flake.nix` search).
 - **Terraform-or-OpenTofu.** `.tf` directories are formatted and validated
   by whichever of `terraform` or OpenTofu's `tofu` is on `PATH`:
   `tf_binary` prefers `terraform` and falls back to `tofu` (printing
@@ -585,15 +682,19 @@ scripts:
   agent, so `subagent`'s own `model` parameter cannot change what an
   `IMPLEMENT-<n>` dispatch runs on. `agent-plan-create --model <id>` is the
   supported way to pick one: it validates `<id>` against an explicit
-  allow-list (`ollama-cloud/deepseek-v4.1-flash`, `bbd-local/qwen3.5-35b-a3b`)
-  before any slot is allocated, then rewrites only `.model` in the per-dispatch
+  allow-list (`ollama-cloud/deepseek-v4.1-flash`, `bbd-local/qwen3.5-35b-a3b`,
+  `ollama-cloud/glm-5.3-flash`) before any slot is allocated, then rewrites
+  only `.model` in the per-dispatch
   definition via `yq` (with the value passed through `strenv`, never into the
   expression text), so `locked: true` and the template's permission rules are
   kept and the base template itself is never touched. A rejected or missing
   value exits non-zero with no definition and no plan file written; a failed
   frontmatter rewrite releases the slot instead of leaking it. Omitting the
   flag changes nothing, so the default dispatch keeps the template's model
-  exactly as before. A model added here must exist in the provider config
+  exactly as before. `ollama-cloud/glm-5.3-flash` is the same failover model
+  the work persona's router falls back to, so a dispatch can be pinned to what
+  the planning session itself runs on when the primary is out of window. A
+  model added here must exist in the provider config
   first -- an id the provider does not serve fails at dispatch, not at flag
   validation.
 - **`agent-slot-cleanup`** frees one dispatch slot at the file level,
@@ -619,7 +720,7 @@ scripts:
   `--slot <n>` is required and must be an integer in `1..10`, the `MAX_SLOTS` slot
   pool `agent-plan-create` allocates from (each script declares its own copy
   of that literal; keep them, and
-  `nix/agentic-ai-stack/config/agent/subagents-worktrees.json`'s
+  `nix/agentic-ai-stack/personas/work/agent/subagents-worktrees.json`'s
   `worktreeAgents` list, in sync). Each of the two paths is reported as
   `removed:` or `absent:`, and both being absent is a successful no-op (`slot
   N already free`, exit 0) with `rm -f` semantics throughout, so purging an
@@ -701,13 +802,17 @@ copy-paste, with the output left in a file the agent can read back.
   `/tmp/pi-agent-messages`, the directory the Pi extension owns and watches:
   every non-hidden regular file there is one message, its file name is the
   message header and its UTF-8 contents are the body. The header is
-  `command-complete-<stem>-exit-<status>`, where `<stem>` is the result file's
-  name without `.out` and with everything unusable in a shared file name
-  collapsed to `-`; an occupied name gains an increasing numeric suffix
-  (`.1`, `.2`, ...), so a re-run adds a message instead of replacing one. The
-  body says the command completed, repeats its exit status and wall time, and
-  gives the exact result file path to read. Publication is announced on the
-  status lines.
+  `command-complete-<stem>-exit-<status>-<timestamp>`, where `<stem>` is the
+  result file's name without `.out` and with everything unusable in a shared
+  file name collapsed to `-`, and `<timestamp>` is the UTC completion time to
+  the second in `YYYY-MM-DDTHH-MM-SSZ` form (RFC3339 with `:` replaced by `-`,
+  so the header is a portable file name). The timestamp is what makes a rerun of the same
+  suggestion with the same exit status publish a fresh name instead of the name
+  of a message a reader has already handled. An occupied name still gains an
+  increasing numeric suffix (`.1`, `.2`, ...), so a publication in the same
+  second adds a message instead of replacing one. The body says the command
+  completed, repeats its exit status and wall time, and gives the exact result
+  file path to read. Publication is announced on the status lines.
 - **A message is never visible half-written, and never replaces another.** The
   body is written in full to a hidden `/.message.XXXXXXXXXX` temporary file
   inside the inbox itself, chmod'ed `0644` (readable by the pi user whatever
@@ -735,6 +840,232 @@ copy-paste, with the output left in a file the agent can read back.
   coreutils only, no `${PKG_...}`/`${EXE_...}` placeholders), and neither needs
   mono-flake wiring: `modules/roles/universal/personal-development.nix`
   already installs `inputs.scripts.packages.all` on both personal machines.
+
+## Legacy work persona state migration
+
+`agent-migrate-persona-state` is the ONE place the legacy work agent dir is
+related to the persona hierarchy's naming, and it deliberately lives outside
+`nix/agentic-ai-stack`: the stack names a persona's tree `agent-<persona>`
+(`agent_dir_for` in `scripts/libs/agent-dirs`), `work` predates that and stays
+at `agent/`, and the rename is a host-side once-only step rather than
+launch-time logic. Nothing calls the script automatically, and the stack keeps
+no migration code of its own.
+
+- **It aliases, it never moves.** The only write is one symlink
+  (`/var/lib/pi/.pi/agent-work -> agent`, relative so a relocated tree stays
+  valid), created without `-f`, so a target that appears concurrently is never
+  overwritten. A failed `ln -s` is re-classified rather than forced: the run
+  then succeeds only when what appeared is already the alias itself (a link
+  resolving to the legacy directory), and otherwise refuses naming it. No file
+  inside either directory is read, so
+  `auth.json` and any other credential material is untouched by construction;
+  no owner, group or mode is ever changed.
+- **The decision is one read-only classification** (`classify_state`), reported
+  verbatim by `--dry-run`: `error` (refuse and name the fix), `noop` (fresh
+  installation, or no legacy state), `ok` (already the correct alias,
+  idempotent), `create`. The refusal set is the safety contract — a symlinked,
+  non-directory or foreign-owned `PI_HOME` or legacy dir; a legacy dir whose
+  real path is not `$PI_HOME/agent`; a standard name holding independent state
+  (a real file or directory, never merged with the legacy data — which tree is
+  authoritative is a human decision); a standard name that is a symlink
+  resolving anywhere else or dangling; and a legacy dir that is absent while
+  the standard name exists, so a fresh installation gets no link rather than a
+  link to nothing.
+- **The live-session check is whole-stack, asks for JSON, and only runs before
+  a write.** It runs `nono ps --json` against the shared nono state dir
+  (`nono_state_dir`, honoring the same `PI_STACK_NONO_STATE_ROOT` override the
+  stack uses) and reads the answer with `jq` as a JSON array: an EMPTY array is
+  the only answer that means "no session". A populated array is reported
+  verbatim as a live session; malformed output, a non-array document, a second
+  JSON value, a missing or unusable `nono` (`NONO_BIN` wins, and is never
+  silently skipped for PATH when it is not executable), a failing
+  `nono ps --json`, or a probe that cannot be run as the pi user are all "cannot
+  establish" and refuse too. The array is what separates an idle stack from an
+  unreadable answer: `nono` 0.82.0 prints
+  `No running or detached sessions. Use --all to include exited sessions.` on an
+  empty state and `[]` only under `--json`, so the text form carries no session
+  data to count. `nono ps` does not report a persona, so every session blocks
+  the migration. `--dry-run` skips the check instead of escalating, which is why
+  its report is the file-level decision only. The check is a snapshot taken
+  immediately before the link is created, not a lock, so not starting a new
+  session in between stays the operator's responsibility; neither the help text
+  nor the README may imply otherwise.
+- **The probe always runs in the pi account's context, and readability from
+  here decides nothing.** nono validates the *caller's* ownership of its session
+  state, so a probe run as anyone else answers about that account's uid rather
+  than about this stack's sessions — observed on a real host as `state is owned
+  by uid 10001, expected 501`, with the identical probe succeeding as pi. The
+  script therefore asks `id -un` which account it is and runs the probe in place
+  only when that is `PI_USER`; every other caller, root included, gets it once
+  through `sudo -u <pi user>`, which is the same least-privilege transition the
+  write uses (and the reason the previous "in place whenever the state dir is
+  readable" rule was wrong: a pi-owned store below a parent the host user cannot
+  traverse looked *absent* rather than unreadable, and a readable one produced a
+  foreign-uid answer). Root is no longer special-cased into a refusal: it simply
+  needs no password. Three outcomes are kept apart rather than collapsed: the
+  probe's own JSON (parsed as above), the one token the elevated program prints
+  when the state dir does not exist (`NO_STATE_DIRECTORY`, the successful "no
+  session has ever registered" no-op — decided inside the pi context, since a
+  directory this caller cannot stat is indistinguishable from a missing one), and
+  a failing status, which covers both a failing `nono` and a refused privilege
+  transition. An identity that `id -un` cannot establish is itself "cannot
+  establish" and refuses before the probe runs.
+- **`jq` is a declared runtime dependency, not an ambient one.** The
+  `:=` placeholder line sits in the live-session section, so `substitutePackages`
+  puts the flake's `jq` into the script's `runtimeInputs` and the installed
+  script carries an absolute jq path. No `PATH` fallback exists: a copy of the
+  raw file would have no jq and the probe fails closed, which is the correct
+  answer for a run that cannot read the session list.
+- **One sudo escalation for the write, once, never in a loop.** The state tree
+  belongs to the pi sandbox user while the sanctioned runner is the host user, so
+  the unprivileged `ln -s` is attempted first and only its failure escalates,
+  once, through `sudo -u <pi user>`; the root branch reports instead of re-execing
+  (no second attempt is reachable), and a host without sudo on PATH gets the exact
+  `sudo -u ... ln -s ...` command printed. Same shape as
+  `agent-slot-cleanup`'s removal escalation, and the same transition the
+  live-session probe takes (see above).
+- **Test-only overrides**, in the style of `AGENT_PLAN_DIR`: `PI_STACK_PI_HOME`
+  (the state tree), `PI_STACK_PI_USER` (the owner it must be attributed to),
+  `PI_STACK_NONO_STATE_ROOT` and `NONO_BIN`. The harness
+  (`scripts/agent/agent-migrate-persona-state/test.sh`) needs all four: a build
+  user cannot create a directory owned by another user, so it points the
+  ownership expectation at its own user while the ownership REFUSAL is still
+  exercised (by expecting a user nothing is owned by). Its `nono` is a fixture
+  stub: it accepts any flags (so the probe's `--json` is the script's business,
+  and `--json` in its recorded arguments is asserted), answers with
+  `FAKE_NONO_PS_JSON` (an empty array by default, and the malformed and
+  non-array answers the probe must refuse), and can exit non-zero through
+  `FAKE_NONO_PS_STATUS`; every fixture tree is writable by the build user, so
+  the script's one write succeeds unprivileged and the sudo branch *for the
+  link* is never entered.
+- **The harness reaches both probe contexts through PATH, not through real
+  privileges.** Because the probe is now decided by which account the script
+  runs as, a fixture directory is prepended to the harness's `PATH` for each
+  script invocation, holding two stubs: `id` (answers `-un` with
+  `FAKE_ID_USER`, i.e. this user — "already pi" — by default, and fails under
+  `FAKE_ID_STATUS`) and `sudo` (records what it was asked to run into
+  `FAKE_SUDO_ARGV_FILE`, fails under `FAKE_SUDO_STATUS`, and otherwise drops the
+  `-u <user>` pair and runs the rest in place). That is what makes the escalated
+  context assertable hermetically: the harness checks that the transition was
+  asked for `PI_USER` with `--json` intact, then the fixture `nono` proves the
+  probe really executed. Covered this way: in-place probing (no sudo asked at
+  all), a host-readable state dir whose probe still goes to pi (the regression),
+  a live-session refusal reached *through* the transition, the root context,
+  an identity that cannot be established (failing and empty `id`), a refused
+  transition, an absent state dir answered from either context, and a state dir
+  this caller cannot enter (mode `0000`) deciding nothing. The one branch left
+  unexercised is a missing `sudo` on `PATH`: a stub is what makes the transition
+  assertable at all, and removing it would fall through to whatever real `sudo`
+  the build host happens to have, so it is guarded the same way as the write's
+  long-standing no-sudo branch instead.
+- The one-time pre-launch procedure itself is user-facing and lives in
+  [README.md](README.md#one-time-legacy-work-persona-state).
+
+## The pi sandbox launch wrapper (`start-agent`)
+
+`scripts/start-agent` is the ONE host wrapper for launching the pi agent
+sandbox. It is a THIN ALIAS: it delegates the whole launch to
+`nix run $PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#start-agent` and adds
+nothing of its own. It replaced the separate `start-pi-agent` and
+`start-dm-agent` wrappers, and it is deliberately NOT where a launch is
+configured.
+
+What lives here, and what does not:
+
+- **Here:** the delegation itself. `PERSONAL_MONOREPO_LOCATION` is required
+  (the stack app is run from it), so a missing or wrong value fails with a
+  named error instead of a nix error; `--help` is answered locally and never
+  needs a monorepo or nix (its full flag reference is the stack launcher's own
+  `--help`); and every other argument is passed through after `--`, so `nix
+  run` never parses one and the stack launcher receives the caller's argv
+  exactly as given, order and spaces included. The launch works from any
+  directory because the flake reference is absolute, and `${EXE_nix}` is a
+  runtime-dependency placeholder, so `nix` itself is fixed at build time.
+- **Not here (deliberately):** everything a persona's launch needs. Its launch
+  settings (`launch.json`: default arguments, default workdir, secret
+  retrieval) are read, validated and applied by `nix/agentic-ai-stack`'s own
+  launcher (`scripts/libs/persona-launch`), which is what makes a wrapper
+  launch and a direct `nix run .#start-agent` identical. `--profile`,
+  `--workdir`, `--secret` and every other launch flag belong to that launcher:
+  it owns their precedence, their validation and their documentation
+  (`nix/agentic-ai-stack/personas/README.md`). Moving any of that back into
+  this script would give one launch two configurations to obey; the
+  `start-agent-test` harness pins that this one carries none (no launch
+  settings path, no secret source, no argument parser, no
+  executable-selecting environment variable).
+- **Retired interface.** `--campaign PATH` is gone (use `--workdir`, which
+  overrides DM's configured campaign default) and `LLAMA_API_KEY_FILE` is gone
+  (the agenix path is a launch-settings argument, so a host with a nonstandard
+  mount edits that persona's `launch.json`).
+- **The harness** (`scripts/start-agent/test.sh`) runs a BUILD-TIME variant of
+  the wrapper whose `${EXE_nix}` is a fixture stub (`flake.nix`'s
+  `startAgentHarnessStubs` and `mkTest`'s `SCRIPT_UNDER_TEST`; the shipped
+  package keeps the real `nix` and offers no runtime override, so a host
+  environment cannot redirect it). It pins the delegated argv for no arguments,
+  for a long flag list and from an unrelated working directory; that the
+  launcher's exit status is the wrapper's; that a missing or incorrect
+  `PERSONAL_MONOREPO_LOCATION` fails before any nix invocation; `--help`; and
+  that the SHIPPED text carries no launch configuration of its own. Nothing
+  touches live KeePass, real secrets, host state, the network, or a real flake
+  evaluation.
+
+## kommit's completion notification
+
+`kommit` (`scripts/kommit`) is the other producer of that inbox protocol, so a
+commit run from inside the sandbox tells the agent what happened instead of
+leaving it to poll the repository. Only the pieces that matter when changing
+it:
+
+- **One message per actual invocation, on both outcomes.** `main` publishes
+  after the run returns, so `--help` and every flag-parsing exit publish nothing
+  (they leave through `flag.Parse()` ahead of that point), while a failed or
+  aborted commit publishes a failure message. `--no-notify` is the only
+  user-facing override and suppresses publication entirely.
+- **The header names the exit status and the completion time.**
+  `completionMessage` builds `kommit-complete-exit-<status>-<timestamp>`, where
+  the timestamp is the run's completion time normalized to UTC and rendered
+  second-resolution with `:` replaced by `-` (`2006-01-02T15-04-05Z`,
+  `messageTimeLayout`), so the header is a portable file name. The time is part
+  of the header because the inbox keeps the headers a session already handled: a
+  run whose message was removed would otherwise republish under a name the
+  reader has already seen. Two runs completing in the same second are the
+  remaining collision, and the numeric suffix below resolves them.
+- **The message reports what the run did, not what it meant to do.** `run`
+  returns a `runOutcome` whose `committed` field is set only when `runCommit`
+  returned nil, so "nothing to commit", an aborted edit and a commit a hook
+  rejected all publish `Commit: not confirmed` and never claim a commit. A
+  commit followed by a failed push publishes success plus `Push: failed`,
+  because `maybePush` only ever warns; its `pushOutcome` return value exists for
+  this message alone.
+- **Publication is atomic, never replaces a message, and never creates the
+  inbox.** The body is written in full to a hidden `.message.*` file inside the
+  inbox itself, chmod'ed `0644`, then `os.Link`ed onto a unique non-hidden name
+  and the temporary name removed. A link, not a rename, because a rename would
+  replace an existing message instead of stepping past it, and check-and-create
+  stays one atomic step, so a reader never sees a partial message. An occupied
+  header -- now only possible for two runs completing in the same second, or two
+  runs of the same outcome with a pinned clock in a test -- gains an increasing
+  numeric suffix (`.1`, `.2`, ...), bounded by `maxPublishAttempts`, and every
+  failure past the temporary file's creation removes it. A missing or unwritable
+  inbox is only ever a warning naming it, exactly as in `agent-command-run`:
+  kommit never creates the inbox and never changes its mode.
+- **Body content stays bounded and non-sensitive.** It states the outcome, the
+  commit verdict, the push verdict, and the first line of kommit's own error
+  capped at `maxErrorSummaryLen` runes; it never repeats git output verbatim.
+- **The exit status is the run's own.** `exitCode` reads the `runOutcome` that
+  `main` exits on, and `notify` cannot influence it. The inbox side labels every
+  message unauthenticated, so a message is a hint to act on, never
+  authorization.
+- **The inbox directory and the completion time are parameters, not lookups.**
+  `notify`/`publishMessage` take the inbox directory and `main` passes the
+  `messageInboxDir` constant, while `notify` and `completionMessage` also take
+  the completion time and `main` passes `time.Now()`; a test therefore points
+  them at a `t.TempDir()` and a fixed instant without widening the public
+  surface or depending on the clock. The tests are native Go tests in
+  `notification_test.go`, which the Go
+  package's own build runs (`go test ./...`) as part of
+  `checks.<system>.kommit`; the `-test` harness mechanism below stays for a
+  leaf's non-Go checks and is not involved here.
 
 ## Gotchas
 
@@ -804,19 +1135,21 @@ copy-paste, with the output left in a file the agent can read back.
 - Scripts that only work in a specific environment (e.g. the agent
   sandbox, NixOS hosts) should document that constraint in their own
   `README.md`.
-- The agent launchers (`start-pi-agent`, `start-dm-agent`) pull their
-  secrets from KeePass via `keepass-retrieve-secret`, with one deliberate
-  exception: `LLAMA_API_KEY` is read straight from the host's
-  agenix-decrypted secret file (`/run/agenix/llama-server-key`, overridable
-  with `LLAMA_API_KEY_FILE`), because `big-boi-desktop`'s `llama-server`
-  unit consumes that same agenix secret and the token must stay one copy.
-  A new launcher secret follows KeePass unless it is also consumed on the
-  server side of a service, in which case declare it in
-  `nix/mono-flake/modules/roles/universal/personal-development.nix` and
-  read the agenix-decrypted file at an overridable `*_FILE` path (as
-  `LLAMA_API_KEY_FILE` does) instead. A missing or empty secret file is a
-  hard error naming the fix, never a KeePass fallback or a generated
-  placeholder.
+- The persona launchers pull their secrets from KeePass via
+  `keepass-retrieve-secret`, with one deliberate exception:
+  `LLAMA_API_KEY` is read straight from the host's agenix-decrypted secret
+  file (`/run/agenix/llama-server-key`), because `big-boi-desktop`'s
+  `llama-server` unit consumes that same agenix secret and the token must
+  stay one copy. Both are declared as `secrets` entries in a persona's
+  `launch.json` (`nix/agentic-ai-stack/personas/<name>/launch.json`), which
+  the stack launcher applies; this flake only supplies the
+  `keepass-retrieve-secret` leaf those entries name. A new launcher secret
+  follows KeePass unless it is also consumed on the server side of a service,
+  in which case declare it in
+  `nix/mono-flake/modules/roles/universal/personal-development.nix` and read
+  the agenix-decrypted file via a `cat`-source secret instead. A missing or
+  empty secret file is a hard error naming the fix, never a KeePass fallback
+  or a generated placeholder.
 - Known `source.sh` files that don't follow the rules above:
   `context-cd` and `context-activate-context` call `exit` instead of
   `return` (and `context-activate-context`'s function isn't namespaced

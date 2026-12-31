@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# nix run .#update-pi-extensions -- keeps the "pre-built npm/git extensions"
-# convenience path (../extra-extensions.nix, ../extensions/) in sync.
 set -euo pipefail
 
 AGENTIC_AI_STACK="$PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack"
@@ -9,10 +7,6 @@ GIT_EXTENSIONS_FILE="$EXTENSIONS_DIR/git-extensions.nix"
 EXTRA_EXTENSIONS_FILE="$AGENTIC_AI_STACK/extra-extensions.nix"
 LOCK_FILE="$EXTENSIONS_DIR/package-lock.json"
 
-# The placeholder hash value documented in git-extensions.nix's header
-# comment as the "not yet computed" marker (nixpkgs' pkgs.lib.fakeHash,
-# spelled out literally here since this is a plain bash/grep pass, not a
-# Nix evaluation).
 FAKE_HASH="sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 
 echo "==> Refreshing $LOCK_FILE from package.json..."
@@ -22,11 +16,6 @@ echo "==> Refreshing $LOCK_FILE from package.json..."
 )
 echo "==> package-lock.json refreshed."
 
-# picrophone 0.10.3 declares an optionalDependency on picrophone-win32, which
-# was never published, so lockfile regeneration drops it and the build's
-# `npm ci` then rejects the lockfile as incomplete. Re-add the placeholder
-# `npm ci` accepts -- version + optional, no resolved/integrity, so nothing is
-# ever fetched. picrophone-specific by design, not a general workaround.
 PICROPHONE_WIN32_KEY="node_modules/picrophone/node_modules/picrophone-win32"
 
 picrophone_version="$(jq -r '.packages["node_modules/picrophone"].version // empty' "$LOCK_FILE")"
@@ -43,9 +32,6 @@ fi
 
 echo "==> Checking for lock entries missing 'integrity' (registry-fetched)..."
 
-# Every "node_modules/..." entry that has a `resolved` field but no
-# `integrity` field. fetchNpmDeps/importNpmLock need `integrity` on all of
-# these to build fixed-output fetches; npm sometimes omits it.
 mapfile -t MISSING_INTEGRITY_KEYS < <(
   jq -r '
     .packages
@@ -64,20 +50,12 @@ else
     resolved="$(jq -r --arg k "$key" '.packages[$k].resolved' "$LOCK_FILE")"
     version="$(jq -r --arg k "$key" '.packages[$k].version' "$LOCK_FILE")"
 
-    # Only handle plain registry tarball URLs. A git/tarball dependency also
-    # lacks `integrity` but for a different reason (it's not a registry
-    # publish at all) -- that needs packageSourceOverrides or a move to
-    # git-extensions.nix, not a registry re-query.
     if [[ "$resolved" != https://registry.npmjs.org/* ]]; then
       echo "!! Skipping $key: resolved URL is not a plain registry tarball ($resolved)." >&2
       echo "   This looks like a git/tarball dependency -- fix via git-extensions.nix or packageSourceOverrides instead." >&2
       continue
     fi
 
-    # Recover the package name for `npm view`. It's everything under
-    # node_modules/ up to (and including, for scoped packages) the last
-    # path segment -- i.e. strip any "node_modules/.../node_modules/"
-    # prefix from nesting.
     pkg_name="${key##*node_modules/}"
 
     echo "==> Querying registry for $pkg_name@$version..."
@@ -99,25 +77,14 @@ fi
 
 echo "==> Recomputing npm dependency FOD hash (npmDepsHash)..."
 
-# Rewrites the single `npmDepsHash = "...";` line in extra-extensions.nix.
-# '|' as the sed delimiter avoids clashing with '/' and '+' in SRI hashes
-# (base64 contains neither '|' nor '"').
 set_npm_deps_hash() {
   sed -i -E \
     's|^([[:space:]]*npmDepsHash[[:space:]]*=[[:space:]]*")[^"]*(";.*)$|\1'"$1"'\2|' \
     "$EXTRA_EXTENSIONS_FILE"
 }
 
-# Reset to the placeholder first, so the fixed-output npm-deps fetch is forced
-# to recompute and report the real hash. (A stale-but-valid hash would just
-# build successfully and print nothing to capture.)
 set_npm_deps_hash "$FAKE_HASH"
 
-# Build the flake attr with the fake hash: the fetch runs, then Nix reports
-# the correct hash as a fixed-output mismatch. This uses the real flake
-# fetcher, so the result always matches whatever npmDepsFetcherVersion
-# extra-extensions.nix pins. The build is EXPECTED to fail here -- we only
-# want the 'got:' hash.
 build_out="$(nix build "$AGENTIC_AI_STACK#pi-extra-extensions" --no-link 2>&1 || true)"
 NPM_DEPS_HASH="$(printf '%s\n' "$build_out" | grep -iE 'got:' | grep -oE 'sha256-[A-Za-z0-9+/]+=*' | head -n1 || true)"
 
@@ -135,9 +102,6 @@ fi
 
 echo "==> Scanning $GIT_EXTENSIONS_FILE for unset git extension hashes..."
 
-# Matches lines of the form:
-#   "git:github.com/owner/repo@rev" = "sha256-...";
-# (ignores commented-out example lines, which start with `#`).
 mapfile -t PENDING_LINES < <(
   grep -nE '^\s*"git:github\.com/[^"]+@[^"]+"\s*=\s*"'"$FAKE_HASH"'"\s*;\s*$' \
     "$GIT_EXTENSIONS_FILE" || true

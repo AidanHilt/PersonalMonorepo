@@ -43,6 +43,8 @@ reset_state() {
   UNKNOWN_PATHS=()
   #shellcheck disable=SC2034
   DOCS_FILES=()
+  #shellcheck disable=SC2034
+  FLAKE_OWNED_ASSETS=()
   NIX_SYSTEM=""
 }
 
@@ -289,6 +291,14 @@ mkfile "$FLAKED/nested/notes.md"
 mkfile "$PLAIN/docs/README.md"
 mkfile "$PLAIN/docs/notes.markdown"
 mkfile "$PLAIN/docs/README.txt"
+
+# JavaScript, inside and outside a flake root, in all three extensions.
+# Nothing here runs node: the fixtures only exercise classification, and no
+# scenario needs the network.
+mkfile "$FLAKED/js/app.js"
+mkfile "$FLAKED/js/mod.mjs"
+mkfile "$FLAKED/js/legacy.cjs"
+mkfile "$PLAIN/js/outside.js"
 
 # --- scenarios ------------------------------------------------------------
 
@@ -740,10 +750,87 @@ scenario_helm_no_dependency_build() {
   assert_output_contains "$lint" "helm lint($EMPTYDEPSCHART)" "deps: an empty-dependency chart is still linted as before"
 }
 
+# JavaScript has no checker in this repo, but a flake-owned .js/.mjs/.cjs path
+# does have an owner: the enclosing flake's checks.<system>.agent-validate
+# aggregate (nix/agentic-ai-stack builds the JavaScript test suites that live
+# there). Such a path must therefore select that flake and emit its aggregate
+# build, must not be reported as an unrecognized file type, and must not invent
+# a standalone JavaScript lint or test that nothing runs.
+scenario_javascript_flake_owned_assets() {
+  reset_state
+
+  local js="$FLAKED/js"
+  classify_paths "$ROOT" "$js/app.js" "$js/mod.mjs" "$js/legacy.cjs"
+
+  assert_contains AFFECTED_FLAKE_DIRS "$FLAKED" "js: a JavaScript-only change selects the flake that owns it"
+  assert_contains FLAKE_OWNED_ASSETS "$js/app.js" "js: .js inside a flake is a flake-owned asset"
+  assert_contains FLAKE_OWNED_ASSETS "$js/mod.mjs" "js: .mjs inside a flake is a flake-owned asset"
+  assert_contains FLAKE_OWNED_ASSETS "$js/legacy.cjs" "js: .cjs inside a flake is a flake-owned asset"
+  assert_count FLAKE_OWNED_ASSETS 3 "js: only the three JavaScript fixtures are flake-owned assets"
+  assert_empty UNKNOWN_PATHS "js: a flake-owned JavaScript file must not be reported as unknown"
+
+  local lint build fmt
+  lint="$(emit_lint_phase)"
+  build="$(emit_build_test_phase)"
+  fmt="$(agent_format_emit_phase)"
+  if [[ -n "$lint" || -n "$build" || -n "$fmt" ]]; then
+    fail "js: a flake-owned JavaScript change must emit no standalone check, got: $lint$build$fmt"
+  fi
+
+  local tool_list
+  tool_list="$(required_tools_for_profiles)"
+  assert_tool_required "$tool_list" nix "js: the owning flake's aggregate requires nix"
+  assert_tool_not_required "$tool_list" node "js: no JavaScript toolchain is claimed or required"
+
+  # The emitted build is the owning flake's aggregate, and it is the only check
+  # that covers the change.
+  NIX_SYSTEM="x86_64-linux"
+  FLAKE_CHECK_DIRS=("$FLAKED")
+  local out
+  out="$(emit_flake_build_phase)"
+  assert_output_contains "$out" \
+    "nix build $FLAKED#checks.x86_64-linux.agent-validate" \
+    "js: the emitted build targets the owning flake's agent-validate aggregate"
+  assert_output_contains "$out" 'run_check BUILD_TEST "nix build(' \
+    "js: the aggregate is the BUILD_TEST check that covers the change"
+}
+
+# Outside a flake there is no aggregate to own a JavaScript file and no check of
+# its own, so it keeps the unknown-path warning: the suppression above is about
+# flake ownership, not about JavaScript. A genuinely unsupported file type stays
+# unknown either way.
+scenario_javascript_unowned_and_unsupported_paths() {
+  reset_state
+
+  local js="$PLAIN/js"
+  classify_paths "$ROOT" "$js/outside.js" "$PLAIN/docs/README.txt"
+
+  assert_empty AFFECTED_FLAKE_DIRS "js-unowned: a non-flake JavaScript path selects no flake"
+  assert_contains UNKNOWN_PATHS "$js/outside.js" \
+    "js-unowned: a non-flake JavaScript file is still an unrecognized file type"
+  assert_not_contains FLAKE_OWNED_ASSETS "$js/outside.js" \
+    "js-unowned: a non-flake JavaScript file is not a flake-owned asset"
+  assert_contains UNKNOWN_PATHS "$PLAIN/docs/README.txt" \
+    "js-unowned: a genuinely unsupported file type stays unrecognized"
+
+  local tool_list
+  tool_list="$(required_tools_for_profiles)"
+  assert_tool_not_required "$tool_list" nix "js-unowned: no affected flake, so no nix"
+
+  local lint build
+  lint="$(emit_lint_phase)"
+  build="$(emit_build_test_phase)"
+  if [[ -n "$lint" || -n "$build" ]]; then
+    fail "js-unowned: no flake aggregate must be emitted, got: $lint$build"
+  fi
+}
+
 scenario_chart_profiles
 scenario_array_safety
 scenario_file_docs_flake_ownership
 scenario_docs_classification
+scenario_javascript_flake_owned_assets
+scenario_javascript_unowned_and_unsupported_paths
 scenario_directory_override_flakes
 scenario_format_and_legacy_split
 scenario_tf_or_tofu

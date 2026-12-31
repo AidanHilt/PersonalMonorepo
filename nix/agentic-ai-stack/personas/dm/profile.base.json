@@ -1,0 +1,67 @@
+{
+  "extends": [
+    "pi-sandbox-common"
+  ],
+  "meta": {
+    "name": "pi-sandbox-nono-dm",
+    "version": "1.0.0",
+    "description": "Flake-owned static base for the nono 'dm' (Pathfinder 2e planning assistant) profile. Extends the shared personas/shared/common.base.json (installed beside the launch profile as pi-sandbox-common.json) and adds only this persona's own reach: the PF2 reference sites and its narrower open_urls list. It deliberately adds NO Nix daemon socket, NO mediated `nix` command, NO Kubernetes open_port and NO Go toolchain environment -- those reductions live in what this file does not add, and the `dm-profile` check pins them on the RESOLVED profile so an inherited grant cannot widen this persona silently. The command_policies.commands block repeats the shared base's six deny-only system commands VERBATIM and exists for nono's sake, not for policy: nono validates a profile document before it resolves `extends`, and rejects command_policies.executable_dirs on a document with no commands object of its own, so the launcher's --exec-dir entry (git's libexec/git-core, the exec gate's trusted directory for multi-call tools) needs this block in THIS file to be accepted. Deny-only entries resolve identically whether declared here or inherited, so the repetition adds no policy; the `dm-profile` check pins it against the shared base's block. The approval webhook URL placeholder stays in each persona's own file, never in the shared base, because scripts/gen-profile.sh substitutes it into the launch-time copy and no other file nono reads for a session may carry a token. NOT launch-ready on its own: that placeholder must be substituted, and scripts/gen-profile.sh must merge in the per-launch workdir/add filesystem grants and the per-launch --exec-dir entry before this is passed to `nono run --profile`."
+  },
+  "command_policies": {
+    "commands": {
+      "update": {
+        "from": {
+          "session": "deny"
+        }
+      },
+      "nixos-rebuild": {
+        "from": {
+          "session": "deny"
+        }
+      },
+      "darwin-rebuild": {
+        "from": {
+          "session": "deny"
+        }
+      },
+      "home-manager": {
+        "from": {
+          "session": "deny"
+        }
+      },
+      "nix-env": {
+        "from": {
+          "session": "deny"
+        }
+      },
+      "nix-channel": {
+        "from": {
+          "session": "deny"
+        }
+      }
+    }
+  },
+  "network": {
+    "allow_domain": [
+      "aonprd.com",
+      "2e.aonprd.com",
+      "paizo.com"
+    ],
+    "approval_backends": {
+      "dialog": {
+        "type": "webhook",
+        "url": "__APPROVAL_WEBHOOK_URL__",
+        "timeout_secs": 60
+      }
+    },
+    "approval_defaults": {
+      "backend": "dialog"
+    }
+  },
+  "open_urls": {
+    "allow_origins": [
+      "https://auth.openai.com"
+    ],
+    "allow_localhost": true
+  }
+}

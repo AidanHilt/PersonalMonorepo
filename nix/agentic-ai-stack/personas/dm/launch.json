@@ -1,0 +1,18 @@
+{
+  "workdir": {
+    "path": "${HOME}/Documents/Campaigns",
+    "create": true
+  },
+  "secrets": [
+    {
+      "name": "EXA_API_KEY",
+      "source": "keepass",
+      "args": ["--secret-path", "Internet/Personal Computers, Servers, and Services/Exa AI"]
+    },
+    {
+      "name": "LLAMA_API_KEY",
+      "source": "cat",
+      "args": ["/run/agenix/llama-server-key"]
+    }
+  ]
+}

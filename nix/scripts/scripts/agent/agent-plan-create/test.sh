@@ -559,6 +559,7 @@ scenario_docs_paths_status
 scenario_model_default
 scenario_model_override "$TEMPLATE_MODEL" "template"
 scenario_model_override "bbd-local/qwen3.5-35b-a3b" "bbd-local"
+scenario_model_override "ollama-cloud/glm-5.3-flash" "glm"
 scenario_model_invalid
 scenario_model_requires_value
 

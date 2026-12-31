@@ -17,7 +17,7 @@ readonly PLAN_DIR="${AGENT_PLAN_DIR:-/tmp/pi-agent-plans}"
 # Dispatch slots IMPLEMENT-1..IMPLEMENT-$MAX_DISPATCH_SLOTS: one per-dispatch
 # agent definition (and one isolated worktree) each. Must stay in sync with
 # the worktreeAgents list in
-# nix/agentic-ai-stack/config/agent/subagents-worktrees.json -- that's what
+# nix/agentic-ai-stack/personas/work/agent/subagents-worktrees.json -- that's what
 # actually gives each slot its own worktree.
 MAX_DISPATCH_SLOTS=10
 
@@ -119,7 +119,9 @@ agent definition and the plan file on a successful stage.
                             is allocated (a rejected value exits non-zero
                             with no agent definition and no plan file):
                             `ollama-cloud/deepseek-v4.1-flash`,
-                            `bbd-local/qwen3.5-35b-a3b`. Omitting the flag
+                            `bbd-local/qwen3.5-35b-a3b`,
+                            `ollama-cloud/glm-5.3-flash` (the work
+                            persona's failover model). Omitting the flag
                             leaves the template's model and its lock
                             untouched; giving it rewrites only `.model` in
                             the per-dispatch definition, so `locked: true`
@@ -271,7 +273,11 @@ run_create() {
   # The models a dispatch may be pinned to. An unlisted id is rejected here,
   # before a slot exists, because it would otherwise fail at the provider as a
   # broken dispatch rather than as the bad flag it is.
-  local -a allowed_models=("ollama-cloud/deepseek-v4.1-flash" "bbd-local/qwen3.5-35b-a3b")
+  local -a allowed_models=(
+    "ollama-cloud/deepseek-v4.1-flash"
+    "bbd-local/qwen3.5-35b-a3b"
+    "ollama-cloud/glm-5.3-flash"
+  )
   if [[ -n "$model" ]] && ! array_contains "$model" "${allowed_models[@]}"; then
     print_error "Unsupported --model value: $model"
     print_error "Allowed models: ${allowed_models[*]}. Omit --model to keep the template's own model."
@@ -312,6 +318,15 @@ run_create() {
   # still recorded as affected.
   if [[ ${#DOCS_FILES[@]} -gt 0 ]]; then
     print_status "docs paths (no checks apply): ${DOCS_FILES[*]}"
+  fi
+
+  # JavaScript has no checker here, so a flake-owned .js/.mjs/.cjs path emits no
+  # check of its own -- the enclosing flake's aggregate covers the change. It is
+  # reported for visibility rather than left to look like an unrecognized file
+  # type, and a JavaScript path outside any flake still reaches the
+  # UNKNOWN_PATHS warning above.
+  if [[ ${#FLAKE_OWNED_ASSETS[@]} -gt 0 ]]; then
+    print_status "flake-owned JavaScript (covered by the enclosing flake's agent-validate aggregate): ${FLAKE_OWNED_ASSETS[*]}"
   fi
 
   if ! any_checks_emitted; then

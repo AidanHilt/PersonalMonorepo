@@ -264,7 +264,7 @@ cluster crash-loops through attach and remount.
 A bare `cluster-setup` creates the `qa-cluster` dev cluster locally with
 the API server pinned to `127.0.0.1:6443` (the sandbox's
 `network.open_port` grant in
-`nix/agentic-ai-stack/profiles/work.base.json` matches that port, so the
+`nix/agentic-ai-stack/personas/work/profile.base.json` matches that port, so the
 pin must move together with it), renames kind's `kind-qa-cluster`
 kubeconfig entries to `qa-cluster`, then runs `gen-kubeconfig` against
 the `qa-cluster` context to (re)write the sandbox's per-cluster scoped
@@ -500,9 +500,10 @@ interactively, so it is not in the repo):
    `secrets.nix` grants the file to `user-machines`, and
    `modules/roles/universal/personal-development.nix` declares
    `age.secrets.llama-server-key`, so each host decrypts it to
-   `/run/agenix/llama-server-key` at boot. The launchers in `nix/scripts`
-   read that file for `LLAMA_API_KEY`; big-boi-desktop's unit loads the
-   same file via `LoadCredential`.
+   `/run/agenix/llama-server-key` at boot. The pi sandbox launcher
+   (`nix/agentic-ai-stack`, via each persona's `launch.json`) reads that file
+   for `LLAMA_API_KEY`; big-boi-desktop's unit
+   loads the same file via `LoadCredential`.
 3. Nothing else: the child fetches the model itself (`-hf
    unsloth/Qwen3.5-35B-A3B-GGUF:Q3_K_S`) on its first spawn, into
    `LLAMA_CACHE`, `/var/lib/llama-server`, which survives restarts and
