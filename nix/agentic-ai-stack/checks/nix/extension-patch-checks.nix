@@ -97,6 +97,7 @@ in
         "picrophoneTtsPlayback"
         "picrophoneVoiceConfig"
         "picrophoneVoiceLaunch"
+        "picrophoneWakeBargeIn"
         "picrophoneWakePhrases"
       ];
 
@@ -110,6 +111,7 @@ in
         "PICROPHONE_TTS_PLAYBACK=\""
         "PICROPHONE_VOICE_CONFIG=\""
         "PICROPHONE_VOICE_LAUNCH=\""
+        "PICROPHONE_WAKE_BARGE_IN=\""
         "PICROPHONE_WAKE_PHRASES=\""
         "macDir=\"$out/node_modules/picrophone/extension/voice/native\""
         "requestVoiceLaunch"

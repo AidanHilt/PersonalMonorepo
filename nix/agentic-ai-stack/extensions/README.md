@@ -151,20 +151,23 @@ dropping the patch silently; the `picrophone-open-diagnostics`,
 `picrophone-tts-playback` checks run those
 modules.
 
-The same directory writes five decision-logic modules beside `mac.ts`
+The same directory writes six decision-logic modules beside `mac.ts`
 (`wake-phrases.mjs`, `voice-config.mjs`, `ack-timer.mjs`, `acknowledgments.mjs`,
-`follow-up-window.mjs`) and patches `index.ts`, `protocol.ts`,
-`voice/tts/system.ts` and `voice/tts/qwen.ts` to call them: the wake gate every
-spoken utterance passes, the system voice and speaking rate, the one spoken
-acknowledgment per thinking turn and the YAML phrase pools it draws from, and
-the one-minute window after a reply in which ordinary speech needs no wake
-phrase. Each has its own check (`picrophone-wake-phrases`,
+`follow-up-window.mjs`, `wake-barge-in.mjs`) and patches `index.ts`,
+`protocol.ts`, `voice/tts/system.ts` and `voice/tts/qwen.ts` to call them: the
+wake gate every spoken utterance passes, the system voice and speaking rate, the
+one spoken acknowledgment per thinking turn and the YAML phrase pools it draws
+from, the one-minute window after a reply in which ordinary speech needs no wake
+phrase, and the wake phrase spoken over a reply, which cuts the playback on the
+partial transcript while keeping the utterance whose final transcript carries
+the request. Each has its own check (`picrophone-wake-phrases`,
 `picrophone-voice-settings`, `picrophone-ack-timer`,
-`picrophone-acknowledgments`, `picrophone-follow-up-window`); see
-`../IMPLEMENTERS.md` "Voice input". `acknowledgments.yaml` is the one payload
-that is data rather than code: the directory's `default.nix` installs it beside
-`acknowledgments.mjs` in the bundle, and the extension reads an optional
-per-persona copy from `PI_CODING_AGENT_DIR` over it.
+`picrophone-acknowledgments`, `picrophone-follow-up-window`,
+`picrophone-wake-barge-in`); see `../IMPLEMENTERS.md` "Voice input".
+`acknowledgments.yaml` is the one payload that is data rather than code: the
+directory's `default.nix` installs it beside `acknowledgments.mjs` in the
+bundle, and the extension reads an optional per-persona copy from
+`PI_CODING_AGENT_DIR` over it.
 
 ## Platform-gated extensions
 
