@@ -2132,38 +2132,3 @@ and apps must stay lazy and must never depend on `checks`, while
 modules — no self-reference, no cycle. A check name may come from exactly one
 module; the merge throws on a duplicate. The individual fixtures stay exposed for
 debugging (`nix build .#checks.<system>.gen-profile-self-test`, etc.).
-
-## Improvements (not built)
-
-- **Mediated tools with their own credentials**: `kubectl`, `gh`,
-  `agent-validate` with per-plan domains via nono's `command_policies`, using
-  per-provider credential routing instead of broad ambient access.
-- **Phantom-token credentials**: an OAuth capture provider for `pi`'s login and
-  credential routes for static API keys, instead of handing `pi` the real
-  token/key value directly.
-- **Rollback snapshots** (`--rollback`), primarily useful for a future debug
-  profile.
-- **Signed instruction files/skills** via Sigstore trust.
-- **A curated `deny_domain` list** — hosts that can never be approved, regardless
-  of user action. Sources for such a list are undecided; start hand-curated and
-  auditable rather than importing a third-party blocklist wholesale.
-- **A debug profile**: restricts only critical files/secrets and any ability to
-  update or rebuild the system, rather than the much narrower work profile's
-  allow-list model — read-only exposure of the user's home (via ACLs) and system
-  state access via group membership (e.g. `systemd-journal`). Edits to system
-  config would still go through a mono-flake copy + `agent-stage` + the user
-  running `update`, same as the work profile.
-- **Output-directory exec gate** (build results readable but not executable): not
-  achievable on Linux today, because read implies exec there. Revisit only if
-  nono separates read and exec grants in a future version.
-- **Resource limits** (cgroups), Linux-only.
-- **DNS exfiltration mitigation**: DNS resolves inside the sandbox even for hosts
-  that haven't been network-approved — an open exfiltration channel that Landlock
-  does not close by itself.
-- **`unlink_protection` vs. worktree cleanup/`agent-stage`**: this group is kept
-  in the work profile, but its interaction with git worktree teardown and
-  `agent-stage`'s own operations has not been verified end to end — confirm before
-  relying on it under load.
-
-**Not planned at all**: per-endpoint L7 network rules (deeper than host-level
-allow/approve).
