@@ -241,6 +241,11 @@ share_stat_uid() {
   stat -c '%u' "$path" 2>/dev/null || stat -f '%u' "$path" 2>/dev/null
 }
 
+# The chmod the macOS share helpers apply ACLs with. Overridable so
+# tests/share-cleanup.test.sh can record the operations instead of applying
+# NFSv4 ACEs, which only macOS understands.
+SHARE_CHMOD_BIN="${PI_STACK_CHMOD_BIN:-/bin/chmod}"
+
 share_path_check() {
   local raw="${1:?share_path_check requires a PATH}"
   local resolved home_resolved owner_uid my_uid
@@ -302,8 +307,8 @@ share_ensure_parent_traverse() {
       setfacl -m "u:pi:x" "$parent"
       ;;
     Darwin)
-      /bin/chmod -a "user:pi allow search" "$parent" 2>/dev/null || true
-      /bin/chmod +a "user:pi allow search" "$parent"
+      "$SHARE_CHMOD_BIN" -a "user:pi allow search" "$parent" 2>/dev/null || true
+      "$SHARE_CHMOD_BIN" +a "user:pi allow search" "$parent"
       ;;
     *)
       echo "error: share_ensure_parent_traverse: unsupported OS: $(uname -s)" >&2
@@ -313,20 +318,103 @@ share_ensure_parent_traverse() {
   done
 }
 
-share_darwin_acl() {
-  local op="$1" path="$2" acl_user="$3"
+# share_darwin_ace ACL_USER KIND: prints the macOS ACL entry (the `chmod` mode)
+# granting ACL_USER one of three access shapes. KIND is `file`, `dir` (the
+# directory's own ACE) or `dir-inherit` (the inherit-only ACE a directory
+# carries so files created in it inherit the file ACE). `pi` gets execute on
+# files, the invoking user does not -- access(2)-based tools like pre-commit's
+# check-executables-have-shebangs would otherwise see every shared file as
+# executable.
+share_darwin_ace() {
+  local acl_user="$1" kind="$2"
   local base="delete,readattr,writeattr,readextattr,writeextattr,readsecurity"
   local file_exec=""
-  [ "$acl_user" = "pi" ] && file_exec=",execute"
+  if [ "$acl_user" = "pi" ]; then
+    file_exec=",execute"
+  fi
   local file_perms="read,write,append${file_exec},$base"
   local dir_perms="list,search,add_file,add_subdirectory,delete_child,$base"
-  if [ -d "$path" ]; then
-    find "$path" -type d -exec /bin/chmod "$op" "user:$acl_user allow $dir_perms,directory_inherit" {} +
-    find "$path" -type d -exec /bin/chmod "$op" "user:$acl_user allow $file_perms,file_inherit,only_inherit" {} +
-    find "$path" -type f -exec /bin/chmod "$op" "user:$acl_user allow $file_perms" {} +
-  else
-    /bin/chmod "$op" "user:$acl_user allow $file_perms" "$path"
+  case "$kind" in
+  file) printf 'user:%s allow %s\n' "$acl_user" "$file_perms" ;;
+  dir) printf 'user:%s allow %s,directory_inherit\n' "$acl_user" "$dir_perms" ;;
+  dir-inherit) printf 'user:%s allow %s,file_inherit,only_inherit\n' "$acl_user" "$file_perms" ;;
+  *)
+    echo "error: share_darwin_ace: unknown kind: $kind" >&2
+    return 1
+    ;;
+  esac
+}
+
+# share_darwin_chmod_batch OP ACE PATH...: applies one ACL operation to PATH...
+# in a few batched chmod invocations instead of one process per path.
+share_darwin_chmod_batch() {
+  local op="$1" ace="$2"
+  shift 2
+  local batch_size=256 path
+  local -a batch=()
+  for path in "$@"; do
+    batch+=("$path")
+    if [ "${#batch[@]}" -ge "$batch_size" ]; then
+      "$SHARE_CHMOD_BIN" "$op" "$ace" "${batch[@]}" || return 1
+      batch=()
+    fi
+  done
+  if [ "${#batch[@]}" -gt 0 ]; then
+    "$SHARE_CHMOD_BIN" "$op" "$ace" "${batch[@]}" || return 1
   fi
+}
+
+# share_darwin_acl OP PATH ACL_USER...: applies (OP = +a / -a) the share ACEs
+# for every ACL_USER to PATH, and -- when PATH is a directory -- to every
+# directory and regular file beneath it. The tree is classified by ONE walk and
+# the ACEs are then applied to all of it. Directories take two entries: one for
+# the directory itself, and one inherit-only entry so newly created files
+# inherit the file ACE. Symlinks and other non-regular entries are never
+# touched, matching `find -type d`/`-type f`, which do not follow symlinks.
+share_darwin_acl() {
+  local op="$1" path="$2"
+  shift 2
+  local acl_user entry listing
+  if [ $# -lt 1 ]; then
+    echo "error: share_darwin_acl requires at least one ACL user" >&2
+    return 1
+  fi
+
+  if [ ! -d "$path" ]; then
+    for acl_user in "$@"; do
+      share_darwin_chmod_batch "$op" "$(share_darwin_ace "$acl_user" file)" "$path" || return 1
+    done
+    return 0
+  fi
+
+  local -a dirs=() files=()
+  listing="$(mktemp "${TMPDIR:-/tmp}/pi-share-acl.XXXXXX")" || return 1
+  if ! find "$path" -print0 >"$listing"; then
+    rm -f "$listing"
+    return 1
+  fi
+  while IFS= read -r -d '' entry; do
+    [ -n "$entry" ] || continue
+    if [ -L "$entry" ]; then
+      continue
+    fi
+    if [ -d "$entry" ]; then
+      dirs+=("$entry")
+    elif [ -f "$entry" ]; then
+      files+=("$entry")
+    fi
+  done <"$listing"
+  rm -f "$listing"
+
+  for acl_user in "$@"; do
+    if [ "${#dirs[@]}" -gt 0 ]; then
+      share_darwin_chmod_batch "$op" "$(share_darwin_ace "$acl_user" dir)" "${dirs[@]}" || return 1
+      share_darwin_chmod_batch "$op" "$(share_darwin_ace "$acl_user" dir-inherit)" "${dirs[@]}" || return 1
+    fi
+    if [ "${#files[@]}" -gt 0 ]; then
+      share_darwin_chmod_batch "$op" "$(share_darwin_ace "$acl_user" file)" "${files[@]}" || return 1
+    fi
+  done
 }
 
 share_grant() {
@@ -345,12 +433,11 @@ share_grant() {
     ;;
   Darwin)
     # `-a` before `+a` keeps this idempotent (best effort) instead of
-    # accumulating duplicate ACEs on repeated launches.
-    local acl_user
-    for acl_user in pi "$invoking_user"; do
-      share_darwin_acl -a "$path" "$acl_user" 2>/dev/null || true
-      share_darwin_acl +a "$path" "$acl_user"
-    done
+    # accumulating duplicate ACEs on repeated launches. Both principals go
+    # through one walk per op: their ACEs are independent, so the order across
+    # principals cannot matter.
+    share_darwin_acl -a "$path" pi "$invoking_user" 2>/dev/null || true
+    share_darwin_acl +a "$path" pi "$invoking_user"
     ;;
   *)
     echo "error: share_grant: unsupported OS: $(uname -s)" >&2
@@ -497,10 +584,8 @@ share_release() {
     fi
     ;;
   Darwin)
-    local acl_user
-    for acl_user in pi "$invoking_user"; do
-      share_darwin_acl -a "$path" "$acl_user" 2>/dev/null || true
-    done
+    # Both principals in ONE walk: see share_darwin_acl.
+    share_darwin_acl -a "$path" pi "$invoking_user" 2>/dev/null || true
     ;;
   esac
 
@@ -517,7 +602,7 @@ share_release() {
     [ "$parent_owner_uid" = "$my_uid" ] || continue
     case "$(uname -s)" in
     Linux) setfacl -x u:pi "$parent" 2>/dev/null || true ;;
-    Darwin) /bin/chmod -a "user:pi allow search" "$parent" 2>/dev/null || true ;;
+    Darwin) "$SHARE_CHMOD_BIN" -a "user:pi allow search" "$parent" 2>/dev/null || true ;;
     esac
   done
 }
