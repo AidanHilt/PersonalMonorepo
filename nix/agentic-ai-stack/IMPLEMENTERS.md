@@ -1072,9 +1072,9 @@ dependency-first order ahead of the script body. The layout is
   standalone harness. Nothing in this library names a directory in the
   repository, so the stack runs under any stack-directory name and from any
   working directory. `STACK_DIR` IS that instance, and every runtime resource
-  resolves from it: `personas/`, `gen-profile.sh`, and the
-  `nix build <dir>#...` flake references the launcher takes the extension and
-  skill bundles from. Intentional repository-wide paths (the `helm-repos`
+  resolves from it: `personas/`, `gen-profile.sh`, and the flake reference
+  `stack_flake_ref` derives for the extension and skill bundle builds (see
+  "Bundle builds" below). Intentional repository-wide paths (the `helm-repos`
   library's `$PERSONAL_MONOREPO_LOCATION/kubernetes/helm-charts` chart discovery),
   external persistent state (`/var/lib/pi`, `/tmp/pi-helm`) and host secret
   locations stay where they are.
@@ -1130,8 +1130,9 @@ dependency-first order ahead of the script body. The layout is
   logic, see "Voice input (`picrophone`, macOS only)" below.
 - `launcher-help`, `launcher-args`, `launcher-prepare`, `launcher-voice`,
   `launcher-detached` — the launcher's own cohesive blocks (`--help` text,
-  argument handling, the `pi`-owned seeding plus the `--dry-run` report, the
-  voice helper launch, and the generated `--detached` supervisor/wrapper).
+  argument handling, the bundle builds plus the `pi`-owned seeding and
+  `--dry-run` report, the voice helper launch, and the generated `--detached`
+  supervisor/wrapper).
 
 `scripts/lib-common.sh` remains the SOURCE-SIDE aggregator: it `.`-sources the
 same libraries, in the same dependency order, resolved from its own directory,
@@ -1165,8 +1166,8 @@ harness (and `tests/share-cleanup.test.sh` in any layout) agrees with it.
 A launch reads stack-owned resources from that instance and from nothing else:
 `personas/` (the profile hierarchy and every persona's agent config tree),
 `gen-profile.sh`, `lib-common.sh` (the `--detached` wrapper sources it), and the
-`nix build <dir>#...` references the launcher takes the extension/skill bundles
-from. There is NO checkout lookup: nothing searches the repository for a stack
+flake reference `stack_flake_ref` derives for the extension/skill bundle builds.
+There is NO checkout lookup: nothing searches the repository for a stack
 by directory name or by matching `flake.nix`, so a second stack beside this one —
 under any name, even a byte-identical copy — is never read, and a READ-ONLY store
 copy (which is what a flake reference builds the apps from) runs every launch
@@ -1185,12 +1186,33 @@ checkout-relative behaviour, and it is not covered by any of the above: it does
 NOT follow a renamed stack directory.
 
 `--dry-run` reports the resolved tree on its `stack source:` line.
-`stack-instance-launch`, `stack-instance-detached` and `stack-instance-source`
-(`checks/nix/stack-instance.nix`) pin the resolution against a monorepo that also
-holds two other copies of this stack — the name this stack used to hard-code, and
-a second name, each with a persona of its own — with a read-only instance, a
-working directory outside every copy, the generated `--detached` wrapper, and the
-source-side aggregator laid out in a fixture tree.
+`stack-instance-launch`, `stack-instance-detached`, `stack-instance-source` and
+`stack-bundle-reference` (`checks/nix/stack-instance.nix`) pin the resolution
+against a monorepo that also holds two other copies of this stack — the name this
+stack used to hard-code, and a second name, each with a persona of its own — with
+a read-only instance, a working directory outside every copy, the generated
+`--detached` wrapper, the source-side aggregator laid out in a fixture tree, and
+the bundle references themselves (see "Bundle builds" below).
+
+### Bundle builds
+
+Both runtime bundles come from the selected instance through
+`build_stack_bundle` (`scripts/libs/launcher-prepare/lib.sh`), which builds
+`$(stack_flake_ref)#<bundle>` and then verifies the output before it is seeded:
+`pi-extra-extensions` has to carry its hoisted `node_modules/`, `pi-extra-skills`
+at least one `<skill>/SKILL.md`. Anything else is refused with an error naming the
+reference and the missing entry — there is deliberately no fallback, because a
+stack source tree in an agent dir would quietly replace a launch's extensions and
+skills with repository files.
+
+The `path:` scheme in `stack_flake_ref` is load-bearing. A store copy of this
+monorepo is a Git work tree, and a SCHEMELESS `<instance>#<attr>` reference inside
+one is resolved through that repository: it evaluates against the instance's
+source tree and answers with it, so `pi-extra-extensions` resolves to a directory
+with no `node_modules` — the reported failure was `--voice` being handed such a
+tree as Picrophone.app's parent. `path:` states that the directory IS the flake,
+so the attribute comes from it and the answer is the package output. Both bundles
+get the same treatment, since one launcher line used to feed both.
 
 ### `scripts/ps.sh` (`nix run .#ps`)
 
@@ -2874,9 +2896,9 @@ Fixtures:
   `stack source:` and the profile file, agent config tree and persona list all
   come from the SELECTED copy; neither other copy's persona appears and nothing
   under them is written (`find -newer`); `shell.sh --dry-run` resolves its shared
-  nono base from the same tree; and the launcher's `gen-profile.sh`/
-  `pi-extra-extensions`/`pi-extra-skills` references are `$STACK_DIR`-relative
-  with no repository directory named anywhere. No `sudo`, `nono`, npm or network.
+  nono base from the same tree; and the launcher's `gen-profile.sh` and both
+  `build_stack_bundle` call sites are `$STACK_DIR`-relative with no repository
+  directory named anywhere. No `sudo`, `nono`, npm or network.
 - `stack-instance-detached` — the generated `--detached` wrapper and supervisor
   (`scripts/libs/launcher-detached/lib.sh`) against a READ-ONLY stack instance
   under a name the repository does not use, with another copy in the monorepo:
@@ -2891,6 +2913,20 @@ Fixtures:
   a repository search would look. A plain `. lib-common.sh`, with no
   `PI_STACK_INSTANCE` in the environment, has to resolve `STACK_DIR`,
   `PERSONAS_DIR` and the discovered personas from THAT tree. No `sudo`.
+- `stack-bundle-reference` — the bundle references (see "Bundle builds" above).
+  A store copy of this repository is a Git work tree with the selected instance
+  inside it, READ-ONLY and under a name of its own; a `nix` stub answers both
+  reference forms as the host reproduced them — a SCHEMELESS path with the source
+  tree, a `path:` reference with the package output — and records every reference
+  it is asked for. The launcher's OWN `stack_flake_ref`, `build_stack_bundle` and
+  `seed_bundle_as_pi`, EXTRACTED from the assembled `start-agent.sh` (`awk` over
+  each function, with a `sudo` shim that drops `-u pi`), are driven for real: each
+  bundle has to resolve to its package output, every recorded reference has to
+  carry the `path:` scheme and the SELECTED instance, and seeding those outputs
+  puts `Picrophone.app`'s binary and a skill's `SKILL.md` in the agent dir. The
+  source-tree answer is then REFUSED (non-zero, naming the output and the missing
+  `node_modules/`) instead of being seeded. No `sudo`, `nono`, `nix`, npm or
+  network.
 - `app-definitions` — the public `apps.<system>` surface `nix flake check`
   validates: every entry is exactly `{ type = "app"; program = ...; }` (an
   attached derivation is what makes the check reject every app), the app names

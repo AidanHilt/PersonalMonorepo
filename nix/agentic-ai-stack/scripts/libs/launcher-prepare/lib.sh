@@ -1,3 +1,4 @@
+#include stack-paths
 #include pi-writes
 
 # Preparation: everything that lays this persona's agent dir and this session's
@@ -7,6 +8,55 @@
 # The seeding invariants are unchanged: never delete the agent dir, only
 # add/overwrite specific paths, `sudo -u pi` for every write under
 # /var/lib/pi, tar-pipe copies for the config trees.
+
+# build_stack_bundle BUNDLE: builds one of the stack's runtime bundles
+# (pi-extra-extensions, pi-extra-skills) from the selected instance and prints its
+# store path. The reference is stack_flake_ref's, never a bare path: see that
+# function for why the `path:` scheme decides whether the answer is the package
+# output or the stack's own source tree.
+#
+# An output that is not the expected bundle is refused rather than seeded. There
+# is deliberately no fallback: a source tree in an agent dir would quietly
+# replace this launch's extensions or skills with repository files.
+# shellcheck disable=SC2329
+build_stack_bundle() {
+  local bundle="$1" ref out present=0 missing="" skill_md
+  ref="$(stack_flake_ref)#$bundle"
+  if ! out="$(nix build "$ref" --no-link --print-out-paths)"; then
+    echo "error: failed to build $bundle from the stack instance $STACK_DIR (flake reference $ref)." >&2
+    return 1
+  fi
+  if [ -z "$out" ]; then
+    echo "error: nix build $ref printed no output path." >&2
+    return 1
+  fi
+  case "$bundle" in
+  pi-extra-extensions)
+    # The one entry every build of this bundle carries and a source tree does
+    # not: the shared, hoisted node_modules (picrophone's app bundle included).
+    [ -d "$out/node_modules" ] || missing="node_modules/"
+    ;;
+  pi-extra-skills)
+    # pi discovers a skill as a directory holding a SKILL.md.
+    for skill_md in "$out"/*/SKILL.md; do
+      if [ -f "$skill_md" ]; then
+        present=1
+        break
+      fi
+    done
+    [ "$present" = 1 ] || missing="<skill>/SKILL.md"
+    ;;
+  *)
+    echo "error: build_stack_bundle does not know the bundle '$bundle'." >&2
+    return 1
+    ;;
+  esac
+  if [ -n "$missing" ]; then
+    echo "error: $ref produced $out, which has no $missing -- not a $bundle bundle, so nothing is seeded. A stack source tree answers this way for a flake reference with no explicit path: scheme (stack_flake_ref)." >&2
+    return 1
+  fi
+  printf '%s\n' "$out"
+}
 
 # tar_copy_to_pi SRC DEST: streams SRC (a file or a directory) into DEST as
 # `pi`, through a pipe rather than by granting either user direct filesystem

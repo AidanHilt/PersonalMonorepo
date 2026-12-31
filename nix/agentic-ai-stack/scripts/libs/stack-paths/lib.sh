@@ -17,11 +17,11 @@ PERSONAL_MONOREPO_LOCATION="${PERSONAL_MONOREPO_LOCATION:?PERSONAL_MONOREPO_LOCA
 # under any stack-directory name.
 PI_STACK_INSTANCE="${PI_STACK_INSTANCE:?PI_STACK_INSTANCE must point at the selected stack instance}"
 # The source tree every runtime resource resolves from: personas/, gen-profile.sh,
-# lib-common.sh (the --detached wrapper's own copy), and the `nix build <dir>#...`
-# flake references the launcher takes the extension/skill bundles from. That tree
-# IS the selected instance -- immutable, so it is the same tree the apps were
-# built from no matter which directory produced it -- and never a checkout looked
-# up in the repository by name or by content.
+# lib-common.sh (the --detached wrapper's own copy), and the flake references
+# stack_flake_ref derives for the extension/skill bundle builds. That tree IS the
+# selected instance -- immutable, so it is the same tree the apps were built from
+# no matter which directory produced it -- and never a checkout looked up in the
+# repository by name or by content.
 # shellcheck disable=SC2034 # read by the scripts that source this library
 STACK_DIR="$PI_STACK_INSTANCE"
 # The --detached wrapper sources lib-common.sh in its own process, so it has to
@@ -37,3 +37,14 @@ PERSONAS_DIR="$STACK_DIR/personas"
 # ps`, never by this directory existing. Overridable so tests can redirect it.
 # shellcheck disable=SC2034 # read by the scripts that source this library
 SESSIONS_ROOT="${PI_STACK_SESSIONS_ROOT:-/tmp/pi-sessions}"
+
+# stack_flake_ref: the flake reference every runtime bundle build goes through.
+# The `path:` scheme is REQUIRED, not decoration: a schemeless filesystem path
+# inside a Git work tree is resolved THROUGH that repository, and a store copy of
+# this monorepo is exactly that, so `<instance>#<attr>` evaluates against the
+# source tree and answers with it instead of the flake's package output. `path:`
+# states that this directory IS the flake, so the attribute comes from it.
+# shellcheck disable=SC2329 # invoked by the launcher and by the checks
+stack_flake_ref() {
+  printf 'path:%s\n' "$STACK_DIR"
+}

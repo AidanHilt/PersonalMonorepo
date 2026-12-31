@@ -289,8 +289,10 @@ share_write_workdir_path "$RUN_DIR" "$WORKDIR"
 profile_flag_write "$RUN_DIR" "$PROFILE_FLAG"
 
 echo "    building pi-extra-extensions/pi-extra-skills..." >&2
-EXTRA_EXT_PATH="$(nix build "$STACK_DIR#pi-extra-extensions" --no-link --print-out-paths)"
-EXTRA_SKILLS_PATH="$(nix build "$STACK_DIR#pi-extra-skills" --no-link --print-out-paths)"
+# Both bundles come from the selected instance through build_stack_bundle, which
+# also refuses an output that is not the bundle it asked for.
+EXTRA_EXT_PATH="$(build_stack_bundle pi-extra-extensions)"
+EXTRA_SKILLS_PATH="$(build_stack_bundle pi-extra-skills)"
 # Nix store paths are world-readable, so `pi` can read them directly --
 # only the destination write needs to run as `pi`.
 seed_bundle_as_pi "$EXTRA_EXT_PATH" "$AGENT_DIR/extensions"

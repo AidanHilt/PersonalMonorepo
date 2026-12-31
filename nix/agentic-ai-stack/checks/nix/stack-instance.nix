@@ -167,14 +167,15 @@ in
 
         # 3. No script names a stack directory, and every runtime resource is
         #    STACK_DIR-relative -- which is the only way any of this works under a
-        #    different name.
+        #    different name. The bundle builds go through build_stack_bundle (see
+        #    the stack-bundle-reference check for the reference they carry).
         for needle in \
           'GEN_PROFILE_SH="$STACK_DIR/scripts/gen-profile.sh"' \
-          'nix build "$STACK_DIR#pi-extra-extensions"' \
-          'nix build "$STACK_DIR#pi-extra-skills"'
+          'EXTRA_EXT_PATH="$(build_stack_bundle pi-extra-extensions)"' \
+          'EXTRA_SKILLS_PATH="$(build_stack_bundle pi-extra-skills)"'
         do
           grep -Fq -- "$needle" "$launcher" ||
-            fail "the launcher no longer resolves '$needle' from the stack's source tree"
+            fail "the launcher no longer takes '$needle' from the stack's source tree"
         done
         for script in "$launcher" "$shell"; do
           if grep -Fq -- 'nix/agentic-ai-stack' "$script"; then
@@ -357,6 +358,163 @@ in
 
         [ "$resolved_tree" = "$tree|$tree/personas|work " ] ||
           fail "a standalone harness resolved '$resolved_tree', expected '$tree|$tree/personas|work '"
+
+        touch $out
+      '';
+
+  # The bundle references themselves. A store copy of this repository is a Git
+  # work tree with the stack instance inside it, and a schemeless
+  # `<instance>#<attribute>` reference there is resolved THROUGH the repository:
+  # it answers with the instance's source tree (no node_modules, no SKILL.md)
+  # instead of the flake's package output. The launcher's OWN resolution and build
+  # -- extracted from its ASSEMBLED text -- run against a `nix` stub that answers
+  # both reference forms as the host reproduced them, and the source-tree answer
+  # has to be REFUSED rather than seeded.
+  stack-bundle-reference =
+    pkgs.runCommand "stack-bundle-reference-check"
+      {
+        nativeBuildInputs = [
+          pkgs.bash
+          pkgs.coreutils
+          pkgs.gawk
+          pkgs.git
+          pkgs.gnugrep
+        ];
+      }
+      ''
+        set -eu
+
+        fail() {
+          echo "stack-bundle-reference-check FAIL: $*" >&2
+          exit 1
+        }
+
+        launcher=${launcherText}
+        stack=${../..}
+        work="$PWD/work"
+        mkdir -p "$work/store" "$work/bundles" "$work/tmp" "$work/home"
+        export HOME="$work/home"
+        export TMPDIR="$work/tmp"
+
+        # A store copy of the monorepo: its root is a Git work tree, and the
+        # selected instance sits inside it under a name of its own and READ-ONLY,
+        # exactly what a flake reference hands the apps.
+        store="$work/store/0000000000000000000000000000000000000000-source"
+        mkdir -p "$store/nix"
+        git -C "$store" init -q
+        cp -R "$stack" "$store/nix/stack-under-another-name"
+        instance="$store/nix/stack-under-another-name"
+        chmod -R a-w "$instance"
+        # What the assembled launcher's stack-paths library derives from
+        # PI_STACK_INSTANCE; both extracted functions read it.
+        STACK_DIR="$instance"
+        [ -e "$store/node_modules" ] &&
+          fail "the fixture source tree carries a node_modules, so its answer could not be told from the bundle's"
+
+        # The two package outputs, one per bundle: what a `path:` reference answers
+        # with and the schemeless one does not.
+        ext="$work/bundles/pi-extra-extensions"
+        mkdir -p "$ext/node_modules/picrophone-darwin/bin/Picrophone.app/Contents/MacOS"
+        printf '{"name":"picrophone-darwin"}\n' >"$ext/node_modules/picrophone-darwin/package.json"
+        printf 'app\n' >"$ext/node_modules/picrophone-darwin/bin/Picrophone.app/Contents/MacOS/Picrophone"
+        skills="$work/bundles/pi-extra-skills"
+        mkdir -p "$skills/golang-code-style"
+        printf '# golang code style\n' >"$skills/golang-code-style/SKILL.md"
+
+        # nix stub: `nix build <ref> ...` answers as the host does for the two
+        # reference forms, and every reference it is asked for is recorded.
+        refs="$work/nix-refs.log"
+        : >"$refs"
+        nix() {
+          local arg ref=""
+          for arg in "$@"; do
+            case "$arg" in
+            *'#'*) ref="$arg" ;;
+            esac
+          done
+          printf '%s\n' "$ref" >>"$refs"
+          case "$ref" in
+          path:*'#pi-extra-extensions') printf '%s\n' "$ext" ;;
+          path:*'#pi-extra-skills') printf '%s\n' "$skills" ;;
+          *) printf '%s\n' "$store" ;;
+          esac
+        }
+
+        # The real functions, out of the assembled launcher: a copy here could
+        # drift, and asserting the text alone could not show what a launch
+        # actually builds.
+        for fn in stack_flake_ref build_stack_bundle; do
+          awk -v fn="$fn" '
+            index($0, fn "()") == 1 { infn = 1 }
+            infn { print }
+            infn && /^}/ { exit }
+          ' "$launcher" >"$work/$fn.sh"
+          [ -s "$work/$fn.sh" ] || fail "start-agent.sh no longer defines $fn"
+          . "$work/$fn.sh"
+        done
+
+        # 1. Each bundle resolves to its PACKAGE OUTPUT, never to the source tree.
+        [ "$(stack_flake_ref)" = "path:$instance" ] ||
+          fail "stack_flake_ref is '$(stack_flake_ref)', expected 'path:$instance'"
+        ext_out="$(build_stack_bundle pi-extra-extensions)" ||
+          fail "build_stack_bundle pi-extra-extensions failed"
+        [ "$ext_out" = "$ext" ] ||
+          fail "the extensions build answered '$ext_out', expected the package output '$ext' (the source tree is '$store')"
+        skills_out="$(build_stack_bundle pi-extra-skills)" ||
+          fail "build_stack_bundle pi-extra-skills failed"
+        [ "$skills_out" = "$skills" ] ||
+          fail "the skills build answered '$skills_out', expected the package output '$skills' (the source tree is '$store')"
+
+        # 2. Every reference a launch builds carries the explicit path: scheme and
+        #    names the SELECTED instance: the scheme is what keeps the answer the
+        #    package output instead of the whole source tree.
+        [ -s "$refs" ] || fail "the launcher built no bundle at all"
+        while IFS= read -r ref; do
+          case "$ref" in
+          "path:$instance#"*) ;;
+          *) fail "the launcher built '$ref', expected 'path:$instance#<bundle>'" ;;
+          esac
+        done <"$refs"
+
+        # 3. Those outputs are what reaches the agent dir: a source-tree answer
+        #    would leave it with neither the extension tree nor a single skill.
+        sudo() {
+          while [ "$#" -gt 0 ] && [ "$1" = "-u" ]; do shift 2; done
+          "$@"
+        }
+        awk '
+          index($0, "seed_bundle_as_pi()") == 1 { infn = 1 }
+          infn { print }
+          infn && /^}/ { exit }
+        ' "$launcher" >"$work/seed_bundle_as_pi.sh"
+        [ -s "$work/seed_bundle_as_pi.sh" ] || fail "start-agent.sh no longer defines seed_bundle_as_pi"
+        . "$work/seed_bundle_as_pi.sh"
+        seed_bundle_as_pi "$(build_stack_bundle pi-extra-extensions)" "$work/agent/extensions" ||
+          fail "seeding the extensions bundle failed"
+        seed_bundle_as_pi "$(build_stack_bundle pi-extra-skills)" "$work/agent/skills" ||
+          fail "seeding the skills bundle failed"
+        app="$work/agent/extensions/node_modules/picrophone-darwin/bin/Picrophone.app/Contents/MacOS/Picrophone"
+        [ -f "$app" ] || fail "the seeded agent dir carries no Picrophone.app binary ($app)"
+        [ -f "$work/agent/skills/golang-code-style/SKILL.md" ] ||
+          fail "the seeded agent dir carries no golang-code-style skill"
+
+        # 4. The source-tree answer is REFUSED, naming what the output was missing,
+        #    rather than seeded: a bare reference resolves through the repository
+        #    and there is no fallback for what comes back.
+        stack_flake_ref() { printf '%s\n' "$instance"; }
+        set +e
+        refused="$(build_stack_bundle pi-extra-extensions 2>&1)"
+        status=$?
+        set -e
+        [ "$status" -ne 0 ] || fail "the launcher accepted the source tree as the extensions bundle"
+        case "$refused" in
+        *"$store"*) ;;
+        *) fail "the refusal does not name the output it was given: $refused" ;;
+        esac
+        case "$refused" in
+        *node_modules*) ;;
+        *) fail "the refusal does not say what the bundle was missing: $refused" ;;
+        esac
 
         touch $out
       '';
