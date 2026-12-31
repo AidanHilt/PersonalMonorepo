@@ -329,6 +329,9 @@ ones keep these defaults:
   `/var/lib/pi/.pi/agent-work/extensions/node_modules/picrophone-darwin/bin/picrophone`.
 - A follow-up needs no wake phrase for one minute after a reply finishes
   playing, and the bare `stop`/`cancel`/`wait`/`mute`/`unmute` never need one.
+  Saying the wake phrase alone, or `stop`, while a reply is playing cuts the
+  speech and the turn short and starts that minute, so the request that follows
+  needs no wake phrase either.
 
 The app is started by a host-side `voice-launch-helper` run as **you**, never by
 the sandbox, so macOS shows the Microphone and Speech Recognition prompts for

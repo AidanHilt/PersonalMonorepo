@@ -385,7 +385,15 @@
           'followUp.close("the next turn started");' \
           'followUp.close("speech was interrupted");' \
           'followUp.close("voice mode stopped");' \
-          'replySpoken = false;'
+          'replySpoken = false;' \
+          'function bargeIn(ctx: ExtensionContext) {' \
+          'const played = speaking !== null || replySpoken || followUp.isOpen();' \
+          'if (!played) return;' \
+          'if (!interruption.rest) {' \
+          'bargeIn(ctx);' \
+          'turnInterrupted = true;' \
+          'turnInterrupted = false;' \
+          'if (!streamedTurn && !turnInterrupted) {'
         do
           grep -Fq "$needle" "$index" ||
             fail "index.ts is not wired to the follow-up window ('$needle' absent)"
@@ -402,6 +410,33 @@
           fail "index.ts does not close the follow-up window on a new turn, a barge-in and voice off"
         [ "$(grep -Fc 'if (!followUp.isOpen()) break;' "$index")" = 1 ] ||
           fail "the follow-up window is consulted nowhere but the wake gate"
+
+        # The wake phrase alone and the stop word on a partial and on a final
+        # transcript are the three barge-ins; the wake phrase plus a request still
+        # submits instead, so a barge-in never speaks the request for it.
+        [ "$(grep -Fc 'bargeIn(ctx);' "$index")" = 3 ] ||
+          fail "index.ts does not route the wake phrase alone and both stop-word transcripts through the barge-in"
+        [ "$(grep -Fc 'handleStop(ctx);' "$index")" = 2 ] ||
+          fail "index.ts calls handleStop outside the barge-in and the wake-phrase-plus-request branch"
+        [ "$(grep -Fc 'void deliverSpoken(' "$index")" = 3 ] ||
+          fail "index.ts submits a transcript from somewhere other than the follow-up gate, the barge-in request and the wake-phrase request"
+        if grep -Fq 'if (!interruption.heard || !interruption.rest) break;' "$index"; then
+          fail "index.ts still ignores the wake phrase spoken on its own during playback"
+        fi
+
+        played_line=$(grep -n 'if (!played) return;' "$index" | head -1 | cut -d: -f1)
+        armed_line=$(grep -n 'followUp.arm();' "$index" | tail -1 | cut -d: -f1)
+        wake_alone_line=$(grep -n 'if (!interruption.rest) {' "$index" | head -1 | cut -d: -f1)
+        barge_line=$(grep -n 'bargeIn(ctx);' "$index" | tail -1 | cut -d: -f1)
+        [ -n "$played_line" ] && [ -n "$armed_line" ] && [ -n "$wake_alone_line" ] && [ -n "$barge_line" ] ||
+          fail "index.ts no longer decides the barge-in hand-back in one place"
+        [ "$played_line" -lt "$armed_line" ] ||
+          fail "the barge-in arms the follow-up window without checking it interrupted any playback"
+        [ "$wake_alone_line" -lt "$barge_line" ] ||
+          fail "the wake phrase alone does not reach the barge-in"
+        request_line=$(grep -n 'interruption.rest' "$index" | tail -1 | cut -d: -f1)
+        [ -n "$request_line" ] && [ "$barge_line" -lt "$request_line" ] ||
+          fail "the wake phrase plus a request no longer interrupts the reply before submitting the request"
 
         stop_line=$(grep -n 'if (muted ? containsStopWord(text) : isStopWord(text)) {' "$index" | head -1 | cut -d: -f1)
         mute_line=$(grep -n 'if (isMuteWord(text)) {' "$index" | head -1 | cut -d: -f1)

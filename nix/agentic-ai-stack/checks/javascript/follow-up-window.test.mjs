@@ -106,6 +106,19 @@ test("closing a window that was never opened is silent", () => {
   assert.deepEqual(clock.pending, []);
 });
 
+test("a hand-back re-arms the window a barge-in just closed", () => {
+  const { window, clock, logs } = harness();
+  window.arm();
+  window.close("speech was interrupted");
+  window.arm();
+  assert.equal(window.isOpen(), true, "the interruption hands the turn back in follow-up mode");
+  assert.equal(clock.pending.length, 1, "one timer, never stacked");
+  assert.equal(clock.pending[0].ms, FOLLOW_UP_WINDOW_MS);
+  assert.match(logs.join("\n"), /closed \(speech was interrupted\)[\s\S]*open for 60000ms/);
+  clock.advance(FOLLOW_UP_WINDOW_MS);
+  assert.equal(window.isOpen(), false, "the hand-back's minute expires on its own");
+});
+
 test("a stale expiry never touches the window that replaced it", () => {
   const { window, clock } = harness();
   window.arm();
