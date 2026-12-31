@@ -68,7 +68,7 @@ git_author_identity_env() {
   email="$(git -C "$repo" config --get user.email 2>/dev/null || true)"
   if [ -z "$name" ] || [ -z "$email" ]; then
     if [ "$mode" = "--optional" ]; then
-      echo "warning: no git author identity could be resolved from $repo (user.name='$name', user.email='$email') -- continuing without forwarding one; a $(git commit) inside this session would fail with 'Author identity unknown' until $repo has a user.name/user.email configured." >&2
+      echo "warning: no git author identity could be resolved from $repo (user.name='$name', user.email='$email') -- continuing without forwarding one; a git commit inside this session would fail with 'Author identity unknown' until $repo has a user.name/user.email configured." >&2
       return 0
     fi
     echo "error: cannot resolve a git author identity from $repo (user.name='$name', user.email='$email')." >&2

@@ -2056,6 +2056,7 @@ Current modules:
 | `extension-patch-checks.nix` | `extension-patch-discovery`, `extension-patch-validation`, `extension-patch-exports` |
 | `picrophone-host-checks.nix` | `picrophone-open-diagnostics`, `picrophone-tts-diagnostics`, `picrophone-tts-playback`, `picrophone-voice-launch` |
 | `picrophone-voice-checks.nix` | `picrophone-wake-phrases`, `picrophone-ack-timer`, `picrophone-voice-settings`, `picrophone-follow-up-window` |
+| `git-identity-warning.nix` | `git-identity-warning` |
 
 `checks/nix/` modules that assert something about a stack SCRIPT's text assemble
 it at eval time (`self.inputs.scripts.lib.assembleScript { ... customLibraryDir
@@ -2218,6 +2219,16 @@ Fixtures:
   empty document for a tree with no `Chart.lock`. `helm_seed_repositories`
   (the half that writes, as `pi`) is deliberately NOT exercised — nothing
   here touches `sudo`, a network, host state, or the helm binary.
+- `git-identity-warning` — `scripts/libs/git-env/lib.sh`'s
+  `git_author_identity_env`, driven against a stub `git` that is the check's
+  only one and logs every invocation. The `--optional` warning carries
+  `git commit` as literal text, and the helper makes no git call beyond its
+  two read-only `user.name`/`user.email` lookups, so formatting that warning
+  can never run a commit against the launcher's own working directory.
+  Required mode still aborts, naming the commands to run, and a resolvable
+  identity is still forwarded as the two `GIT_CONFIG_*` pairs, each exported
+  name tracked in `GIT_SAFE_DIR_ENV_VARS`. No `sudo`, `nono`, network or
+  host launcher.
 - `message-inbox` — the inbox extension (see "Message inbox" above).
   `inbox.mjs` and `tests/message-inbox.test.mjs` are copied into the build
   and run under `node --test` against real temporary directories, with the
