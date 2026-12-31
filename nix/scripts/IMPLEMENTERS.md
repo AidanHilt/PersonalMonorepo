@@ -44,6 +44,13 @@ both colliding paths.
   `args-and-help`, `printing-and-output`, `env-checks`). Never place a
   lib by who happens to use it; place it by whether its own name shares
   a group's prefix.
+- `tests/` next to `flake.nix`, not under `scripts/` — the flake's own
+  tests for things that are not a leaf's behaviour: today one file,
+  `tests/assemble-script.nix`, holding the cases
+  for the exported `lib.assembleScript` interface (see "Exported assembler"
+  below), plus `tests/fixtures/` for the custom library directories those
+  cases read. Nothing here is discovered as a script, so it never becomes a
+  package, group, devShell, or overlay entry.
 - Per-script `README.md` files are optional and uncommon; only a couple
   of scripts (e.g. `agent-stage`, `sync-cog-packages`) currently have
   one.
@@ -83,6 +90,8 @@ both colliding paths.
   only, not part of the global package set). `source.sh` functions are
   also concatenated (verbatim, no `#include` support) into the
   top-level `interactiveShellInit` output, regardless of grouping.
+  `lib.assembleScript` is the one system-independent function output
+  (see "Exported assembler" below).
 - **`#include` inlining**: a `run.sh` (or `lib.sh`) may contain
   `#include <lib-name>` lines — a whole line starting at column 0
   (optionally followed by trailing whitespace; no leading whitespace and
@@ -110,6 +119,28 @@ both colliding paths.
   leading whitespace) — indented or conditionally-defined functions
   aren't reliably detected, and a column-0 line inside a heredoc can
   even false-positive as a function definition.
+- **Exported assembler**: `assembleScript` is also the flake output
+  `lib.assembleScript`, documented for consumers in
+  [README.md](README.md#assembling-script-text-from-another-flake). Its
+  signature is `{ name, text, customLibraryDir ? null }`, where `text` is
+  the script text to assemble (the flake's own call sites pass the leaf's
+  `run.sh` / `test.sh` text read through `readDirScriptOfKind` /
+  `readFile`) and the optional `customLibraryDir` adds a directory of
+  extra libs, laid out like `scripts/libs/` — one subdirectory per lib,
+  each with a `lib.sh` (`discoverLibraryDir`, which ignores
+  non-directory entries and throws for a subdirectory without a
+  `lib.sh`). Custom libs are merged into `libByName` for that call only,
+  as `{ dir }` entries, so they are read (and `./`-rewritten) by the same
+  `readDirScriptOfKind "lib.sh"` path as built-in libs, and a
+  built-in include keeps working unchanged when the argument is absent.
+  A custom name that already exists as a built-in lib throws, naming both
+  directories, rather than overriding it; `builtins.seq librarySet` in
+  the function body forces that validation (and custom-directory
+  discovery) even when the text includes nothing. The export is the same
+  function the flake builds its own packages with, so there is no second
+  implementation to keep in step — and no `pkgs` argument, which is why
+  `${PKG_...}` / `${EXE_...}` substitution (below) stays a separate
+  step the consumer runs.
 - **`./` rewrite** (`rewriteLocalPaths`): if a script directory contains
   files besides its one classified file (e.g. this one has `run.sh` +
   `run.sh.tmpl`), that dir's script text is rewritten so every `./`
@@ -192,6 +223,25 @@ both colliding paths.
   `nix eval` and then builds with
   `nix build ./<flake>#checks.<system>.agent-validate` for any change
   inside `nix/scripts/`; see "Agent dispatch scripts" below.
+- **Exported-assembler checks**: `tests/assemble-script.nix` returns one case
+  per behaviour of `lib.assembleScript`, and `mkScripts` turns each into
+  `checks.<system>.assemble-script-<case>` (`assembleScriptChecks`), which is
+  part of `baseChecks` and therefore of the `agent-validate` aggregate. A case
+  is either `{ actual; expect; }` (exact assembled-text comparison) or
+  `{ actual; expectThrow = true; }`; both are evaluated at eval time by
+  `mkAssembleScriptCheck`, through `builtins.tryEval` and `lib.assertMsg`
+  inside an otherwise empty `runCommand`, so a wrong assembly fails the build
+  with the expected and actual text printed and the check itself does no
+  work, needs no network and no fixture tree outside the flake. The cases are
+  evaluated through `self.lib.assembleScript` — the flake output, not the let
+  binding — which is what makes them cover "usable from another flake" too.
+  The custom library directories they read live in `tests/fixtures/`;
+  `tests/fixtures/files-only/` (only a README, so no libs at all) and
+  `tests/fixtures/no-lib-sh/` (a subdirectory with no `lib.sh`) cover
+  discovery, `tests/fixtures/colliding-libs/` covers the built-in name
+  collision, `tests/fixtures/cycle-libs/` the cycle, and
+  `tests/fixtures/rewrite-libs/` the `./` rewrite (one lib with an extra
+  file, one without).
 - **`aggregateExcludedChecks`**: the list in `flake.nix` of check names the
   aggregate skips, for harnesses too slow or too operational to gate a
   change. `backup-stack-tests-test` is the only entry today, because it
@@ -380,6 +430,13 @@ worktree validates the leaf's `run.sh` and skips the harness it just added.
 discovery is Git-based and does include untracked files -- but nothing builds
 it.) It is covered from the next run after it is staged, or immediately with
 `nix build .#checks.<system>.<name>-test`.
+
+The same tracked-files rule covers everything under `tests/`: those cases and
+their fixtures are read at evaluation time, so a new file there only exists
+for a flake build once it is staged (`git add -- nix/scripts/tests`). Unlike
+the `test.sh` case above this one fails loudly instead of being skipped — the
+`builtins.readDir` / `builtins.readFile` of an untracked fixture directory
+throws while the flake is evaluated.
 
 ### Naming conventions
 

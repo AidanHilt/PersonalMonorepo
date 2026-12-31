@@ -79,6 +79,57 @@ from `SC2154` just for being uppercase) and for the full name-mapping
 rules, the reserved `PKG_`/`EXE_` prefixes, and which script kinds
 support it.
 
+## Assembling script text from another flake
+
+The flake exports its `#include` assembler as `lib.assembleScript`, so a
+consuming flake can inline this flake's libs into its own script text without
+building a package here:
+
+```nix
+{ inputs, ... }:
+let
+  assembled = inputs.scripts.lib.assembleScript {
+    name = "my-script"; # labels error messages
+    text = builtins.readFile ./my-script.sh;
+    customLibraryDir = ./libs; # optional
+  };
+in
+...
+```
+
+- `name` — the owning script's name, used only in error messages.
+- `text` — the script text, already read. Every `#include <lib-name>` line
+  starting at column 0 is resolved.
+- `customLibraryDir` — optional. A directory of extra libs, laid out exactly
+  like this flake's `scripts/libs/`: one subdirectory per lib, each holding a
+  `lib.sh`, i.e. `<customLibraryDir>/<library-name>/lib.sh`. Those libs are
+  added to the built-in set for that call and may `#include` built-in libs as
+  well as each other. Plain files next to the lib directories are ignored; a
+  subdirectory with no `lib.sh` is an error. Omit it (or pass `null`) to
+  resolve against this flake's libs only, which is exactly what this flake's
+  own builds do. Every call rediscovers the directory, so nothing is cached
+  between calls.
+
+The result is the assembled text: every directly or transitively included
+lib in dependency-first order, each emitted once, followed by `text`
+unchanged. Runtime-dependency substitution is deliberately *not* part of this
+interface (it needs a `pkgs` set), so a consumer that wants `${PKG_...}` /
+`${EXE_...}` handling runs the returned text through its own package build.
+
+The assembler refuses to guess:
+
+- a lib in `customLibraryDir` whose name is already a built-in lib throws,
+  naming both directories, instead of overriding the built-in lib — the
+  collision is rejected even when the text includes nothing;
+- a missing lib names the including file and the missing name (and, with a
+  custom directory, both places searched);
+- an include cycle names the whole cycle path;
+- a function defined twice names the function and both sources.
+
+The interface is covered by the flake's own checks
+(`checks.<system>.assemble-script-*`, see [IMPLEMENTERS.md](IMPLEMENTERS.md)),
+so `nix build .#checks.<system>.agent-validate` exercises it.
+
 ## Modifying scripts
 
 See [IMPLEMENTERS.md](IMPLEMENTERS.md).
