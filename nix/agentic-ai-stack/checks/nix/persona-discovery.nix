@@ -81,6 +81,40 @@ in
         expect "shared nono base" "$personas/shared/common.base.json" "$COMMON_PROFILE"
         expect "shared web-search config" "$personas/shared/web-search.json" "$CONFIG_WEB_SEARCH"
         expect "shared base name" "pi-sandbox-common" "$COMMON_PROFILE_NAME"
+        expect "shared agent config tree" "$personas/shared/agent" "$SHARED_AGENT_DIR"
+        expect "absent shared agent config tree" "" "$(persona_shared_agent_problem)"
+        if [ -d "$personas/shared/agent" ]; then
+          fail "the fixture shared agent config tree must start absent"
+        fi
+
+        mkdir -p "$personas/shared/agent/skills/shared"
+        printf '{}\n' > "$personas/shared/agent/settings.json"
+        expect "present shared agent config tree" "" "$(persona_shared_agent_problem)"
+        persona_require_launchable work || fail "a present shared agent config tree broke a launch"
+        mv "$personas/shared/agent" "$work/shared-agent-elsewhere"
+        ln -s "$work/shared-agent-elsewhere" "$personas/shared/agent"
+        set +e
+        output="$(persona_require_launchable work 2>&1)"
+        status=$?
+        set -e
+        [ "$status" -ne 0 ] || fail "persona_require_launchable followed a symlinked shared agent config tree"
+        case "$output" in
+        *"shared agent config tree"*symlink*) ;;
+        *) fail "the refusal of a symlinked shared agent config tree does not name it: $output" ;;
+        esac
+        rm -f "$personas/shared/agent"
+        printf 'not a tree\n' > "$personas/shared/agent"
+        set +e
+        output="$(persona_require_launchable work 2>&1)"
+        status=$?
+        set -e
+        [ "$status" -ne 0 ] || fail "persona_require_launchable layered a shared agent config path that is a file"
+        case "$output" in
+        *"shared agent config tree"*"not a directory"*) ;;
+        *) fail "the refusal of a shared agent config path that is a file does not say so: $output" ;;
+        esac
+        rm -f "$personas/shared/agent"
+        mv "$work/shared-agent-elsewhere" "$personas/shared/agent"
 
         expect "work agent dir" "/var/lib/pi/.pi/agent-work" "$(agent_dir_for work)"
         expect "dm agent dir" "/var/lib/pi/.pi/agent-dm" "$(agent_dir_for dm)"

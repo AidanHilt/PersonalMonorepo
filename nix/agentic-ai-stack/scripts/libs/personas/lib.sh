@@ -26,6 +26,8 @@ DEFAULT_PERSONA="work"
 # shellcheck disable=SC2034 # read by the scripts that source this library
 SHARED_PERSONA_DIR="$PERSONAS_DIR/$PERSONA_SHARED_NAME"
 # shellcheck disable=SC2034 # read by the scripts that source this library
+SHARED_AGENT_DIR="$SHARED_PERSONA_DIR/$PERSONA_AGENT_SUBDIR"
+# shellcheck disable=SC2034 # read by the scripts that source this library
 COMMON_PROFILE="$SHARED_PERSONA_DIR/common.base.json"
 # shellcheck disable=SC2034 # read by the scripts that source this library
 COMMON_PROFILE_NAME="pi-sandbox-common"
@@ -58,6 +60,18 @@ persona_problem() {
     printf '%s is missing, not a regular file, or a symlink\n' "$profile"
   elif [ -L "$agent" ] || [ ! -d "$agent" ]; then
     printf '%s is missing, not a directory, or a symlink\n' "$agent"
+  fi
+}
+
+# shellcheck disable=SC2329
+persona_shared_agent_problem() {
+  local agent="$SHARED_AGENT_DIR"
+  if [ -L "$agent" ]; then
+    printf '%s is a symlink\n' "$agent"
+    return 0
+  fi
+  if [ -e "$agent" ] && [ ! -d "$agent" ]; then
+    printf '%s is not a directory\n' "$agent"
   fi
 }
 
@@ -315,8 +329,13 @@ persona_launch_problem() {
 
 # shellcheck disable=SC2329
 persona_require_launchable() {
-  local name="${1:?persona_require_launchable requires a persona name}" problem
+  local name="${1:?persona_require_launchable requires a persona name}" problem shared_problem
   persona_discover >/dev/null || return 1
+  shared_problem="$(persona_shared_agent_problem)"
+  if [ -n "$shared_problem" ]; then
+    echo "error: the shared agent config tree is unusable: $shared_problem. It layers into every persona's agent dir ahead of that persona's own tree, so it must be a real directory or absent (see $PERSONAS_DIR/README.md)." >&2
+    return 1
+  fi
   persona_dir_for "$name" >/dev/null || return 1
   problem="$(persona_runtime_problem "$name")"
   if [ -n "$problem" ]; then

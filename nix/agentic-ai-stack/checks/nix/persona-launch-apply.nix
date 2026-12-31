@@ -255,6 +255,10 @@ in
         expect_contains "work defaults" "$dry_out" \
           "launch settings:     $personas/work/launch.json (present)"
         expect_contains "work defaults" "$dry_out" \
+          "shared agent tree:   $personas/shared/agent (present -- layered in first"
+        expect_contains "work defaults" "$dry_out" \
+          "agent config tree:   $personas/work/agent"
+        expect_contains "work defaults" "$dry_out" \
           "configured secrets GITHUB_TOKEN:keepass EXA_API_KEY:keepass LLAMA_API_KEY:cat (retrieved for this launch: GITHUB_TOKEN EXA_API_KEY LLAMA_API_KEY)"
         expect_contains "work defaults" "$dry_out" \
           "--add (live-shared): $work/mono $HOME/kube/configs"
@@ -279,6 +283,8 @@ in
         reset_records
         dry_out="$(dry_run "alpha" --profile alpha)"
         expect_secrets "alpha" "$dry_out" "ALPHA_ONE ALPHA_TWO"
+        expect_contains "alpha" "$dry_out" \
+          "shared agent tree:   $personas/shared/agent (present -- layered in first"
         expect_contains "alpha" "$(records)" "--secret-path $HOME/keepass/entry"
         expect_contains "alpha" "$(records)" "$HOME/agenix/alpha-key"
         expect_contains "alpha" "$dry_out" "configured secrets ALPHA_ONE:keepass ALPHA_TWO:cat"
@@ -468,6 +474,16 @@ in
         expect_secrets "packaged cat" "$dry_out" \
           "EXA_API_KEY GITHUB_TOKEN LLAMA_API_KEY KUBECONFIG"
         expect_contains "packaged cat" "$dry_out" "==> Retrieved 3 secret(s)"
+
+        rm -rf "$personas/shared/agent"
+        reset_records
+        dry_out="$(dry_run "no shared agent tree" --profile work)"
+        expect_contains "no shared agent tree" "$dry_out" \
+          "shared agent tree:   $personas/shared/agent (absent -- personas/<name>/agent/ is the only agent config tree layered in)"
+        expect_contains "no shared agent tree" "$dry_out" \
+          "agent config tree:   $personas/work/agent"
+        expect_secrets "no shared agent tree" "$dry_out" \
+          "EXA_API_KEY GITHUB_TOKEN LLAMA_API_KEY KUBECONFIG"
 
         touch $out
       '';

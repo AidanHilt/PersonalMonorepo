@@ -213,10 +213,26 @@ nono base every persona extends and the web-search config every persona gets
 ```
 personas/shared/common.base.json      the shared nono base (COMMON_PROFILE)
 personas/shared/web-search.json       CONFIG_WEB_SEARCH
+personas/shared/agent/                optional shared pi agent config tree
+                                      (SHARED_AGENT_DIR), layered into every
+                                      persona's agent dir
 personas/<name>/profile.base.json     the persona's own nono profile
 personas/<name>/agent/                its pi agent config tree
 personas/<name>/runtime.json          its launcher runtime settings
 ```
+
+**The shared agent layer (`personas/shared/agent/`).** Optional, and the
+only part of `personas/shared/` that lands in an agent dir: the launcher
+layers it into `$AGENT_DIR` BEFORE `personas/<persona>/agent/`, so a file
+both trees carry ends up with the persona's bytes. It holds files whose
+content is identical for every persona (the `bbd-local` model catalogue
+today); a persona that needs a different value for one of them ships that
+same relative path in its own tree instead of a second copy here. Absent is
+normal and harmless (nothing is copied); present but not a real directory
+(a symlink, a regular file) is a hard error from
+`persona_require_launchable` (`persona_shared_agent_problem`), because the
+layer is copied into a pi-owned directory and must not be a link out of the
+checkout, matching the rule for `personas/<persona>/agent/` itself.
 
 Nothing outside `scripts/libs/personas/lib.sh` names any of those: the
 launcher resolves `--profile <name>` by listing `personas/` and deriving the
@@ -740,17 +756,21 @@ had access to their own agent dir; this has since been fixed).
   agent-work/                    <- work PI_CODING_AGENT_DIR (agent_dir_for work)
     extensions/, skills/         <- pi-extra-extensions/pi-extra-skills
                                      build output (same bundle as agent-dm)
-    settings.json, AGENTS.md, agents/*, extensions/pi-permission-system/
-                                 <- personas/work/agent/ layered on top
-                                    (extensions/skills first, that tree on
-                                    top, never destructively)
+    settings.json, AGENTS.md, agents/*, extensions/pi-permission-system/,
+    models.json
+                                 <- personas/shared/agent/ laid down first
+                                    (models.json, any file identical for
+                                    every persona), then personas/work/agent/
+                                    over it (extensions/skills first, those
+                                    trees on top, never destructively)
     auth.json                   <- pi's own OAuth file for the work persona
                                     (see "Credentials" below)
   agent-dm/                      <- DM PI_CODING_AGENT_DIR (agent_dir_for dm)
     extensions/, skills/, settings.json, AGENTS.md,
-    extensions/pi-permission-system/
-                                 <- the SAME runtime bundle, then
-                                    personas/dm/agent/ layered on top
+    extensions/pi-permission-system/, models.json
+                                 <- the SAME runtime bundle, then the SAME
+                                    personas/shared/agent/ layer, then
+                                    personas/dm/agent/ on top
     auth.json                    <- SYMLINK to ../auth.json (one shared
                                     OAuth store across personas)
   auth.json                      <- the shared OAuth store a shared-auth
@@ -787,9 +807,14 @@ supervisor.sh, supervisor.log, approval-helper-info.json
 
 **Idempotent seeding / `--resume`**: every launch re-syncs
 `agent/{extensions,skills}/` (under that persona's own agent dir; through
-`seed_bundle_as_pi`, which also restores the store's file modes) and
-layers `personas/<persona>/agent/`, plus
-`personas/shared/web-search.json`, on top again, but NEVER
+`seed_bundle_as_pi`, which also restores the store's file modes), then
+layers `personas/shared/agent/` (when present) and
+`personas/<persona>/agent/` over it through one
+`layer_agent_config_trees` call — which, like the bundle seeding, restores
+owner write on every layer it copies, because a stack source tree in the Nix
+store is read-only and the next layer, and `pi` itself, must still be able to
+write there — plus
+`personas/shared/web-search.json`, but NEVER
 deletes that directory first — it only adds/overwrites those specific
 paths. Since this is the same directory for every `--name` of a
 persona, anything
@@ -1124,10 +1149,12 @@ dependency-first order ahead of the script body. The layout is
 - `personas` — the persona hierarchy: `PERSONAS_DIR`'s layout constants
   (`PERSONA_PROFILE_BASENAME`, `PERSONA_AGENT_SUBDIR`, `PERSONA_RUNTIME_BASENAME`,
   the reserved `PERSONA_SHARED_NAME`), the shared
-  `COMMON_PROFILE`/`COMMON_PROFILE_NAME`/`CONFIG_WEB_SEARCH`, `DEFAULT_PERSONA`,
+  `COMMON_PROFILE`/`COMMON_PROFILE_NAME`/`CONFIG_WEB_SEARCH`/`SHARED_AGENT_DIR`,
+  `DEFAULT_PERSONA`,
   the discovery API (`persona_name_is_valid`, `persona_problem`, `persona_discover`,
   `persona_dir_for`, `persona_profile_for`, `persona_config_dir_for`,
-  `persona_runtime_file_for`), the launch gate (`persona_require_launchable`),
+  `persona_runtime_file_for`), the shared agent layer's guard
+  (`persona_shared_agent_problem`), the launch gate (`persona_require_launchable`),
   and the runtime settings API (`persona_runtime_problem`,
   `persona_runtime_field`, `persona_git_identity_required`,
   `persona_go_enabled`, `persona_mediated_nix_enabled`, `persona_auth_mode` and
@@ -1177,9 +1204,10 @@ dependency-first order ahead of the script body. The layout is
   logic, see "Voice input (`picrophone`, macOS only)" below.
 - `launcher-help`, `launcher-args`, `launcher-prepare`, `launcher-voice`,
   `launcher-detached` — the launcher's own cohesive blocks (`--help` text,
-  argument handling, the bundle builds plus the `pi`-owned seeding and
-  `--dry-run` report, the voice helper launch, and the generated `--detached`
-  supervisor/wrapper).
+  argument handling, the bundle builds plus the `pi`-owned seeding
+  (`layer_agent_config_trees`: the optional shared agent tree first, the
+  persona's own over it) and `--dry-run` report, the voice helper launch, and
+  the generated `--detached` supervisor/wrapper).
 - `persona-launch` — applying a persona's launch settings
   (`personas/<name>/launch.json`): `launch_settings_argv` (validation through
   the personas library's `persona_launch_problem` plus the default argument
@@ -1457,9 +1485,11 @@ layers the PERSONA's `agent/` directory (via a tar-pipe copy, so it never
 needs to be `pi`-readable in place) onto that persona's
 `PI_CODING_AGENT_DIR`, on
 top of the `pi-extra-extensions`/`pi-extra-skills` build outputs already
-copied there — the SAME bundle for every persona, since the persona
+copied there and of the optional `personas/shared/agent/` layer beneath it
+— the SAME bundle for every persona, since the persona
 difference is configuration-layer only (do not build reduced bundles).
-What every persona shares -- the nono base and the web-search config --
+What every persona shares -- the nono base, the web-search config and the
+shared agent config files --
 lives beside the persona directories in `personas/shared/`.
 **Config only, never a secret** — edit the SOURCE under
 `personas/<persona>/agent/`, never a deployed copy.
@@ -1483,12 +1513,13 @@ selection plus `/model` cycling — patterns are `provider/id`, resolved
 against the available catalogue at startup.
 
 `models.json` is the agent dir's own catalogue layer over the built-in
-providers: `personas/work/agent/models.json` and the identical
-`personas/dm/agent/models.json` add the `bbd-local` provider (llama.cpp on
-`big-boi-desktop.lan:8010`), whose `apiKey` is `$LLAMA_API_KEY`
-environment interpolation rather than a value. It is seeded by the same
-recursive copy as every other file in this tree, and Pi re-reads it when
-`/model` is opened.
+providers: `personas/shared/agent/models.json` adds the `bbd-local` provider
+(llama.cpp on `big-boi-desktop.lan:8010`), whose `apiKey` is
+`$LLAMA_API_KEY` environment interpolation rather than a value. It is the
+one copy both personas receive — the launcher's `layer_agent_config_trees`
+copies it out of the shared layer before the persona's own tree, so a
+persona that needs a different catalogue overrides it by carrying a
+`models.json` of its own. Pi re-reads it when `/model` is opened.
 
 A dispatch that needs a different model from its template gets it written
 into its own agent file, never passed at dispatch time: `IMPLEMENT` and
@@ -2223,11 +2254,15 @@ per-launch path) and record the evidence there.
 - **Changing agent config**: edit the source under
   `personas/<persona>/agent/` (see
   [personas/work/agent/README.md](personas/work/agent/README.md)) — never a
-  deployed copy. Never add a secret here.
+  deployed copy. A file that is identical for every persona belongs in
+  `personas/shared/agent/` instead, which layers in first. Never add a
+  secret here.
 - **Changing models or providers**: `personas/work/agent/settings.json`
   (default model, `enabledModels` cycling) and
-  `personas/work/agent/models.json`
-  (custom providers), plus their `personas/dm/agent/` counterparts; the
+  `personas/shared/agent/models.json` (custom providers, the one copy both
+  personas get — a persona-specific catalogue would be a `models.json` in
+  its own agent tree, overriding the shared one), plus the DM persona's
+  `personas/dm/agent/settings.json`; the
   automatic Codex→Ollama-Cloud fallback lives in
   `personas/work/agent/extensions/codex-failover-router/index.ts` (see "Model
   configuration" above).
@@ -2608,7 +2643,10 @@ Fixtures:
   (`..`, `-rf`, `Alpha`, spaces) are refused before a path is derived from
   them; and a persona directory that is a symlink, carries a symlinked
   profile or config tree, or lacks an entry fails discovery outright rather
-  than disappearing from it. The runtime settings get their own coverage: the
+  than disappearing from it. The shared agent layer has its own cases: absent
+  is harmless, a real directory is accepted, and a symlinked or non-directory
+  `personas/shared/agent` is refused by the launch gate with a message naming
+  it. The runtime settings get their own coverage: the
   absent file yields the documented minimal defaults (and is valid), every
   field resolves on its own and together, a partial file keeps the defaults
   for what it omits, and a symlinked, non-regular, non-JSON, non-object,
@@ -2686,6 +2724,29 @@ Fixtures:
   unusable settings are refused before any grant, naming the persona and the
   file; an unknown name is refused with the list of what WAS discovered; and a
   malformed persona directory fails even a `work` launch.
+- `persona-shared-layer` — the shared agent layer's layering contract,
+  through `layer_agent_config_trees` (`scripts/libs/launcher-prepare/lib.sh`)
+  sourced with a `sudo` shim: a shared-only file reaches three different
+  personas' agent dirs (work, dm and a synthetic third), a file both trees
+  carry ends up with the persona's bytes while a persona without one keeps
+  the shared copy, existing state neither tree carries (session history, an
+  existing `auth.json` and its mode) is untouched, a second run leaves the
+  agent dir byte-identical and modifies neither source tree, an absent shared
+  tree copies nothing and still layers the persona's own files, and a shared
+  path that is a regular file is skipped the same way, and a read-only
+  (store-like) source tree still lands over a read-only shared layer, leaving
+  the agent dir owner-writable. It also pins that the
+  guard is in the function, that both copies restore owner write (`chmod -R
+  u+w`, as the bundle seeding does, because a store source is read-only), that
+  the launcher derives the path rather than
+  hardcoding it, that it has exactly one call site, and that the call site
+  sits after the bundle seeding and before the shared-auth link.
+- `persona-shared-models` — the model catalogue's single home:
+  `personas/shared/agent/models.json` still declares the `bbd-local` provider
+  work and dm shipped (name, base URL, API, `$LLAMA_API_KEY` interpolation,
+  model id) and is the ONLY `models.json` anywhere under `personas/`, and
+  layering the real shared and persona trees for both personas yields that
+  file byte-for-byte in each agent dir.
 - `auth-seeding` — `scripts/libs/launcher-prepare/lib.sh`'s
   `seed_shared_auth_link`, sourced with a `sudo` shim and `FIXED_PI_HOME`
   pointed at the build directory. Covered: a fresh persona creates the shared

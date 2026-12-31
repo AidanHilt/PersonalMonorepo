@@ -50,6 +50,17 @@ tar_copy_to_pi() {
 }
 
 # shellcheck disable=SC2329
+layer_agent_config_trees() {
+  local shared="$1" persona="$2" dest="$3"
+  if [ -d "$shared" ]; then
+    tar_copy_to_pi "$shared" "$dest"
+    sudo -u pi chmod -R u+w "$dest"
+  fi
+  tar_copy_to_pi "$persona" "$dest"
+  sudo -u pi chmod -R u+w "$dest"
+}
+
+# shellcheck disable=SC2329
 seed_bundle_as_pi() {
   local src="$1" dest="$2"
   sudo -u pi mkdir -p "$dest"
@@ -77,7 +88,7 @@ seed_shared_auth_link() {
 
 # shellcheck disable=SC2329
 print_dry_run() {
-  local nono_run_line payload_line git_identity_note discovered
+  local nono_run_line payload_line git_identity_note discovered shared_agent_state
   local runtime_file runtime_state go_note nix_note auth_note launch_state workdir_note
   echo "==> --dry-run: no directories created, no helper started, no sudo/nono/setfacl/chmod commands run." >&2
   echo "Resolved (illustrative -- the real webhook URL/profile path are only known once this actually runs):" >&2
@@ -119,6 +130,12 @@ print_dry_run() {
   fi
   echo "  base profile:        $BASE_PROFILE (extends the shared base $COMMON_PROFILE, installed as $SESSIONS_ROOT/$SESSION_NAME/$COMMON_PROFILE_NAME.json beside the launch profile)" >&2
   echo "  agent config tree:   $CONFIG_AGENT_DIR" >&2
+  if [ -d "$SHARED_AGENT_DIR" ]; then
+    shared_agent_state="present -- layered in first, so a same-path persona file wins"
+  else
+    shared_agent_state="absent -- personas/<name>/agent/ is the only agent config tree layered in"
+  fi
+  echo "  shared agent tree:   $SHARED_AGENT_DIR ($shared_agent_state)" >&2
   echo "  agent dir (PI_CODING_AGENT_DIR): $AGENT_DIR" >&2
   workdir_note=""
   if [ -n "$WORKDIR_FLAG" ]; then

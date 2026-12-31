@@ -276,8 +276,8 @@ EXTRA_SKILLS_PATH="$(build_stack_bundle pi-extra-skills)"
 seed_bundle_as_pi "$EXTRA_EXT_PATH" "$AGENT_DIR/extensions"
 seed_bundle_as_pi "$EXTRA_SKILLS_PATH" "$AGENT_DIR/skills"
 
-echo "    layering $PROFILE_FLAG's config tree ($CONFIG_AGENT_DIR)..." >&2
-tar_copy_to_pi "$CONFIG_AGENT_DIR" "$AGENT_DIR"
+echo "    layering the shared agent config tree ($SHARED_AGENT_DIR, when present), then $PROFILE_FLAG's own ($CONFIG_AGENT_DIR)..." >&2
+layer_agent_config_trees "$SHARED_AGENT_DIR" "$CONFIG_AGENT_DIR" "$AGENT_DIR"
 if [ -f "$CONFIG_WEB_SEARCH" ]; then
   sudo -u pi mkdir -p "$(dirname "$FIXED_WEB_SEARCH_FILE")"
   write_as_pi "$FIXED_WEB_SEARCH_FILE" "$CONFIG_WEB_SEARCH"
