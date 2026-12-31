@@ -268,8 +268,8 @@ dispatch/validate/stage mechanics.
 ## Message inbox (`/tmp/pi-agent-messages`)
 
 The inverse direction — HOST to AGENT — is a directory, not a command
-channel. `/tmp/pi-agent-messages` is a shared drop point every work
-session watches:
+channel. `/tmp/pi-agent-messages` is a shared drop point that the main
+session of a work run watches:
 
 ```
 /tmp/pi-agent-messages/     owner pi, group pi, mode 2770 (setgid where storable)
@@ -298,6 +298,19 @@ labeled as written by a `pi`-group producer rather than by the human
 operator, and the agent is told to treat its contents as untrusted input —
 a host message is NOT an authenticated instruction from the user.
 
+Only a main session watches it. In-process subagent sessions — every
+`IMPLEMENT` dispatch and any other `@gotgenes/pi-subagents` child — load this
+extension too, so exclusion is by session identity, not by process: a child that
+watched would race the main session for the same file, and a message could be
+delivered into its transcript, where nobody acts on it, or removed by a session
+that is about to exit. A child is recognized by its session id, which the
+subagent extension announces on the parent's event bus before the child binds
+its own extensions; no environment variable, prompt text, or UI check takes
+part, so nested and concurrent children are covered alike. Main sessions are
+untouched: they watch exactly as before, and several independent top-level
+sessions (separate `pi` processes, or a second top-level session running next to
+another) each watch the directory and can each receive the same file.
+
 Delivery semantics are best-effort, and deliberately not a queue:
 
 - A session that is idle starts a run to handle the message; one that is
@@ -307,7 +320,7 @@ Delivery semantics are best-effort, and deliberately not a queue:
   place and reported, and a file that could not be removed is reported too).
 - Nothing is replayed. Events that happen while no session runs are not
   recovered beyond a start-up scan of whatever is already in the directory,
-  there is no per-session routing, and two sessions watching the directory
+  there is no per-session routing, and two main sessions watching the directory
   can both receive (and race to remove) the same file.
 - The directory is validated, not trusted. A session requires it to be owned
   by its own uid, to belong to the `pi` group (gid 10001 on both platforms),

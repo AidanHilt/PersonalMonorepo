@@ -42,6 +42,15 @@ export const CUSTOM_TYPE = "message-inbox";
  */
 export const DELIVERY = { triggerTurn: true, deliverAs: "steer" };
 
+/**
+ * The subagent child lifecycle `@gotgenes/pi-subagents` publishes, synchronously
+ * before `bindExtensions()` for `session-created` and in the run's `finally` for
+ * `disposed`. The names are that package's documented extension contract and
+ * have to match its publisher (`src/lifecycle/child-lifecycle.ts`).
+ */
+export const SUBAGENT_CHILD_SESSION_CREATED = "subagents:child:session-created";
+export const SUBAGENT_CHILD_DISPOSED = "subagents:child:disposed";
+
 const MODE_MASK = 0o7777;
 const READ_ATTEMPTS = 2;
 
@@ -202,6 +211,74 @@ function readMessage(file) {
 }
 
 /**
+ * Process-global key for the in-process subagent session registry.
+ *
+ * Each session in this process loads its own copy of this module and gets its
+ * own Pi event bus, so module-level state is not shared between a parent and
+ * its children. `globalThis` + `Symbol.for()` is the one store a parent's
+ * registration (on the parent's bus) and a child's own check (from the child's
+ * copy) both reach. Only main sessions watch the inbox, so the registry holds
+ * child session ids and nothing else.
+ */
+const CHILD_SESSIONS_KEY = Symbol.for(
+	"@homeops/agentic-ai-stack:message-inbox-child-sessions",
+);
+
+function childSessions() {
+	const store = globalThis;
+	const existing = store[CHILD_SESSIONS_KEY];
+	if (existing instanceof Set) return existing;
+	const created = new Set();
+	store[CHILD_SESSIONS_KEY] = created;
+	return created;
+}
+
+/** Records a session id `@gotgenes/pi-subagents` announced as a child. */
+function registerChildSession(sessionId) {
+	if (typeof sessionId !== "string" || sessionId.length === 0) return;
+	childSessions().add(sessionId);
+}
+
+/** Forgets a child session id; a no-op for an id that was never registered. */
+function unregisterChildSession(sessionId) {
+	childSessions().delete(sessionId);
+}
+
+/** Whether a session is an in-process subagent child. */
+export function isChildSession(sessionId) {
+	return typeof sessionId === "string" && childSessions().has(sessionId);
+}
+
+/**
+ * Keeps the registry current from one session's event bus, and returns the
+ * unsubscribe that detaches both handlers (session shutdown, or reload before
+ * the replacement instance subscribes on the new bus).
+ *
+ * The `session-created` handler stays synchronous: the publisher emits it on the
+ * call stack immediately before `bindExtensions()`, so the entry has to land
+ * before the child's own `session_start` runs. A child keeps this subscription
+ * too — it is what announces that child's own children, which are equally
+ * unentitled to watch the inbox.
+ *
+ * A child id is forgotten on `disposed` so a long-lived process does not retain
+ * every child it ever ran. A missed `disposed` only leaves an id behind, and
+ * session ids are never reused, so a stale entry cannot suppress a later
+ * session.
+ */
+export function subscribeChildSessions(events) {
+	const offCreated = events.on(SUBAGENT_CHILD_SESSION_CREATED, (data) => {
+		registerChildSession(data?.sessionId);
+	});
+	const offDisposed = events.on(SUBAGENT_CHILD_DISPOSED, (data) => {
+		unregisterChildSession(data?.sessionId);
+	});
+	return () => {
+		offCreated();
+		offDisposed();
+	};
+}
+
+/**
  * Watches an inbox directory and hands each published message to `send` once.
  *
  * `send` receives a `createMessage()` payload and may be async; a message is
@@ -209,12 +286,17 @@ function readMessage(file) {
  * is never handed over twice. `watch` defaults to `fs.watch`; tests inject
  * their own so the watcher is not an environment dependency. `expected` is the
  * uid/gid the directory must have (the session's uid, the `pi` group).
+ *
+ * `sessionId` is the session's own id. A session announced as an in-process
+ * subagent child never starts: it neither watches the directory nor removes
+ * anything from it, so the message stays for the main session that does.
  */
 export function createMessageInbox(options = {}) {
 	const directory = options.directory ?? INBOX_DIRECTORY;
 	const send = options.send;
 	const notify = options.notify ?? (() => {});
 	const expected = options.expected ?? expectedOwner();
+	const sessionId = options.sessionId;
 	const debounceMs = options.debounceMs ?? 50;
 	const watch = options.watch ?? fs.watch;
 
@@ -312,6 +394,9 @@ export function createMessageInbox(options = {}) {
 	/** Validates, creates or takes over the directory, then starts watching it. */
 	function start() {
 		if (active) return true;
+		// A subagent child reports nothing: not watching is the correct state, not
+		// a failure, and the directory belongs to the main session that does.
+		if (isChildSession(sessionId)) return false;
 		handled.clear();
 
 		let inspected;

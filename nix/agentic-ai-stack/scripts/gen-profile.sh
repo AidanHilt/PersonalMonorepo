@@ -1,30 +1,4 @@
 #!/usr/bin/env bash
-# LARGE-FILE: This file exceeds 500 lines.
-# gen-profile.sh -- composes a launch-ready nono profile from the flake-owned
-# static base (profiles/work.base.json or profiles/dm.base.json) plus per-launch
-# filesystem grants. Never calls `nono` itself -- it only produces the JSON
-# `nono run --profile <out>` is later given.
-#
-# Usage:
-#   gen-profile.sh --base <base.json> --out <file> \
-#     --webhook-url <url> --workdir <path> \
-#     [--add <path>]... [--clone <path>]... [--state-dir <path>] \
-#     [--read <path>]... [--allow-var NAME]... [--exec-dir <path>]... \
-#     [--unix-socket <path>]... [--os linux|darwin]
-#   gen-profile.sh --self-test
-#
-# A closure lookup can be overridden (for testing, or to avoid depending on
-# `nix-store` at all) by setting GEN_PROFILE_CLOSURE_CMD to the path of an
-# executable that takes one argument (a closure root) and prints one store
-# path per line to stdout; see --self-test for an example.
-#
-# `extends` is passed through untouched: this script composes grants onto ONE
-# profile file and never resolves, merges or renames the inheritance chain. When
-# that chain names a non-built-in profile (profiles/common.base.json, resolved
-# by nono under the name pi-sandbox-common), the named base has to sit beside
-# --out by the time `nono run --profile <out>` reads it -- nono resolves such an
-# entry relative to the extending profile's own directory. scripts/start-agent.sh
-# and scripts/shell.sh put it there; --self-test pins the pass-through.
 set -euo pipefail
 
 usage() {
@@ -69,8 +43,6 @@ EXEC_DIRS=()
 UNIX_SOCKETS=()
 SELF_TEST=0
 
-# validate_var_name rejects an --allow-var NAME that is not a plausible
-# environment variable name, before anything is written.
 validate_var_name() {
   local name="$1"
   if [[ ! "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
@@ -147,27 +119,20 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# order_preserving_dedupe: prints each distinct store path once, in first-seen
-# order. Deliberately not `sort -u`: closure ordering must survive.
 order_preserving_dedupe() {
   awk '!seen[$0]++'
 }
 
-# closure_of prints the closure of $1, one store path per line: through
-# GEN_PROFILE_CLOSURE_CMD if set (test seam), else `nix-store -qR`.
 closure_of() {
   local root="$1"
   if [[ -n "${GEN_PROFILE_CLOSURE_CMD:-}" ]]; then
-    # shellcheck disable=SC2086 # intentionally unquoted: GEN_PROFILE_CLOSURE_CMD
-    # may be a short command line (e.g. "bash /path/to/fixture.sh"), and
-    # --self-test relies on that for a fixture in a noexec tmpdir.
+    # shellcheck disable=SC2086
     $GEN_PROFILE_CLOSURE_CMD "$root"
   else
     nix-store -qR "$root"
   fi
 }
 
-# detect_os prints "linux" or "darwin".
 detect_os() {
   if [[ -n "$OS_OVERRIDE" ]]; then
     printf '%s\n' "$OS_OVERRIDE"
@@ -216,12 +181,10 @@ build_profile() {
   local tmp_profile
   tmp_profile="$(mktemp)"
 
-  # Step 1: substitute the webhook URL placeholder, everywhere it occurs.
   jq --arg url "$webhook_url" \
     'walk(if type == "string" then gsub("__APPROVAL_WEBHOOK_URL__"; $url) else . end)' \
     "$base" >"$tmp_profile"
 
-  # Step 2/3: closure-derived + as-is read-only grants from --read.
   local reads_file
   reads_file="$(mktemp)"
   local merged_file
@@ -262,7 +225,6 @@ build_profile() {
       done
     } | order_preserving_dedupe >"$reads_file"
   else
-    # macOS: no closure merge, every --read path is granted as given.
     {
       local rp
       for rp in "${read_paths[@]}"; do
@@ -271,15 +233,12 @@ build_profile() {
     } | order_preserving_dedupe >"$reads_file"
   fi
 
-  # Non-/nix/store --read paths also get layered into every
-  # command_policies sandbox's fs_read array that already has one.
   local non_store_reads=()
   local rp
   for rp in "${read_paths[@]}"; do
     [[ "$rp" == /nix/store/* ]] || non_store_reads+=("$rp")
   done
 
-  # Step 4: read-write grants -- workdir, state dir, --add, --clone.
   local rw_paths=("$workdir")
   if [[ -n "$state_dir" ]]; then
     rw_paths+=("$state_dir")
@@ -299,9 +258,6 @@ build_profile() {
     .filesystem.allow = ((.filesystem.allow // []) + $rw)
   ' "$tmp_profile" >"$merged_file"
 
-  # Step 5: the same paths land in every command_policies sandbox's fs_read
-  # array that already has one; never creates an fs_read array or a
-  # command_policies block.
   local non_store_json
   non_store_json="$(printf '%s\n' "${non_store_reads[@]:-}" | jq -R -s -c 'split("\n") | map(select(length > 0))')"
   jq --argjson extra "$non_store_json" '
@@ -420,10 +376,7 @@ EOF
 
   local fail=0
 
-  # --- Linux build: store-path closure expansion, closure-failure fallback,
-  # non-store as-is grant, command_policies fs_read append, --allow-var names
-  # appended after the base's own entries, and --exec-dir paths creating
-  # command_policies.executable_dirs with the duplicate deduped.
+  # --- Linux build: d
   local out_linux="$tmp_dir/out-linux.json"
   GEN_PROFILE_CLOSURE_CMD="bash $fake_closure" build_profile \
     "$out_linux" "$base" "http://127.0.0.1:9999/tok" "linux" \
@@ -489,8 +442,7 @@ EOF
     fail=1
   fi
 
-  # --- Darwin build: no closure merge -- every --read path (store or not) is
-  # granted exactly as given, in order.
+  # --- Darwin build
   local out_darwin="$tmp_dir/out-darwin.json"
   GEN_PROFILE_CLOSURE_CMD="bash $fake_closure" build_profile \
     "$out_darwin" "$base" "http://127.0.0.1:9999/tok" "darwin" \
@@ -506,8 +458,6 @@ EOF
     fail=1
   fi
 
-  # No --allow-var names: the base's environment.allow_vars comes through
-  # unchanged (no duplication, no injected empty list).
   local allow_vars_darwin
   allow_vars_darwin="$(jq -c '.environment.allow_vars' "$out_darwin")"
   if [[ "$allow_vars_darwin" != '["PATH","PI_*"]' ]]; then
@@ -515,8 +465,6 @@ EOF
     fail=1
   fi
 
-  # No --exec-dir: the base's absent command_policies.executable_dirs must not
-  # grow the field, in particular not an empty list.
   local exec_dirs_darwin
   exec_dirs_darwin="$(jq -c '.command_policies.executable_dirs' "$out_darwin")"
   if [[ "$exec_dirs_darwin" != "null" ]]; then
@@ -524,8 +472,6 @@ EOF
     fail=1
   fi
 
-  # --unix-socket paths land in filesystem.unix_socket (the connect grant) after
-  # whatever the base already listed.
   local unix_sockets_darwin
   unix_sockets_darwin="$(jq -c '.filesystem.unix_socket' "$out_darwin")"
   local expected_unix_sockets_darwin="[\"$tmp_dir/launch.sock\"]"
@@ -534,8 +480,6 @@ EOF
     fail=1
   fi
 
-  # No --unix-socket: the base's own list comes through unchanged (still
-  # empty here), never a rewritten or invented one.
   local unix_sockets_linux
   unix_sockets_linux="$(jq -c '.filesystem.unix_socket' "$out_linux")"
   if [[ "$unix_sockets_linux" != "[]" ]]; then
@@ -543,9 +487,6 @@ EOF
     fail=1
   fi
 
-  # --- Base profile that ALREADY lists command_policies.executable_dirs:
-  # --exec-dir values are appended after the base's own entries, in order,
-  # through the same dedupe, so re-listing an entry never duplicates it.
   local base_with_exec="$tmp_dir/base-with-exec-dirs.json"
   jq '.command_policies.executable_dirs = ["/opt/already-there", "/nix/store/git-pkg/libexec/git-core"]' \
     "$base" >"$base_with_exec"
@@ -566,10 +507,6 @@ EOF
     fail=1
   fi
 
-  # --- `extends` passes through untouched: gen-profile.sh composes grants onto
-  # ONE profile file and leaves nono's inheritance chain for nono to resolve at
-  # `nono run` time. A persona profile that names a non-built-in base
-  # (pi-sandbox-common) must come out of here still naming it, byte for byte.
   local extends_scalar
   extends_scalar="$(jq -c '.extends' "$out_linux")"
   if [[ "$extends_scalar" != '"default"' ]]; then
@@ -614,8 +551,6 @@ main() {
   os="$(detect_os)"
 
   if [[ "$os" == "darwin" ]]; then
-    # No closure-derived grants on darwin: every --read path is granted as
-    # given rather than guessing at a Seatbelt closure substitute.
     :
   fi
 

@@ -9,6 +9,10 @@
  * A harness cannot create a directory in the `pi` group, so the directory cases
  * inject the owner the filesystem really produces and assert the pinned gid on
  * its own.
+ *
+ * The subagent cases drive one fake bus per session, because the announcement
+ * reaches only the parent's bus while the registry behind it is process-global
+ * — every session id here is therefore unique to its case.
  */
 
 import assert from "node:assert/strict";
@@ -28,7 +32,11 @@ import {
 	INBOX_MODE,
 	INBOX_PERMISSIONS,
 	inspectDirectory,
+	isChildSession,
 	isMessageHeader,
+	subscribeChildSessions,
+	SUBAGENT_CHILD_DISPOSED,
+	SUBAGENT_CHILD_SESSION_CREATED,
 	validateDirectory,
 } from "./inbox.mjs";
 
@@ -99,6 +107,36 @@ function fakeWatcher() {
 		};
 	}
 	return state;
+}
+
+/**
+ * One session's Pi event bus: only the test emits on it, and `listeners` is how
+ * an unsubscribe is observed.
+ */
+function fakeBus() {
+	const handlers = new Map();
+	return {
+		on(channel, handler) {
+			const set = handlers.get(channel) ?? new Set();
+			set.add(handler);
+			handlers.set(channel, set);
+			return () => set.delete(handler);
+		},
+		emit(channel, data) {
+			for (const handler of [...(handlers.get(channel) ?? [])]) handler(data);
+		},
+		listeners(channel) {
+			return (handlers.get(channel) ?? new Set()).size;
+		},
+	};
+}
+
+/**
+ * A session id nothing else in this process can collide with. The child-session
+ * registry is process-global, exactly as it is under Pi.
+ */
+function sessionId(name) {
+	return `message-inbox-test-${name}-${process.pid}-${Math.random().toString(16).slice(2)}`;
 }
 
 function describeStart(notices) {
@@ -432,6 +470,160 @@ test("stop() closes the watcher and ends delivery for the session", async (t) =>
 
 	assert.deepEqual(deliveries, []);
 	assert.ok(fs.existsSync(path.join(directory, "after-stop")));
+});
+
+test("a session nobody announced as a child watches the inbox", async (t) => {
+	const id = sessionId("main");
+	const { directory, deliveries, notices, inbox, watcher } = setup(t, {
+		sessionId: id,
+	});
+
+	assert.equal(isChildSession(id), false);
+	assert.equal(inbox.start(), true, describeStart(notices));
+	assert.notEqual(watcher.listener, undefined, "a main session watches");
+
+	fs.writeFileSync(path.join(directory, "main-hello"), "body\n");
+	await inbox.scan();
+	assert.equal(deliveries.length, 1);
+	assert.equal(fs.existsSync(path.join(directory, "main-hello")), false);
+});
+
+test("a child session never watches, delivers or removes a message", async (t) => {
+	const parentBus = fakeBus();
+	t.after(subscribeChildSessions(parentBus));
+	const parentId = sessionId("parent");
+	const childId = sessionId("child");
+
+	parentBus.emit(SUBAGENT_CHILD_SESSION_CREATED, {
+		sessionId: childId,
+		parentSessionId: parentId,
+	});
+	assert.equal(isChildSession(childId), true);
+
+	const { directory, deliveries, notices, inbox, watcher } = setup(t, {
+		sessionId: childId,
+	});
+	fs.mkdirSync(directory);
+	const message = path.join(directory, "for-the-main-session");
+	fs.writeFileSync(message, "body\n");
+
+	assert.equal(inbox.start(), false);
+	assert.equal(watcher.listener, undefined, "a child must not watch the directory");
+	assert.deepEqual(notices, [], "a child not watching is not a failure to report");
+
+	await inbox.scan();
+	assert.deepEqual(deliveries, []);
+	assert.ok(
+		fs.existsSync(message),
+		"a child must leave the message for the main session",
+	);
+});
+
+test("a child is known before its own session_start can run", (t) => {
+	const bus = fakeBus();
+	t.after(subscribeChildSessions(bus));
+	const childId = sessionId("child");
+
+	// The publisher emits this on the stack immediately before `bindExtensions()`,
+	// so the registry write must land synchronously within the emit.
+	bus.emit(SUBAGENT_CHILD_SESSION_CREATED, { sessionId: childId });
+	assert.equal(isChildSession(childId), true);
+});
+
+test("concurrent and nested children are all suppressed", (t) => {
+	const mainBus = fakeBus();
+	const childBus = fakeBus();
+	t.after(subscribeChildSessions(mainBus));
+	t.after(subscribeChildSessions(childBus));
+
+	const parentId = sessionId("parent");
+	const first = sessionId("child-1");
+	const second = sessionId("child-2");
+	const grandchild = sessionId("grandchild");
+
+	mainBus.emit(SUBAGENT_CHILD_SESSION_CREATED, {
+		sessionId: first,
+		parentSessionId: parentId,
+	});
+	mainBus.emit(SUBAGENT_CHILD_SESSION_CREATED, {
+		sessionId: second,
+		parentSessionId: parentId,
+	});
+	// A nested child is announced on its own parent's bus, which that child's
+	// instance subscribed on; the registry behind it is process-global.
+	childBus.emit(SUBAGENT_CHILD_SESSION_CREATED, {
+		sessionId: grandchild,
+		parentSessionId: first,
+	});
+
+	assert.deepEqual([first, second, grandchild].map(isChildSession), [
+		true,
+		true,
+		true,
+	]);
+	assert.equal(isChildSession(parentId), false, "the main session still watches");
+});
+
+test("a main session keeps watching while its children come and go", async (t) => {
+	const bus = fakeBus();
+	t.after(subscribeChildSessions(bus));
+	const mainId = sessionId("main");
+	const childId = sessionId("child");
+	const { directory, deliveries, notices, inbox } = setup(t, {
+		sessionId: mainId,
+	});
+	assert.equal(inbox.start(), true, describeStart(notices));
+
+	bus.emit(SUBAGENT_CHILD_SESSION_CREATED, { sessionId: childId });
+	assert.equal(isChildSession(mainId), false);
+
+	fs.writeFileSync(path.join(directory, "while-a-child-runs"), "body\n");
+	await inbox.scan();
+	assert.equal(deliveries.length, 1);
+	assert.equal(deliveries[0].details.header, "while-a-child-runs");
+
+	bus.emit(SUBAGENT_CHILD_DISPOSED, { sessionId: childId });
+	assert.equal(isChildSession(childId), false);
+});
+
+test("disposal forgets a child, and a reload resubscribes on its new bus", (t) => {
+	const bus = fakeBus();
+	const off = subscribeChildSessions(bus);
+	const childId = sessionId("child");
+
+	bus.emit(SUBAGENT_CHILD_SESSION_CREATED, { sessionId: childId });
+	assert.equal(bus.listeners(SUBAGENT_CHILD_SESSION_CREATED), 1);
+
+	bus.emit(SUBAGENT_CHILD_DISPOSED, { sessionId: childId });
+	assert.equal(isChildSession(childId), false, "a disposed child id is forgotten");
+
+	// `session_shutdown` detaches: a torn-down session must not keep registering
+	// children into the shared registry.
+	off();
+	assert.equal(bus.listeners(SUBAGENT_CHILD_SESSION_CREATED), 0);
+	assert.equal(bus.listeners(SUBAGENT_CHILD_DISPOSED), 0);
+	const afterShutdown = sessionId("child");
+	bus.emit(SUBAGENT_CHILD_SESSION_CREATED, { sessionId: afterShutdown });
+	assert.equal(isChildSession(afterShutdown), false);
+
+	// The replacement instance of a reloaded session subscribes on the new bus.
+	const reloadedBus = fakeBus();
+	t.after(subscribeChildSessions(reloadedBus));
+	const afterReload = sessionId("child");
+	reloadedBus.emit(SUBAGENT_CHILD_SESSION_CREATED, { sessionId: afterReload });
+	assert.equal(isChildSession(afterReload), true);
+});
+
+test("an announcement without a session id registers nothing", (t) => {
+	const bus = fakeBus();
+	t.after(subscribeChildSessions(bus));
+
+	bus.emit(SUBAGENT_CHILD_SESSION_CREATED, {});
+	bus.emit(SUBAGENT_CHILD_SESSION_CREATED, { sessionId: "" });
+	bus.emit(SUBAGENT_CHILD_SESSION_CREATED, undefined);
+
+	assert.equal(isChildSession(undefined), false);
+	assert.equal(isChildSession(""), false);
 });
 
 test("a publication reaches the agent through the real watcher", async (t) => {
