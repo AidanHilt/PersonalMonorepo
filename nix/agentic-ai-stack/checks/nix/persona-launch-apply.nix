@@ -169,7 +169,7 @@ in
         }
         JSON
 
-        for persona in alpha minimal bad-json bad-source unknown-field dup-secret \
+        for persona in alpha minimal kubeconfig-dir bad-json bad-source unknown-field dup-secret \
           bad-profile-flag bad-unknown-flag workdir-rel workdir-traversal \
           bad-placeholder secrets-bad-workdir; do
           mkdir -p "$personas/$persona/agent"
@@ -196,6 +196,14 @@ in
         printf '%s\n' '{"workdir": {"path": "relative/path"}}' > "$personas/workdir-rel/launch.json"
         printf '%s\n' '{"workdir": {"path": "''${HOME}/Escape/..", "create": true}}' > "$personas/workdir-traversal/launch.json"
         printf '%s\n' '{"flags": ["--add", "''${PATH}/bin"]}' > "$personas/bad-placeholder/launch.json"
+        cat > "$personas/kubeconfig-dir/launch.json" <<'JSON'
+        {
+          "flags": [
+            "--add", "''${PI_SANDBOX__KUBECONFIG_DIR}",
+            "--secret", "KUBECONFIG=''${PI_SANDBOX__KUBECONFIG_DIR}/agent-kubeconfig.yaml"
+          ]
+        }
+        JSON
         printf '%s\n' '{"secrets": [{"name": "GOOD_TOKEN", "source": "keepass", "args": ["--secret-path", "Internet/Good"]}], "workdir": {"create": true}}' > "$personas/secrets-bad-workdir/launch.json"
 
         reset_records() {
@@ -284,6 +292,33 @@ in
         if [[ -e "$STUB_KEEPASS_ARGS" ]]; then
           fail "minimal: no secret retrieval may have run, got: $(cat "$STUB_KEEPASS_ARGS")"
         fi
+
+        mkdir -p "$HOME/.config/pi-sandbox/kubeconfigs" "$work/kube configs"
+
+        unset PI_SANDBOX__KUBECONFIG_DIR
+        reset_records
+        dry_out="$(dry_run "kubeconfig dir unset" --profile kubeconfig-dir)"
+        expect_contains "kubeconfig dir unset" "$dry_out" \
+          "--add (live-shared): $HOME/.config/pi-sandbox/kubeconfigs"
+        expect_secrets "kubeconfig dir unset" "$dry_out" "KUBECONFIG"
+
+        set +e
+        dry_out="$(PI_SANDBOX__KUBECONFIG_DIR="" bash "$launcher" --dry-run --profile kubeconfig-dir 2>&1)"
+        kubeconfig_status=$?
+        set -e
+        [ "$kubeconfig_status" -eq 0 ] ||
+          fail "kubeconfig dir empty: the launcher's --dry-run failed (exit $kubeconfig_status): $dry_out"
+        expect_contains "kubeconfig dir empty" "$dry_out" \
+          "--add (live-shared): $HOME/.config/pi-sandbox/kubeconfigs"
+
+        set +e
+        dry_out="$(PI_SANDBOX__KUBECONFIG_DIR="$work/kube configs" bash "$launcher" --dry-run --profile kubeconfig-dir 2>&1)"
+        kubeconfig_status=$?
+        set -e
+        [ "$kubeconfig_status" -eq 0 ] ||
+          fail "kubeconfig dir with spaces: the launcher's --dry-run failed (exit $kubeconfig_status): $dry_out"
+        expect_contains "kubeconfig dir with spaces" "$dry_out" \
+          "--add (live-shared): $work/kube configs"
 
         mkdir -p "$HOME/Other"
         rm -rf "$HOME/Campaigns"

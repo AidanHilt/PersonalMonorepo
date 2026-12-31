@@ -43,15 +43,17 @@ launch_config_count() {
 # patterns -- substituting placeholder text in configured values, never
 # expansions of this shell's own variables at pattern position.
 launch_config_expand() {
-  local value="$1" where="$2" expanded
+  local value="$1" where="$2" expanded kubeconfig_dir
   if [[ "$value" != *'${'* ]]; then
     printf '%s\n' "$value"
     return 0
   fi
+  kubeconfig_dir="${PI_SANDBOX__KUBECONFIG_DIR:-$HOME/.config/pi-sandbox/kubeconfigs}"
   expanded="${value//'${HOME}'/$HOME}"
   expanded="${expanded//'${PERSONAL_MONOREPO_LOCATION}'/$PERSONAL_MONOREPO_LOCATION}"
+  expanded="${expanded//'${PI_SANDBOX__KUBECONFIG_DIR}'/$kubeconfig_dir}"
   if [[ "$expanded" == *'${'* ]]; then
-    echo "error: $where uses an unsupported placeholder: $value (only \${HOME} and \${PERSONAL_MONOREPO_LOCATION} are expanded)" >&2
+    echo "error: $where uses an unsupported placeholder: $value (only \${HOME}, \${PERSONAL_MONOREPO_LOCATION} and \${PI_SANDBOX__KUBECONFIG_DIR} are expanded)" >&2
     return 1
   fi
   printf '%s\n' "$expanded"

@@ -192,8 +192,11 @@ Persona launch settings (personas/<name>/launch.json):
                 Only --add, --clone, --secret, --name, --audit, --voice,
                 --detached, --resume and --dry-run may appear there -- never
                 --profile or --workdir. Values are argv tokens, never shell
-                code: exactly ${HOME} and ${PERSONAL_MONOREPO_LOCATION} are
-                expanded, and any other placeholder-shaped text is refused.
+                code: exactly ${HOME}, ${PERSONAL_MONOREPO_LOCATION} and
+                ${PI_SANDBOX__KUBECONFIG_DIR} are expanded, and any other
+                placeholder-shaped text is refused. ${PI_SANDBOX__KUBECONFIG_DIR}
+                falls back to $HOME/.config/pi-sandbox/kubeconfigs when it is
+                unset or empty, exactly as gen-kubeconfig's own default does.
   - workdir:    a default workdir, created only when the file asks for it and
                 only when you gave no --workdir (see --workdir above).
   - secrets:    each entry names an environment variable, one of exactly two

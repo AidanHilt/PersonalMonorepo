@@ -18,6 +18,7 @@
         libCommon = ../../scripts/lib-common.sh;
         libs = ../../scripts/libs;
         personasTree = ../../personas;
+        genKubeconfig = ../../scripts/gen-kubeconfig.sh;
       }
       ''
         set -eu
@@ -61,15 +62,21 @@
         expect "work adds the monorepo and kubeconfig dir" "yes" "$(
           jq -r '
             .flags[0:4]
-            | if . == ["--add", "''${PERSONAL_MONOREPO_LOCATION}", "--add", "''${HOME}/.config/pi-sandbox/kubeconfigs"]
+            | if . == ["--add", "''${PERSONAL_MONOREPO_LOCATION}", "--add", "''${PI_SANDBOX__KUBECONFIG_DIR}"]
               then "yes" else "no" end
           ' "$personas/work/launch.json"
         )"
         expect "work passes the kubeconfig path" "yes" "$(
           jq -r '
             .flags[4:6]
-            | if . == ["--secret", "KUBECONFIG=''${HOME}/.config/pi-sandbox/kubeconfigs/agent-kubeconfig.yaml"]
+            | if . == ["--secret", "KUBECONFIG=''${PI_SANDBOX__KUBECONFIG_DIR}/agent-kubeconfig.yaml"]
               then "yes" else "no" end
+          ' "$personas/work/launch.json"
+        )"
+        expect "work shares one kubeconfig dir for both entries" "yes" "$(
+          jq -r '
+            .flags as $f
+            | if ($f[5] | startswith("KUBECONFIG=" + $f[3] + "/")) then "yes" else "no" end
           ' "$personas/work/launch.json"
         )"
         expect "work secret names and sources" "GITHUB_TOKEN:keepass,EXA_API_KEY:keepass,LLAMA_API_KEY:cat" "$(
@@ -89,6 +96,48 @@
         expect "dm has no kubeconfig delivery" "yes" "$(
           jq -r 'if (([.secrets[].name] + [(.flags // [])[]]) | join(" ") | test("KUBECONFIG")) then "no" else "yes" end' "$personas/dm/launch.json"
         )"
+        expect "dm has no kubeconfig dir placeholder" "yes" "$(
+          jq -r 'if (tostring | test("PI_SANDBOX__KUBECONFIG_DIR")) then "no" else "yes" end' "$personas/dm/launch.json"
+        )"
+
+        export HOME="$work/home"
+        mkdir -p "$HOME"
+
+        expect "gen-kubeconfig keeps its kubeconfig dir override" "yes" "$(
+          if grep -Fq -- 'OUT_DIR="''${PI_SANDBOX__KUBECONFIG_DIR:-$HOME/.config/pi-sandbox/kubeconfigs}"' "$genKubeconfig"; then
+            echo yes
+          else
+            echo no
+          fi
+        )"
+        kubeconfig_dir_default="$HOME/.config/pi-sandbox/kubeconfigs"
+        expect "expand the kubeconfig dir placeholder, unset" "KUBECONFIG=$kubeconfig_dir_default/agent-kubeconfig.yaml" "$(
+          unset PI_SANDBOX__KUBECONFIG_DIR
+          launch_config_expand 'KUBECONFIG=''${PI_SANDBOX__KUBECONFIG_DIR}/agent-kubeconfig.yaml' "test"
+        )"
+        expect "expand the kubeconfig dir placeholder, empty" "KUBECONFIG=$kubeconfig_dir_default/agent-kubeconfig.yaml" "$(
+          PI_SANDBOX__KUBECONFIG_DIR="" launch_config_expand 'KUBECONFIG=''${PI_SANDBOX__KUBECONFIG_DIR}/agent-kubeconfig.yaml' "test"
+        )"
+        expect "expand the kubeconfig dir placeholder, custom" "KUBECONFIG=/srv/kc/agent-kubeconfig.yaml" "$(
+          PI_SANDBOX__KUBECONFIG_DIR="/srv/kc" launch_config_expand 'KUBECONFIG=''${PI_SANDBOX__KUBECONFIG_DIR}/agent-kubeconfig.yaml' "test"
+        )"
+        expect "expand the kubeconfig dir placeholder, path with spaces" "KUBECONFIG=$work/kube configs" "$(
+          PI_SANDBOX__KUBECONFIG_DIR="$work/kube configs" launch_config_expand 'KUBECONFIG=''${PI_SANDBOX__KUBECONFIG_DIR}' "test"
+        )"
+        expect "expand alongside the other placeholders" "A=$HOME/mono:$kubeconfig_dir_default" "$(
+          unset PI_SANDBOX__KUBECONFIG_DIR
+          launch_config_expand 'A=''${HOME}/mono:''${PI_SANDBOX__KUBECONFIG_DIR}' "test"
+        )"
+        set +e
+        expand_err="$(PI_SANDBOX__KUBECONFIG_DIR="/srv/kc" launch_config_expand 'KUBECONFIG=''${KUBECONFIG_DIR}/x' "test" 2>&1)"
+        expand_status=$?
+        set -e
+        [ "$expand_status" -ne 0 ] ||
+          fail "an unsupported placeholder alongside a supported one was expanded: $expand_err"
+        case "$expand_err" in
+        *"uses an unsupported placeholder"*) ;;
+        *) fail "the unsupported placeholder refusal does not say so: $expand_err" ;;
+        esac
 
         refuse() { # refuse LABEL CONTENT NEEDLE
           printf '%s\n' "$2" > "$personas/dm/launch.json"

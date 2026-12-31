@@ -123,7 +123,7 @@ approval -- editing it changes that persona's future launches.
 {
   "flags": [
     "--add", "${PERSONAL_MONOREPO_LOCATION}",
-    "--secret", "KUBECONFIG=${HOME}/.config/pi-sandbox/kubeconfigs/agent-kubeconfig.yaml"
+    "--secret", "KUBECONFIG=${PI_SANDBOX__KUBECONFIG_DIR}/agent-kubeconfig.yaml"
   ],
   "secrets": [
     {
@@ -143,7 +143,7 @@ approval -- editing it changes that persona's future launches.
 
 | Field | Values | Default | Meaning |
 | --- | --- | --- | --- |
-| `flags` | array of strings (`--add`, `--clone`, `--secret`, `--name`, `--audit`, `--voice`, `--detached`, `--resume`, `--dry-run`) | none | Default launcher arguments, treated as argv tokens -- never shell code, never `eval`'d -- and parsed BEFORE any argument the caller passes, so a caller flag wins. `--profile` and `--workdir` are refused here: the profile selects which file supplies the defaults, and the workdir goes in the `workdir` field. Values are expanded for exactly `${HOME}` and `${PERSONAL_MONOREPO_LOCATION}`; any other placeholder-shaped text is refused. |
+| `flags` | array of strings (`--add`, `--clone`, `--secret`, `--name`, `--audit`, `--voice`, `--detached`, `--resume`, `--dry-run`) | none | Default launcher arguments, treated as argv tokens -- never shell code, never `eval`'d -- and parsed BEFORE any argument the caller passes, so a caller flag wins. `--profile` and `--workdir` are refused here: the profile selects which file supplies the defaults, and the workdir goes in the `workdir` field. Values are expanded for exactly `${HOME}`, `${PERSONAL_MONOREPO_LOCATION}` and `${PI_SANDBOX__KUBECONFIG_DIR}`; any other placeholder-shaped text is refused. `${PI_SANDBOX__KUBECONFIG_DIR}` expands to that variable when it is set and non-empty and to `$HOME/.config/pi-sandbox/kubeconfigs` otherwise -- the same override and the same fallback `gen-kubeconfig` applies to the directory it writes, so a launch follows a relocated sandbox kubeconfig directory without a second setting. |
 | `secrets` | array of objects | none | Each: a validated environment-variable `name`, a `source` of exactly `keepass` or `cat`, and an explicit string `args` list. The two allowed executables are pinned by the stack flake to Nix store paths -- KeePass's `keepass-retrieve-secret` helper (a `scripts`-flake leaf, refused if it is not inside the store) and coreutils' `cat` -- so a configuration can never invoke another binary, a shell or an arbitrary command, and nothing a file says can redirect either one. A retrieved value is exported as `PI_SANDBOX__SECRET__<NAME>` and delivered into the session as the bare variable -- never written to a file, argv or log. A retrieval tool's own stderr is captured to a private, mode-`0600` file under a fixed `/tmp` (`start-agent-secret-<NAME>-XXXXXX`, no environment variable moves it) that is kept after success and after failure alike, so its path -- never its contents -- is what a launch reports; those files may hold sensitive host detail, so delete them when the diagnosis is no longer needed. |
 | `workdir` | `{"path": "...", "create": bool?}` | none | A default workdir for the launcher's `--workdir`: expanded like the flags, required absolute (no `..` segments), created only when `create` is true, and used only when the caller gave no `--workdir`. A caller-provided `--workdir` always overrides it and is never created. |
 

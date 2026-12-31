@@ -265,9 +265,12 @@ personas had when the launcher branched on their names.
 
 **Launch settings (`personas/<name>/launch.json`).** The per-persona defaults
 the launcher applies to every launch of that persona: default `start-agent.sh`
-flags (argv tokens, with the two placeholders `${HOME}` and
-`${PERSONAL_MONOREPO_LOCATION}` the only expanded ones), an optional default
-workdir, and the persona's secret retrieval definitions — each a validated
+flags (argv tokens, with the three placeholders `${HOME}`,
+`${PERSONAL_MONOREPO_LOCATION}` and `${PI_SANDBOX__KUBECONFIG_DIR}` the only
+expanded ones -- the last one carries gen-kubeconfig's own
+`${PI_SANDBOX__KUBECONFIG_DIR:-$HOME/.config/pi-sandbox/kubeconfigs}` fallback,
+so a relocated sandbox kubeconfig directory needs one setting, not two), an
+optional default workdir, and the persona's secret retrieval definitions — each a validated
 environment-variable NAME, a selector for exactly the KeePass retrieval helper
 or `cat`, and an explicit argument list; retrievals run on the HOST and their
 values reach the session as `PI_SANDBOX__SECRET__<NAME>` environment
@@ -2627,11 +2630,18 @@ Fixtures:
 - `persona-launch-config` — the launch settings SCHEMA
   (`personas/<name>/launch.json`): the shipped work and dm settings validate
   through the personas library's `persona_launch_problem`, and their launch
-  contract is pinned exactly (work's monorepo and kubeconfig adds, the
-  KUBECONFIG path delivery, the GITHUB_TOKEN/EXA_API_KEY keepass retrievals
-  and the LLAMA_API_KEY cat reading; dm's campaign workdir with
-  `create: true`, its only-if-configured `EXA_API_KEY`/`LLAMA_API_KEY` secrets
-  and no kubeconfig delivery). A refusal battery drives the same validator
+  contract is pinned exactly (work's monorepo and kubeconfig adds, both naming
+  the `${PI_SANDBOX__KUBECONFIG_DIR}` placeholder so the grant and the
+  KUBECONFIG path share one directory, the GITHUB_TOKEN/EXA_API_KEY keepass
+  retrievals and the LLAMA_API_KEY cat reading; dm's campaign workdir with
+  `create: true`, its only-if-configured `EXA_API_KEY`/`LLAMA_API_KEY` secrets,
+  no kubeconfig delivery and no kubeconfig-dir placeholder).
+  `launch_config_expand` is also driven directly: the kubeconfig-dir
+  placeholder resolves to the override when it is set, and to the same
+  `$HOME/.config/pi-sandbox/kubeconfigs` fallback `gen-kubeconfig.sh`'s own
+  `OUT_DIR` line carries, whether the variable is unset or empty; it survives a
+  path with spaces and coexists with the other two placeholders, while an
+  unsupported placeholder next to a supported one is still refused. A refusal battery drives the same validator
   over every malformed shape and wrong type/value (unknown fields, non-array
   or non-string flags, a newline in a flag, non-array or non-object secrets, a
   bad environment NAME, a source that is neither `keepass` nor `cat`,
@@ -2645,9 +2655,12 @@ Fixtures:
   expanded and in configuration order, its `--name` default names the session,
   and its three secrets are retrieved with the configured arguments; a
   dm-shaped persona's campaign folder is created and used as the workdir, with
-  no work-only secret; a third persona gets only its own; a persona with no
-  file gets no defaults; a caller `--workdir` overrides (and never creates) the
-  configured one, a caller `--secret` skips that NAME's retrieval, a caller
+  no work-only secret; a third persona gets only its own; a persona whose
+  flags name `${PI_SANDBOX__KUBECONFIG_DIR}` live-shares the variable's
+  directory when it is set (spaces included) and the default
+  `$HOME/.config/pi-sandbox/kubeconfigs` when it is unset or empty; a persona
+  with no file gets no defaults; a caller `--workdir` overrides (and never
+  creates) the configured one, a caller `--secret` skips that NAME's retrieval, a caller
   `--name` replaces the configured default and repeatables stay config-first; a
   file breaking any rule aborts before a retrieval or a directory creation and
   names the rule (schema, `--profile`/`--workdir`/unknown flags, an

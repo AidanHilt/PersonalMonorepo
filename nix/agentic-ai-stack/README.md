@@ -731,6 +731,14 @@ all under `${PI_SANDBOX__KUBECONFIG_DIR:-~/.config/pi-sandbox/kubeconfigs}`:
   grant the whole directory, so a post-launch regeneration propagates into a
   running session without a relaunch.
 
+The work persona's `launch.json` names that directory as the
+`${PI_SANDBOX__KUBECONFIG_DIR}` launch-setting placeholder (in both the
+`--add` grant and the `KUBECONFIG=` value), so it resolves exactly as
+`gen-kubeconfig` does: the variable's value when it is set and non-empty,
+`$HOME/.config/pi-sandbox/kubeconfigs` otherwise. Moving the sandbox's
+kubeconfig directory therefore needs that one variable, not an edit to the
+persona's launch settings.
+
 Per-cluster context and user entry names are uniquified as
 `pi-sandbox-agent@<context>` (the cluster entry keeps the bare `<context>`
 name) so several clusters can coexist in the merged view — inside the

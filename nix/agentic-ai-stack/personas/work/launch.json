@@ -3,9 +3,9 @@
     "--add",
     "${PERSONAL_MONOREPO_LOCATION}",
     "--add",
-    "${HOME}/.config/pi-sandbox/kubeconfigs",
+    "${PI_SANDBOX__KUBECONFIG_DIR}",
     "--secret",
-    "KUBECONFIG=${HOME}/.config/pi-sandbox/kubeconfigs/agent-kubeconfig.yaml"
+    "KUBECONFIG=${PI_SANDBOX__KUBECONFIG_DIR}/agent-kubeconfig.yaml"
   ],
   "secrets": [
     {
