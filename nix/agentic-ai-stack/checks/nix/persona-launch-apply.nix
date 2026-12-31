@@ -12,10 +12,12 @@
 #
 # The two executables a launch settings file may run are replaced by fixture
 # stubs built here (store paths, so the launcher's keepass store-only rule stays
-# in force), and jq is the real one. The fixed /tmp directory a retrieval's
-# captured helper stderr goes to is the ONE literal this harness rewrites
+# in force), and jq is the real one. One scenario swaps the stub for the real
+# packaged coreutils `cat`, whose symlink-to-multi-call-binary shape is what a
+# launch actually has. The fixed /tmp directory a retrieval's captured helper
+# stderr goes to is the ONE literal this harness rewrites
 # (LAUNCH_SECRET_STDERR_DIR below), because a build sandbox cannot write /tmp;
-# the shipped library keeps the literal, and the last scenario pins that.
+# the shipped library keeps the literal, and its own scenario pins that.
 #
 # Every line of the script string sits at the same 16-space indentation: Nix
 # strips the common prefix, and an under-indented line would leave the heredoc
@@ -499,6 +501,34 @@ in
         fi
         grep -Fq -- 'readonly LAUNCH_SECRET_STDERR_DIR="''${TMPDIR:?}"' "$launcher" ||
           fail "fixed stderr dir: only the build-time harness variant is redirected"
+
+        # --- 12. The REAL packaged coreutils cat, on a non-secret fixture: its
+        # bin/cat is a symlink to the multi-call `coreutils` binary, which picks
+        # its applet from argv[0], so the launcher must run that symlink rather
+        # than the target a symlink resolution produces -- otherwise the
+        # retrieval yields nothing and the launch aborts. No stub is involved
+        # here: this is the shape a real launch has.
+        packaged_cat=${pkgs.coreutils}/bin/cat
+        packaged_cat_target="$(readlink -f "$packaged_cat")"
+        set +e
+        "$packaged_cat_target" "$HOME/agenix/llama-key" >/dev/null 2>&1
+        packaged_cat_target_status=$?
+        set -e
+        if [ "$packaged_cat_target" = "$packaged_cat" ]; then
+          fail "packaged cat: $packaged_cat is not a symlink to coreutils' multi-call binary, so this scenario no longer guards the argv[0] regression"
+        fi
+        [ "$packaged_cat_target_status" -ne 0 ] ||
+          fail "packaged cat: the resolved multi-call binary still works with cat's arguments, so this scenario no longer guards the argv[0] regression"
+        reset_records
+        set +e
+        dry_out="$(PI_STACK_CAT_BIN="$packaged_cat" bash "$launcher" --dry-run 2>&1)"
+        launch_status=$?
+        set -e
+        [ "$launch_status" -eq 0 ] ||
+          fail "packaged cat: a retrieval through the packaged coreutils cat failed (exit $launch_status): $dry_out"
+        expect_secrets "packaged cat" "$dry_out" \
+          "EXA_API_KEY GITHUB_TOKEN LLAMA_API_KEY KUBECONFIG"
+        expect_contains "packaged cat" "$dry_out" "==> Retrieved 3 secret(s)"
 
         touch $out
       '';

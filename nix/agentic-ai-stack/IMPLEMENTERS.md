@@ -281,10 +281,14 @@ validated INDEPENDENTLY, so well-formed secrets can never carry a broken
 workdir past the check (and that check drives both directions). The two
 executables a file may name are pinned by `flake.nix`'s prelude to store paths
 (`cat` from coreutils, the keepass helper from this flake's `scripts` input),
-and a keepass helper outside the store is refused. See `personas/README.md`
-for the schema and the caller precedence (explicit caller secrets win per
-NAME; a caller `--workdir` overrides a configured default, and a configured
-campaign workdir is created only for the default).
+and a keepass helper outside the store is refused. `cat` is run through the
+pinned path AS WRITTEN: coreutils ships one multi-call binary plus a `cat`
+symlink to it and picks the applet from argv[0], so resolving that symlink
+would run the package binary, which is no applet at all and fails every `cat`
+retrieval. See
+`personas/README.md` for the schema and the caller precedence (explicit caller
+secrets win per NAME; a caller `--workdir` overrides a configured default, and a
+configured campaign workdir is created only for the default).
 
 **Agent dir mapping.** The persistent agent dir is derived uniformly as
 `/var/lib/pi/.pi/agent-<persona>` — `agent-work` for `work`, `agent-dm` for
@@ -1136,7 +1140,11 @@ dependency-first order ahead of the script body. The layout is
   — derived from the name with no special case and no legacy alias; anything
   not a discovered persona is a hard error rather than a silent fall-back to
   work).
-- `session` — process and session handling: `resolve_or_die`/`resolve_stack_bin`,
+- `session` — process and session handling: `stack_bin_path`/`resolve_stack_bin`/
+  `resolve_stack_bin_applet` (a tool's path from the environment variable that
+  pins it, else `command -v` on `PATH`; the second resolves symlinks, the third
+  keeps them, because a multi-call package picks its applet from argv[0] — see
+  "Launch settings" above),
   `validate_run_name` (anchors a run name to `^[A-Za-z0-9._-]+$`, rejecting path
   traversal), `require_run_dir`, `nono_state_dir` (the single, shared nono
   `XDG_STATE_HOME` — see "Single nono state dir" above),
@@ -2601,7 +2609,10 @@ Fixtures:
   no retrieved value reaches the output or a stub's argument record; a keepass
   helper outside the Nix store is refused and never runs; and the shipped
   library keeps its fixed `/tmp` literal while only the harness variant is
-  redirected. That one text replacement (`LAUNCH_SECRET_STDERR_DIR`) is the
+  redirected, plus one scenario that retrieves through the REAL packaged
+  coreutils `cat` — whose `bin/cat` is a symlink to the multi-call binary — on a
+  non-secret fixture, so a launcher that resolves that symlink fails here
+  instead of only on a live launch. That one text replacement (`LAUNCH_SECRET_STDERR_DIR`) is the
   single build-time rewrite the check applies, because a build sandbox cannot
   write `/tmp`.
 - `persona-launch-mapping` — `--profile` resolution end to end through the

@@ -4,27 +4,41 @@
 # shared nono state dir, the session queries built on `nono ps`, the host CA
 # bundle, and the host-side helper startup every launch path shares.
 
-# resolve_or_die resolves $1 to an absolute, symlink-free path via
-# `command -v`, or exits if it isn't on PATH.
+# stack_bin_path ENV_VAR NAME: the path ENV_VAR supplies for tool NAME exactly
+# as configured, or -- with a warning -- the path NAME has on this shell's
+# PATH. Nothing is resolved here; the two resolvers below decide that.
 # shellcheck disable=SC2329
-resolve_or_die() {
-  local name="$1" path
-  if ! path="$(command -v "$name" 2>/dev/null)"; then
-    echo "error: required tool not found on PATH: $name" >&2
-    exit 1
-  fi
-  readlink -f "$path"
-}
-
-# shellcheck disable=SC2329
-resolve_stack_bin() {
+stack_bin_path() {
   local env_var="$1" name="$2" value="${!1:-}"
   if [ -n "$value" ]; then
-    readlink -f "$value"
+    printf '%s\n' "$value"
     return 0
   fi
   echo "warning: $env_var not set -- falling back to 'command -v $name' on this shell's PATH. Run via 'nix run .#<app>' for this to be set automatically." >&2
-  resolve_or_die "$name"
+  command -v "$name" 2>/dev/null || {
+    echo "error: required tool not found on PATH: $name" >&2
+    return 1
+  }
+}
+
+# resolve_stack_bin resolves $1's configured path for tool $2 to an absolute,
+# symlink-free path: what a tool that must not be swapped by a later write
+# wants.
+# shellcheck disable=SC2329
+resolve_stack_bin() {
+  local path
+  path="$(stack_bin_path "$1" "$2")" || exit 1
+  readlink -f "$path"
+}
+
+# resolve_stack_bin_applet is resolve_stack_bin for a multi-call package's
+# applet, and deliberately keeps the configured path unresolved: such a package
+# ships ONE binary plus a symlink per applet named after it (coreutils'
+# bin/cat -> coreutils) and picks the applet from argv[0], so `readlink -f`
+# would run the package binary itself, which is no applet at all.
+# shellcheck disable=SC2329
+resolve_stack_bin_applet() {
+  stack_bin_path "$1" "$2" || exit 1
 }
 
 # --- host-side helper startup -------------------------------------------

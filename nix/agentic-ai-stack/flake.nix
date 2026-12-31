@@ -145,7 +145,9 @@
               # by store path, through Nix inputs: `cat` from coreutils and the
               # keepass retrieval helper from this flake's existing `scripts`
               # input (the leaf that owns it), so no hash is maintained by hand
-              # and a configuration can never name another binary.
+              # and a configuration can never name another binary. `bin/cat` is
+              # a symlink to coreutils' multi-call binary and the launcher runs
+              # it exactly as given, because the applet is chosen from argv[0].
               export PI_STACK_CAT_BIN=${pkgs.coreutils}/bin/cat
               export PI_STACK_KEEPASS_RETRIEVE_SECRET_BIN=${
                 scripts.packages.${system}.keepass-retrieve-secret

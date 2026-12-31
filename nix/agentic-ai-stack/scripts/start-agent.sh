@@ -115,9 +115,11 @@ AUTH_MODE="$(persona_auth_mode "$PROFILE_FLAG")"
 
 # jq and the two executables a persona's launch settings may run are resolved
 # here rather than with the other tool paths further down: those settings are
-# read, and their secrets retrieved, before the rest of the launch.
+# read, and their secrets retrieved, before the rest of the launch. `cat` is
+# resolved as an applet, keeping the store path's symlink: coreutils ships one
+# binary and a `cat` symlink to it, and the applet is chosen from argv[0].
 JQ_BIN="$(resolve_stack_bin PI_STACK_JQ_BIN jq)"
-CAT_BIN="$(resolve_stack_bin PI_STACK_CAT_BIN cat)"
+CAT_BIN="$(resolve_stack_bin_applet PI_STACK_CAT_BIN cat)"
 KEEPASS_RETRIEVE_BIN="$(resolve_stack_bin PI_STACK_KEEPASS_RETRIEVE_SECRET_BIN keepass-retrieve-secret)"
 launch_settings_argv "$PROFILE_FLAG" || exit 1
 
