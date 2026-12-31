@@ -10,7 +10,7 @@
     nixpkgs-unstable.url = "github:NixOS/nixpkgs/nixos-unstable";
 
     scripts = {
-      url = "github:aidanhilt/PersonalMonorepo/project-rockhard/backup-audit?dir=nix/scripts";
+      url = "github:aidanhilt/PersonalMonorepo/project-lockstep/agent-refactor?dir=nix/scripts";
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
