@@ -404,8 +404,13 @@ Lifecycle, over SSH against `aidan@big-boi-desktop.lan` by default (both take
   passwordless-sudoable, so an un-rebuilt host fails with that reason instead
   of a confusing wait; if the cluster comes up but the kubeconfig step fails,
   it says so, still reports the cluster as up, and exits non-zero.
-- **`staging-cluster-teardown`** — stops and disables the server, then deletes
-  `/var/lib/rancher/rke2` and `/var/lib/longhorn`.
+- **`staging-cluster-teardown`** — asks the helper's read-only `status`
+  subcommand first, and succeeds without doing anything when the host reports
+  nothing left of the cluster (server not up, no leftover rke2 process, neither
+  `/var/lib/rancher/rke2` nor `/var/lib/longhorn` present). Otherwise it stops the
+  server, then deletes `/var/lib/rancher/rke2` and `/var/lib/longhorn`. A stopped
+  server with either directory still there is a half-finished teardown, and that
+  is refused with nothing deleted, as is any answer the helper could not give.
 
 **Teardown is destructive on purpose: the cluster is ephemeral.** Every
 Longhorn replica, and therefore every PVC's data on `staging-cluster`, is
@@ -415,11 +420,21 @@ the next `staging-cluster-setup`; anything a workload stored in a PVC does
 not.
 
 Every root operation goes through `/etc/staging-rke2-helper`
-(`start` / `stop` / `teardown` / `kubectl`), which the module installs and for
-which it writes exactly one `NOPASSWD` sudo rule. That is deliberate: the
+(`status` / `start` / `stop` / `teardown` / `kubectl`), which the module installs
+and for which it writes exactly one `NOPASSWD` sudo rule. That is deliberate: the
 scripts reach the host as an ordinary user over SSH, where a sudo password
 cannot be typed, and the alternative — sudoers wildcards over `systemctl` and
 `rm` — would be far wider than one script that validates its own subcommands.
+`status` is the read-only one: it reports the service state, any leftover rke2
+process and whether the two data directories exist, and stops, kills and deletes
+nothing.
+
+Because the helper is part of the host build, that build has to be **activated**
+(`kubernetesAdmin.stagingRke2.enable = true`, `nixos-rebuild switch`) before the
+teardown can use it: a host still running the helper from before `status` existed
+answers `unknown subcommand: status`, and the teardown refuses rather than
+guessing. The refusal names the rebuild, so the fix is a host rebuild, not a
+weaker teardown.
 
 **A started cluster tracks the branch you are on, not `main`.** The
 bootstrap manifest's ArgoCD `master-stack` Application pins its sources to

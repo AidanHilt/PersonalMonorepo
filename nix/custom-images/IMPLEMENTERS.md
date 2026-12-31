@@ -13,9 +13,9 @@ Nix-built container images, using
 [nix2container](https://github.com/nlewo/nix2container) instead of
 Dockerfiles. `flake.nix` discovers every directory under `images/` and
 builds one package per directory for each supported system. There are
-currently two images: `it-tools` and `transmission`, both
-package-versioned (see below); there is no self-versioned example yet,
-but both kinds are supported.
+currently three images: `it-tools` and `transmission`, both
+package-versioned, and `pvc-restore-audit`, the self-versioned example
+(see below); both kinds are supported.
 
 ## Directory layout
 
@@ -45,11 +45,23 @@ one as an image. Each image directory must contain:
   discovering packages, since both tools parse `values.nix` by matching
   the literal-string field with a regex rather than evaluating it, and
   require exactly one field to be unambiguous.
-- `default.nix` — a function `{ pkgs, tag }:` returning the attrset
+- `default.nix` — a function `{ pkgs, tag, goPackage }:` returning the attrset
   nix2container's `buildImage` expects (`copyToRoot`, `config`, etc.),
-  *without* a `name` or `tag` — the flake supplies those. See
-  "Gotchas" below for why `default.nix` should not force its `tag`
-  argument.
+  *without* a `name` or `tag` — the flake supplies those. `goPackage` is the
+  compiled Go program for images that carry a `go.mod` and `null` otherwise;
+  it is only forced by images that use it. See "Gotchas" below for why
+  `default.nix` should not force its `tag` argument.
+### Go-backed images
+
+An image directory containing a `go.mod` is a Go program. `flake.nix` builds
+it there — `pkgs.buildGoModule` with `subPackages = [ "." ]` and
+`vendorHash = null`, so the image copies the binary in and the check runs the
+package's tests — and passes the derivation to `default.nix` as `goPackage`.
+`pvc-restore-audit` is the example: it has no module dependencies, which is
+what makes `vendorHash = null` (and an offline build) correct. `go.mod`
+presence is the only signal, the same rule the operators flake uses, so a new
+Go-backed image needs no flake change. The binary's reported version comes
+from `-X main.version`, set from that image's `values.nix` tag.
 
 ### Tag computation
 
@@ -118,14 +130,15 @@ name is deliberately different (the same convention as `nix/mono-flake`,
 
 These are the systems images are actually built for (`linuxSystems`).
 `aggregate-check` is an empty-marker `runCommand` whose `buildInputs` are
-every image package plus the `statix` fixture, so
-`nix build .#checks.<system>.agent-validate` performs a **real**
-nix2container build of every image in `images/` and runs `statix` -- it is
-not an evaluation-only check. That makes this aggregate considerably
-heavier than a lint-only one; that is deliberate, since it is the only
-automated proof that every image still builds. `all`/`default` are
-`symlinkJoin`s of the same per-image packages and are excluded from
-`buildInputs` on purpose.
+every image package, every Go-backed image's `goPackage`, plus the `statix`
+fixture, so `nix build .#checks.<system>.agent-validate` performs a **real**
+nix2container build of every image in `images/`, builds every Go program
+with its own test suite (`buildGoModule`'s checkPhase is `go test ./...`),
+and runs `statix` -- it is not an evaluation-only check. That makes this
+aggregate considerably heavier than a lint-only one; that is deliberate,
+since it is the only automated proof that every image still builds and every
+Go program still passes its tests. `all`/`default` are `symlinkJoin`s of the
+same per-image packages and are excluded from `buildInputs` on purpose.
 
 This tier only builds on a Linux host. The repo's `linux-builder` is
 provisioned (`/etc/nix/machines`) but not wired into `nix.conf` (there is no
@@ -141,6 +154,12 @@ points at an `aggregate-check` whose sole `buildInput` is that system's
 `statix` fixture, built from `nixpkgs.legacyPackages.<system>`. It must
 never reference an image package — those do not evaluate or build on
 darwin, and the point of this tier is that it stays locally runnable.
+
+That also means the Go test check does not run here: `agent-validate` on a
+macOS host validates `nix/custom-images` with statix only, and the Go
+packages are only built in the Linux tier. Run `go test ./...` in
+`images/<name>/` locally (any Go toolchain works — there are no module
+dependencies) or rely on the Linux tier in CI.
 
 ### Fixtures
 
@@ -163,6 +182,9 @@ and adjust its contents. There is no manual registration step —
 images exist under `images/`. A matching Helm chart / ArgoCD app isn't
 required to add an image, but is usually added alongside it for
 deployment.
+
+For a Go program, add a `go.mod`; the flake builds it and hands the binary's
+derivation to `default.nix` as `goPackage` (see "Go-backed images").
 
 ### Local testing
 

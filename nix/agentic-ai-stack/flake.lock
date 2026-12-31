@@ -109,17 +109,17 @@
       },
       "locked": {
         "dir": "nix/scripts",
-        "lastModified": 1797178223,
-        "narHash": "sha256-A2/+mHkyzb+xoSBMnEJbJD7tUBJL5Xcjhafc2Qb/mW8=",
+        "lastModified": 1798586321,
+        "narHash": "sha256-bW4E/pL6O9G7P1BOHo6OpBL8wKfcOs0g6pkIshjayLQ=",
         "owner": "aidanhilt",
         "repo": "PersonalMonorepo",
-        "rev": "3f0e1a62c40ec15f18f6e9f2f3d5a28ba707ad66",
+        "rev": "bbcd377a71636021cab2d238d4b7c9897cd28ec8",
         "type": "github"
       },
       "original": {
         "dir": "nix/scripts",
         "owner": "aidanhilt",
-        "ref": "project-rockhard/backup",
+        "ref": "project-rockhard/backup-audit",
         "repo": "PersonalMonorepo",
         "type": "github"
       }

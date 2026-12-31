@@ -46,8 +46,9 @@ spec:
   retain: {{ int $job.retain }}
   # How many volumes this group backs up at once, so a tick cannot stampede the bridge.
   concurrency: {{ int $job.concurrency }}
-  # The selector side: a volume - or a PVC, whose recurring-job labels Longhorn carries onto the volume it provisions -
-  # labelled `recurring-job-group.longhorn.io/<group>: enabled` is picked up by exactly these jobs.
+  # The selector side: a volume - or a PVC, whose recurring-job labels Longhorn carries onto the volume it provisions
+  # only when the PVC also carries `recurring-job.longhorn.io/source: enabled` - labelled
+  # `recurring-job-group.longhorn.io/<group>: enabled` is picked up by exactly these jobs.
   groups:
     - {{ $group | quote }}
   # No extra labels on the Backup CRs these jobs create: Longhorn already sets the `backup-volume`/`backup-name` labels

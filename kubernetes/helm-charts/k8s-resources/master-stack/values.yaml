@@ -6,7 +6,7 @@ hostnames:
 defaultGitRepo: https://github.com/AidanHilt/PersonalMonorepo
 # This is the version of Atils resources we are targeting. That means this is the branch that our own Helm charts will use, as well as any of our static config
 # This is also the branch that will be used for configuration (i.e. values files), unless configuration.configurationRevision is set below
-gitRevision: project-rockhard/backup
+gitRevision: project-rockhard/backup-audit
 configuration:
   configurationRepo: https://github.com/AidanHilt/PersonalMonorepo
   configurationDirectory: kubernetes/argocd/configuration-data
@@ -292,6 +292,22 @@ prowlarr:
   gitPath: kubernetes/helm-charts/applications/prowlarr
   destinationNamespace: videos
   groupName: videos
+# The staging PVC restore audit (kubernetes/helm-charts/k8s-resources/pvc-restore-audit): one Longhorn
+# claim mounted next to a host-mounted ledger. The ledger is the only record of what that claim's data
+# is expected to look like that `staging-cluster-teardown` does not delete, so it is what lets a
+# re-created claim's restored data be compared against what it held before the wipe. OFF by default, and
+# staging is the only environment that turns it on. Two prerequisites, neither of them optional: the
+# image is released separately from the chart, and /var/lib/staging-restore-audit has to be provisioned
+# on the node by a NixOS rebuild before the pod can start. See the chart README.
+#
+# Wave 10, one behind rclone-bridge (wave 9): the restore index and the prepared snapshot pair a
+# re-created claim's admission decision reads are written by the restore-scanner under that app, so a
+# claim created before them would be admitted fresh and audited against nothing.
+pvc-restore-audit:
+  enabled: false
+  gitPath: kubernetes/helm-charts/k8s-resources/pvc-restore-audit
+  destinationNamespace: restore-audit
+  syncWave: "10"
 radarr:
   enabled: false
   gitPath: kubernetes/helm-charts/applications/radarr

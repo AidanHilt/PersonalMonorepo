@@ -1,8 +1,8 @@
 # rclone-bridge
 
 Two [rclone `serve s3`](https://rclone.org/commands/rclone_serve_s3/) gateways in front of **one** Google Drive remote, so
-the rest of the cluster can treat Google Drive as an S3 endpoint (SigV4-signed, path-style, bucket = top-level directory in
-the Drive remote).
+the rest of the cluster can treat Google Drive as an S3 endpoint (SigV4-signed, path-style, bucket = directory in the
+environment's own root inside the Drive remote).
 
 It is not a backup system on its own: it is the storage endpoint that Longhorn's `backupTarget`, CNPG's
 `barmanObjectStore` and SeaweedFS's remote mount point at.
@@ -24,6 +24,44 @@ WAL acknowledgement and Longhorn backup completion, which is why those two talk 
 
 Both planes run with a small `--dir-cache-time` (1m data, 5s backup): listings are served from each process's own VFS
 directory cache, so with N replicas the cross-instance staleness window is exactly that value.
+
+## The environment root
+
+One Drive remote is shared by every environment that runs this chart, so nothing is served from the remote's top level:
+`rcloneBridge.root` names this environment's own directory, and both planes serve `<remote>:<root>` (`gdrive:staging-cluster`
+in staging) rather than `<remote>:`. The bucket names the consumers dial do not change - they are interpreted relative to
+that root:
+
+| What | Value | Where it lands in Drive |
+| --- | --- | --- |
+| data plane `serve s3` | `<remote>:<root>` | SeaweedFS' `seaweedfs-data` bucket -> `<root>/seaweedfs-data` |
+| backup plane `serve s3` | `<remote>:<root>` | `s3://longhorn-backups@local/` -> `<root>/longhorn-backups` |
+| backup plane's `bucket-init` initContainer | `rclone mkdir <remote>:<root>`, then `<root>/<bucket>` per `bucketInit.buckets` entry | the root itself, then one directory per consumer |
+
+The restore path is unchanged by this: the CSI reconciler still writes `restore-index-<environment>.json` into the
+`longhorn-backups` bucket through the backup plane, so it ends up at `<root>/longhorn-backups/` and two environments can
+never share an index - the bucket is per root, and `restoreCSI.environment` is per environment.
+
+**`rcloneBridge.root` has to be set per environment.** `values.yaml` carries no value for it: a root defaulted in the
+chart would be one directory shared by every environment, which is what this separation exists to prevent. Each cluster
+sets its own in its `configuration-data` (`staging-cluster` uses `staging-cluster`), and a render that names no root
+fails - an omitted or empty root, and anything that is not a single path component matching
+`[A-Za-z0-9][A-Za-z0-9._-]*` (`templates/_helpers.tpl`). An empty root would expose the shared remote's top level to
+every environment at once, and a `/`, a leading dot or `..` would resolve outside this environment's directory.
+`helm lint` renders the chart with these same rootless values and reports the resulting template failure as an info line
+rather than a lint error, so a clean lint says nothing about whether a root is set; `tests/render.sh` is what asserts the
+failure (see "Render check").
+
+Two consequences worth knowing before changing it:
+
+- **Changing the root does not move data.** Objects already in Drive stay where they are; the planes simply stop listing
+  them, so from the consumers' side a different root looks like a remote whose buckets are empty, not like a rename.
+  Move them deliberately (`rclone copy`/`move` between the two paths against the remote) or accept the loss, then restart
+  the backup plane's pod (`kubectl -n backup rollout restart deploy/rclone-bridge-backup`) so `bucket-init` creates the
+  new root and its buckets.
+- **Direct remote access names the root explicitly.** A human or a tool signing its own requests against Drive addresses
+  `<remote>:<root>/<bucket>/...` - e.g. `rclone cat gdrive:staging-cluster/longhorn-backups/<object>`. The S3 consumers
+  above do not: they keep using the bare bucket names.
 
 ## Credentials
 
@@ -70,7 +108,7 @@ cluster spec, SeaweedFS' remote mount) - see the entries at the bottom of
 `kubernetes/helm-charts/k8s-resources/vault-config/values.yaml`.
 
 The remote name is set once, in `rcloneBridge.remote` below, and the `[<remote>]` heading of the synced `rclone.conf`
-(written by the `rclone-bridge` vault-config entry) has to match it: the Deployment serves `<remote>:` while the
+(written by the `rclone-bridge` vault-config entry) has to match it: the Deployment serves `<remote>:<root>` while the
 credentials for that remote come from the Secret's config file.
 
 ### The config file at runtime: a read-only source plus a writable working copy
@@ -87,7 +125,9 @@ token only ever lived in the process's memory. Each plane's pod now gets:
 
 A `config-init` initContainer in each plane seeds the working copy only when it is missing or empty
 (`[ ! -s /config/rclone.conf ]`), so an existing copy - and the freshest token in it - is left alone. `RCLONE_CONFIG` still
-points at `/config/rclone.conf`, now the writable copy.
+points at `/config/rclone.conf`, now the writable copy. The backup plane's `bucket-init` initContainer (see "Bucket init")
+seeds that same copy the same way, because its own credentials come from it and it must not depend on which of the two
+init containers the library renders first.
 
 What that buys, and what it does not:
 
@@ -159,37 +199,74 @@ share-manager provides it). The access mode stays RWX at a single replica becaus
 
 - **Longhorn**: `defaultSettings.backupTarget: s3://longhorn-backups@local/` and
   `defaultSettings.backupTargetCredentialSecret: longhorn-backup-credentials` in the cluster's `configuration-data`
-  Longhorn values. The bucket name is the directory `longhorn-backups` in the Drive remote; this chart's bucket-init Job
-  creates it (see "Bucket init" below).
+  Longhorn values. The bucket name is the `longhorn-backups` directory inside the backup plane's root (so
+  `<root>/longhorn-backups` in Drive); the backup plane's `bucket-init` initContainer creates it (see "Bucket init"
+  below).
 - **CNPG**: a `barmanObjectStore` whose endpoint is `http://rclone-bridge-backup.backup.svc.cluster.local:8080` and whose
   `s3Credentials` reference `ACCESS_KEY_ID`/`ACCESS_SECRET_KEY` in `postgres-backup-credentials`.
 - **SeaweedFS**: its remote mount reads `seaweedfs-remote-credentials`, whose `AWS_ENDPOINTS` points at the **data** plane.
 
 ## Bucket init
 
-A remote's buckets are its top-level directories, and the consumers above expect theirs to exist. This chart creates them
-from a helm hook Job, `<release>-bucket-init`, so neither a human nor a test harness has to (`backup-stack-tests` is
-deliberately consume-only):
+A remote's buckets are directories below the environment root (see "The environment root"), and the consumers above expect
+theirs to exist. This chart creates them from a `bucket-init` initContainer on the **backup plane's** Deployment, so
+neither a human nor a test harness has to (`backup-stack-tests` is deliberately consume-only):
 
-- **It talks to the remote directly**, `rclone mkdir <remote>:<bucket>`, using the same mounted `rclone.conf` and the same
-  pinned rclone image the planes run. It does **not** go through either S3 plane, so it does not depend on a plane being
-  up. That is also why it is a hook Job and not an initContainer: an initContainer on a plane's pod would wait on a Service
-  that pod itself has to answer.
-- **It is a `post-install,post-upgrade` helm hook** with `helm.sh/hook-delete-policy: before-hook-creation`, i.e. it
-  re-runs on every upgrade and replaces its previous run. `rclone mkdir` on an existing directory succeeds, so re-running
-  it on a healthy remote is a no-op, and nothing is ever deleted.
-- **It waits for its Secret, but not forever.** `rclone-bridge-config` is synced by Vault, which can lag the chart apply,
-  so the Job polls for `/config/rclone.conf` to appear and be non-empty; after ~100s (10 x 10s) it gives up. A failure - a
-  Secret that never syncs, or an `mkdir` the remote rejects - fails the hook Job, which is meant to be loud: check
-  `kubectl -n backup logs job/rclone-bridge-bucket-init` (the Job is kept until the next upgrade replaces it).
+- **It talks to the remote directly**, `rclone mkdir <remote>:<root>` and then `<remote>:<root>/<bucket>` per
+  `bucketInit.buckets` entry, using the same Vault-synced `rclone.conf` and the same pinned rclone image the planes run.
+  It does **not** go through either S3 plane: running inside the backup plane's own pod, dialing a plane would mean
+  waiting on a Service this pod has to answer.
+- **It creates the environment root first**, then one bucket below it per `bucketInit.buckets` entry, so a bucket can
+  never exist outside what the planes expose. A path it cannot create stops it with an error, not a warning.
+- **It runs on every backup pod start.** `rclone mkdir` on an existing directory succeeds, so re-running it is a no-op,
+  and nothing is ever deleted or overwritten.
+- **It is backup-plane only.** The data plane's claim is the one the admission-time restore decision refuses, so making
+  that plane's own start depend on bucket init would be the same deadlock in a smaller loop. The backup plane has no PVC,
+  and this initContainer mounts none either: only the Secret's read-only `rclone.conf` and the plane's writable working
+  copy (see "The config file at runtime").
+
+### Why not a post-sync hook Job
+
+It used to be one (`<release>-bucket-init`, `post-install,post-upgrade`), and that was the bootstrap cycle it could not
+break: the data plane's cache claim is admitted through the fail-closed restore decision, which reads the environment's
+restore index out of the Longhorn bucket through the backup plane - and that bucket did not exist yet, because the Job
+that creates it only runs **after** a sync that succeeds. A release whose claim is refused never reaches its post-sync
+hooks, so the bucket that would unblock it was never created. Deleting the Job was not enough on its own: the ordering
+had to invert, which is what an initContainer does. The buckets are now a precondition of the backup plane starting
+rather than a consequence of the sync finishing.
+
+**The accepted trade is eventual, not atomic, recovery.** Nothing here makes PVC admission wait for the bucket; a claim
+created in the window before `bucket-init` has run is refused exactly as before. What changes is that the window
+closes on its own:
+
+- A failed `bucket-init` fails the backup plane's pod, which kubelet restarts with its own backoff - the retry loop a
+  remote that is briefly unreachable, rate-limited or credential-lagging needs. The pod sits in `Init:CrashLoopBackOff`
+  for as long as that lasts, which is visible in `kubectl -n backup get pods` rather than silent.
+- The refused claim is retried by Argo CD on its own sync retry policy once the sync fails on it. Those retries are what
+  normally pick the claim up as soon as the buckets exist.
+- If the automatic retries have exhausted themselves by then, nothing is broken - the sync simply has to be started
+  again: re-sync (or `argocd app sync rclone-bridge`) after `bucket-init` has succeeded. Nothing is half-created; a
+  retried sync re-applies the same objects.
+
+A `bucket-init` that keeps failing without the pod ever starting is a real failure, not a retry in progress: read it and
+the pod's events, which is where the shell's own `could not create remote path ...` line shows up.
+
+```sh
+kubectl -n backup logs deploy/rclone-bridge-backup -c bucket-init
+kubectl -n backup describe pod -l app.kubernetes.io/name=rclone-bridge | grep -A 5 'Init Containers:'
+```
+
+It reads `rclone.conf` from the plane's writable working copy at `/config/rclone.conf`, seeding that copy from the
+read-only Secret mount at `/config-ro` when it is missing or empty - the same seeding `config-init` does, done in both
+places so valid credentials never depend on which init container the library happens to render first.
 
 Override it in the cluster's `configuration-data` overrides:
 
 ```yaml
 rcloneBridge:
   bucketInit:
-    enabled: true          # false drops the Job from the release
-    buckets:               # one top-level directory per consumer here
+    enabled: true          # false drops the initContainer from the backup plane
+    buckets:               # one bucket per consumer, each below the environment root
       - longhorn-backups
       - cnpg-backups
 ```
@@ -202,17 +279,21 @@ namespace `miura`, a ClusterRole/ClusterRoleBinding granting `get`/`list`/`watch
 decision by patching the Volume CR's `spec.fromBackup`), `patch` on PVCs, and an initially empty `restore-mappings`
 ConfigMap. The restore implementation itself is not part of this chart.
 
-The two things the scanner touches that a ClusterRole cannot scope are granted as separate, named `Role`s instead:
+The three things the scanner touches that a ClusterRole cannot scope are granted as separate, named `Role`s instead:
 
 | Role | Namespace | Grants |
 | --- | --- | --- |
 | `<release>-restore-scanner-state` | `restoreScanner.namespace` (`miura`) | `get`, `update` on the `restoreScanner.mappingsConfigMap` ConfigMap only |
 | `<release>-restore-scanner-backup-target` | `restoreScanner.longhornNamespace` (`longhorn-system`) | `get` on the `backup-target` `settings.longhorn.io` object only |
+| `<release>-restore-scanner-recurring-jobs` | `restoreScanner.longhornNamespace` (`longhorn-system`) | `get`, `list` on `recurringjobs.longhorn.io` only |
 
 - The state `Role` carries no `create` on purpose: the ConfigMap is this chart's object, and the scanner treats a missing
   one as a wiring error rather than provisioning it.
 - The `backup-target` `Setting` is read-only and only used as a fallback, when a completed `Backup` CR has no
   `status.url` yet and the restore URL has to be composed from the configured backupstore.
+- The `recurringjobs` `Role` is read-only and names no object: that read is how a volume's recurring-job labels are
+  resolved to the job that actually backs it up, so a job list the scanner cannot read is a run it refuses rather than
+  one that silently treats every claim as unbacked (see "Longhorn backup coverage" below).
 - `restoreScanner.longhornNamespace` is a hard contract with the scanner's own `LonghornNamespace` and with
   `longhornRecurringJobs.namespace`; all three name where Longhorn's CRs live.
 - With `restoreCSI.enabled`, a third Role (`<release>-restore-scanner-lease`) grants `get`/`create`/`update` on `leases` in
@@ -284,6 +365,23 @@ the function has been validated against a live staging create yet. It also
 **deletes nothing**: no wrapper is ever removed, adopted, overwritten or pointed somewhere else, and the `Retain` policy is
 what keeps a wrapper's deletion from touching the backup behind it.
 
+**Only a claim an enabled backup job selects gets new history.** A record's whole purpose is to refuse admission of a
+re-created claim until a backup of its previous volume exists, so recording a claim no job backs up would refuse it a
+fresh start for coverage it never had. The run therefore resolves each bound claim's Longhorn `Volume` labels against the
+enabled `task: backup` `RecurringJob`s in `restoreScanner.longhornNamespace` first: a group label or a per-job label counts
+only when it names a job that exists, is enabled and takes backups, the automatic `default` group is never enrollment,
+and a claim whose enrollment cannot be settled — a job or group a label names that resolves to nothing, a volume the
+cluster's `Volume` list does not hold, a volume two claims are bound through, a job list that cannot be read — fails the
+run before anything is written. That is the same reading `nix/scripts`' `staging-cluster-teardown` gate makes, so a claim
+the gate reports as unenrolled is one this run records nothing for.
+
+**No record is ever removed.** History is additive: a claim that stops being enrolled (its label removed, its job
+retired, or the claim re-created on a volume nothing backs up) keeps every generation and reference the index already
+holds, because a later re-creation of that name is still restored from them. Nothing prunes history for a claim that no
+longer exists either, and there is no reset of one claim's history: the index object is per environment, so a
+deliberately fresh start means deleting `restore-index-<environment>.json` from the backup target, which discards the
+history of every claim in that environment.
+
 The credentials are not in this chart. The reconciler signs its own requests against the Longhorn backup target with the same
 key pair Longhorn's `backupTargetCredentialSecret` uses, synced into namespace `miura` as `restore-csi-credentials`
 (`RESTORE_CSI_ACCESS_KEY_ID`/`RESTORE_CSI_SECRET_ACCESS_KEY`) by `k8s-resources/vault-config`'s `restore-csi` entry, which
@@ -334,8 +432,8 @@ kubectl get volumesnapshots,volumesnapshotcontents -A -l restore-csi.miura.io/ma
 kubectl -n miura logs -l serving.knative.dev/service=restore-scanner -c user-container --tail=100 \
   | grep -E 'restore-scanner: (legacy|csi)'
 
-# the index object itself, under the backup target's directory
-rclone --config rclone.conf cat gdrive:longhorn-backups/restore-index-staging-cluster.json | jq .
+# the index object itself, under the backup target's directory (the bucket below this environment's root)
+rclone --config rclone.conf cat gdrive:staging-cluster/longhorn-backups/restore-index-staging-cluster.json | jq .
 ```
 
 The tick's log line names each path and how it ended, e.g. `csi: outcome=completed lease=true index=true claims=N ready=N
@@ -374,32 +472,74 @@ require Longhorn's CRDs to exist first; that ordering is what the master-stack s
 this app wave `9`). Each job also carries `spec.name`, equal to its `metadata.name`: Longhorn 1.8's datastore validation
 rejects a `RecurringJob` whose `spec.name` is empty or differs from `metadata.name` (`invalid job Name empty`).
 
+### Per-cluster cadence and retention
+
+A cluster tightens the schedule in its own `master-stack` entry rather than in this chart, so the values above stay the
+default for every environment that says nothing. `staging-cluster` is the one that does: `frequent` every 8 hours
+keeping 2, `standard` daily keeping 3.
+
+```yaml
+longhornRecurringJobs:
+  groups:
+    frequent:
+      cron: "0 */8 * * *"
+      retain: 2
+    standard:
+      cron: "0 2 * * *"
+      retain: 3
+```
+
+**Lowering `retain` prunes backups.** It is a per-volume ceiling, not a floor: Longhorn deletes the oldest completed
+backups of a volume beyond the count as the job runs, so a cluster dropping from 14 to 3 loses those backups permanently
+the first time `longhorn-backup-standard` runs again. It also loses them as restore sources - the restore path can only
+restore a backup that still exists (see "Relationship to restore" below).
+
 ### Opting a volume in
 
-Put the group label on the volume - or on the PVC, whose `recurring-job-group.longhorn.io/*` labels Longhorn carries
-onto the volume it provisions:
+Put the labels on the volume, or on the PVC and let Longhorn carry them onto the volume it provisions. The PVC route
+needs **both** labels: Longhorn 1.7 synchronises a claim's recurring-job labels to its volume only when the claim also
+carries the marker `recurring-job.longhorn.io/source: enabled`. A claim carrying the group label without the marker is
+not synced, and a volume with no recurring-job label is never backed up - the coverage silently never happens, with no
+error anywhere to notice.
 
 ```yaml
 metadata:
   labels:
     recurring-job-group.longhorn.io/standard: enabled
+    recurring-job.longhorn.io/source: enabled
 ```
 
 - **No label means no backup, ever.** That is the intended default; nothing in this chart labels PVCs automatically.
 - `recurring-job-group.longhorn.io/<group>: enabled` attaches every job in that group.
   `recurring-job.longhorn.io/<job-name>: enabled` attaches one specific job by its `RecurringJob` name instead.
-- Label the PVC at creation. A label added to an already-provisioned volume's PVC does not retroactively reach the
-  volume: patch the `longhorn.io` `Volume` CR's labels instead (`kubectl -n longhorn-system label volumes.longhorn.io
-  <volume> ...`), or re-create the claim.
+  `recurring-job.longhorn.io/source` is the one key under that prefix that is not a job name: it is the
+  claim-to-volume sync marker both routes above need.
+- **`standard` is this chart's invariant default group**, and stays the daily group. `backup-stack-tests` labels its
+  scratch PVCs `--job-group standard`, so renaming that group breaks the harness as well as every claim already
+  carrying the label - and renaming a group leaves those claims pointing at a group with no jobs in it.
+- **Automatic enrolment is policy-owned, not chart-owned.** A PVC enrolment policy in
+  `k8s-resources/kyverno-policies` is what gives a newly created claim the default `standard` group and the source
+  marker it needs; that policy's own values decide whether a cluster runs it, and this chart renders neither label and
+  labels no claim itself. A claim that has to stay out of automatic enrolment carries the annotation
+  `miura.io/auto-enroll: "false"`, which means "do not enrol this claim" rather than "never back it up": a human who
+  adds the labels by hand still gets coverage.
+- **Nothing here re-labels a claim that already exists.** A policy sees objects created (or updated) from the moment
+  it is installed, so a claim created before that is not retroactively enrolled, and a label added to an
+  already-provisioned volume's PVC does not reach the volume either. Patch the `longhorn.io` `Volume` CR's labels
+  instead (`kubectl -n longhorn-system label volumes.longhorn.io <volume> ...`), or re-create the claim.
 - **Never** add these labels to the SeaweedFS bucket-data PVCs (`volume.dataDirs`) - a backup of that write-through
   cache is worthless and re-uploads the whole bucket on every tick. That guardrail is recorded in
-  `kubernetes/argocd/configuration-data/<cluster>/seaweedfs.yaml`.
+  `kubernetes/argocd/configuration-data/<cluster>/seaweedfs.yaml`, and staging's bucket-data claim there opts out of
+  automatic enrolment with the `miura.io/auto-enroll: "false"` annotation.
 
 ### Relationship to restore
 
 Opting out of backup is also opting out of restore: `restore-scanner` only restores from a completed backup of the
 volume the claim's name previously held, so a volume with no backup history is skipped rather than restored (see
-`functions/restore-scanner/miura.yaml` and the `backup-stack-tests` harness).
+`functions/restore-scanner/miura.yaml` and the `backup-stack-tests` harness). The CSI reconciler goes one step further and
+records no history at all for a claim an enabled backup job does not select, so an unbacked claim is admitted as fresh
+rather than refused; a claim that *is* enrolled is recorded as soon as it is observed, before its first backup completes,
+so recreating it while that backup is still missing is refused instead of provisioned empty.
 
 ### Overriding
 
@@ -420,6 +560,18 @@ longhornRecurringJobs:
 Group names are the label values, so renaming one (`standard` -> `daily`) means relabelling every opted-in PVC. Keep
 `standard` as the daily group: `backup-stack-tests` defaults to `--job-group standard`.
 
+### Render check
+
+`bash tests/render.sh` (Helm only, no cluster) asserts the parts of this contract a values or template edit can quietly
+break: both planes serving the environment root, the backup plane creating the root plus its buckets below it and the data
+plane NOT doing so (bucket init is backup-plane only), bucket init rendering nothing at all when `bucketInit.enabled` is
+false, no post-sync hook Job left in the release, an omitted, empty, traversal or multi-component root failing the render
+(see "The environment root" above), one `RecurringJob` per enabled group, each named `longhorn-backup-<group>` in both
+`metadata.name` and `spec.name`, each `task: backup` selecting its own group and running `concurrency: 1`, the chart's
+default cron and retention, a disabled group dropping only its own job, `longhornRecurringJobs.enabled: false` rendering
+none, and **no claim in the render carrying a recurring-job label**. It cannot check what Longhorn does with a claim's
+labels at runtime - the claim-to-volume sync marker is the README's and the claim author's business, not a template's.
+
 ## Runbook notes
 
 - **Killed uploads leave `.rclone_temp_*` objects behind, and they are hidden from listings.** rclone streams a write to a
@@ -428,7 +580,9 @@ Group names are the label values, so renaming one (`standard` -> `daily`) means 
   dry run first:
 
   ```sh
-  rclone --config rclone.conf delete gdrive:longhorn-backups --min-age 7d --include ".rclone_temp_*" --dry-run
+  rclone --config rclone.conf delete gdrive:staging-cluster/longhorn-backups --min-age 7d --include ".rclone_temp_*" --dry-run
+
+  (Paths are `<remote>:<root>/<bucket>` - see "The environment root", and substitute this cluster's root.)
   ```
 
   This is deliberately **not** automated anywhere: a `.rclone_temp_*` object younger than the longest upload in flight may
@@ -439,3 +593,7 @@ Group names are the label values, so renaming one (`standard` -> `daily`) means 
   delete a directory whose pod no longer exists - never a live one, which may be holding an un-uploaded object.
 - **A stalled bridge shows up as failed Longhorn/CNPG backups, not as a crash.** Check the plane that consumer uses:
   `kubectl -n backup logs deploy/rclone-bridge-backup`.
+- **A backup plane stuck in `Init:0/2` or `Init:CrashLoopBackOff` is bucket init failing.** `bucket-init` runs before
+  the plane's own container, so a remote it cannot reach holds the whole plane down - by design, since the consumers'
+  buckets have to exist before the plane's answers are useful. Read the init container's log rather than the plane's:
+  `kubectl -n backup logs deploy/rclone-bridge-backup -c bucket-init`. See "Bucket init" for the retry behaviour.

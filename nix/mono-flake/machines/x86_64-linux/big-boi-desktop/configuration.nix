@@ -69,6 +69,26 @@
   # directories, and only staging-cluster-teardown deletes them.
   kubernetesAdmin.stagingRke2.enable = true;
 
+  # Host half of the staging PVC restore audit (chart
+  # kubernetes/helm-charts/k8s-resources/pvc-restore-audit). The pod writes its ledger to
+  # /var/lib/staging-restore-audit as uid/gid 20001 over a hostPath, and
+  # staging-cluster-teardown deletes /var/lib/rancher/rke2 and /var/lib/longhorn but not that
+  # directory: the ledger is the expected-state record a post-teardown restore is audited
+  # against, so it has to outlive the cluster.
+  #
+  # The group's gid is the uid/gid the chart pins for the pod (20001), which is deliberately not
+  # a host uid. Mode 0770 with no age: the pod writes through the group, the host user below is a
+  # member so they can rename a ledger without root (renaming needs write on the directory, not
+  # on the file), and nothing here ever deletes the directory or its contents.
+  users.groups.staging-restore-audit = {
+    gid = 20001;
+    members = [ machine-config.username ];
+  };
+
+  systemd.tmpfiles.rules = [
+    "d /var/lib/staging-restore-audit 0770 root staging-restore-audit - -"
+  ];
+
   # `pi` group/user and `aidan`'s membership in it are now provisioned by
   # modules/roles/universal/_pi-user.nix (imported via universal-base.nix),
   # not per-host.

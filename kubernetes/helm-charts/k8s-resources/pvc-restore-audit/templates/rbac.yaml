@@ -1,0 +1,136 @@
+{{- if .Values.enabled }}
+  {{- $clusterRoleName := printf "%s-pvc-restore-audit" .Release.Name }}
+# Read-only everywhere, on purpose: the audit reports, it never repairs. Nothing here can patch a
+# claim, trigger a restore, delete a backup or write a record into the cluster, so a verdict it
+# disagrees with needs a human. Scope is spelled out rather than collapsed into one ClusterRole:
+# a claim and its snapshots are namespaced, a PV and a VolumeSnapshotContent are not, and a
+# Longhorn Backup/Snapshot CR lives in the Longhorn namespace, not this one.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .Chart.Name }}
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "pvc-restore-audit.labels" . | nindent 4 }}
+---
+# The audited claim, and the prepared VolumeSnapshot the restore decision points it at.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Chart.Name }}
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "pvc-restore-audit.labels" . | nindent 4 }}
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - persistentvolumeclaims
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - snapshot.storage.k8s.io
+    resources:
+      - volumesnapshots
+    verbs:
+      - get
+      - list
+      - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ .Chart.Name }}
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "pvc-restore-audit.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ .Chart.Name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Chart.Name }}
+    namespace: {{ .Values.namespace }}
+---
+# The backup a restore came from: Longhorn's Backup and Snapshot CRs, which record the volume, the
+# timestamp and the completion state the audit reports beside its own verdict. They are namespaced
+# (longhorn.io), so they cannot live in the ClusterRole below.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Chart.Name }}
+  namespace: {{ .Values.longhornNamespace }}
+  labels:
+    {{- include "pvc-restore-audit.labels" . | nindent 4 }}
+rules:
+  - apiGroups:
+      - longhorn.io
+    resources:
+      - backups
+      - snapshots
+    verbs:
+      - get
+      - list
+      - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ .Chart.Name }}
+  namespace: {{ .Values.longhornNamespace }}
+  labels:
+    {{- include "pvc-restore-audit.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ .Chart.Name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Chart.Name }}
+    namespace: {{ .Values.namespace }}
+---
+# The two cluster-scoped halves: the PV the claim is bound to (to read the volume handle and the
+# StorageClass actually in use) and the VolumeSnapshotContent behind the prepared snapshot (to see
+# which backup handle it names, and whether it reached readyToUse).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $clusterRoleName }}
+  labels:
+    {{- include "pvc-restore-audit.labels" . | nindent 4 }}
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - persistentvolumes
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - snapshot.storage.k8s.io
+    resources:
+      - volumesnapshotcontents
+    verbs:
+      - get
+      - list
+      - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $clusterRoleName }}
+  labels:
+    {{- include "pvc-restore-audit.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $clusterRoleName }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Chart.Name }}
+    namespace: {{ .Values.namespace }}
+{{- end }}

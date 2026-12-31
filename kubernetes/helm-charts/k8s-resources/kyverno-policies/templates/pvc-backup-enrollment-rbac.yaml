@@ -1,0 +1,18 @@
+{{- if index .Values "pvc-backup-enrollment" "enabled" }}
+# The read the backup-enrollment policy's class resolution needs. The CEL `resource`
+# library reads through the admission controller's own client, and Kyverno aggregates
+# every ClusterRole labelled `rbac.kyverno.io/aggregate-to-admission-controller: "true"`
+# into `kyverno:admission-controller`, so this grant reaches that controller without a
+# binding of its own. StorageClasses are cluster-scoped and read-only here: nothing this
+# policy does writes one. See this chart's README.md, "PVC backup enrollment contract".
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kyverno-pvc-backup-enrollment
+  labels:
+    rbac.kyverno.io/aggregate-to-admission-controller: "true"
+rules:
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["storageclasses"]
+    verbs: ["get", "list"]
+{{- end }}

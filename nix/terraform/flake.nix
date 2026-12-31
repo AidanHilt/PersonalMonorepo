@@ -10,7 +10,7 @@
     };
 
     personalMonorepo = {
-      url = "github:aidanhilt/PersonalMonorepo/project-rockhard/backup";
+      url = "github:aidanhilt/PersonalMonorepo/project-rockhard/backup-audit";
       flake = false;
     };
   };

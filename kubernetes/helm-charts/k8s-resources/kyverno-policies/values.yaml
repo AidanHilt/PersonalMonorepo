@@ -11,3 +11,15 @@ pvc-auto-restore:
   # The cluster-local Service of the Function that answers the question: in-cluster
   # DNS, no host, no TLS. No form of this call has been exercised live yet.
   endpoint: http://restore-decision.miura.svc.cluster.local/decide
+# Automatic Longhorn backup enrollment for a new claim. ON by default: a claim Longhorn
+# provisions joins the `standard` recurring-job group, which
+# `applications/rclone-bridge` (`longhornRecurringJobs.groups`) defines, so nothing has to
+# be labelled per claim. One claim opts out with the annotation
+# `miura.io/auto-enroll: "false"`; see this chart's README.md, "PVC backup enrollment
+# contract".
+#
+# Nothing may ever be added to Longhorn's `default` group: a volume with no recurring-job
+# label at all is picked up by that group, which would back up the very claim that opted
+# out here.
+pvc-backup-enrollment:
+  enabled: true

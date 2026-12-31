@@ -69,44 +69,88 @@
           # Filter to only directories
           imageNames = builtins.filter (name: (builtins.readDir imagesDir).${name} == "directory") imageDirs;
 
+          # values.nix is read textually by the flake and by
+          # sync-cog-packages, so it is always imported by path.
+          imageValues = name: import (imagesDir + "/${name}/values.nix");
+
+          # The base version of one image: its literal tag, or the version of
+          # the nixpkgs package it tracks.
+          baseVersionForImage =
+            imageName:
+            let
+              values = imageValues imageName;
+              hasTag = values ? tag;
+              hasVersionPackage = values ? versionPackage;
+              versionPackagePath = if hasVersionPackage then lib.splitString "." values.versionPackage else null;
+            in
+            if hasTag && hasVersionPackage then
+              throw "image ${imageName}: values.nix sets both 'tag' and 'versionPackage' — only one is allowed"
+            else if hasTag then
+              values.tag
+            else if hasVersionPackage then
+              if lib.hasAttrByPath versionPackagePath pkgs then
+                (lib.attrByPath versionPackagePath null pkgs).version
+              else
+                throw "image ${imageName}: versionPackage '${values.versionPackage}' not found in nixpkgs"
+            else
+              throw "image ${imageName}: values.nix must set either 'tag' or 'versionPackage' for ${imageName}";
+
+          # An image directory with a go.mod is a Go program: the flake builds
+          # it once here, so the image and the aggregate check share the same
+          # derivation, and `buildGoModule`'s checkPhase (`go test ./...`) is
+          # what makes the flake's check run the package's own tests. Such an
+          # image carries no module dependencies, which is why no vendor hash is
+          # needed and the build works without a module proxy.
+          goBackedImages = builtins.filter (
+            name: builtins.pathExists (imagesDir + "/${name}/go.mod")
+          ) imageNames;
+
+          goPackages = builtins.listToAttrs (
+            map (
+              name:
+              let
+                version = (imageValues name).tag or "dev";
+              in
+              {
+                inherit name;
+                value = pkgs.buildGoModule {
+                  pname = name;
+                  inherit version;
+                  src = imagesDir + "/${name}";
+                  subPackages = [ "." ];
+                  vendorHash = null;
+                  env.CGO_ENABLED = "0";
+                  ldflags = [
+                    "-s"
+                    "-w"
+                    "-X main.version=${version}"
+                  ];
+                };
+              }
+            ) goBackedImages
+          );
+
           # Build a docker image for each directory
           buildImageForDir =
             imageName:
             let
               imageDir = imagesDir + "/${imageName}";
-              tag = "${getTagForImage imageName system}";
-              values = import (imageDir + "/values.nix");
+              tag = "${baseVersionForImage imageName}-${system}";
+              values = imageValues imageName;
 
-              getTagForImage =
-                imageName: system:
-                let
-                  hasTag = values ? tag;
-                  hasVersionPackage = values ? versionPackage;
-
-                  versionPackagePath = if hasVersionPackage then lib.splitString "." values.versionPackage else null;
-
-                  baseVersion =
-                    if hasTag && hasVersionPackage then
-                      throw "image ${imageName}: values.nix sets both 'tag' and 'versionPackage' — only one is allowed"
-                    else if hasTag then
-                      values.tag
-                    else if hasVersionPackage then
-                      if lib.hasAttrByPath versionPackagePath pkgs then
-                        (lib.attrByPath versionPackagePath null pkgs).version
-                      else
-                        throw "image ${imageName}: versionPackage '${values.versionPackage}' not found in nixpkgs"
-                    else
-                      throw "image ${imageName}: values.nix must set either 'tag' or 'versionPackage' for ${imageName}";
-
-                  outputTag = "${baseVersion}-${system}";
-                in
-                outputTag;
-
-              # Import the default.nix which should return image config
-              imageConfig = import (imageDir + "/default.nix") {
-                inherit pkgs;
-                inherit (values) tag;
-              };
+              # Import the default.nix which should return image config.
+              # `goPackage` is only passed to images that have a go.mod, so an
+              # image whose default.nix takes just `{ pkgs, tag }` is never
+              # called with an unexpected argument.
+              imageConfig = import (imageDir + "/default.nix") (
+                {
+                  inherit pkgs;
+                  inherit (values) tag;
+                }
+                // lib.optionalAttrs (builtins.hasAttr imageName goPackages) {
+                  goPackage = goPackages.${imageName};
+                }
+              );
 
               fullImageName = "ghcr.io/aidanhilt/${imageName}";
             in
@@ -148,9 +192,10 @@
           # empty-output marker derivation whose real work happens in
           # buildInputs, so `nix build .#checks.<system>.agent-validate`
           # performs a REAL nix2container build of every image (not just an
-          # evaluation) and runs `statix`. Deliberately heavier than a
-          # lint-only check: this is the only automated proof that every
-          # image in `images/` still builds.
+          # evaluation), builds every Go-backed image with its own test suite
+          # (buildGoModule's checkPhase), and runs `statix`. Deliberately
+          # heavier than a lint-only check: this is the only automated proof
+          # that every image in `images/` still builds.
           #
           # That ATTRIBUTE name is fixed by the contract and must stay
           # `agent-validate`. The derivation it points at is deliberately
@@ -161,11 +206,13 @@
           # fixture references `checks` or this aggregate.
           #
           # `all`/`default` are excluded on purpose: they are `symlinkJoin`s
-          # of the per-image packages already listed here.
+          # of the per-image packages already listed here. `goPackages` are
+          # separate derivations from the image packages (the image copies the
+          # binary in), so they are listed explicitly to pull the tests in.
           aggregateCheck =
             pkgs.runCommand "aggregate-check"
               {
-                buildInputs = builtins.attrValues imagePackages ++ [ statix ];
+                buildInputs = builtins.attrValues imagePackages ++ builtins.attrValues goPackages ++ [ statix ];
               }
               ''
                 touch $out

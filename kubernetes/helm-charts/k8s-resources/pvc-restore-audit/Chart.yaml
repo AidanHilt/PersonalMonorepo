@@ -1,0 +1,6 @@
+apiVersion: v2
+name: pvc-restore-audit
+description: Audits whether the data a re-created staging claim came back with is the data it went in with, against a ledger kept outside the cluster
+type: application
+version: 0.0.1
+appVersion: "0.1.0"

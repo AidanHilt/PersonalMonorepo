@@ -12,47 +12,22 @@ permission:
   write: allow
   edit: allow
   bash:
-    # Default-deny: the subagent runs in an isolated worktree (see
-    # @gotgene/s/pi-subagents-worktrees, nix/agentic-ai-stack/config/agent/
-    # subagents-worktrees.json) and the ONLY command it may run is plain
-    # `agent-validate`, with no arguments, as stated in its plan file
-    # (/tmp/pi-agent-plans/IMPLEMENT-<n>.md) -- it does not author checks,
-    # run arbitrary project tooling, or explore the shell. That exact-match
-    # allow rule is NOT in this
-    # base template: agent-plan-create grants it on a per-dispatch COPY of
-    # this file (${agents_dir}/IMPLEMENT-1.md .. IMPLEMENT-10.md, one of a
-    # fixed 10-slot pool; see AGENTS.md's "Worktrees" section), so each
-    # dispatch only gets permission for its own command. Everything else
-    # needs an explicit allow below.
     "sudo *": deny
     "git *": allow
     "git push*": deny
     "kubectl apply *": deny
     "kubectl delete *": deny
     "kubectl exec *": deny
-    # Intentional delete permission. Rules are last-match-wins, so the
-    # broader "rm *"/"git rm *" allows must come *before* the narrower
-    # "rm -rf *" deny for the recursive-force case to still win.
     "rm *": allow
     "git rm *": allow,
     "for *": allow,
     "awk *": allow,
     "sed *": allow,
-    # Explicitly out of reach for this agent: fetching things directly is
-    # never allowed; staging a finished branch onto the user's branch is
-    # the main agent's job, after this agent's worktree is done.
+    "yamllint *": allow,
     "curl *": deny
     "wget *": deny
     "nix *": deny
-    "agent-stage*": deny
-  # Implementation-only skills (see extra-skills.nix,
-  # nix/agentic-ai-stack README "Agent skills" section): denied at the
-  # global/planner scope (permission.skill."*" = deny there) since the
-  # planner never writes code and shouldn't pay their description-token
-  # cost. Allowed here because this agent does. Shared skills
-  # (golang-design-patterns, golang-security, kubernetes-skill,
-  # nixos-managing) are already allowed at the global scope and inherited
-  # here unchanged -- no entry needed for those.
+    "agent-stage *": deny
   skill:
     "golang-code-style": allow
     "golang-data-structures": allow

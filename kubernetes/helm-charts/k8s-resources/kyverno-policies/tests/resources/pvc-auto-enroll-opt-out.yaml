@@ -1,0 +1,20 @@
+# Expectation: not mutated -- miura.io/auto-enroll: "false" opts this claim out, so it
+# keeps the group assignment it already carries and gains no label. Every other branch
+# of the policy reads a StorageClass from the cluster, which the offline CLI has no
+# cluster for.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: demo-opt-out
+  namespace: demo
+  annotations:
+    miura.io/auto-enroll: "false"
+  labels:
+    team: demo
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: longhorn
+  resources:
+    requests:
+      storage: 1Gi

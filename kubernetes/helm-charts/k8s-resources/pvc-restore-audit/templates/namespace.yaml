@@ -1,0 +1,18 @@
+{{- if .Values.enabled }}
+# Out of the mesh on purpose: this pod reads the API and writes two directories, and an injected
+# proxy would only add a second container holding the same claim and the same host directory. Both
+# designed opt-outs are set - this annotation, and "restore-audit" in the exclude list of
+# kyverno-policies' default-istio-injection - because ArgoCD's CreateNamespace=true can create the
+# namespace before this manifest is applied, and the policy only labels a namespace that does not
+# carry an istio-injection key yet.
+#
+# No Pod Security Admission labels: the baseline profile forbids hostPath volumes, and /audit is one.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ .Values.namespace }}
+  labels:
+    {{- include "pvc-restore-audit.labels" . | nindent 4 }}
+  annotations:
+    istio.io/injection-policy: "disabled"
+{{- end }}

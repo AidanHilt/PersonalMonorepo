@@ -247,6 +247,95 @@ helm template master-stack kubernetes/helm-charts/k8s-resources/master-stack \
   grep -A 12 'name: rclone-bridge$'
 ```
 
+### Child Application health: `waitForHealth`
+
+ArgoCD derives an Application's health from the resources it manages, and one
+of those resources can be another Application: `master-stack` renders the
+child Applications, so by default every child gates its parent's health whether
+or not anything is waiting for that child. A cluster's ArgoCD can narrow that
+with a health customization for the `argoproj.io` `Application` kind. Staging
+does, in the bootstrap ArgoCD manifest string that
+[`nix/mono-flake`](../../nix/mono-flake)'s
+`modules/roles/nixos/server/staging-rke2.nix` writes (that flake's
+IMPLEMENTERS.md describes it). Under that customization a child gates its
+parent only when it carries
+`miura.io/wait-for-health: "true"` (and then its reported health is what the
+parent sees, `Progressing` until it reports one); every other child reports
+`Healthy` to the parent without its own ArgoCD status changing, so an unrelated
+child cannot hold a later wave — Vault's, say — waiting on a cluster that is
+already usable.
+
+`main.yaml` renders that annotation from a per-entry `waitForHealth: true`:
+
+- a top-level entry is rendered from its group-merged values (`$appDetails`), so
+  a group `default` or per-item override can set it like any other key;
+- a `dependentApps` entry reads only its own key. It is deliberately never
+  inherited from the parent entry: opting a parent in must not opt its children
+  in, and a child opting in says nothing about the parent.
+
+The key is inert on a cluster whose ArgoCD has no such customization (every
+environment but staging today), so it is only worth setting where something
+actually waits on the parent. Staging sets it on `kyverno` and its
+`kyverno-policies` dependentApp, and nothing else.
+
+`helm lint` renders the chart's default values, where every app is disabled, so
+it exercises neither branch. Verify a change by rendering, as for
+`ignoreDifferences` above — the counts are the point, not the grep:
+
+```sh
+helm dependency build kubernetes/helm-charts/k8s-resources/master-stack
+# one annotation: the parent's key does not reach its dependentApps
+helm template master-stack kubernetes/helm-charts/k8s-resources/master-stack \
+  --set kyverno.enabled=true --set kyverno.waitForHealth=true |
+  grep -c 'miura.io/wait-for-health'
+# two: the child opts in on its own key
+helm template master-stack kubernetes/helm-charts/k8s-resources/master-stack \
+  --set kyverno.enabled=true --set kyverno.waitForHealth=true \
+  --set kyverno.dependentApps.kyverno-policies.waitForHealth=true |
+  grep -c 'miura.io/wait-for-health'
+```
+
+### Application sync retry
+
+Every Application `master-stack` generates carries the same
+`spec.syncPolicy.retry`, so a cluster rebuild whose dependents come up late
+keeps retrying past Argo CD's default five sync attempts instead of leaving the
+directly managed PVCs unsynced until someone syncs by hand:
+
+```yaml
+retry:
+  limit: 20
+  refresh: true
+  backoff:
+    duration: 5s
+    factor: 2
+    maxDuration: 5m
+```
+
+The policy is the `master-stack.syncRetry` helper in
+`master-stack/templates/_helpers.tpl`, included by all four Application
+branches — top-level and `dependentApps` in `templates/main.yaml`, and the same
+two in `templates/multihost.yaml`. It is deliberately not a values key: every
+top-level `values.yaml` key outside `main.yaml`'s excluded list renders as an
+Application, so a global `retry:`-style key would become one.
+
+`limit: 20` with `factor: 2` growing from 5 seconds and capped at 5 minutes per
+attempt is roughly 75 minutes of backoff in total plus however long the
+attempts themselves take — finite on purpose: a revision that is genuinely
+broken surfaces as a failed sync rather than being retried forever.
+`refresh: true` re-reads the chart, its values and the live state before each
+retry, so a retry that happens after a dependency or a Vault secret was fixed
+picks the fix up.
+
+`helm lint` cannot cover this (the default values enable nothing), so
+`master-stack/tests/render.sh` renders one Application from each of the four
+branches and asserts the retry fields and the `automated`/`syncOptions` block
+around them:
+
+```sh
+bash kubernetes/helm-charts/k8s-resources/master-stack/tests/render.sh
+```
+
 ## Gotchas
 
 - **Istio sidecar injection is default-on for every namespace.** The
@@ -276,7 +365,11 @@ helm template master-stack kubernetes/helm-charts/k8s-resources/master-stack \
   objects, which only mean anything on an injected proxy, and its chart already
   pins injection for its own pods (`sidecar.istio.io/inject`). Everything
   excluded above is a control plane whose webhooks kube-apiserver dials; a
-  gateway is data plane and wants the sidecar.
+  gateway is data plane and wants the sidecar. The one exclusion that is
+  neither is `restore-audit`, which
+  [`k8s-resources/pvc-restore-audit`](k8s-resources/pvc-restore-audit) asks for
+  because an injected proxy would be a second container holding that pod's
+  claim and its host-mounted ledger, with nothing to do.
 
 - **A CEL `ValidatingPolicy` matching `pods` also decides pod controllers.**
   Kyverno derives controller rules — `CronJob` included — from it, so it denies

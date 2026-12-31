@@ -1,16 +1,18 @@
 {{- include "bjw-s.common.loader.init" . }}
 
 {{/*
-  The per-plane rclone argument list. `serve s3 <remote>:` and the port are fixed (the Service names/ports are part of the
-  backup stack's contract); everything after that comes from the plane's values block.
+  The per-plane rclone argument list. `serve s3 <remote>:<root>` and the port are fixed (the Service names/ports are part of
+  the backup stack's contract, and the root is the environment's directory in the shared remote - see
+  templates/_helpers.tpl); everything after that comes from the plane's values block.
 */}}
 {{- define "rclone-bridge.args" -}}
   {{- $remote := .root.Values.rcloneBridge.remote }}
+  {{- $root := include "rclone-bridge.root" .root | trim }}
   {{- $plane := .plane }}
   {{- $cacheMode := toString $plane.vfsCacheMode -}}
 - serve
 - s3
-- {{ printf "%s:" $remote | quote }}
+- {{ printf "%s:%s" $remote $root | quote }}
 - --addr=:8080
 - {{ printf "--vfs-cache-mode=%s" $cacheMode | quote }}
   {{- if ne $cacheMode "off" }}
@@ -22,6 +24,8 @@
 
 {{/* Append the hardcoded settings */}}
 {{- define "rclone-bridge.hardcodedValues" -}}
+  {{- $backupImage := .Values.controllers.backup.containers.main.image -}}
+  {{- $bucketInit := .Values.rcloneBridge.bucketInit -}}
 controllers:
   data:
     containers:
@@ -55,9 +59,48 @@ controllers:
               secretKeyRef:
                 name: {{ .Values.rcloneBridge.configSecret }}
                 key: authKeyBackupPlane
+  {{- if $bucketInit.enabled }}
+    # Backup plane only: creating the buckets is what the consumers below it wait for, and the data plane's own pod
+    # cannot start before they exist (its claim is admitted by the restore decision, which reads the backup plane).
+    # The script is templates/bucket-init.yaml, gated on `rcloneBridge.bucketInit.enabled` here so a disabled bucket
+    # init leaves no container and no mount behind.
+    initContainers:
+      bucket-init:
+        # The same pinned image the plane running it uses, so the remote's credentials and any rclone behaviour cannot
+        # drift from the plane that reads the directories afterwards.
+        image:
+          repository: {{ $backupImage.repository }}
+          pullPolicy: {{ $backupImage.pullPolicy | default "IfNotPresent" }}
+    {{- /* An unset tag falls back to appVersion, which pins the same rclone release. */}}
+          tag: {{ toString ($backupImage.tag | default .Chart.AppVersion) | quote }}
+        command:
+          - /bin/sh
+        args:
+          - -c
+          - |-
+            {{- include "rclone-bridge.bucket-init-script" . | nindent 12 }}
+  {{- end }}
 persistence:
   config:
     name: {{ .Values.rcloneBridge.configSecret }}
+  {{- if $bucketInit.enabled }}
+    advancedMounts:
+      backup:
+        # Read-only SOURCE, the same one `config-init` seeds the working copy from: bucket-init seeds it too when the
+        # copy is missing, so it never depends on which init container renders first.
+        bucket-init:
+          - path: /config-ro
+            readOnly: true
+  {{- end }}
+  working-config-backup:
+  {{- if $bucketInit.enabled }}
+    advancedMounts:
+      backup:
+        # The writable working copy rclone reads and renews the Drive token into, so a token bucket-init refreshes is the
+        # one the plane's own process starts with.
+        bucket-init:
+          - path: /config
+  {{- end }}
 {{- end -}}
 
 {{- $_ := mergeOverwrite .Values (include "rclone-bridge.hardcodedValues" . | fromYaml) -}}

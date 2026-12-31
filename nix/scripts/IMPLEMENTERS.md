@@ -151,21 +151,27 @@ both colliding paths.
   exercises the real assembled code. The current harnesses
   (`scripts/agent/agent-plan-classify/test.sh`,
   `scripts/agent/agent-plan-create/test.sh`,
-  `scripts/agent/agent-slot-cleanup/test.sh` and
+  `scripts/agent/agent-slot-cleanup/test.sh`,
+  `scripts/agent/agent-command-run/test.sh` and
   `scripts/app-creator/app-creator-add-postgres-config/test.sh`) build
   temporary fixture trees with `mktemp -d`, and none of them calls Nix, Git,
   `agent-validate`, or a project formatter/linter: the classify harness only
   calls the classification/emission functions, the plan-create and
   slot-cleanup harnesses run the built script against a fixture agents dir
-  and a fixture plan dir, and the app-creator harness runs the built script
+  and a fixture plan dir, the command-run harness runs the built runner
+  against fixture command scripts in a fixture handoff directory and publishes
+  into a fixture inbox, and the app-creator harness runs the built script
   against a fixture values file below a throwaway
   `PERSONAL_MONOREPO_LOCATION`. Nothing a harness does touches live state: the
-  agents dir is redirected with `PI_CODING_AGENT_DIR` and the plan dir with
-  the `AGENT_PLAN_DIR` override both scripts honor, so the LIVE
+  agents dir is redirected with `PI_CODING_AGENT_DIR`, the plan dir with the
+  `AGENT_PLAN_DIR` override both scripts honor, and the command-run harness
+  redirects the handoff directory with `AGENT_COMMAND_DIR` and the message
+  inbox with `AGENT_MESSAGE_INBOX_DIR`, so the LIVE
   `/tmp/pi-agent-plans` (0600, owned by whoever dispatched) is never read,
-  written, displaced or removed by a build. Every harness therefore stays
-  runnable by a build user in a sandbox that has no access to another user's
-  files.
+  written, displaced or removed by a build, and neither are the live
+  `/tmp/pi-agent-commands` or `/tmp/pi-agent-messages`. Every harness therefore
+  stays runnable by a build user in a sandbox that has no access to another
+  user's files.
   Native Go `_test.go` discovery is **not** implemented: a Go leaf's
   tests have to be a `test.sh` harness too.
 - **Check dependency graph**: `leaves.<name>` never references a test;
@@ -237,9 +243,11 @@ both colliding paths.
     not a specific included lib, since substitution runs on the fully
     assembled text after `#include`s are already inlined).
   - **`PKG_`/`EXE_` are reserved prefixes**: any `${PKG_...}`/`${EXE_...}`
-    occurring in a script or lib's text is always treated as a package
-    reference, so a real environment variable with one of those prefixes
-    cannot be used in a script/lib that also uses this feature.
+    occurring in a script, lib or `test.sh`'s text is always treated as a
+    package reference, so a real environment variable with one of those
+    prefixes cannot be used in a script/lib that also uses this feature — and
+    neither can the pattern be written out as an example, comments included
+    (see the first entry under "Gotchas").
   - Substitution happens **at Nix eval time** on the fully assembled
     script text (`substitutePackages` in `flake.nix`, run on
     `assembleScript`'s output — `assembleScript` itself is unchanged and
@@ -359,7 +367,19 @@ and
 [`scripts/agent/agent-plan-create/test.sh`](scripts/agent/agent-plan-create/test.sh)
 and
 [`scripts/agent/agent-slot-cleanup/test.sh`](scripts/agent/agent-slot-cleanup/test.sh)
+and
+[`scripts/agent/agent-command-run/test.sh`](scripts/agent/agent-command-run/test.sh)
 for the examples so far.
+
+A **newly added** harness is not covered by the check that a dispatch runs on
+itself. Nix copies a local flake path out of a Git worktree by its tracked
+files only, so an untracked `test.sh` never reaches `builtins.readDir` and
+`hasTest` stays false for that leaf: the check that runs in the dispatch's
+worktree validates the leaf's `run.sh` and skips the harness it just added.
+(The harness is in the dispatch's `agent-validate` artifact `paths` -- that
+discovery is Git-based and does include untracked files -- but nothing builds
+it.) It is covered from the next run after it is staged, or immediately with
+`nix build .#checks.<system>.<name>-test`.
 
 ### Naming conventions
 
@@ -676,6 +696,41 @@ copy-paste, with the output left in a file the agent can read back.
   mode `0644` and readable by the agent, and appends a final
   `EXIT STATUS: <code> (wall time: <n>s)` line. It never edits the command
   script, always runs it with `bash`, and exits with the command's own status.
+- **Completion messages are the producer side of the Pi message inbox.** Once
+  the result file is complete, the runner publishes exactly ONE message into
+  `/tmp/pi-agent-messages`, the directory the Pi extension owns and watches:
+  every non-hidden regular file there is one message, its file name is the
+  message header and its UTF-8 contents are the body. The header is
+  `command-complete-<stem>-exit-<status>`, where `<stem>` is the result file's
+  name without `.out` and with everything unusable in a shared file name
+  collapsed to `-`; an occupied name gains an increasing numeric suffix
+  (`.1`, `.2`, ...), so a re-run adds a message instead of replacing one. The
+  body says the command completed, repeats its exit status and wall time, and
+  gives the exact result file path to read. Publication is announced on the
+  status lines.
+- **A message is never visible half-written, and never replaces another.** The
+  body is written in full to a hidden `/.message.XXXXXXXXXX` temporary file
+  inside the inbox itself, chmod'ed `0644` (readable by the pi user whatever
+  group it is in), then renamed into place with `mv -n` -- so a watcher only
+  ever sees non-hidden complete messages, and an existing message is never
+  overwritten. Every failure past the temporary file's creation removes it, so
+  a broken notification cannot leave an orphan in a watched directory.
+- **Notification is best-effort and never changes the outcome.** The extension
+  creates the inbox; this runner never does. A missing inbox, an unwritable
+  one, a write error or an exhausted suffix space prints a warning naming the
+  inbox, followed by the manual fallback (read the result file directly), and
+  the command's own exit status, review output and confirmation behaviour stay
+  exactly as they were. Nothing is published when the command does not run:
+  declining and every pre-execution failure exit ahead of the publication step.
+  Producers are trusted pi-group members; multiple sessions and missed
+  filesystem watch events are accepted limitations of the protocol, which is
+  why a published file is the whole message and its body is what to act on.
+- **Test-only directory overrides.** `AGENT_COMMAND_DIR` and
+  `AGENT_MESSAGE_INBOX_DIR` replace the two live `/tmp` directories, exactly as
+  `AGENT_PLAN_DIR` does for the plan-create and slot-cleanup harnesses: they
+  exist so `scripts/agent/agent-command-run/test.sh` can point both at a
+  throwaway `mktemp -d` tree, which a build user can read and write and the
+  live directories are not. Nothing else in the runner depends on them.
 - Both are dependency-light leaf scripts in the `agent` group (bash +
   coreutils only, no `${PKG_...}`/`${EXE_...}` placeholders), and neither needs
   mono-flake wiring: `modules/roles/universal/personal-development.nix`
@@ -683,6 +738,15 @@ copy-paste, with the output left in a file the agent can read back.
 
 ## Gotchas
 
+- **A placeholder-shaped example is substituted wherever it appears, comments
+  included.** `substitutePackages` regex-scans the fully assembled text of a
+  script, lib or `test.sh` harness, so literal `${PKG_<name>}`/`${EXE_<name>}`
+  written inside a comment (or a heredoc) is resolved as a real package
+  reference and fails evaluation with `refers to unknown package '<name>'` —
+  the reason `scripts/agent/agent-command-run/test.sh` once broke the whole
+  flake. Describe the feature without the braces when writing prose about it
+  ("declares no runtime dependencies"), never with an example that looks like
+  a real reference.
 - The `./` rewrite (see "How it works") only rewrites `./` where it
   starts a path token (after whitespace, a quote, `(`, or `=`) — but
   that's still a textual pattern match, not a real path parse, so
@@ -761,3 +825,63 @@ copy-paste, with the output left in a file the agent can read back.
   either file. More generally, existing scripts may predate current
   conventions — bring a script into compliance when you're already
   touching it, rather than as a drive-by change.
+
+## The staging teardown's backup gate
+
+`staging-cluster-teardown` is not only a helper caller: before it stops
+anything it runs a fail-closed backup gate over the cluster it is about to
+delete. The contract — what counts as enrolled, what the gate writes, what it
+refuses, and what a pass does not mean — is
+[`scripts/staging-cluster-teardown/README.md`](scripts/staging-cluster-teardown/README.md).
+Its one way past the gate is `--skip-backup`, an explicit opt-in that skips the
+backup, the restore index, the wrapper pair and the audit ledger and nothing
+else: the status check and the identity check still run, and a failed gate is
+never converted into a skip. The flag is a bare token on purpose — the shared
+`args-and-help` parser sets a flag whatever value a `--long=value` spelling
+carries, so the script refuses every valued spelling of its own before parsing
+rather than let `--skip-backup=false` read as consent.
+
+The gate is not the first thing asked of the host. The helper's read-only
+`status` subcommand runs before it and before a kubeconfig is needed, and its
+answer decides whether the run has anything to do: only a server that is not up,
+no leftover rke2 process and neither data directory present lets the run exit 0
+as "already torn down", and only a server that is up lets it reach the gate. A
+stopped server with data left, an unreadable answer, or a helper predating the
+subcommand ends the run with nothing stopped and nothing deleted. The helper's
+classification is in `nix/mono-flake`'s `staging-rke2.nix`; its own fixture runs
+that exact body against stubs.
+
+Five properties of the gate matter when changing it:
+
+- **The cluster is identified by the machine, not by a name.** The gate's first
+  step asks the host at `--target`, over ssh, for the names it answers to and the
+  addresses it holds; the context's API server host has to be exactly one of those,
+  and the node has to agree from its own end. No name is shortened, given a domain
+  or resolved into another to make a pair match, so the aliases accepted are only
+  the ones the machine reports about itself. See the README's "Identity".
+- **Nothing is stopped before the gate returns 0.** The helper's `stop` and
+  `teardown` are reachable only after it, and every failure path exits without
+  them; the `test.sh` harness asserts exactly that on every failing case. With
+  `--skip-backup` the gate is not reached at all, but the status and identity
+  checks before it still are, so that flag removes the backup proof and never
+  the identification of what is being destroyed.
+- **One 30-minute deadline.** Every wait draws on
+  `remaining_seconds`, so no single step can extend the budget. The harness
+  shortens it with `STAGING_CLUSTER_TEARDOWN_GATE_DEADLINE` and the poll cadence
+  with `STAGING_CLUSTER_TEARDOWN_POLL_INTERVAL`; neither knob changes what is
+  checked. An index read that does not parse is retried inside that budget, never
+  accepted and never granted time of its own; a document that parses but does not
+  describe this environment and this backup stays fatal on the first read.
+- **The gate never infers anything.** It runs each enrolled `RecurringJob`
+  through the `Job` it clones from that job's own `CronJob`, then requires the
+  `Backup` CR that run produced, reading every field it relies on back off the
+  object; an older, a concurrent or another run's backup can never satisfy it.
+  It writes no `Snapshot` or `Backup` CR, and no `RecurringJob` label either: the
+  attribution a backup carries is Longhorn's own.
+- **Its Longhorn and restore-path vocabulary comes from the repository, not from
+  memory**: the enrollment labels from
+  `kubernetes/helm-charts/applications/rclone-bridge/README.md`, the index schema
+  and wrapper labels from `functions/restore-scanner/internal/{restoreindex,
+csireconcile}`, and the ledger shape from
+  `nix/custom-images/images/pvc-restore-audit/internal/ledger`. A field that
+  changes there changes what the gate asserts.

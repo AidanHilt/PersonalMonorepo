@@ -17,6 +17,9 @@ metadata:
       {{- if $appDetails.syncOptions }}
     argocd.argoproj.io/compare-options: "{{ $appDetails.syncOptions }}"
       {{- end }}
+      {{- if $appDetails.waitForHealth }}
+    miura.io/wait-for-health: "true"
+      {{- end }}
 spec:
   project: default
       {{- with $appDetails.ignoreDifferences }}
@@ -64,6 +67,7 @@ spec:
     automated:
       prune: true
       selfHeal: true
+    {{- include "master-stack.syncRetry" $ | nindent 4 }}
     syncOptions:
       - CreateNamespace=true
       {{- if $appDetails.serverSideApply }}
@@ -89,6 +93,9 @@ metadata:
           {{- end }}
           {{- if $syncOptions }}
     argocd.argoproj.io/compare-options: "{{ $syncOptions }}"
+          {{- end }}
+          {{- if $subApp.waitForHealth }}
+    miura.io/wait-for-health: "true"
           {{- end }}
 spec:
   project: default
@@ -147,6 +154,7 @@ spec:
     automated:
       prune: true
       selfHeal: true
+    {{- include "master-stack.syncRetry" $ | nindent 4 }}
     syncOptions:
       - CreateNamespace=true
           {{- if $subApp.serverSideApply }}

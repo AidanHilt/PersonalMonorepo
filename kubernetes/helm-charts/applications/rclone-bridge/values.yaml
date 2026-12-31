@@ -11,13 +11,20 @@
 # to the pod's local cache", which is unusable for WAL-acknowledgement durability.
 #================================================================================================================================================
 rcloneBridge:
-  # The rclone remote (a section heading in rclone.conf) both planes serve. Bucket names are the remote's top-level
-  # directories, so `s3://longhorn-backups@local/` resolves to the `longhorn-backups` directory in this remote.
+  # The rclone remote (a section heading in rclone.conf) both planes serve. Bucket names are the top-level directories of
+  # this remote's `root` below, so `s3://longhorn-backups@local/` resolves to `<root>/longhorn-backups` in this remote.
   #
   # Only the NAME lives here: rclone.conf is written by the vault-config entry that this Secret is synced from
   # (k8s-resources/vault-config's `rclone-bridge` entry, `data.rclone.conf`), never by this chart, so that section's
   # heading has to match this value.
   remote: gdrive
+  # The environment's OWN root directory inside that remote. Both planes serve `<remote>:<root>` and bucket-init creates
+  # every bucket below it, so the consumers' bucket names stay as they are while each environment's data sits in its own
+  # directory of the ONE shared Drive remote. There is deliberately NO default: a value here would be one root shared by
+  # every environment, so an omitted, empty, traversal (`..`) or multi-component (`a/b`) root fails the render
+  # (templates/_helpers.tpl). Each cluster sets its own in its `configuration-data` - `staging-cluster` uses
+  # `staging-cluster`. Changing it moves nothing: existing objects simply stop being listed - see the README.
+  root: ""
   # Secret (sync'd out of Vault by k8s-resources/vault-config's VaultStaticSecret, never created by this chart) holding:
   #   rclone.conf        - the remote's credentials (OAuth client id/secret + token JSON), mounted read-only at /config-ro
   #                        as the SOURCE for each plane's writable /config working copy (see `persistence` below)
@@ -25,22 +32,27 @@ rcloneBridge:
   #   authKeyBackupPlane - the SigV4 auth-key CSV the backup plane accepts
   configSecret: rclone-bridge-config
   #--------------------------------------------------------------------------------------------------------------------------------------------
-  # Bucket init: the consumers' backup buckets are top-level directories in the remote, so something has to create them.
-  # This release does, from a helm post-install/post-upgrade hook Job (templates/bucket-init.yaml,
-  # `<release>-bucket-init`) that runs `rclone mkdir` for each name below DIRECTLY against the remote (`<remote>:<bucket>`,
-  # never through one of the S3 planes).
+  # Bucket init: the consumers' backup buckets are top-level directories in the environment's root, so something has to
+  # create them. The BACKUP plane's Deployment does, from a `bucket-init` initContainer (script in templates/bucket-init.yaml,
+  # rendered by templates/common.yaml) that runs `rclone mkdir` for the root and for each name below DIRECTLY against the
+  # remote (`<remote>:<root>/<bucket>`, never through one of the S3 planes: it runs inside this pod, so dialing a plane
+  # would be waiting on a Service this pod has to answer).
   #
-  # A hook Job rather than an initContainer on the planes on purpose: an initContainer would run inside the pod whose own
-  # Service has to answer the request, so it could never succeed.
+  # An initContainer rather than a post-sync hook Job because the buckets are a precondition of the failure it would have
+  # to fix: the fail-closed restore decision will not admit the data plane's claim until the Longhorn bucket it reads the
+  # restore index from exists, and a sync that cannot admit that claim never reaches a post-sync hook. As a precondition of
+  # the backup plane's start, the same `mkdir` runs before anything else can need it, and kubelet retries a failing init
+  # container with its own backoff, which is the retry loop a remote that is briefly unreachable needs.
   #
-  # `mkdir` on an existing directory is a no-op, so every upgrade re-running this is safe. `buckets` is a plain list, so a
-  # cluster can add its own consumer's bucket (or drop one) in its `configuration-data` overrides; `enabled: false`
-  # removes the Job from the release entirely.
+  # Backup plane only on purpose: the data plane is the plane whose claim the decision refuses, so making its own start
+  # depend on bucket init would be the same cycle in a smaller loop. `mkdir` on an existing directory is a no-op, so every
+  # pod start re-running this is safe. `buckets` is a plain list, so a cluster can add its own consumer's bucket (or drop
+  # one) in its `configuration-data` overrides; `enabled: false` removes the container from the release entirely.
   #--------------------------------------------------------------------------------------------------------------------------------------------
   bucketInit:
     enabled: true
     # One entry per consumer: Longhorn's `backupTarget` and CNPG's `barmanObjectStore` destinationPath both name a
-    # top-level directory in this remote.
+    # bucket below the environment root.
     buckets:
       - longhorn-backups
       - cnpg-backups
@@ -133,7 +145,8 @@ restoreCSI:
 #
 # A Longhorn backup target on its own backs nothing up: a volume is only included when a RecurringJob applies to it, and
 # that is decided by the label `recurring-job-group.longhorn.io/<group>: enabled` on the volume (or on the PVC, whose
-# recurring-job labels Longhorn carries onto the volume it provisions). Nothing here labels anything automatically:
+# recurring-job labels Longhorn 1.7 carries onto the volume it provisions only when the PVC also carries the
+# `recurring-job.longhorn.io/source: enabled` marker). Nothing here labels anything automatically:
 # coverage is opt-in per PVC, so the SeaweedFS bucket-data PVCs stay out of it by default (see the guardrail in
 # kubernetes/argocd/configuration-data/<cluster>/seaweedfs.yaml). A PVC with no such label is never backed up, and the
 # restore-scanner treats "no completed backup of the previous volume" as do-not-restore - opting out of backup is
@@ -274,6 +287,8 @@ controllers:
     # the library's deployment validation.
     strategy: Recreate
     # Same seeding initContainer as the data plane, against this plane's own `working-config-backup` working copy.
+    # The `bucket-init` initContainer below is NOT here: templates/common.yaml renders it from `rcloneBridge.bucketInit`,
+    # because its script is built from the configured bucket list and values.yaml cannot template that.
     initContainers:
       config-init:
         image:
@@ -373,7 +388,8 @@ persistence:
   # READ-ONLY SOURCE, mounted at /config-ro (never at /config): rclone renews the Drive OAuth access token at runtime and
   # saves it back to its config file, so a read-only rclone.conf cannot be the file rclone actually uses. `main` reads the
   # writable copy below and `config-init` seeds it from here; see the README's "config file at runtime" note for the
-  # continuity guarantee and its limits.
+  # continuity guarantee and its limits. The backup plane's `bucket-init` mounts it at the same path as the fallback source
+  # for its own seeding (templates/common.yaml).
   config:
     enabled: true
     type: secret
@@ -397,6 +413,10 @@ persistence:
   # file. Seeded by the plane's `config-init` initContainer only when missing, so a container restart reuses the newest
   # saved token. It does NOT survive pod deletion - a recreated pod starts again from the Vault-synced token (the
   # Vault-synced Secret also keeps being rewritten by VSO; nothing here writes back to Vault).
+  #
+  # The backup plane's `bucket-init` (templates/common.yaml, `rcloneBridge.bucketInit`) mounts this SAME working copy and
+  # seeds it the same way, so whichever of the two init containers starts first leaves a usable credential behind for the
+  # other and for `main`.
   working-config-data:
     enabled: true
     type: emptyDir

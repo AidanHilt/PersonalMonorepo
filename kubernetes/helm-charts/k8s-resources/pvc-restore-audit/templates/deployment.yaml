@@ -1,0 +1,112 @@
+{{- if .Values.enabled }}
+# One pod, replaced rather than rolled: the claim is ReadWriteOnce and /audit is one host directory,
+# so a RollingUpdate would be a second writer of the same ledger (and would stall on the claim
+# instead of starting). `Recreate` also means a restart cannot interleave a reader with a writer.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Chart.Name }}
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "pvc-restore-audit.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "pvc-restore-audit.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "pvc-restore-audit.selectorLabels" . | nindent 8 }}
+      annotations:
+        # Belt and braces with the namespace opt-out: a proxy here would hold the same claim and
+        # the same host directory as a second container with nothing to do.
+        sidecar.istio.io/inject: "false"
+    spec:
+      serviceAccountName: {{ .Chart.Name }}
+      # The audit reads the API, so the token is not optional; it is stated rather than inherited.
+      automountServiceAccountToken: true
+  {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+  {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: {{ .Values.uid }}
+        runAsGroup: {{ .Values.gid }}
+        # The claim is handed over to this gid, so the non-root process can write /data on first
+        # mount, including over a volume restored from a backup that was written as another uid.
+        fsGroup: {{ .Values.gid }}
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: audit
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # `/bin/pvc-restore-audit serve|verify`: `serve` is the long-running auditor this
+          # Deployment runs; `verify` is the one-shot inspection a human runs in this container
+          # (`kubectl exec`) and is never scheduled. See README.md.
+          command:
+            - /bin/pvc-restore-audit
+          args:
+            - serve
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: PVC_NAME
+              value: {{ .Values.claim.name | quote }}
+            - name: LONGHORN_NAMESPACE
+              value: {{ .Values.longhornNamespace | quote }}
+            - name: RECURRING_JOB
+              value: {{ .Values.recurringJob | quote }}
+            - name: DATA_DIR
+              value: {{ .Values.dataDir | quote }}
+            - name: AUDIT_DIR
+              value: {{ .Values.auditDir | quote }}
+            # Both bounds are base-10 integers. Helm decodes every number in a values file
+            # through encoding/json, so `maxDataBytes` arrives as a float64 and a bare `quote`
+            # renders it as `6.7108864e+07`, which the audit's strconv.ParseInt rejects.
+            - name: MAX_DATA_BYTES
+              value: {{ printf "%.0f" (float64 .Values.maxDataBytes) | quote }}
+            - name: MAX_AUDIT_BYTES
+              value: {{ printf "%.0f" (float64 .Values.maxAuditBytes) | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            # /data and /audit are the only places this process is meant to write. /tmp is an
+            # emptyDir so an image that needs a scratch file still runs with a read-only root.
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: {{ .Values.uid }}
+            runAsGroup: {{ .Values.gid }}
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: {{ .Values.dataDir }}
+            - name: audit
+              mountPath: {{ .Values.auditDir }}
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ .Values.claim.name }}
+        # The ledger: the one artifact of this chart a teardown does not delete. Provisioned by
+        # NixOS (group gid {{ .Values.gid }}, mode 0770) on the staging node.
+        - name: audit
+          hostPath:
+            path: {{ .Values.hostPath }}
+            type: {{ .Values.hostPathType }}
+        - name: tmp
+          emptyDir: {}
+{{- end }}

@@ -153,6 +153,39 @@ subjects:
   - kind: ServiceAccount
     name: {{ $serviceAccountName }}
     namespace: {{ $namespace }}
+---
+# Enrollment: the scanner resolves a volume's recurring-job labels to the job that
+# actually backs it up, so a claim no job selects is never given history the
+# fail-closed decision would then refuse to restore. Read-only, and only in the
+# namespace those jobs live in, because a job list it cannot read is one it cannot
+# resolve coverage against.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $clusterRoleName }}-recurring-jobs
+  namespace: {{ .Values.restoreScanner.longhornNamespace }}
+rules:
+  - apiGroups:
+      - longhorn.io
+    resources:
+      - recurringjobs
+    verbs:
+      - get
+      - list
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $clusterRoleName }}-recurring-jobs
+  namespace: {{ .Values.restoreScanner.longhornNamespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $clusterRoleName }}-recurring-jobs
+subjects:
+  - kind: ServiceAccount
+    name: {{ $serviceAccountName }}
+    namespace: {{ $namespace }}
   {{- if .Values.restoreCSI.enabled }}
 ---
 # The lease that keeps overlapping CSI runs apart. `create` cannot be restricted by `resourceNames` (the API server does not

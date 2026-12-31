@@ -1,0 +1,78 @@
+# The staging PVC restore audit: one Longhorn claim mounted at `/data`, one host directory
+# mounted at `/audit`, and a process that keeps the only record of what that claim's data is
+# expected to look like somewhere a staging teardown cannot reach. `staging-cluster-teardown`
+# deletes /var/lib/rancher/rke2 and /var/lib/longhorn, never /var/lib/staging-restore-audit, so
+# a cluster wipe keeps the ledger and the backup store but loses every volume.
+#
+# A re-created claim comes back under the same name, and the cluster's own
+# `MutatingPolicy/pvc-auto-restore` binds it to the snapshot prepared for its previous volume.
+# The audit is what answers the question that leaves: is the data that came back the data that
+# went in. See README.md in this directory before enabling this anywhere.
+#
+# OFF by default. Only `configuration-data/staging-cluster/master-stack.yaml` turns it on.
+enabled: false
+# The chart names its own namespace rather than reading `.Release.Namespace`, so the exclude
+# list in kyverno-policies ("restore-audit") and the ArgoCD destination namespace cannot drift
+# from the namespace the objects land in.
+namespace: restore-audit
+image:
+  # Released separately from this chart; nothing builds it here. A sync against a cluster that
+  # cannot pull it leaves the pod in ImagePullBackOff, which is the intended loud failure.
+  repository: ghcr.io/aidanhilt/pvc-restore-audit
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+# Every process runs as this uid/gid and the claim is handed over with this fsGroup. 20001 is
+# not a host uid on the staging node: /var/lib/staging-restore-audit is group-owned by the host
+# group of the same gid, which is what lets this non-root process write the ledger and the host
+# user rename it without root. See nix/mono-flake/machines/x86_64-linux/big-boi-desktop.
+uid: 20001
+gid: 20001
+claim:
+  # Fixed on purpose: the restore decision and the snapshot prepared for a volume are keyed on
+  # namespace/name, so a re-created claim only gets its own history back under the same name.
+  name: pvc-restore-audit-data
+  # Empty means the cluster's default StorageClass (Longhorn in every cluster here). An
+  # explicit class has to be the one the claim was first created with: the restore decision
+  # compares the class a create names against the one the claim's history was recorded under.
+  storageClass: ""
+  size: 1Gi
+  # The audit's volume is backed up only because this group label is on the claim, together with the
+  # `recurring-job.longhorn.io/source: enabled` marker the template renders beside it: Longhorn 1.7
+  # carries a claim's recurring-job labels onto the volume it provisions only when that marker is
+  # present, so the group label alone would be inert. Staging's `frequent` group is
+  # `longhorn-backup-frequent` (every 8 hours, keeping 2); the job itself belongs to
+  # `applications/rclone-bridge` (`longhornRecurringJobs`), and this chart never creates one.
+  recurringJobGroup: frequent
+longhornNamespace: longhorn-system
+# The RecurringJob this claim's group resolves to, which the audit reports against so a claim
+# grouped to a schedule nobody runs cannot look healthy.
+recurringJob: longhorn-backup-frequent
+dataDir: /data
+auditDir: /audit
+# The host half, provisioned by NixOS and mounted read-write at `auditDir`. `Directory` rather
+# than `DirectoryOrCreate` is deliberate: a DirectoryOrCreate one is created root-owned and
+# 0755, which this non-root process cannot write, so a missing host directory has to fail the
+# pod's start loudly instead of silently producing an audit that records nothing.
+hostPath: /var/lib/staging-restore-audit
+hostPathType: Directory
+# Both are bounds on what one run will read, not truncation points: a journal or ledger larger
+# than its bound is reported and nothing is written for it (fail-closed), because a partial
+# scan that passed would say the data is intact without having read it.
+#
+# The audit keeps the authoritative journal on the host path and a record-for-record mirror of it
+# on the claim, so the host bound has to carry a second copy of what the claim's bound carries,
+# plus the ledger, the marker and one archive per recovery. The mirror stops at maxDataBytes
+# first, so the journal is bounded by the smaller of the two.
+maxDataBytes: 67108864
+maxAuditBytes: 100663296
+# Staging is a single-node RKE2 cluster on this host. The pod is pinned anyway, so an audit
+# that ever failed to start reports "no node matches" instead of landing on a node whose
+# host directory is not the ledger.
+nodeSelector:
+  kubernetes.io/hostname: big-boi-desktop
+resources:
+  requests:
+    cpu: 10m
+    memory: 32Mi
+  limits:
+    memory: 128Mi

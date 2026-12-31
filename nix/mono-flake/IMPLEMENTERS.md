@@ -154,6 +154,21 @@ discovers and builds every host.
   `mkForce`d off for the CUDA child. The user-facing side (base URL, alias,
   first-request model pull) is in the README's "Local model server"
   section.
+- `roles/nixos/server/staging-rke2.nix` (the staging cluster's install knob —
+  see the README's "Staging cluster" section) carries two things sliced back out
+  by `flake.nix` and run by fixtures below: the helper script's read-only
+  `status` classification, between `rke2-status: begin`/`end`, and ArgoCD's
+  `resource.customizations.health.argoproj.io_Application`, as Lua inside the
+  bootstrap `HelmChart` manifest string it writes. Under it a child
+  `Application` gates its parent's health only when it carries
+  `miura.io/wait-for-health: "true"` (reporting `Progressing` until the child
+  reports health); every other child reports `Healthy` to the parent and never
+  holds a later sync wave, while keeping its own ArgoCD status. The annotation
+  is rendered by `master-stack`'s per-entry `waitForHealth` — see
+  [kubernetes/helm-charts/IMPLEMENTERS.md](../../kubernetes/helm-charts/IMPLEMENTERS.md).
+  No other cluster installs that customization, so there the annotation is
+  inert metadata. The `staging-application-health` fixture (see "Checks"
+  below) runs that body against stub Applications.
 - Darwin hosts import `roles/darwin/darwin-universal.nix` plus a
   "flavor" module (`personal.nix` or `work.nix`) that adds
   machine-specific packages/Homebrew casks/etc. The casks every Mac gets
@@ -408,6 +423,30 @@ directly with `nix build .#checks.<system>.<name>`:
   tab-indented defaults, which is the same file the `lua` `FORMAT` profile in
   `nix/scripts`' `agent-format` picks up. Keep it tracked: it is what makes the
   fixture and the formatter agree.
+- `staging-application-health` — runs the staging cluster's ArgoCD
+  `Application` health customization against stub Applications: an annotated
+  child's reported health reaches its parent, an unannotated one reports
+  `Healthy` and keeps its own status. The body is Lua embedded in the
+  bootstrap-manifest string in
+  `modules/roles/nixos/server/staging-rke2.nix`, so nothing else in this flake
+  (or `nix/scripts`) would ever run it; `flake.nix`'s
+  `stagingApplicationHealthLua` slices it back out between the
+  `application-health: begin`/`end` comment markers that file carries. The
+  indentation of the manifest is left in place, since Lua ignores it — that is
+  also why the whole body is indented to the YAML block's column in that file.
+- `staging-rke2-helper-status` — runs the staging cluster's helper `status`
+  classification, which `nix/scripts`' `staging-cluster-teardown` asks before a
+  kubeconfig or its backup gate: `absent` (server not up, no leftover rke2
+  process, neither data directory present), `present` (server up, or on its way
+  up or down), `incomplete` (everything else). The body is shell embedded in the
+  helper script in `modules/roles/nixos/server/staging-rke2.nix`, where nothing
+  else in this flake (or `nix/scripts`) would ever run it; `flake.nix`'s
+  `stagingRke2HelperStatus` slices it back out between the `rke2-status:
+  begin`/`end` comment markers, and the fixture runs it against stub
+  `systemctl`/`pgrep` binaries and fixture directories. It takes its service
+  name, both data-directory paths and its `pgrep` as arguments for exactly that
+  reason. The one case a Nix build has and the host's root run does not — a
+  directory this user may not search — is skipped where the lock does not hold.
 - `helmfmt` — `pkgs.callPackage ./packages/helmfmt.nix { }`. `helmfmt` is
   consumed via `callPackage` rather than an overlay (see "Directory layout"
   above), so nothing else in this flake realizes it; this fixture is what

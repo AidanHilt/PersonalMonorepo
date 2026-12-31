@@ -38,12 +38,21 @@ nix run .#it-tools.copyToDockerDaemon
 This only builds for your native system — cross-building isn't part of
 the local workflow.
 
+## Images
+
+| Image | Kind | What it is |
+| --- | --- | --- |
+| `it-tools` | package-versioned | it-tools behind nginx |
+| `transmission` | package-versioned | Transmission daemon |
+| `pvc-restore-audit` | self-versioned | cross-cluster Longhorn PVC restore audit (see its [README](images/pvc-restore-audit/README.md)) |
+
 ## Adding an image
 
 Copy an existing directory under `images/` (needs a `default.nix` and a
-`values.nix`), then adjust its contents. No manual registration step is
-required: `cog.toml` is kept in sync automatically by a pre-commit hook
-and CI (see
+`values.nix`), then adjust its contents. A Go program needs a `go.mod` as
+well; the flake builds it and passes it to `default.nix` as `goPackage`. No
+manual registration step is required: `cog.toml` is kept in sync
+automatically by a pre-commit hook and CI (see
 [nix/scripts/scripts/sync-cog-packages/README.md](../scripts/scripts/sync-cog-packages/README.md)).
 
 ## More

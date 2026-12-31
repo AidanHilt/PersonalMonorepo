@@ -84,6 +84,7 @@ in
     linux-builder = {
       enable = true;
       ephemeral = false;
+      config.boot.binfmt.emulatedSystems = [ "x86_64-linux" ];
       supportedFeatures = [
         "kvm"
         "benchmark"
