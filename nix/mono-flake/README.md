@@ -500,9 +500,10 @@ interactively, so it is not in the repo):
    `secrets.nix` grants the file to `user-machines`, and
    `modules/roles/universal/personal-development.nix` declares
    `age.secrets.llama-server-key`, so each host decrypts it to
-   `/run/agenix/llama-server-key` at boot. The launchers in `nix/scripts`
-   read that file for `LLAMA_API_KEY`; big-boi-desktop's unit loads the
-   same file via `LoadCredential`.
+   `/run/agenix/llama-server-key` at boot. The pi sandbox launcher
+   (`nix/agentic-ai-stack`, via each persona's `launch.json`) reads that file
+   for `LLAMA_API_KEY`; big-boi-desktop's unit
+   loads the same file via `LoadCredential`.
 3. Nothing else: the child fetches the model itself (`-hf
    unsloth/Qwen3.5-35B-A3B-GGUF:Q3_K_S`) on its first spawn, into
    `LLAMA_CACHE`, `/var/lib/llama-server`, which survives restarts and

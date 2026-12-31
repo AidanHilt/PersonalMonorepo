@@ -140,6 +140,16 @@
               export PI_STACK_VOICE_LAUNCH_HELPER_BIN=${
                 self.packages.${system}.voice-launch-helper
               }/bin/voice-launch-helper
+              # The only two executables a persona's launch settings
+              # (personas/<name>/launch.json) may run. Both are pinned here,
+              # by store path, through Nix inputs: `cat` from coreutils and the
+              # keepass retrieval helper from this flake's existing `scripts`
+              # input (the leaf that owns it), so no hash is maintained by hand
+              # and a configuration can never name another binary.
+              export PI_STACK_CAT_BIN=${pkgs.coreutils}/bin/cat
+              export PI_STACK_KEEPASS_RETRIEVE_SECRET_BIN=${
+                scripts.packages.${system}.keepass-retrieve-secret
+              }/bin/keepass-retrieve-secret
               export PI_STACK_EXTRA_PKGS="${pkgs.lib.concatMapStringsSep " " (p: "${p}") extraPackages}"
               export PI_STACK_EXTRA_PATH="${pkgs.lib.makeBinPath extraPackages}"
             '';

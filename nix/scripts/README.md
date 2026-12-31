@@ -68,6 +68,49 @@ or unwritable one only produces a warning and never changes kommit's own exit
 status or output; `--no-notify` suppresses the message. See
 [IMPLEMENTERS.md](IMPLEMENTERS.md) for what a message may and may not claim.
 
+## Launching the pi agent sandbox
+
+`start-agent` (`scripts/start-agent`) is the one host wrapper for launching the
+Pi agent sandbox (`nix/agentic-ai-stack`) — it replaced the separate
+`start-pi-agent` (work) and `start-dm-agent` (Pathfinder 2e) wrappers:
+
+```sh
+start-agent                        # the work (coding) persona, default flags
+start-agent --profile dm           # the Pathfinder 2e persona, campaign workdir
+start-agent --profile dm --workdir ~/Documents/RiseOfTheRunelords
+start-agent --dry-run              # anything else forwards to the stack launcher
+```
+
+The wrapper is a THIN DELEGATION to
+`nix run $PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#start-agent`: it adds
+no flags, no defaults and does no secret handling of its own, so it needs only
+`PERSONAL_MONOREPO_LOCATION` and `nix`. Everything a launch does is the stack
+launcher's:
+
+- `--profile` (default `work`) selects the persona whose
+  `launch.json` (`nix/agentic-ai-stack/personas/<name>/launch.json`) supplies
+  the default launcher arguments, the optional default workdir (created only
+  when the persona asks) and the secrets to retrieve.
+- Secrets come from exactly one of two pinned sources — KeePass via
+  `keepass-retrieve-secret`, or `cat` on a host-readable file (the
+  agenix-decrypted `llama-server-key` today) — and are delivered to the session
+  as `PI_SANDBOX__SECRET__<NAME>` environment variables, never on any command
+  line. A retrieval tool's own stderr is kept out of the launch output: it goes
+  to a private `0600` file under a fixed `/tmp`
+  (`start-agent-secret-<NAME>-XXXXXX`), kept after success and after failure
+  alike, its contents never printed and nothing sweeping it later.
+- Explicit caller flags win: `--secret NAME=VALUE` skips the persona's
+  retrieval for that NAME, `--workdir` overrides the configured default (and is
+  never created; it must exist), `--name` overrides a config default.
+
+See the wrapper's own `--help`, the stack launcher's `--help` for the full flag
+reference, and
+[`nix/agentic-ai-stack/personas/README.md`](../agentic-ai-stack/personas/README.md)
+for the launch-settings schema. The same prerequisites as
+[keepass-retrieve-secret](scripts/keepass-retrieve-secret/README.md) apply for
+KeePass-source secrets, plus the `llama-server-key` agenix secret for the
+LLAMA key.
+
 ## One-time: legacy work persona state
 
 The Pi agent hierarchy names a persona's agent config tree

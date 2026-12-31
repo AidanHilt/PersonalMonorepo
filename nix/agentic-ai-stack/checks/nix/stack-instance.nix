@@ -73,7 +73,7 @@ in
 
         # Stub tool paths: resolve_stack_bin only needs absolute, resolvable
         # paths, and --dry-run invokes none of them.
-        for tool in nono pi jq approval-helper voice-launch-helper bash; do
+        for tool in nono pi jq approval-helper voice-launch-helper bash keepass-retrieve-secret; do
           printf '#!/bin/sh\nexit 1\n' >"$work/bin/$tool"
           chmod +x "$work/bin/$tool"
         done
@@ -83,6 +83,7 @@ in
         export PI_STACK_APPROVAL_HELPER_BIN="$work/bin/approval-helper"
         export PI_STACK_VOICE_LAUNCH_HELPER_BIN="$work/bin/voice-launch-helper"
         export PI_STACK_BASH_BIN="$work/bin/bash"
+        export PI_STACK_KEEPASS_RETRIEVE_SECRET_BIN="$work/bin/keepass-retrieve-secret"
         printf 'ca\n' >"$work/ca-bundle.pem"
         export PI_STACK_CA_BUNDLE="$work/ca-bundle.pem"
 
@@ -94,12 +95,21 @@ in
           printf '# %s\n' "$2" >"$1/personas/$2/agent/AGENTS.md"
         }
 
+        # strip_launch_settings STACK: drop the shipped work/dm launch settings
+        # from a copy, so every copy here stays interchangeable. They name host
+        # state a build sandbox does not have, and persona-launch-apply owns
+        # what the launcher does with a settings file.
+        strip_launch_settings() {
+          rm -f "$1/personas/work/launch.json" "$1/personas/dm/launch.json"
+        }
+
         # Two copies in the one place a directory-name guess or a flake.nix search
         # would look: the name this stack used to hard-code, and a second name.
         # Both are byte-identical to the instance apart from their own persona.
         for decoy in agentic-ai-stack:legacy-decoy second-stack:neighbour-decoy; do
           cp -R "$stack" "$work/mono/nix/''${decoy%%:*}"
           chmod -R u+w "$work/mono/nix/''${decoy%%:*}"
+          strip_launch_settings "$work/mono/nix/''${decoy%%:*}"
           add_persona "$work/mono/nix/''${decoy%%:*}" "''${decoy#*:}"
         done
 
@@ -107,6 +117,8 @@ in
         # flake reference hands the apps.
         instance="$work/instance"
         cp -R "$stack" "$instance"
+        chmod -R u+w "$instance"
+        strip_launch_settings "$instance"
         chmod -R a-w "$instance"
         export PI_STACK_INSTANCE="$instance"
 

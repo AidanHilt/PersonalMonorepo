@@ -454,6 +454,11 @@
       # `name` is the owning script, used only for error messages. Returns
       # `{ text; packages }`, where `packages` is the de-duplicated list of
       # every package referenced by a placeholder (for `runtimeInputs`).
+      # `overrides` maps a placeholder name to the package it resolves to
+      # INSTEAD of the nixpkgs attribute of that name: that is how a harness
+      # gets a build-time variant of a script wired to fixture stubs (see
+      # `mkTest`), while the shipped script keeps its real dependencies and
+      # offers no runtime override at all.
       # Pulled out as its own small function (independent of `assembleScript`,
       # which stays pure text) so it can be exported for other flakes later.
       substitutePackages =
@@ -461,6 +466,7 @@
           pkgs,
           name,
           text,
+          overrides ? { },
         }:
         let
           placeholderRegex = "[$][{](PKG|EXE)_([A-Za-z0-9_]+)[}]";
@@ -471,7 +477,11 @@
               let
                 kind = builtins.elemAt part 0;
                 placeholderName = builtins.elemAt part 1;
-                pkg = resolvePlaceholderPackage pkgs name placeholderName;
+                pkg =
+                  if builtins.hasAttr placeholderName overrides then
+                    overrides.${placeholderName}
+                  else
+                    resolvePlaceholderPackage pkgs name placeholderName;
                 replacement = if kind == "PKG" then "${pkg}" else getExeChecked name placeholderName pkg;
               in
               {
@@ -585,6 +595,37 @@
             ) sourceEntries
           );
 
+          # Fixture stubs for the one leaf whose harness has to control the
+          # external process its script runs: `start-agent`, which delegates the
+          # whole launch to the stack app and so runs exactly one `nix`. They are
+          # wired in at BUILD time only, into the harness's own variant of the
+          # script (`mkTest`'s SCRIPT_UNDER_TEST); the shipped package keeps its
+          # real dependency and reads no environment variable to pick an
+          # executable, so nothing in a host environment can redirect it.
+          #
+          # `placeholders` maps a `${PKG_x}`/`${EXE_x}` placeholder name to the
+          # package it resolves to instead of the nixpkgs attribute of that name.
+          startAgentHarnessStubs = {
+            placeholders = {
+              nix = pkgs.writeShellApplication {
+                name = "start-agent-test-nix";
+                runtimeInputs = [ pkgs.coreutils ];
+                text = ''
+                  printf '%s\n' "$@" >> "''${STUB_NIX_ARGV:?}"
+                  if [ -n "''${FAKE_NIX_STATUS:-}" ]; then
+                    printf '%s\n' 'start-agent-test-nix: forced failure' >&2
+                    exit "$FAKE_NIX_STATUS"
+                  fi
+                '';
+              };
+            };
+          };
+
+          # Per-leaf harness stubs; every other leaf has none, so its harness
+          # exercises its own shipped package.
+          harnessStubsFor =
+            name: if name == "start-agent" then startAgentHarnessStubs else { placeholders = { }; };
+
           # Optional per-leaf harness, for every leaf kind. A sibling test.sh is
           # both the opt-in marker (`hasTest` on the entry) and the harness
           # source: it is read verbatim (no implicit "./" rewrite -- a harness
@@ -618,13 +659,46 @@
                 "shell"
                 "go"
               ];
+              stubs = harnessStubsFor e.name;
+              # The build the harness exercises: its own package, unless it
+              # needs an external process its script runs stubbed. Those stubs
+              # are substituted into a separate build of the SAME assembled
+              # text, so the harness still runs the real script.
+              underTest =
+                if !isRunnable then
+                  ""
+                else if builtins.attrNames stubs.placeholders == [ ] then
+                  "${leaves.${e.name}}"
+                else
+                  "${pkgs.writeShellApplication {
+                    # Same script name as the leaf, so the harness invokes the
+                    # test build exactly the way it would invoke the shipped
+                    # one (`bin/start-agent`).
+                    name = e.name;
+                    text =
+                      (substitutePackages {
+                        inherit pkgs;
+                        name = e.name;
+                        text = assembleScript {
+                          name = e.name;
+                          text = readDirScriptOfKind "run.sh" e.dir;
+                        };
+                        overrides = stubs.placeholders;
+                      }).text;
+                    runtimeInputs = [
+                      pkgs.coreutils
+                      pkgs.jq
+                    ];
+                  }}";
               args = {
                 nativeBuildInputs = [ harness ];
-                # The harness's two documented entry points: where its leaf's
-                # sources live (always set), and the built leaf package (only
-                # for runnable kinds -- lib/source leaves have no package).
+                # The harness's documented entry points: where its leaf's
+                # sources live (always set), the built leaf package and the
+                # build it should actually run (both empty for lib/source
+                # leaves, which have no package).
                 SCRIPT_SOURCE_DIR = "${e.dir}";
                 SCRIPT_PACKAGE = if isRunnable then "${leaves.${e.name}}" else "";
+                SCRIPT_UNDER_TEST = underTest;
               };
             in
             pkgs.runCommand "${e.name}-test" args ''

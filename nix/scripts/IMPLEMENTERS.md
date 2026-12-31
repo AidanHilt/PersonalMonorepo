@@ -170,12 +170,22 @@ both colliding paths.
   and built with `writeShellApplication`, so it is shellchecked at build
   time like any other script. The check then runs it once, from a
   writable sandbox working directory with writable `HOME`/`TMPDIR` and no
-  network access, with two environment variables:
+  network access, with three environment variables:
   - `SCRIPT_SOURCE_DIR` — the absolute store path of the leaf's own
     source directory (always set).
   - `SCRIPT_PACKAGE` — the built `leaves.<name>` package path for runnable
     (`run.sh`/Go) leaves, and the empty string for `lib.sh`/`source.sh`
     leaves, which have no package.
+  - `SCRIPT_UNDER_TEST` — the build the harness should exercise: normally
+    the same package as `SCRIPT_PACKAGE`, but a leaf whose harness has to
+    control the external processes its script runs gets a BUILD-TIME
+    variant instead (`harnessStubsFor`/`startAgentHarnessStubs` in
+    `flake.nix`, today only `start-agent`, whose one external process is
+    `nix`). That variant is the leaf's own assembled text with some
+    `${PKG_...}`/`${EXE_...}` placeholders resolved to fixture stubs via
+    `substitutePackages`' `overrides`. The shipped package keeps its real
+    dependencies, and offers no runtime override, so a host environment
+    cannot redirect it.
 
   `touch $out` happens only after the harness exits 0, so a failing
   assertion fails the check. Tests are opt-in and never mocked: a harness
@@ -407,9 +417,14 @@ scaffolder, and nothing else needs declaring anywhere. The builder
 assembles it exactly like a `run.sh`, so `#include <lib>` works, and
 `${PKG_...}`/`${EXE_...}` placeholders are substituted the same way. It
 is then run once, in a writable sandbox directory with no network, with
-`SCRIPT_SOURCE_DIR` set to the leaf's source store path and
-`SCRIPT_PACKAGE` set to the built package (`run.sh`/Go leaves) or to the
-empty string (`lib.sh`/`source.sh` leaves).
+`SCRIPT_SOURCE_DIR` set to the leaf's source store path, `SCRIPT_PACKAGE`
+set to the built package (`run.sh`/Go leaves) or to the empty string
+(`lib.sh`/`source.sh` leaves), and `SCRIPT_UNDER_TEST` set to the build the
+harness should run — normally that same package. A leaf whose harness must
+control the external processes its script executes gets a build-time stub
+variant there instead, declared next to `mkTest` in `flake.nix`
+(`startAgentHarnessStubs` for `start-agent`); the shipped package never
+offers a runtime override for those.
 
 Keep a harness readable and self-contained: small local assertion helpers
 that count failures instead of aborting, `mktemp -d` fixture trees rather
@@ -942,6 +957,54 @@ no migration code of its own.
 - The one-time pre-launch procedure itself is user-facing and lives in
   [README.md](README.md#one-time-legacy-work-persona-state).
 
+## The pi sandbox launch wrapper (`start-agent`)
+
+`scripts/start-agent` is the ONE host wrapper for launching the pi agent
+sandbox. It is a THIN ALIAS: it delegates the whole launch to
+`nix run $PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack#start-agent` and adds
+nothing of its own. It replaced the separate `start-pi-agent` and
+`start-dm-agent` wrappers, and it is deliberately NOT where a launch is
+configured.
+
+What lives here, and what does not:
+
+- **Here:** the delegation itself. `PERSONAL_MONOREPO_LOCATION` is required
+  (the stack app is run from it), so a missing or wrong value fails with a
+  named error instead of a nix error; `--help` is answered locally and never
+  needs a monorepo or nix (its full flag reference is the stack launcher's own
+  `--help`); and every other argument is passed through after `--`, so `nix
+  run` never parses one and the stack launcher receives the caller's argv
+  exactly as given, order and spaces included. The launch works from any
+  directory because the flake reference is absolute, and `${EXE_nix}` is a
+  runtime-dependency placeholder, so `nix` itself is fixed at build time.
+- **Not here (deliberately):** everything a persona's launch needs. Its launch
+  settings (`launch.json`: default arguments, default workdir, secret
+  retrieval) are read, validated and applied by `nix/agentic-ai-stack`'s own
+  launcher (`scripts/libs/persona-launch`), which is what makes a wrapper
+  launch and a direct `nix run .#start-agent` identical. `--profile`,
+  `--workdir`, `--secret` and every other launch flag belong to that launcher:
+  it owns their precedence, their validation and their documentation
+  (`nix/agentic-ai-stack/personas/README.md`). Moving any of that back into
+  this script would give one launch two configurations to obey; the
+  `start-agent-test` harness pins that this one carries none (no launch
+  settings path, no secret source, no argument parser, no
+  executable-selecting environment variable).
+- **Retired interface.** `--campaign PATH` is gone (use `--workdir`, which
+  overrides DM's configured campaign default) and `LLAMA_API_KEY_FILE` is gone
+  (the agenix path is a launch-settings argument, so a host with a nonstandard
+  mount edits that persona's `launch.json`).
+- **The harness** (`scripts/start-agent/test.sh`) runs a BUILD-TIME variant of
+  the wrapper whose `${EXE_nix}` is a fixture stub (`flake.nix`'s
+  `startAgentHarnessStubs` and `mkTest`'s `SCRIPT_UNDER_TEST`; the shipped
+  package keeps the real `nix` and offers no runtime override, so a host
+  environment cannot redirect it). It pins the delegated argv for no arguments,
+  for a long flag list and from an unrelated working directory; that the
+  launcher's exit status is the wrapper's; that a missing or incorrect
+  `PERSONAL_MONOREPO_LOCATION` fails before any nix invocation; `--help`; and
+  that the SHIPPED text carries no launch configuration of its own. Nothing
+  touches live KeePass, real secrets, host state, the network, or a real flake
+  evaluation.
+
 ## kommit's completion notification
 
 `kommit` (`scripts/kommit`) is the other producer of that inbox protocol, so a
@@ -1055,19 +1118,21 @@ it:
 - Scripts that only work in a specific environment (e.g. the agent
   sandbox, NixOS hosts) should document that constraint in their own
   `README.md`.
-- The agent launchers (`start-pi-agent`, `start-dm-agent`) pull their
-  secrets from KeePass via `keepass-retrieve-secret`, with one deliberate
-  exception: `LLAMA_API_KEY` is read straight from the host's
-  agenix-decrypted secret file (`/run/agenix/llama-server-key`, overridable
-  with `LLAMA_API_KEY_FILE`), because `big-boi-desktop`'s `llama-server`
-  unit consumes that same agenix secret and the token must stay one copy.
-  A new launcher secret follows KeePass unless it is also consumed on the
-  server side of a service, in which case declare it in
-  `nix/mono-flake/modules/roles/universal/personal-development.nix` and
-  read the agenix-decrypted file at an overridable `*_FILE` path (as
-  `LLAMA_API_KEY_FILE` does) instead. A missing or empty secret file is a
-  hard error naming the fix, never a KeePass fallback or a generated
-  placeholder.
+- The persona launchers pull their secrets from KeePass via
+  `keepass-retrieve-secret`, with one deliberate exception:
+  `LLAMA_API_KEY` is read straight from the host's agenix-decrypted secret
+  file (`/run/agenix/llama-server-key`), because `big-boi-desktop`'s
+  `llama-server` unit consumes that same agenix secret and the token must
+  stay one copy. Both are declared as `secrets` entries in a persona's
+  `launch.json` (`nix/agentic-ai-stack/personas/<name>/launch.json`), which
+  the stack launcher applies; this flake only supplies the
+  `keepass-retrieve-secret` leaf those entries name. A new launcher secret
+  follows KeePass unless it is also consumed on the server side of a service,
+  in which case declare it in
+  `nix/mono-flake/modules/roles/universal/personal-development.nix` and read
+  the agenix-decrypted file via a `cat`-source secret instead. A missing or
+  empty secret file is a hard error naming the fix, never a KeePass fallback
+  or a generated placeholder.
 - Known `source.sh` files that don't follow the rules above:
   `context-cd` and `context-activate-context` call `exit` instead of
   `return` (and `context-activate-context`'s function isn't namespaced

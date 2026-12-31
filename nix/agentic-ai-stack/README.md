@@ -88,10 +88,11 @@ never silently falls back).
 
 | | work | DM |
 |---|---|---|
-| launcher (`nix/scripts`) | `start-pi-agent` | `start-dm-agent` |
+| launcher (`nix/scripts`) | `start-agent` | `start-agent --profile dm` |
 | `start-agent.sh --profile` | `work` (default) | `dm` |
 | base nono profile | `personas/work/profile.base.json` | `personas/dm/profile.base.json` |
 | runtime settings | `personas/work/runtime.json` | `personas/dm/runtime.json` |
+| launch settings | `personas/work/launch.json` | `personas/dm/launch.json` |
 | shared base (every persona) | `personas/shared/common.base.json`, resolved as `pi-sandbox-common` | same |
 | agent config tree | `personas/work/agent/` | `personas/dm/agent/` |
 | agent dir (`PI_CODING_AGENT_DIR`) | `/var/lib/pi/.pi/agent-work/` | `/var/lib/pi/.pi/agent-dm/` |
@@ -177,16 +178,20 @@ persona's resolved profile never gains anything the work persona lacks.
 IMPLEMENTERS.md's "Checks" for the full list).
 
 ```sh
-start-dm-agent                         # campaign folder: ~/Documents/Campaigns
-start-dm-agent --campaign ~/Documents/RiseOfTheRunelords
+start-agent --profile dm   # campaign folder: ~/Documents/Campaigns, created if missing
+start-agent --profile dm --workdir ~/Documents/RiseOfTheRunelords
 ```
 
-Both launchers accept extra `start-agent.sh` flags after their own (e.g.
+The launcher applies the persona's own launch defaults from its `launch.json`
+(see [personas/README.md](personas/README.md)) — default launcher arguments,
+the campaign workdir for DM (created when missing; a caller `--workdir`
+overrides it and is never created) — and retrieves the configured secrets into
+the session's environment. The `nix/scripts` `start-agent` host wrapper is a
+thin delegation to `nix run .#start-agent`, so a direct launch and the wrapper
+get exactly the same defaults. Every other flag is passed through (e.g.
 `--dry-run`, `--detached`, `--add`). `start-agent.sh` itself takes
 `--profile work|dm` plus an optional **`--workdir PATH`** that replaces the
-invoking shell's `$PWD` as the session's live-shared workdir — that flag is
-what lets `start-dm-agent` run nix from the stack flake's directory while
-`pi` still opens in the campaign folder. See
+invoking shell's `$PWD` as the session's live-shared workdir. See
 the "Idempotent per-run seeding / --resume" note below for how the two
 agent dirs relate to each other.
 
@@ -245,8 +250,9 @@ parameter cannot override it).
 
 Its `apiKey` is `$LLAMA_API_KEY`, environment interpolation, never a
 value in this repo: the host decrypts the `llama-server-key` agenix
-secret and injects it as `LLAMA_API_KEY` when `start-pi-agent` /
-`start-dm-agent` launch `pi` (the same `--secret` plumbing described
+secret and the launcher reads it (a cat-source secret in each persona's
+`launch.json`) and injects it as `LLAMA_API_KEY`
+when `pi` launches (the same `--secret` plumbing described
 under "Credentials / secrets"). The shared base profile
 allow-lists `big-boi-desktop.lan` and `192.168.86.40`, so reaching the
 router never needs an approval prompt.
@@ -533,12 +539,19 @@ usual system bundle paths (`/etc/ssl/certs/ca-certificates.crt`,
 
 ## Credentials / secrets
 
-`start-agent.sh` never retrieves or decrypts secrets itself — it only
-accepts already-decrypted values and injects them into the `pi` process
-as environment variables, never via argv (never visible via `ps`). Two
-ways to supply a secret, usable interchangeably and together:
+`start-agent.sh` never decrypts anything itself, and it never takes a secret
+from argv when it retrieved it: retrieved values reach the `pi` process as
+environment variables only (never visible via `ps`), and explicit caller
+values are what `--secret`/env supply. Three routes, usable interchangeably:
 
 ```sh
+# 0. The persona's launch settings (personas/<name>/launch.json, applied
+#    automatically): each `secrets` entry is retrieved on the host from exactly
+#    one of two pinned sources — KeePass via keepass-retrieve-secret, or cat on
+#    a host-readable file — and exported as PI_SANDBOX__SECRET__<NAME> before
+#    the namespace scan below picks it up. A caller --secret for the same NAME
+#    skips the configured retrieval entirely.
+
 # 1. Repeatable --secret NAME=VALUE flags on start-agent.sh
 nix run .#start-agent -- --secret ANTHROPIC_API_KEY=sk-... --secret EXA_API_KEY=...
 
@@ -552,6 +565,14 @@ session every secret is visible under its **bare** name — `GITHUB_TOKEN`,
 not `PI_SANDBOX__SECRET__GITHUB_TOKEN` — because the launcher strips that
 prefix before exporting it.
 
+A configured retrieval's own tool stderr goes to a private mode-`0600` file
+under a fixed `/tmp` (`start-agent-secret-<NAME>-XXXXXX`), kept after success
+and after failure alike and never printed, so a diagnosis is still there
+afterwards; those files may hold sensitive host detail, so delete them once
+they are no longer needed. The launch settings schema, the two permitted
+sources and the caller precedence are documented in
+[personas/README.md](personas/README.md).
+
 Each secret's NAME (never its value) is also allow-listed into that
 launch's generated nono profile (`environment.allow_vars`), so nono's own
 environment filtering doesn't strip it on the way into the sandbox. That
@@ -562,7 +583,7 @@ that would be allow-listed (values always redacted).
 `.env` has nothing to hold today (see `.env.example`) — secrets are never
 read from it.
 
-OAuth: run `nix run .#start-agent` (or a `start-*-agent` wrapper) as
+OAuth: run `nix run .#start-agent` (or the `start-agent` host wrapper) as
 normal, then trigger `pi`'s own
 `/login` command once inside that session — there is no separate login
 flow or flake app. `auth.json` lands straight in that persona's own
@@ -706,9 +727,9 @@ all under `${PI_SANDBOX__KUBECONFIG_DIR:-~/.config/pi-sandbox/kubeconfigs}`:
   view over every `kubeconfig-*.yaml` in the directory, rebuilt at the
   end of every `gen-kubeconfig` run with `current-context` set to the
   cluster that run just generated. This is the file the sandbox's
-  `kubectl` reads (`KUBECONFIG`), and `start-pi-agent` grants the whole
-  directory, so a post-launch regeneration propagates into a running
-  session without a relaunch.
+  `kubectl` reads (`KUBECONFIG`), and the work persona's launch settings
+  grant the whole directory, so a post-launch regeneration propagates into a
+  running session without a relaunch.
 
 Per-cluster context and user entry names are uniquified as
 `pi-sandbox-agent@<context>` (the cluster entry keeps the bare `<context>`
@@ -1011,8 +1032,8 @@ One narrow sandbox grant exists for voice input, and nothing else:
 
   ```sh
   nix run .#start-agent -- --voice
-  # or, through the wrapper that injects secrets:
-  start-pi-agent -- --voice
+  # or, through the host wrapper (which only delegates):
+  start-agent --voice
   ```
 
   The helper binds a Unix socket in a fresh `0700` directory under `/tmp`

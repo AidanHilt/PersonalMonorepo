@@ -15,8 +15,10 @@ Flags:
                              profile (personas/<name>/profile.base.json),
                              its pi agent config tree
                              (personas/<name>/agent/), its launcher runtime
-                             settings (personas/<name>/runtime.json) and so
-                             its agent dir, network and command policy.
+                             settings (personas/<name>/runtime.json), its
+                             launch settings (personas/<name>/launch.json)
+                             and so its agent dir, network, command policy,
+                             default flags, default workdir and secrets.
                              Default "work": coding sessions against the
                              monorepo, with the Nix daemon,
                              GitHub/Go/exa egress and the mediated `nix`
@@ -46,10 +48,11 @@ Flags:
                              workdir (nono's own "workdir") instead of
                              the invoking shell's current directory. Goes
                              through exactly the same share_path_check
-                             gate as `$(pwd)` does. Used by
-                             nix/scripts' start-dm-agent to point the
-                             session at a campaign folder while nix itself
-                             still runs from the stack flake.
+                             gate as `$(pwd)` does, and is never created
+                             -- it has to exist. Overrides any workdir the
+                             persona's launch settings configure (dm's
+                             campaign folder), which is used only when no
+                             --workdir is given.
   --audit                    Pass `--audit-integrity` to `nono run`.
   --voice                    Enable picrophone's `/voice` for this session
                              (macOS only, foreground only -- refused
@@ -145,13 +148,18 @@ Environment variables:
                                 directory's name. Only needed by hand when
                                 running a script directly.
   PI_STACK_NONO_BIN, PI_STACK_PI_BIN, PI_STACK_JQ_BIN,
-  PI_STACK_APPROVAL_HELPER_BIN, PI_STACK_VOICE_LAUNCH_HELPER_BIN
+  PI_STACK_APPROVAL_HELPER_BIN, PI_STACK_VOICE_LAUNCH_HELPER_BIN,
+  PI_STACK_CAT_BIN, PI_STACK_KEEPASS_RETRIEVE_SECRET_BIN
                                Absolute store paths for nono/pi/jq/the
-                               approval helper/the voice launch helper, set
-                               automatically by flake.nix's apps.start-agent
-                               wrapper (this
+                               approval helper/the voice launch helper/the
+                               `cat` and `keepass-retrieve-secret`
+                               executables a persona's launch settings may
+                               run, set automatically by flake.nix's
+                               apps.start-agent wrapper (this
                                flake provisions nono+pi itself, from
-                               nixpkgs-unstable). Only needed manually if
+                               nixpkgs-unstable, and reads the two launch
+                               executables from its `scripts` input). Only
+                               needed manually if
                                running this script directly instead of via
                                'nix run .#start-agent' -- otherwise falls
                                back to 'command -v' with a warning.
@@ -174,8 +182,37 @@ Environment variables:
                                prepended onto the sandboxed `pi` process's
                                PATH. Tolerated unset.
 
-Live file sharing (workdir, --add, --clone):
-  Your current working directory (nono's own "workdir") -- or --workdir
+Persona launch settings (personas/<name>/launch.json):
+  A persona may carry its own launch settings, and this launcher applies them to
+  every launch of that persona -- the host wrapper in nix/scripts is a pure
+  delegation to this app, so a direct `nix run .#start-agent` and the wrapper
+  get exactly the same ones. An absent file means no defaults at all. Schema
+  and semantics: personas/README.md. In short:
+
+  - flags:      default arguments, parsed BEFORE your own, so a flag you pass
+                wins (a caller --name replaces a configured one; repeatable
+                --add/--clone keep the configured entries first, then yours).
+                Only --add, --clone, --secret, --name, --audit, --voice,
+                --detached, --resume and --dry-run may appear there -- never
+                --profile or --workdir. Values are argv tokens, never shell
+                code: exactly ${HOME} and ${PERSONAL_MONOREPO_LOCATION} are
+                expanded, and any other placeholder-shaped text is refused.
+  - workdir:    a default workdir, created only when the file asks for it and
+                only when you gave no --workdir (see --workdir above).
+  - secrets:    each entry names an environment variable, one of exactly two
+                sources (`keepass` through the keepass-retrieve-secret helper,
+                or `cat` on a host file) and its explicit arguments. The value
+                is injected exactly like --secret (environment only, never
+                argv), and a --secret NAME=VALUE of your own skips the
+                configured retrieval for that NAME entirely. A helper's own
+                stderr goes to a private mode-0600 file under /tmp
+                (start-agent-secret-<NAME>-XXXXXX), kept after success and
+                after failure alike and never printed, so a diagnosis is still
+                there afterwards; those files may hold sensitive host detail,
+                so delete them when you no longer need them. A failed or EMPTY
+                retrieval aborts the launch, naming the secret.
+
+Live file sharing (workdir, --add, --clone):  Your current working directory (nono's own "workdir") -- or --workdir
   PATH, when given -- and every
   --add/--clone extra are shared LIVE and read-write at their REAL host
   path -- not copied anywhere -- via ACLs (POSIX ACLs/setfacl on Linux,

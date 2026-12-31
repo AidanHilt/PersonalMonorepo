@@ -263,6 +263,29 @@ a wrong type/value is a hard error, never a silent fallback to the defaults.
 `optional`/`false`/`false`/`shared`, which is exactly the behaviour those two
 personas had when the launcher branched on their names.
 
+**Launch settings (`personas/<name>/launch.json`).** The per-persona defaults
+the launcher applies to every launch of that persona: default `start-agent.sh`
+flags (argv tokens, with the two placeholders `${HOME}` and
+`${PERSONAL_MONOREPO_LOCATION}` the only expanded ones), an optional default
+workdir, and the persona's secret retrieval definitions — each a validated
+environment-variable NAME, a selector for exactly the KeePass retrieval helper
+or `cat`, and an explicit argument list; retrievals run on the HOST and their
+values reach the session as `PI_SANDBOX__SECRET__<NAME>` environment
+variables, never argv. The launcher's `persona-launch` library is the only
+consumer, and it applies the file the same way for a direct
+`nix run .#start-agent` and for the thin `nix/scripts` wrapper, which is a pure
+delegation to this app. Validation lives in the personas library
+(`persona_launch_problem`) — the ONE copy of that schema — so the launcher and
+`persona-launch-config` cannot drift apart; `secrets` and `workdir` are
+validated INDEPENDENTLY, so well-formed secrets can never carry a broken
+workdir past the check (and that check drives both directions). The two
+executables a file may name are pinned by `flake.nix`'s prelude to store paths
+(`cat` from coreutils, the keepass helper from this flake's `scripts` input),
+and a keepass helper outside the store is refused. See `personas/README.md`
+for the schema and the caller precedence (explicit caller secrets win per
+NAME; a caller `--workdir` overrides a configured default, and a configured
+campaign workdir is created only for the default).
+
 **Agent dir mapping.** The persistent agent dir is derived uniformly as
 `/var/lib/pi/.pi/agent-<persona>` — `agent-work` for `work`, `agent-dm` for
 `dm`, `agent-<name>` for anything new. `agent_dir_for` only ever names the
@@ -579,9 +602,9 @@ webhook v1 approval protocol:
 Flags: `--profile work|dm` (which persona — see "Profiles: work and DM"
 above; default `work`), `--workdir PATH` (replaces the invoking shell's
 `$PWD` as the session's live-shared workdir — same
-`share_path_check` gate, and what lets `nix/scripts`'
-`start-dm-agent` run nix from the stack flake's own directory while `pi`
-opens in a campaign folder), `--audit` (-> `nono --audit-integrity`),
+`share_path_check` gate; it overrides a workdir the persona's launch settings
+configure, is used only when given, and is never created), `--audit` (->
+`nono --audit-integrity`),
 `--detached`
 (-> `nono run --detached`), `--voice` (macOS only, foreground only ->
 starts the host-side `voice-launch-helper` and grants the generated
@@ -592,9 +615,22 @@ shared — see "Live file sharing" below), `--secret`/
 `PI_SANDBOX__SECRET__<NAME>`, `--name` (nono's own session name),
 `--resume` (pi's own flag, forwarded after `--`), `--dry-run` (prints the
 resolved command INCLUDING the per-persona base profile, config tree,
-agent dir and workdir, and the personas it discovered, secrets redacted by
+agent dir, launch settings and workdir, and the personas it discovered,
+secrets redacted by
 name only, performs no
 directory creation/sudo/nono calls).
+
+**Before the flag loop runs**, the launcher reads the caller's own `--profile`
+and applies that persona's launch settings (`scripts/libs/persona-launch`):
+the settings file is validated (the personas library's
+`persona_launch_problem`), its `flags` become the argument list `parse_args`
+parses AHEAD of the caller's (so a caller flag wins), and its workdir is
+validated but neither created nor resolved yet. After the loop, the configured
+workdir default is created (only when the caller gave no `--workdir` and the
+file asks for creation) and the configured secrets are retrieved into
+`PI_SANDBOX__SECRET__<NAME>` for the namespace scan below. That is what makes a
+direct `nix run .#start-agent` and the thin `nix/scripts` wrapper identical —
+see "Launch settings" above and `personas/README.md`.
 
 **Per-persona wiring**: `PROFILE_FLAG` is resolved by DISCOVERY, not by a
 `case` block: `scripts/libs/personas/lib.sh` derives the base nono profile
@@ -1133,6 +1169,12 @@ dependency-first order ahead of the script body. The layout is
   argument handling, the bundle builds plus the `pi`-owned seeding and
   `--dry-run` report, the voice helper launch, and the generated `--detached`
   supervisor/wrapper).
+- `persona-launch` — applying a persona's launch settings
+  (`personas/<name>/launch.json`): `launch_settings_argv` (validation through
+  the personas library's `persona_launch_problem` plus the default argument
+  list the launcher parses ahead of the caller's), `launch_workdir_default`
+  and `launch_secrets_retrieve` (the two steps that run after parsing), and the
+  `LAUNCH_*` constants — see "Launch settings" above.
 
 `scripts/lib-common.sh` remains the SOURCE-SIDE aggregator: it `.`-sources the
 same libraries, in the same dependency order, resolved from its own directory,
@@ -1355,7 +1397,7 @@ together:
   generated profile (`environment.allow_vars`) so nono's own environment
   filter doesn't strip it — names only, never values.
 - OAuth: there is no separate login flow or flake app. Run
-  `start-agent.sh` (or a `start-*-agent` wrapper) normally and trigger
+  `start-agent.sh` (or the `start-agent` host wrapper in `nix/scripts`) normally and trigger
   `pi`'s own `/login` command
   inside that session; `auth.json` is written straight into that
   persona's persistent `PI_CODING_AGENT_DIR/auth.json`, which persists
@@ -2074,7 +2116,8 @@ per-launch path) and record the evidence there.
   not set resolves to the minimal defaults (git identity optional, Go off,
   mediated nix off, shared auth); pin the result in
   `checks/nix/persona-discovery.nix` and, if it is meant to ship, in
-  `persona-launch-mapping`.
+  `persona-launch-mapping` and (for a launch.json of its own) in
+  `persona-launch-config` and `persona-launch-apply`.
 - **Changing what EVERY persona gets**: edit
   `personas/shared/common.base.json`.
   That file is the shared `pi-sandbox-common` base both persona files extend
@@ -2323,6 +2366,8 @@ Current modules:
 | `profile-checks.nix` | `gen-profile-self-test`, `work-profile`, `dm-profile` |
 | `profile-inheritance.nix` | `profile-inheritance` |
 | `persona-discovery.nix` | `persona-discovery` |
+| `persona-launch-config.nix` | `persona-launch-config` |
+| `persona-launch-apply.nix` | `persona-launch-apply` |
 | `persona-launch-mapping.nix` | `persona-launch-mapping` |
 | `helm-repositories.nix` | `helm-repositories` |
 | `message-inbox.nix` | `message-inbox` |
@@ -2523,6 +2568,42 @@ Fixtures:
   (`agent-work -> agent`, created outside this stack by
   `agent-migrate-persona-state`) stays safe -- the nono grant is the shared
   `.pi` parent, never a persona's own dir, and no script names the legacy path.
+- `persona-launch-config` — the launch settings SCHEMA
+  (`personas/<name>/launch.json`): the shipped work and dm settings validate
+  through the personas library's `persona_launch_problem`, and their launch
+  contract is pinned exactly (work's monorepo and kubeconfig adds, the
+  KUBECONFIG path delivery, the GITHUB_TOKEN/EXA_API_KEY keepass retrievals
+  and the LLAMA_API_KEY cat reading; dm's campaign workdir with
+  `create: true`, its only-if-configured `EXA_API_KEY`/`LLAMA_API_KEY` secrets
+  and no kubeconfig delivery). A refusal battery drives the same validator
+  over every malformed shape and wrong type/value (unknown fields, non-array
+  or non-string flags, a newline in a flag, non-array or non-object secrets, a
+  bad environment NAME, a source that is neither `keepass` nor `cat`,
+  missing/wrong-typed `args`, an unknown secret field, duplicate secret names,
+  every `workdir` misshape, non-JSON, a symlinked settings file, a settings
+  directory), and a valid complete configuration passes.
+- `persona-launch-apply` — what the launcher DOES with a valid launch settings
+  file, end to end through the real launcher's `--dry-run` against a COPY of
+  the stack tree, with the two permitted executables replaced by store-path
+  stubs (jq is the real one): a work-shaped persona's default flags arrive
+  expanded and in configuration order, its `--name` default names the session,
+  and its three secrets are retrieved with the configured arguments; a
+  dm-shaped persona's campaign folder is created and used as the workdir, with
+  no work-only secret; a third persona gets only its own; a persona with no
+  file gets no defaults; a caller `--workdir` overrides (and never creates) the
+  configured one, a caller `--secret` skips that NAME's retrieval, a caller
+  `--name` replaces the configured default and repeatables stay config-first; a
+  file breaking any rule aborts before a retrieval or a directory creation and
+  names the rule (schema, `--profile`/`--workdir`/unknown flags, an
+  unsupported placeholder, a relative or `..` workdir); a failed or empty
+  retrieval aborts naming the secret; each retrieval's helper stderr is kept
+  (mode 0600, never holding the value, never printed, still there afterwards);
+  no retrieved value reaches the output or a stub's argument record; a keepass
+  helper outside the Nix store is refused and never runs; and the shipped
+  library keeps its fixed `/tmp` literal while only the harness variant is
+  redirected. That one text replacement (`LAUNCH_SECRET_STDERR_DIR`) is the
+  single build-time rewrite the check applies, because a build sandbox cannot
+  write `/tmp`.
 - `persona-launch-mapping` — `--profile` resolution end to end through the
   real launcher's `--dry-run`, against a COPY of the stack tree so a
   synthetic persona can exist: `work` and `dm` resolve to their own profile

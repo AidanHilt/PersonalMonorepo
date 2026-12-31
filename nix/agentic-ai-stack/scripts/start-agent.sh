@@ -12,6 +12,7 @@ set -euo pipefail
 
 #include stack-paths
 #include personas
+#include persona-launch
 #include agent-dirs
 #include session
 #include share
@@ -28,8 +29,8 @@ set -euo pipefail
 
 GEN_PROFILE_SH="$STACK_DIR/scripts/gen-profile.sh"
 # BASE_PROFILE/CONFIG_AGENT_DIR/AGENT_DIR are per-persona and resolved together
-# from PROFILE_FLAG by the personas library after argument parsing -- there is no
-# per-persona case list here. The shared nono base every persona profile extends
+# from PROFILE_FLAG by the personas library before argument parsing -- there is
+# no per-persona case list here. The shared nono base every persona profile extends
 # BY NAME, the web-search config every persona gets, and the name that base is
 # installed as all come from that library too: nono resolves an `extends` entry
 # that is not a built-in profile relative to the extending profile's own
@@ -37,6 +38,42 @@ GEN_PROFILE_SH="$STACK_DIR/scripts/gen-profile.sh"
 # under exactly COMMON_PROFILE_NAME.
 GO_CACHE_DIR="/var/lib/pi/Library/Caches"
 GO_PATH_DIR="$FIXED_PI_HOME/go"
+
+# The caller's own --profile decides which persona's launch settings
+# (personas/<name>/launch.json, see the persona-launch library) supply the
+# argument list the launcher starts from, so it is read before parse_args. Value
+# flags are skipped whole, so a value is never mistaken for a flag; --profile
+# keeps parse_args's last-one-wins semantics. --help is answered here because it
+# has to work without a launchable persona.
+# shellcheck disable=SC2329 # invoked by the launcher body below
+scan_profile_flag() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+    --help | -h)
+      print_help
+      exit 0
+      ;;
+    --profile)
+      PROFILE_FLAG="${2:?--profile requires an argument}"
+      shift 2
+      ;;
+    --profile=*)
+      PROFILE_FLAG="${1#--profile=}"
+      shift
+      ;;
+    --name | --add | --clone | --workdir | --secret)
+      if [ $# -ge 2 ]; then
+        shift 2
+      else
+        shift
+      fi
+      ;;
+    *)
+      shift
+      ;;
+    esac
+  done
+}
 
 PROFILE_FLAG="$DEFAULT_PERSONA"
 AUDIT_FLAG=0
@@ -53,7 +90,7 @@ ADD_PATHS=()
 CLONE_PATHS=()
 SECRET_ARGS=() # "NAME=VALUE" pairs from --secret, applied after the namespace scan
 
-parse_args "$@"
+scan_profile_flag "$@"
 
 # The persona is resolved by discovery, never by a case list: every valid
 # persona launches (an unknown name fails naming what WAS discovered, and a
@@ -76,6 +113,18 @@ MEDIATED_NIX_ENABLED=0
 if persona_mediated_nix_enabled "$PROFILE_FLAG"; then MEDIATED_NIX_ENABLED=1; fi
 AUTH_MODE="$(persona_auth_mode "$PROFILE_FLAG")"
 
+# jq and the two executables a persona's launch settings may run are resolved
+# here rather than with the other tool paths further down: those settings are
+# read, and their secrets retrieved, before the rest of the launch.
+JQ_BIN="$(resolve_stack_bin PI_STACK_JQ_BIN jq)"
+CAT_BIN="$(resolve_stack_bin PI_STACK_CAT_BIN cat)"
+KEEPASS_RETRIEVE_BIN="$(resolve_stack_bin PI_STACK_KEEPASS_RETRIEVE_SECRET_BIN keepass-retrieve-secret)"
+launch_settings_argv "$PROFILE_FLAG" || exit 1
+
+# The caller's arguments are parsed AFTER the persona's own default ones, so a
+# caller flag always wins (parse_args keeps the last value it sees).
+parse_args "${LAUNCH_SETTINGS_ARGS[@]}" "$@"
+
 # Voice is a macOS mechanism and its helper must share this launcher's
 # lifetime, so the combination is refused rather than silently narrowed.
 if [ "$VOICE_FLAG" = "1" ] && [ "$(uname -s)" != "Darwin" ]; then
@@ -90,6 +139,12 @@ if [ "$RESUME_FLAG" = "1" ] && [ -n "$NAME_FLAG" ]; then
   echo "error: --resume and --name are mutually exclusive." >&2
   exit 1
 fi
+
+# The rest of the persona's launch settings: its configured default workdir
+# (only when the caller gave none) and its configured secret retrievals, which
+# are exported as PI_SANDBOX__SECRET__<NAME> for the namespace scan below.
+launch_workdir_default || exit 1
+launch_secrets_retrieve || exit 1
 
 SESSION_NAME_ROOT="${NAME_FLAG:-pi}"
 DATE="$(date +%s)"
@@ -164,7 +219,6 @@ done
 
 NONO_BIN="$(resolve_stack_bin PI_STACK_NONO_BIN nono)"
 PI_BIN="$(resolve_stack_bin PI_STACK_PI_BIN pi)"
-JQ_BIN="$(resolve_stack_bin PI_STACK_JQ_BIN jq)"
 APPROVAL_HELPER_BIN="$(resolve_stack_bin PI_STACK_APPROVAL_HELPER_BIN approval-helper)"
 
 READ_ROOTS=("$PI_BIN")

@@ -24,7 +24,8 @@
 #   - agent-kubeconfig.yaml is the merged view (`kubectl config view --flatten`
 #     over every kubeconfig-*.yaml), rebuilt on every run with current-context
 #     set to the cluster this run generated. The sandbox's kubectl points at it
-#     and start-pi-agent grants the whole directory, so a post-launch re-run
+#     and the start-agent wrapper's work launch settings grant the whole
+#     directory, so a post-launch re-run
 #     propagates into a running session without a relaunch.
 #   Per-cluster context AND user entries are named `pi-sandbox-agent@<context>`
 #   (the cluster entry keeps the bare name) because a merged view cannot hold

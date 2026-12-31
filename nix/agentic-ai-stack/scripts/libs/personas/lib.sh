@@ -10,6 +10,10 @@
 #   $PERSONAS_DIR/<name>/agent/             the persona's pi agent config tree
 #   $PERSONAS_DIR/<name>/runtime.json       its launcher runtime settings
 #                                           (optional -- absent means defaults)
+#   $PERSONAS_DIR/<name>/launch.json        its launch settings (optional --
+#                                           defaults, workdir and secrets; see
+#                                           personas/README.md, consumed by the
+#                                           launcher's persona-launch library)
 #
 # Nothing outside this library names a persona directory, its profile file, its
 # agent directory or its runtime settings: discovery is a listing of
@@ -50,6 +54,15 @@ PERSONA_RUNTIME_GO_DEFAULT="false"
 PERSONA_RUNTIME_MEDIATED_NIX_DEFAULT="false"
 # shellcheck disable=SC2034 # read by the scripts that source this library
 PERSONA_RUNTIME_AUTH_DEFAULT="shared"
+# Per-persona launch settings (launch.json): the default launcher arguments,
+# the optional default workdir and the persona's secret retrieval definitions.
+# OPTIONAL -- absent means no defaults and no configured secrets; every
+# retrieved value's NAME is still delivered only as a host environment
+# variable. Read and applied by the launcher's persona-launch library, which
+# validates the file through persona_launch_problem below -- the one copy of
+# that schema.
+# shellcheck disable=SC2034 # read by the scripts that source this library
+PERSONA_LAUNCH_BASENAME="launch.json"
 # The persona a launch gets when --profile is not given.
 # shellcheck disable=SC2034 # read by the scripts that source this library
 DEFAULT_PERSONA="work"
@@ -297,6 +310,120 @@ persona_mediated_nix_enabled() {
 # shellcheck disable=SC2329
 persona_auth_mode() {
   persona_runtime_field "${1:?persona_auth_mode requires a persona name}" auth
+}
+
+# persona_launch_file_for NAME: the persona's launch settings file (launch.json
+# -- see personas/README.md), whether or not it exists (absence means no default
+# flags, no default workdir and no configured secrets). Its one consumer is the
+# launcher's persona-launch library.
+persona_launch_file_for() {
+  local dir
+  dir="$(persona_dir_for "${1:?persona_launch_file_for requires a persona name}")" || return 1
+  printf '%s/%s\n' "$dir" "$PERSONA_LAUNCH_BASENAME"
+}
+
+# persona_launch_problem NAME: prints a one-line reason why the persona's
+# launch settings file is unusable, or nothing when it is either absent (the
+# empty launch configuration applies) or valid. Never exits. Used by the
+# persona-launch-config check to pin the shipped personas' launch settings, and
+# by the launcher's persona-launch library before it applies them -- this jq
+# program is the ONE copy of the schema, so the launcher and the check cannot
+# drift apart.
+#
+# The file is a JSON object with any subset of three documented fields: flags
+# (an array of strings), secrets (an array of objects, each a validated
+# environment-variable name, a source of exactly "keepass" or "cat", and an
+# explicit string argument list) and workdir (an object with a string "path"
+# and an optional boolean "create"). Same refusal rules as runtime settings: a
+# symlink is never followed, and invalid JSON, a non-object, an unknown field
+# or a wrong type/value is reported rather than silently ignored. `secrets`
+# and `workdir` are validated INDEPENDENTLY, so a file carrying both has to
+# satisfy both rules -- neither may hide a defect in the other.
+persona_launch_problem() {
+  local name="${1:?persona_launch_problem requires a persona name}" file problem
+  file="$PERSONAS_DIR/$name/$PERSONA_LAUNCH_BASENAME"
+  if [ -L "$file" ]; then
+    printf '%s is a symlink\n' "$file"
+    return 0
+  fi
+  if [ ! -e "$file" ]; then
+    return 0
+  fi
+  if [ ! -f "$file" ]; then
+    printf '%s is not a regular file\n' "$file"
+    return 0
+  fi
+  problem="$(jq -r '
+    def secrets_problem:
+      if type != "array" then
+        "secrets must be an array"
+      elif ([.[] | type] | any(. != "object")) then
+        "secrets must be an array of objects"
+      elif ((length - (map(.name) | unique | length)) > 0) then
+        "duplicate secret name(s)"
+      elif length == 0 then
+        ""
+      else
+        ([.[]
+          | if ((has("name") | not) or ((.name | type) != "string")) then
+              "every secret needs a string \"name\""
+            elif ((.name | test("^[A-Za-z_][A-Za-z0-9_]*$")) | not) then
+              "secret name must be a valid environment variable name"
+            elif ((has("source") | not) or ((.source | type) != "string")) then
+              "every secret needs a string \"source\""
+            elif ((.source != "keepass") and (.source != "cat")) then
+              "secret source must be \"keepass\" or \"cat\""
+            elif ((has("args") | not) or ((.args | type) != "array")) then
+              "every secret needs an \"args\" array"
+            elif ([.args[] | type] | any(. != "string")) then
+              "secret args must be an array of strings"
+            elif ((keys_unsorted - ["name", "source", "args"]) | length) > 0 then
+              ("secret has unknown field(s): " + (keys_unsorted - ["name", "source", "args"] | join(", ")))
+            else
+              empty
+            end]
+          | (.[0] // ""))
+      end;
+    def workdir_problem:
+      if type != "object" then
+        "workdir must be an object"
+      elif (((keys_unsorted) - ["path", "create"]) | length) > 0 then
+        ("workdir has unknown field(s): " + ((keys_unsorted) - ["path", "create"] | join(", ")))
+      elif ((has("path") | not) or ((.path | type) != "string")) then
+        "workdir needs a string \"path\""
+      elif (has("create") and ((.create | type) != "boolean")) then
+        "workdir.create must be true or false"
+      elif (.path | test("\\r|\\n")) then
+        "workdir.path must not contain newlines"
+      else
+        ""
+      end;
+    . as $doc
+    | if ($doc | type) != "object" then
+        "is not a JSON object"
+      else
+        (($doc | keys_unsorted) - ["flags", "secrets", "workdir"]) as $unknown
+        | if ($unknown | length) > 0 then
+            "has unknown field(s): \($unknown | join(", "))"
+          elif ($doc | has("flags")) and (($doc.flags | type) != "array") then
+            "flags must be an array"
+          elif ($doc | has("flags")) and ([$doc.flags[] | type] | any(. != "string")) then
+            "flags must be an array of strings"
+          elif ($doc | has("flags")) and ([$doc.flags[] | test("\\r|\\n")] | any) then
+            "flags must not contain newlines"
+          else
+            [
+              (if ($doc | has("secrets")) then ($doc.secrets | secrets_problem) else "" end),
+              (if ($doc | has("workdir")) then ($doc.workdir | workdir_problem) else "" end)
+            ]
+            | map(select(length > 0))
+            | (.[0] // "")
+          end
+      end' "$file" 2>/dev/null)" || {
+    printf 'is not valid JSON\n'
+    return 0
+  }
+  [ -z "$problem" ] || printf '%s\n' "$problem"
 }
 
 # persona_require_launchable NAME: NAME is discoverable AND its runtime settings

@@ -36,6 +36,9 @@ _lib_common_dir="$_lib_common_dir/libs"
 # shellcheck source=libs/personas/lib.sh
 # shellcheck disable=SC1091
 . "$_lib_common_dir/personas/lib.sh"
+# shellcheck source=libs/persona-launch/lib.sh
+# shellcheck disable=SC1091
+. "$_lib_common_dir/persona-launch/lib.sh"
 # shellcheck source=libs/agent-dirs/lib.sh
 # shellcheck disable=SC1091
 . "$_lib_common_dir/agent-dirs/lib.sh"

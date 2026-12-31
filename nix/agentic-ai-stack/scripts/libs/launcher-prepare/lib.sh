@@ -117,7 +117,7 @@ seed_shared_auth_link() {
 # shellcheck disable=SC2329
 print_dry_run() {
   local nono_run_line payload_line git_identity_note discovered
-  local runtime_file runtime_state go_note nix_note auth_note
+  local runtime_file runtime_state go_note nix_note auth_note launch_state workdir_note
   echo "==> --dry-run: no directories created, no helper started, no sudo/nono/setfacl/chmod commands run." >&2
   echo "Resolved (illustrative -- the real webhook URL/profile path are only known once this actually runs):" >&2
   # A broken persona directory has to fail the report, not print an empty
@@ -136,6 +136,13 @@ print_dry_run() {
     runtime_state="absent -- minimal defaults"
   fi
   echo "  runtime settings:    $runtime_file ($runtime_state): gitIdentity=$(persona_runtime_field "$PROFILE_FLAG" gitIdentity) go=$(persona_runtime_field "$PROFILE_FLAG" go) mediatedNix=$(persona_runtime_field "$PROFILE_FLAG" mediatedNix) auth=$(persona_runtime_field "$PROFILE_FLAG" auth)" >&2
+  if [ -e "$LAUNCH_SETTINGS_FILE" ]; then
+    launch_state="present"
+  else
+    launch_state="absent -- no default flags, no default workdir and no configured secrets"
+  fi
+  echo "  launch settings:     $LAUNCH_SETTINGS_FILE ($launch_state)" >&2
+  echo "  launch settings:     configured secrets ${LAUNCH_SETTINGS_SECRETS:-<none>} (retrieved for this launch: ${LAUNCH_RETRIEVED_SECRETS:-<none>}), workdir default ${LAUNCH_WORKDIR_PATH:-<none>} (create=$LAUNCH_WORKDIR_CREATE)" >&2
   if [ "$GO_ENABLED" = "1" ]; then
     go_note="$GO_CACHE_DIR and $GO_PATH_DIR (created and exported)"
   else
@@ -154,7 +161,14 @@ print_dry_run() {
   echo "  base profile:        $BASE_PROFILE (extends the shared base $COMMON_PROFILE, installed as $SESSIONS_ROOT/$SESSION_NAME/$COMMON_PROFILE_NAME.json beside the launch profile)" >&2
   echo "  agent config tree:   $CONFIG_AGENT_DIR" >&2
   echo "  agent dir (PI_CODING_AGENT_DIR): $AGENT_DIR" >&2
-  echo "  workdir (live-shared): $WORKDIR${WORKDIR_FLAG:+ (from --workdir)}" >&2
+  workdir_note=""
+  if [ -n "$WORKDIR_FLAG" ]; then
+    workdir_note=" (from --workdir)"
+  fi
+  if [ "$LAUNCH_WORKDIR_FROM_SETTINGS" = "1" ]; then
+    workdir_note=" (from the launch settings)"
+  fi
+  echo "  workdir (live-shared): $WORKDIR$workdir_note" >&2
   echo "  nono process HOME:   $HOME (inherited untouched -- nono's own environment is never rewritten)" >&2
   echo "  payload HOME:        $PI_USER_HOME (the 'pi' user's own home; assigned to the command nono launches, never to nono itself. The invoking user's HOME=$HOME stays host-side only.)" >&2
   echo "  read roots:          ${READ_ROOTS[*]}" >&2

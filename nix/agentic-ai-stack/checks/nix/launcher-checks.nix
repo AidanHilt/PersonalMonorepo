@@ -70,13 +70,19 @@ in
         # A stand-in monorepo root (everything repository-wide stays
         # PERSONAL_MONOREPO_LOCATION-relative), and the stack INSTANCE its app
         # wrapper would export: the stack tree under an arbitrary directory name.
-        ln -s "$stack" "$work/stack-elsewhere"
+        # The shipped personas' launch settings are dropped from the copy: they
+        # name host state a build sandbox does not have, and
+        # persona-launch-apply owns what the launcher does with a settings file.
+        cp -R "$stack" "$work/stack-elsewhere"
+        chmod -R u+w "$work/stack-elsewhere"
+        rm -f "$work/stack-elsewhere/personas/work/launch.json" \
+          "$work/stack-elsewhere/personas/dm/launch.json"
         export PERSONAL_MONOREPO_LOCATION="$work/mono"
         export PI_STACK_INSTANCE="$work/stack-elsewhere"
 
         # Stub tool paths: resolve_stack_bin only needs absolute, resolvable
         # paths, and --dry-run invokes none of them.
-        for tool in nono pi jq approval-helper voice-launch-helper; do
+        for tool in nono pi jq approval-helper voice-launch-helper keepass-retrieve-secret; do
           printf '#!/bin/sh\nexit 1\n' > "$work/bin/$tool"
           chmod +x "$work/bin/$tool"
         done
@@ -85,6 +91,7 @@ in
         export PI_STACK_JQ_BIN="$work/bin/jq"
         export PI_STACK_APPROVAL_HELPER_BIN="$work/bin/approval-helper"
         export PI_STACK_VOICE_LAUNCH_HELPER_BIN="$work/bin/voice-launch-helper"
+        export PI_STACK_KEEPASS_RETRIEVE_SECRET_BIN="$work/bin/keepass-retrieve-secret"
         printf 'ca\n' > "$work/ca-bundle.pem"
         export PI_STACK_CA_BUNDLE="$work/ca-bundle.pem"
 
