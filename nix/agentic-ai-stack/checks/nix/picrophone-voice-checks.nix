@@ -113,13 +113,22 @@
 
         for needle in \
           'from "./voice/native/ack-timer.mjs"' \
+          'from "./voice/native/acknowledgments.mjs"' \
           'startAcknowledgment(ctx);' \
           'stopAcknowledgment("the reply started speaking");' \
           'stopAcknowledgment("the turn ended");' \
           'stopAcknowledgment("voice mode stopped");' \
           'stopAcknowledgment("speech was interrupted");' \
           'ack?.cancel(reason);' \
-          'acknowledge: (phrase) => enqueueSpeak(phrase, ctx, "acknowledgment"),'
+          'acknowledge: (phrase) => enqueueSpeak(phrase, ctx, "acknowledgment"),' \
+          'createAcknowledgments({' \
+          'lastResort: ACK_PHRASES' \
+          'process.env.PI_CODING_AGENT_DIR' \
+          'acknowledgments.resolve(lastIncoming)' \
+          'phrases: acknowledgmentPhrases(ctx),' \
+          'pi.on("message_start", async (event, ctx) => {' \
+          'if (describeMessage(event.message) === null) return;' \
+          'ack?.notice(acknowledgmentPhrases(ctx));'
         do
           grep -Fq "$needle" "$index" ||
             fail "index.ts is not wired to the acknowledgment ('$needle' absent)"
@@ -134,6 +143,82 @@
             fail "index.ts still carries the hum ('$gone' present)"
           fi
         done
+
+        touch $out
+      '';
+
+  picrophone-acknowledgments =
+    pkgs.runCommand "picrophone-acknowledgments-check"
+      {
+        nativeBuildInputs = [
+          pkgs.bash
+          pkgs.coreutils
+          pkgs.gnugrep
+          pkgs.nodejs_24
+        ];
+        acknowledgments = self.packages.${system}.pi-extra-extensions.picrophoneAcknowledgments;
+        acknowledgmentsTest = ../javascript/acknowledgments.test.mjs;
+        acknowledgmentsDefault = ../../extensions/patches/picrophone/acknowledgments.yaml;
+        bundle = self.packages.${system}.pi-extra-extensions;
+      }
+      ''
+        set -eu
+        work="$PWD/work"
+        mkdir -p "$work/home" "$work/tmp" "$work/node_modules"
+        export HOME="$work/home"
+        export TMPDIR="$work/tmp"
+
+        fail() {
+          echo "picrophone-acknowledgments-check FAIL: $*" >&2
+          exit 1
+        }
+
+        printf '%s' "$acknowledgments" > "$work/acknowledgments.mjs"
+        cp "$acknowledgmentsDefault" "$work/acknowledgments.yaml"
+        cp "$acknowledgmentsTest" "$work/acknowledgments.test.mjs"
+        # The parser is the real one the built extension resolves, taken from the
+        # bundle: the harness proves it is importable, not that it exists.
+        cp -RL "$bundle/node_modules/yaml" "$work/node_modules/yaml"
+        [ -f "$work/node_modules/yaml/package.json" ] ||
+          fail "the built bundle carries no yaml package for the parser to resolve"
+
+        (cd "$work" && node --test acknowledgments.test.mjs) ||
+          fail "the acknowledgment-pool tests failed"
+
+        native="$bundle/node_modules/picrophone/extension/voice/native"
+        index="$bundle/node_modules/picrophone/extension/index.ts"
+        for f in "$native/acknowledgments.mjs" "$native/acknowledgments.yaml" "$index";
+        do
+          [ -f "$f" ] || fail "the built bundle is missing $f"
+        done
+        cmp -s "$work/acknowledgments.mjs" "$native/acknowledgments.mjs" ||
+          fail "the module beside mac.ts is not the payload this check ran"
+        cmp -s "$acknowledgmentsDefault" "$native/acknowledgments.yaml" ||
+          fail "the phrase file beside mac.ts is not the shipped one this check ran"
+
+        for needle in \
+          'from "./voice/native/acknowledgments.mjs"' \
+          'createAcknowledgments({' \
+          'lastResort: ACK_PHRASES' \
+          'acknowledgments.resolve(lastIncoming)' \
+          'phrases: acknowledgmentPhrases(ctx),' \
+          'if (resolved.problem) ctx.ui.notify("picrophone: " + resolved.problem, "warning");' \
+          'pi.on("message_start", async (event, ctx) => {' \
+          'ack?.notice(acknowledgmentPhrases(ctx));'
+        do
+          grep -Fq "$needle" "$index" ||
+            fail "index.ts is not wired to the acknowledgment pools ('$needle' absent)"
+        done
+
+        start_line=$(grep -n 'startAcknowledgment(ctx);' "$index" | head -1 | cut -d: -f1)
+        notice_line=$(grep -n 'ack?.notice(acknowledgmentPhrases(ctx));' "$index" | head -1 | cut -d: -f1)
+        [ -n "$start_line" ] && [ -n "$notice_line" ] ||
+          fail "index.ts no longer starts the acknowledgment and retargets its pool in one place"
+        [ "$notice_line" -gt "$start_line" ] ||
+          fail "the acknowledgment pool is retargeted before the turn's timer exists"
+
+        grep -Fq 'rules:' "$native/acknowledgments.yaml" ||
+          fail "the shipped phrase file carries no rules section"
 
         touch $out
       '';

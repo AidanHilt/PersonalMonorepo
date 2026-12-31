@@ -55,6 +55,14 @@ in
         ]
       )
       "extensions/patches: a module file must be exported as <extension><Words>, beside any export the module declares (got ${builtins.toJSON (builtins.attrNames fixture.passthru)})";
+    assert lib.assertMsg
+      (lib.all (
+        line:
+        !(lib.hasInfix "NOTES" line)
+        && !(lib.hasInfix "notes.yml" line)
+        && !(lib.hasInfix "notes.yaml" line)
+      ) fixture.install)
+      "extensions/patches: a *.yaml/*.yml data file must be accepted and ignored -- no shell variable, no phase line, no passthru export (got ${builtins.toJSON fixture.install})";
     pkgs.runCommand "extension-patch-discovery-check" { } ''
       touch $out
     '';
@@ -66,6 +74,8 @@ in
       "extensions/patches: a default.nix that is not a ({ lib }: { install ? [ ]; passthru ? { }; }) function must be an evaluation error";
     assert lib.assertMsg (rejects ../../checks/fixtures/patches-malformed-fragment)
       "extensions/patches: a fragment without the NN-<words>.sh shape must be an evaluation error, not an arbitrary position in the phase";
+    assert lib.assertMsg (rejects ../../checks/fixtures/patches-unexpected-file)
+      "extensions/patches: a regular file that is not default.nix, a *.sh fragment, a *.mjs module or a *.yaml/*.yml data file must be an evaluation error";
     pkgs.runCommand "extension-patch-validation-check" { } ''
       touch $out
     '';
@@ -80,6 +90,7 @@ in
       ) expectedExports;
       expectedExports = [
         "picrophoneAckTimer"
+        "picrophoneAcknowledgments"
         "picrophoneFollowUpWindow"
         "picrophoneOpenDiagnostics"
         "picrophoneTtsDiagnostics"
@@ -92,6 +103,7 @@ in
       markers = [
         ".agent/validated.json"
         "PICROPHONE_ACK_TIMER=\""
+        "PICROPHONE_ACKNOWLEDGMENTS=\""
         "PICROPHONE_FOLLOW_UP_WINDOW=\""
         "PICROPHONE_OPEN_DIAGNOSTICS=\""
         "PICROPHONE_TTS_DIAGNOSTICS=\""
@@ -104,6 +116,8 @@ in
         "createTtsRun"
         "startAcknowledgment"
         "createFollowUpWindow"
+        "cp \"$PICROPHONE_ACKNOWLEDGMENTS\""
+        "acknowledgments.yaml"
       ];
       mismatched = lib.findFirst (
         n: !(lib.hasInfix (builtins.elemAt markers n) (builtins.elemAt discovered.install n))

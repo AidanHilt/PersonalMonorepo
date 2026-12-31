@@ -1663,11 +1663,20 @@ persona-specific.
 `buildNpmPackage`'s fixed-output npm cache) and
 `extensions/git-extensions.nix` (pinned `fetchFromGitHub`); see
 [extensions/README.md](extensions/README.md) for the add-an-extension
-workflow. Two post-processing steps happen at BUILD time and are easy to
+workflow. Four post-processing steps happen at BUILD time and are easy to
 miss:
 
 - **Native binaries** — opt-in `autoPatchelf` per extension
   (`autoPatchExtensions`), Linux only; see the file's own header.
+- **Runtime libraries** — `package.json` is the manifest for pi extensions, but
+  a patched extension may import a plain npm package (picrophone's
+  `acknowledgments.mjs` parses YAML). Such a dependency is named in
+  `runtimeLibraryDeps`: it stays a declared, resolved dependency so the shared
+  `node_modules` carries it, and it is filtered out of the flat `$out/<dir>/`
+  copies AND out of `packagesListFragment`, so pi neither discovers it as an
+  extension nor tries to load it as a package. The list is exported and pinned
+  by the `extension-runtime-libraries` check, which also proves the bundle has
+  the package in `node_modules` and no flat copy of it.
 - **Source patches** — an npm-published extension's shipped TypeScript runs
   untranspiled (`package.json`'s `files` ships `src/` and nothing is built),
   so a small behavioural fix can only be applied by patching the RESOLVED
@@ -1696,9 +1705,11 @@ miss:
   (so a fragment `cp`s its module from a variable and the store path stays a
   real build input), then the fragments, then the module's own `install` lines.
   A malformed module, a fragment name outside `NN-<words>.sh`, an unexpected
-  regular file in a patch directory, and a duplicate passthru export (a module
-  re-declaring the name its own module file derives, for instance) are each an
-  evaluation error, never a silent skip or override. The
+  regular file in a patch directory (a `*.yaml`/`*.yml` data file is the one
+  exception: it is accepted and ignored, deriving neither a shell variable nor a
+  passthru export), and a duplicate passthru export (a module re-declaring the
+  name its own module file derives, for instance) are each an evaluation error,
+  never a silent skip or override. The
   `extension-patch-discovery`, `extension-patch-validation` and
   `extension-patch-exports` checks pin all of that against fixture trees under
   `checks/fixtures/` and against the real tree; the phase's own build behaviour
@@ -1839,10 +1850,10 @@ it. Both modules are pure — mac.ts injects the sinks and the safety bound — 
 is what makes them testable without a process.
 
 **Wake phrases, the system voice, the thinking acknowledgment, and follow-up
-speech.** Four more module payloads beside `mac.ts` (`wake-phrases.mjs`,
-`voice-config.mjs`, `ack-timer.mjs`, `follow-up-window.mjs`) hold the decision
-logic `index.ts` is patched to call, so each stays pure and runs under
-`node --test` in its own check:
+speech.** Five more module payloads beside `mac.ts` (`wake-phrases.mjs`,
+`voice-config.mjs`, `ack-timer.mjs`, `acknowledgments.mjs`,
+`follow-up-window.mjs`) hold the decision logic `index.ts` is patched to call,
+so each stays pure and runs under `node --test` in its own check:
 
 - `wake-phrases.mjs` gates every final transcript. `detectWake(text, phrases,
   mode)` returns `{heard, phrase, rest}`, where `rest` is the speaker's own words
@@ -1875,15 +1886,48 @@ logic `index.ts` is patched to call, so each stays pure and runs under
   engines a rate does not reach instead of letting a `qwen` or `auto` session read
   as paced.
 - `ack-timer.mjs` replaces upstream's looping hum with ONE spoken acknowledgment
-  per thinking turn: `createAcknowledgment({delayMs, random, acknowledge})`
-  schedules at 2s, fires only if nothing has spoken yet, and settles once, so a
-  reply that speaks first, a turn that ends, a barge-in and `/voice` off all
-  cancel it silently. `index.ts` starts it from `agent_start`, cancels it from
+  per thinking turn: `createAcknowledgment({phrases, delayMs, random,
+  acknowledge})` schedules at 2s, fires only if nothing has spoken yet, and
+  settles once, so a reply that speaks first, a turn that ends, a barge-in and
+  `/voice` off all cancel it silently. `notice(phrases)` swaps the pool a
+  PENDING acknowledgment draws from — a second message arriving inside the two
+  seconds changes what is being acknowledged without restarting the timer — and
+  is inert once the acknowledgment settled, so a late message never starts a
+  second one. `index.ts` starts it from `agent_start`, cancels it from
   `enqueueSpeak`/`drainSpeak`, `handleStop`, `stopVoice` and `agent_end`, and
   speaks the phrase through the ordinary reply queue — which is what serializes
   it against the reply and lets a barge-in kill it like any other playback. No
   `cues.hum()` call is left in `index.ts` (the provider API stays, unused,
   upstream's own).
+- `acknowledgments.mjs` is which phrases that acknowledgment may say, loaded
+  from YAML. `acknowledgments.yaml` ships in `extensions/patches/picrophone/`
+  and the patch installs it beside the module in the bundle (the only payload
+  that is data rather than code — `patches/default.nix` accepts and ignores
+  `*.yaml`/`*.yml`, so nothing installs one implicitly and no shell variable is
+  derived from it). A persona's own `PI_CODING_AGENT_DIR/acknowledgments.yaml`
+  is layered over it: a section it states replaces that section, one it omits is
+  inherited, and the file is never created or rewritten. Rules are ordered and
+  the first match wins: `message_type` is the message's role for a user message
+  and a custom message's own `customType` (`message-inbox`), and an optional
+  `contains` is a case-insensitive substring of the text. With no rule matching,
+  a text whose last non-whitespace character is `?` takes the `question` pool
+  and everything else the `period` pool. `describeMessage()` reads an inbox
+  message's `details.body`, never the generated envelope around it, and returns
+  null for anything that is not an incoming message, so an assistant message can
+  never retarget a pool. `createAcknowledgments().resolve(message)` re-reads both
+  files on every call, which is what makes an edit apply without a restart, and
+  returns `{phrases, problem}`: validation is strict enough to reject an unknown
+  key or an empty pool by name, and the problem string carries the file and the
+  YAML error's first line only — never the incoming message and never a phrase.
+  `index.ts` reports a changed problem once and falls back to the shipped pools,
+  and to `ACK_PHRASES` when the shipped file is unusable too. The retarget is
+the PRIMARY path, not a defensive extra: pi's agent loop emits `agent_start`
+BEFORE the starting message's `message_start`, so the pool `start()` resolves
+is the previous turn's and the message that starts the turn retargets it a
+moment later — the acknowledgment has not fired (2 s) by then. A steered message
+is picked up mid-turn and retargets the same way when a turn is still under two
+seconds old, and `lastResort` keeps the pool non-empty so the timer is always
+schedulable.
 - `follow-up-window.mjs` is when the wake gate lets ordinary speech through.
   Answering a reply back is the common next utterance, so for
   `FOLLOW_UP_WINDOW_MS` (60s) after a reply's playback finished an utterance
@@ -2383,10 +2427,10 @@ Current modules:
 | `picrophone-socket-checks.nix` | `picrophone-socket-dir`, `picrophone-socket-acl` |
 | `launcher-checks.nix` | `voice-flag`, `auth-seeding` |
 | `helpers.nix` | `helpers` |
-| `extension-checks.nix` | `picrophone-lockfile`, `picrophone-platform-gating`, `extension-bundle-modes` |
+| `extension-checks.nix` | `picrophone-lockfile`, `picrophone-platform-gating`, `extension-runtime-libraries`, `extension-bundle-modes` |
 | `extension-patch-checks.nix` | `extension-patch-discovery`, `extension-patch-validation`, `extension-patch-exports` |
 | `picrophone-host-checks.nix` | `picrophone-open-diagnostics`, `picrophone-tts-diagnostics`, `picrophone-tts-playback`, `picrophone-voice-launch` |
-| `picrophone-voice-checks.nix` | `picrophone-wake-phrases`, `picrophone-ack-timer`, `picrophone-voice-settings`, `picrophone-follow-up-window` |
+| `picrophone-voice-checks.nix` | `picrophone-wake-phrases`, `picrophone-ack-timer`, `picrophone-acknowledgments`, `picrophone-voice-settings`, `picrophone-follow-up-window` |
 | `git-identity-warning.nix` | `git-identity-warning` |
 | `stack-instance.nix` | `stack-instance-launch`, `stack-instance-detached`, `stack-instance-source` |
 | `app-definitions.nix` | `app-definitions` |
@@ -2401,12 +2445,16 @@ check's own `PATH` -- and so `launcher-checks`'s `uname` shims -- in charge.
 
 `checks/javascript/` holds the test programs a `node --test` fixture copies
 into its build directory: `open-diagnostics.test.mjs`, `voice-launch.test.mjs`,
-`wake-phrases.test.mjs`, `ack-timer.test.mjs`, `follow-up-window.test.mjs`,
-`voice-config.test.mjs`, `tts-diagnostics.test.mjs` and
-`tts-playback.test.mjs`. Each imports the payload module by its bare name
+`wake-phrases.test.mjs`, `ack-timer.test.mjs`, `acknowledgments.test.mjs`,
+`follow-up-window.test.mjs`, `voice-config.test.mjs`, `tts-diagnostics.test.mjs`
+and `tts-playback.test.mjs`. Each imports the payload module by its bare name
 (`./open-diagnostics.mjs`), which is what the build directory holds; the
 fixture `cp`s the test in and leaves the payload to be written from the
-bundle, from the passthru export it pins. `tests/` still holds
+bundle, from the passthru export it pins. `acknowledgments.test.mjs` is the one
+test whose payload imports a package: its fixture also copies the shipped
+`acknowledgments.yaml` (which the module's default path resolves to) and the
+bundle's own `node_modules/yaml` into the build directory, so the parser it runs
+is the one the built extension resolves rather than a stand-in. `tests/` still holds
 the two harnesses that predate this layout: `message-inbox.test.mjs` (plain
 `.mjs`, run as-is) and `share-cleanup.test.sh`, whose `share-cleanup` fixture
 reproduces the repository layout it derives its own root from (the harness, the

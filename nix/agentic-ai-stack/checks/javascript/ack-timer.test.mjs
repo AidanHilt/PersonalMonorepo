@@ -124,3 +124,52 @@ test("a session with no acknowledgment text says nothing", () => {
   clock.fire();
   assert.deepEqual(spoken, []);
 });
+
+test("an incoming message retargets the pool of a pending acknowledgment", () => {
+  const { ack, clock, spoken } = harness({ phrases: ["first"], random: () => 0 });
+  ack.start();
+  ack.notice(["second", "third"]);
+  assert.equal(clock.pending[0].ms, 2000, "retargeting does not restart the timer");
+  clock.fire();
+  assert.deepEqual(spoken, ["second"]);
+});
+
+test("a message after the acknowledgment spoke starts no second one", () => {
+  const { ack, clock, spoken } = harness({ phrases: ["first"], random: () => 0 });
+  ack.start();
+  clock.fire();
+  ack.notice(["late"]);
+  ack.start();
+  clock.fire();
+  assert.deepEqual(spoken, ["first"]);
+  assert.deepEqual(clock.pending, []);
+});
+
+test("a message after the turn cancelled the acknowledgment is silent", () => {
+  const { ack, clock, spoken } = harness({ phrases: ["first"] });
+  ack.start();
+  ack.cancel("the reply started speaking");
+  ack.notice(["late"]);
+  clock.fire();
+  assert.deepEqual(spoken, []);
+});
+
+test("a retargeted empty pool leaves the acknowledgment silent", () => {
+  for (const next of [[], ["", "   "]]) {
+    const { ack, clock, spoken } = harness({ phrases: ["first"] });
+    ack.start();
+    ack.notice(next);
+    clock.fire();
+    assert.deepEqual(spoken, [], "a pool of " + JSON.stringify(next) + " says nothing");
+  }
+});
+
+test("a retarget that is not a phrase list is ignored", () => {
+  for (const next of [null, undefined, "phrase"]) {
+    const { ack, clock, spoken } = harness({ phrases: ["first"] });
+    ack.start();
+    ack.notice(next);
+    clock.fire();
+    assert.deepEqual(spoken, ["first"], "a notice of " + JSON.stringify(next) + " changes nothing");
+  }
+});

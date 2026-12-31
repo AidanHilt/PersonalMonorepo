@@ -35,6 +35,7 @@ let
 
   isFragment = file: lib.hasSuffix ".sh" file;
   isModule = file: lib.hasSuffix ".mjs" file;
+  isData = file: lib.hasSuffix ".yaml" file || lib.hasSuffix ".yml" file;
 
   extensionNames = sort builtins.lessThan (
     attrNames (lib.filterAttrs (name: type: type == "directory") (readDir dir))
@@ -50,7 +51,9 @@ let
         attrNames (lib.filterAttrs (file: type: type == "regular") dirEntries)
       );
 
-      unexpected = filter (file: !(isFragment file) && !(isModule file) && file != "default.nix") files;
+      unexpected = filter (
+        file: !(isFragment file) && !(isModule file) && !(isData file) && file != "default.nix"
+      ) files;
 
       fragmentName =
         file:
@@ -61,7 +64,7 @@ let
 
       fragments =
         if unexpected != [ ] then
-          throw "extensions/patches/${name}: unexpected file(s) ${lib.concatStringsSep ", " unexpected}; a patch directory holds only default.nix, NN-<words>.sh fragments and <words>.mjs modules"
+          throw "extensions/patches/${name}: unexpected file(s) ${lib.concatStringsSep ", " unexpected}; a patch directory holds only default.nix, NN-<words>.sh fragments, <words>.mjs modules and *.yaml/*.yml data files"
         else
           map fragmentName (filter isFragment files);
 

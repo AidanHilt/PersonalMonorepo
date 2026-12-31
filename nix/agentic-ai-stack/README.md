@@ -924,11 +924,64 @@ Each `voices` line carries `id`, `name`, `language` and `quality`. The default
 replies.
 
 **The thinking acknowledgment.** Upstream played a looping hum while the agent
-worked. This stack plays one short preprogrammed acknowledgment instead
-("Mm-hm.", "On it.", "One moment.", picked at random) once the turn has been
-silent for two seconds, and not at all if a reply starts speaking first. It
-travels through the same playback queue as the reply, so the two never overlap,
-and a barge-in, a stop, `/voice` off or the end of the turn cancels it.
+worked. This stack plays one short acknowledgment instead, once the turn has
+been silent for two seconds, and not at all if a reply starts speaking first.
+It travels through the same playback queue as the reply, so the two never
+overlap, and a barge-in, a stop, `/voice` off or the end of the turn cancels it.
+
+Which phrases it draws from is a YAML file, and the answer depends on what is
+being answered:
+
+- **A rule per message type.** A rule matches the type of the incoming message
+  (`user` for a prompt, or a custom message's own type — `message-inbox` for a
+  host message) and, optionally, a case-insensitive substring of its text.
+  Rules are tried in file order and the first match wins. An inbox message is
+  matched on its body, never on the envelope Pi/this stack wraps around it.
+- **Otherwise, by punctuation.** With no rule matching, a message whose last
+  non-whitespace character is `?` uses the `question` pool and everything else,
+  including no punctuation at all, uses `period`. One phrase is picked from that
+  pool uniformly at random.
+- **A message arriving mid-acknowledgment retargets it.** A second message while
+  the two-second timer is pending swaps the pool the phrase comes from without
+  restarting the timer; once the acknowledgment has spoken, a later message
+  starts no second one. It is still one acknowledgment per turn.
+
+The shipped file is
+`PI_CODING_AGENT_DIR/extensions/picrophone/extension/voice/native/acknowledgments.yaml`
+read-only inside the bundle. To change the phrases, write your own
+`PI_CODING_AGENT_DIR/acknowledgments.yaml` (`agent-work/acknowledgments.yaml`
+for work) — that file is never created or overwritten for you:
+
+```yaml
+rules:
+  - message_type: message-inbox
+    phrases: |
+      A message has arrived.
+      We have an update.
+  - message_type: user
+    contains: deploy
+    phrases: |
+      Shipping it.
+      On the deployment.
+fallback:
+  question: |
+    Let me look into that.
+  period: |
+    At once.
+    I am on it.
+```
+
+`message_type` is required on a rule and `contains` is optional; `phrases` is a
+block of one phrase per line (blank lines and surrounding whitespace are
+dropped, and non-ASCII text is kept as written). A section your file states
+replaces that section of the shipped defaults, and a section it omits is
+inherited, so a file that only lists `rules` keeps the default fallback pools.
+Unknown keys, a missing `message_type` or `phrases`, and empty pools are
+rejected rather than guessed at. Both files are re-read per message, so an edit
+applies to the next acknowledgment without restarting voice mode. A file that
+cannot be read or parsed is reported once in the UI — naming the file and the
+problem, never the incoming message or the phrases — and the shipped defaults
+answer instead; if those are unusable too, a small built-in list does.
 
 ### First use: app, permissions, model
 

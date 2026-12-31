@@ -151,16 +151,20 @@ dropping the patch silently; the `picrophone-open-diagnostics`,
 `picrophone-tts-playback` checks run those
 modules.
 
-The same directory writes four decision-logic modules beside `mac.ts`
-(`wake-phrases.mjs`, `voice-config.mjs`, `ack-timer.mjs`,
+The same directory writes five decision-logic modules beside `mac.ts`
+(`wake-phrases.mjs`, `voice-config.mjs`, `ack-timer.mjs`, `acknowledgments.mjs`,
 `follow-up-window.mjs`) and patches `index.ts`, `protocol.ts`,
 `voice/tts/system.ts` and `voice/tts/qwen.ts` to call them: the wake gate every
 spoken utterance passes, the system voice and speaking rate, the one spoken
-acknowledgment per thinking turn, and the one-minute window after a reply in
-which ordinary speech needs no wake phrase. Each has its own check
-(`picrophone-wake-phrases`, `picrophone-voice-settings`,
-`picrophone-ack-timer`, `picrophone-follow-up-window`); see `../IMPLEMENTERS.md`
-"Voice input".
+acknowledgment per thinking turn and the YAML phrase pools it draws from, and
+the one-minute window after a reply in which ordinary speech needs no wake
+phrase. Each has its own check (`picrophone-wake-phrases`,
+`picrophone-voice-settings`, `picrophone-ack-timer`,
+`picrophone-acknowledgments`, `picrophone-follow-up-window`); see
+`../IMPLEMENTERS.md` "Voice input". `acknowledgments.yaml` is the one payload
+that is data rather than code: the directory's `default.nix` installs it beside
+`acknowledgments.mjs` in the bundle, and the extension reads an optional
+per-persona copy from `PI_CODING_AGENT_DIR` over it.
 
 ## Platform-gated extensions
 
@@ -179,6 +183,18 @@ the `picrophone-platform-gating` check:
   invalidates its signature (and the macOS TCC grants tied to it).
 
 Add a name to either list when adding an extension that needs it.
+
+## Runtime libraries
+
+`package.json` doubles as the manifest of pi extensions, but a patched extension
+may import a plain npm package (picrophone's `acknowledgments.mjs` parses YAML).
+Such a dependency is named in `runtimeLibraryDeps` instead of being treated as an
+extension: it stays declared and resolved, so the shared `node_modules` carries
+it and the extension beside it resolves the import, and it is filtered out of
+both the flat `$out/<dir>/` copies and `packagesListFragment`, so `pi` neither
+discovers it nor tries to load it as a package. Today: `yaml`. The list and the
+package's absence from the flat bundle are pinned by the
+`extension-runtime-libraries` check.
 
 ## Keeping things in sync
 

@@ -1,4 +1,3 @@
-
 /** How long a turn may stay silent before it is acknowledged, in ms. */
 export const ACK_DELAY_MS = 2000;
 
@@ -17,12 +16,21 @@ export const ACK_PHRASES = ["Right away sir", "On it.", "Are you sure that's a g
  */
 
 /**
+ * The phrase lists a caller hands in, with every non-string and blank entry
+ * dropped.
+ * @param {unknown} value
+ * @returns {string[]}
+ */
+function normalizePhrases(value) {
+  if (!Array.isArray(value)) return ACK_PHRASES.slice();
+  return value.filter((phrase) => typeof phrase === "string" && phrase.trim());
+}
+
+/**
  * @param {AcknowledgmentOptions} [options]
  */
 export function createAcknowledgment(options = {}) {
-  const phrases = Array.isArray(options.phrases)
-    ? options.phrases.filter((phrase) => typeof phrase === "string" && phrase.trim())
-    : ACK_PHRASES;
+  let phrases = normalizePhrases(options.phrases);
   const delayMs = Number.isFinite(options.delayMs) ? options.delayMs : ACK_DELAY_MS;
   const random = typeof options.random === "function" ? options.random : Math.random;
   const schedule = options.schedule || ((run, ms) => setTimeout(run, ms));
@@ -59,13 +67,27 @@ export function createAcknowledgment(options = {}) {
       timer = null;
       if (settled) return;
       settled = true;
+      const pool = phrases;
+      if (!pool.length) return;
       const drawn = Number(random());
-      const at = Number.isFinite(drawn) ? Math.floor(drawn * phrases.length) : 0;
-      const index = Math.max(0, Math.min(phrases.length - 1, at));
+      const at = Number.isFinite(drawn) ? Math.floor(drawn * pool.length) : 0;
+      const index = Math.max(0, Math.min(pool.length - 1, at));
       log("acknowledging the wait");
-      acknowledge(phrases[index]);
+      acknowledge(pool[index]);
     }, delayMs);
   }
 
-  return { start, cancel };
+  /**
+   * Replace the pool a pending acknowledgment draws from, because the message
+   * being answered is now a different one. The timer keeps running, and an
+   * acknowledgment that already fired or was cancelled is left alone, so a
+   * late message starts no second one.
+   * @param {unknown} next
+   */
+  function notice(next) {
+    if (settled || !Array.isArray(next)) return;
+    phrases = normalizePhrases(next);
+  }
+
+  return { start, cancel, notice };
 }

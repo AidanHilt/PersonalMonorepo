@@ -1,0 +1,5 @@
+# A data file a patch directory carries and patch discovery ignores: nothing
+# installs it and no shell variable or passthru export is derived from it.
+phrases:
+  - alpha
+  - beta

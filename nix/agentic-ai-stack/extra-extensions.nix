@@ -8,7 +8,7 @@ let
 
   isLinux = pkgs.stdenv.hostPlatform.isLinux;
 
-  npmDepsHash = "sha256-mmSwZLvNOPuRzsrHvjFOilGS4q3x3WurN41pqEKjHKc=";
+  npmDepsHash = "sha256-26q7Z/aOwRD53ECG8EGliIPcWL1IDtBoOXj5u+1b3X4=";
 
   nativeRuntimeLibs = [
     pkgs.stdenv.cc.cc.lib
@@ -69,6 +69,15 @@ let
 
   npmExtensionDirName = name: lib.last (lib.splitString "/" name);
 
+  # Declared dependencies that are runtime libraries rather than pi extensions:
+  # the extension importing one resolves it from the shared node_modules, and
+  # nothing surfaces it flat or lists it as a package for pi to load.
+  runtimeLibraryDeps = [ "yaml" ];
+
+  unknownLibraryDeps = lib.filter (n: !(builtins.elem n npmExtensionNames)) runtimeLibraryDeps;
+
+  extensionNames = lib.subtractLists runtimeLibraryDeps npmExtensionNames;
+
   linuxOmittedExtensions = [ "picrophone" ];
 
   unknownOmittedExtensions = lib.filter (
@@ -76,9 +85,11 @@ let
   ) linuxOmittedExtensions;
 
   flatExtensionNames =
+    assert lib.assertMsg (unknownLibraryDeps == [ ])
+      "extra-extensions.nix: runtimeLibraryDeps names unknown dependency(s): ${lib.concatStringsSep ", " unknownLibraryDeps}";
     assert lib.assertMsg (unknownOmittedExtensions == [ ])
       "extra-extensions.nix: linuxOmittedExtensions names unknown extension(s): ${lib.concatStringsSep ", " unknownOmittedExtensions}";
-    if isLinux then lib.subtractLists linuxOmittedExtensions npmExtensionNames else npmExtensionNames;
+    if isLinux then lib.subtractLists linuxOmittedExtensions extensionNames else extensionNames;
 
   trimImmuneDirs = [ "picrophone-darwin" ];
 
@@ -87,7 +98,9 @@ let
   ) trimImmuneDirs;
 
   npmExtensionSpecs = lib.mapAttrsToList (name: version: "${name}@${version}") (
-    npmPackageJson.dependencies or { }
+    lib.filterAttrs (name: _: !(builtins.elem name runtimeLibraryDeps)) (
+      npmPackageJson.dependencies or { }
+    )
   );
 
   gitExtensions = import ./extensions/git-extensions.nix;
@@ -240,6 +253,7 @@ extraExtensions
   inherit
     packagesListFragment
     linuxOmittedExtensions
+    runtimeLibraryDeps
     trimImmuneDirs
     ;
 }

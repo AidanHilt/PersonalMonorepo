@@ -68,6 +68,51 @@
       touch $out
     '';
 
+  extension-runtime-libraries =
+    let
+      bundle = self.packages.${system}.pi-extra-extensions;
+      manifest = builtins.fromJSON (builtins.readFile ../../extensions/package.json);
+      dependencies = manifest.dependencies or { };
+      libraries = bundle.runtimeLibraryDeps;
+      undeclared = pkgs.lib.filter (name: !(dependencies ? ${name})) libraries;
+      discovered = pkgs.lib.filter (
+        name:
+        pkgs.lib.any (fragment: pkgs.lib.hasPrefix "npm:${name}@" fragment) bundle.packagesListFragment
+      ) libraries;
+    in
+    assert pkgs.lib.assertMsg (libraries != [ ])
+      "extra-extensions.nix: runtimeLibraryDeps must name the dependencies extensions import as libraries (yaml today) rather than leaving the list empty";
+    assert pkgs.lib.assertMsg (undeclared == [ ])
+      "extra-extensions.nix: runtimeLibraryDeps names dependency(ies) package.json does not declare: ${pkgs.lib.concatStringsSep ", " undeclared}";
+    assert pkgs.lib.assertMsg (discovered == [ ])
+      "extra-extensions.nix: a runtime library must not appear in packagesListFragment, or pi tries to load it as a package: ${pkgs.lib.concatStringsSep ", " discovered}";
+    pkgs.runCommand "extension-runtime-libraries-check"
+      {
+        nativeBuildInputs = [
+          pkgs.bash
+          pkgs.coreutils
+        ];
+        inherit libraries;
+      }
+      ''
+        set -eu
+        bundle=${bundle}
+
+        fail() {
+          echo "extension-runtime-libraries-check FAIL: $*" >&2
+          exit 1
+        }
+
+        for name in $libraries; do
+          [ -f "$bundle/node_modules/$name/package.json" ] ||
+            fail "the bundle's shared node_modules has no $name, so an extension importing it cannot resolve it"
+          [ ! -e "$bundle/$name" ] ||
+            fail "$name is surfaced flat in the bundle, so pi would discover it as an extension"
+        done
+
+        touch $out
+      '';
+
   extension-bundle-modes =
     pkgs.runCommand "extension-bundle-modes-check"
       {
