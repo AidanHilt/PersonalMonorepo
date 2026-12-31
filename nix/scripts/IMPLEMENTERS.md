@@ -243,9 +243,11 @@ both colliding paths.
     not a specific included lib, since substitution runs on the fully
     assembled text after `#include`s are already inlined).
   - **`PKG_`/`EXE_` are reserved prefixes**: any `${PKG_...}`/`${EXE_...}`
-    occurring in a script or lib's text is always treated as a package
-    reference, so a real environment variable with one of those prefixes
-    cannot be used in a script/lib that also uses this feature.
+    occurring in a script, lib or `test.sh`'s text is always treated as a
+    package reference, so a real environment variable with one of those
+    prefixes cannot be used in a script/lib that also uses this feature — and
+    neither can the pattern be written out as an example, comments included
+    (see the first entry under "Gotchas").
   - Substitution happens **at Nix eval time** on the fully assembled
     script text (`substitutePackages` in `flake.nix`, run on
     `assembleScript`'s output — `assembleScript` itself is unchanged and
@@ -736,6 +738,15 @@ copy-paste, with the output left in a file the agent can read back.
 
 ## Gotchas
 
+- **A placeholder-shaped example is substituted wherever it appears, comments
+  included.** `substitutePackages` regex-scans the fully assembled text of a
+  script, lib or `test.sh` harness, so literal `${PKG_<name>}`/`${EXE_<name>}`
+  written inside a comment (or a heredoc) is resolved as a real package
+  reference and fails evaluation with `refers to unknown package '<name>'` —
+  the reason `scripts/agent/agent-command-run/test.sh` once broke the whole
+  flake. Describe the feature without the braces when writing prose about it
+  ("declares no runtime dependencies"), never with an example that looks like
+  a real reference.
 - The `./` rewrite (see "How it works") only rewrites `./` where it
   starts a path token (after whitespace, a quote, `(`, or `=`) — but
   that's still a textual pattern match, not a real path parse, so

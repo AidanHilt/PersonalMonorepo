@@ -20,8 +20,11 @@
 # broken expectation cannot hide the rest under the builder's errexit.
 
 # The runner's baseline tools are coreutils plus bash and grep, all of which the
-# build environment already provides, so no ${PKG_x}/${EXE_x} placeholders are
-# needed.
+# build environment already provides, so this harness declares no runtime
+# dependencies. (Nothing here may spell a dependency placeholder out, not even
+# in a comment: the flake substitutes placeholder-shaped text in the assembled
+# harness verbatim, comments included, and an example would be resolved as a
+# real package reference.)
 failures=0
 shopt -s nullglob
 

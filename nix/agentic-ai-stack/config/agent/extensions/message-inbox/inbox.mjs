@@ -13,7 +13,24 @@ import path from "node:path";
 /** The one directory every inbox participant watches. */
 export const INBOX_DIRECTORY = "/tmp/pi-agent-messages";
 
-/** Owner rwx, group rws (setgid), no access for anyone else. */
+/**
+ * The `pi` group's gid (`users.groups.pi` in nix/mono-flake: 10001 on both
+ * platforms). Pinned rather than read off the process, because a session whose
+ * primary group is something else would otherwise hand the directory to that
+ * group, which on macOS is typically `wheel`.
+ */
+export const INBOX_GID = 10001;
+
+/** The permission bits a usable inbox must have (see `validateDirectory`). */
+export const INBOX_PERMISSIONS = 0o770;
+
+/**
+ * Mode requested for a session's own inbox: owner rwx, group rws, no access
+ * for anyone else. Setgid is group-inheritance machinery for entries producers
+ * create, not part of the security boundary, and is not storable everywhere
+ * (it is dropped again by some platforms and filesystems), so it is requested
+ * here but never required by `validateDirectory`.
+ */
 export const INBOX_MODE = 0o2770;
 
 /** Custom message type inbox deliveries carry. */
@@ -29,11 +46,13 @@ export const DELIVERY = { triggerTurn: true, deliverAs: "steer" };
 const MODE_MASK = 0o7777;
 const READ_ATTEMPTS = 2;
 
-/** The uid/gid a session's own inbox must be owned by. */
-export function currentOwner() {
+/**
+ * The uid/gid a session's own inbox must be owned by: the session's own uid and
+ * the `pi` group, never the process's effective gid.
+ */
+export function expectedOwner() {
 	const uid = typeof process.getuid === "function" ? process.getuid() : -1;
-	const gid = typeof process.getgid === "function" ? process.getgid() : -1;
-	return { uid, gid };
+	return { uid, gid: INBOX_GID };
 }
 
 /** Whether a directory entry name is a message header rather than a temporary file. */
@@ -48,7 +67,6 @@ export function validateDirectory(stat, expected) {
 	if (stat.isSymbolicLink()) return ["is a symbolic link"];
 	if (!stat.isDirectory()) return ["is not a directory"];
 
-	const wanted = expected.mode ?? INBOX_MODE;
 	const problems = [];
 	if (stat.uid !== expected.uid) {
 		problems.push(`is owned by uid ${stat.uid}, expected ${expected.uid}`);
@@ -56,10 +74,13 @@ export function validateDirectory(stat, expected) {
 	if (stat.gid !== expected.gid) {
 		problems.push(`belongs to gid ${stat.gid}, expected ${expected.gid}`);
 	}
+	// Only the permission bits are compared: setgid is requested on creation but
+	// is not part of the boundary, and neither it nor the sticky bit can be
+	// relied on across platforms.
 	const mode = stat.mode & MODE_MASK;
-	if (mode !== wanted) {
+	if ((mode & 0o777) !== INBOX_PERMISSIONS) {
 		problems.push(
-			`has mode ${mode.toString(8)}, expected ${wanted.toString(8)}`,
+			`has mode ${mode.toString(8)}, expected ${INBOX_PERMISSIONS.toString(8)}`,
 		);
 	}
 	return problems;
@@ -78,9 +99,42 @@ export function inspectDirectory(directory, expected) {
 	return { state: problems.length === 0 ? "safe" : "unsafe", problems };
 }
 
-/** Creates the directory with group write and setgid, whatever the umask. */
-export function createDirectory(directory) {
+/**
+ * Creates the directory owned by the session, in the `pi` group, group-writable
+ * and not accessible to anyone else, whatever the umask and whatever group the
+ * process itself runs in.
+ */
+export function createDirectory(directory, expected = expectedOwner()) {
 	fs.mkdirSync(directory, { mode: INBOX_MODE });
+	if (fs.lstatSync(directory).gid !== expected.gid) {
+		fs.chownSync(directory, expected.uid, expected.gid);
+	}
+	fs.chmodSync(directory, INBOX_MODE);
+}
+
+/**
+ * Whether an unsafe directory is one this session may take over: it owns it and
+ * it is empty, so nothing another writer planted is adopted along with it.
+ */
+export function adoptable(directory, expected) {
+	let stat;
+	try {
+		stat = fs.lstatSync(directory);
+	} catch {
+		return false;
+	}
+	if (stat.isSymbolicLink() || !stat.isDirectory()) return false;
+	if (stat.uid !== expected.uid) return false;
+	try {
+		return fs.readdirSync(directory).length === 0;
+	} catch {
+		return false;
+	}
+}
+
+/** Sets the expected group and mode on a directory this session already owns. */
+export function adoptDirectory(directory, expected = expectedOwner()) {
+	fs.chownSync(directory, expected.uid, expected.gid);
 	fs.chmodSync(directory, INBOX_MODE);
 }
 
@@ -157,13 +211,14 @@ function readMessage(file) {
  * while the session is busy are delivered as events arrive, and a file this
  * session already handled (delivered, or given up on) is never handed over
  * twice. `watch` defaults to `fs.watch`; tests inject their own so the watcher
- * itself is not an environment dependency.
+ * itself is not an environment dependency. `expected` is the uid/gid the
+ * directory must have (`expectedOwner()`: the session's uid, the `pi` group).
  */
 export function createMessageInbox(options = {}) {
 	const directory = options.directory ?? INBOX_DIRECTORY;
 	const send = options.send;
 	const notify = options.notify ?? (() => {});
-	const expected = options.expected ?? currentOwner();
+	const expected = options.expected ?? expectedOwner();
 	const debounceMs = options.debounceMs ?? 50;
 	const watch = options.watch ?? fs.watch;
 
@@ -258,7 +313,7 @@ export function createMessageInbox(options = {}) {
 		}
 	}
 
-	/** Validates or creates the directory, then starts watching it. */
+	/** Validates, creates or takes over the directory, then starts watching it. */
 	function start() {
 		if (active) return true;
 		handled.clear();
@@ -271,15 +326,29 @@ export function createMessageInbox(options = {}) {
 			return false;
 		}
 
+		let changed = false;
+		let adopted = false;
+		let problem = null;
 		if (inspected.state === "missing") {
 			try {
-				createDirectory(directory);
+				createDirectory(directory, expected);
+				changed = true;
 			} catch (error) {
-				report(
-					`message inbox: cannot create ${directory}: ${describe(error)}`,
-				);
-				return false;
+				problem = `cannot create ${directory}: ${describe(error)}`;
 			}
+		} else if (inspected.state === "unsafe" && adoptable(directory, expected)) {
+			// The session owns it and nothing is in it, so correcting its group and
+			// mode takes over no content from any other writer.
+			try {
+				adoptDirectory(directory, expected);
+				changed = true;
+				adopted = true;
+			} catch (error) {
+				problem = `cannot correct ${directory}: ${describe(error)}`;
+			}
+		}
+
+		if (changed) {
 			try {
 				inspected = inspectDirectory(directory, expected);
 			} catch (error) {
@@ -290,11 +359,25 @@ export function createMessageInbox(options = {}) {
 			}
 		}
 
+		if (problem !== null) {
+			report(
+				`message inbox: ${problem}; ${directory} has to be owned by this session and created in the pi group (gid ${expected.gid})`,
+			);
+			return false;
+		}
+
 		if (inspected.state !== "safe") {
 			report(
 				`message inbox: refusing to use ${directory}: it ${inspected.problems.join(", ")}`,
 			);
 			return false;
+		}
+
+		if (adopted) {
+			notify(
+				`message inbox: took over ${directory}: it was empty and owned by this session, so it now belongs to the pi group (gid ${expected.gid}) with owner and group rwx and no access for others`,
+				"warning",
+			);
 		}
 
 		try {

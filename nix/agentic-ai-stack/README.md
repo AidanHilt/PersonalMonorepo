@@ -237,7 +237,7 @@ channel. `/tmp/pi-agent-messages` is a shared drop point every work
 session watches:
 
 ```
-/tmp/pi-agent-messages/     owner pi, group pi, mode 2770 (setgid)
+/tmp/pi-agent-messages/     owner pi, group pi, mode 2770 (setgid where storable)
   <header>                  one message: the filename IS the header
                             (mode-agnostic; the UTF-8 contents are the body)
   .<tmp>                    a producer's in-progress file, never delivered
@@ -274,13 +274,35 @@ Delivery semantics are best-effort, and deliberately not a queue:
   recovered beyond a start-up scan of whatever is already in the directory,
   there is no per-session routing, and two sessions watching the directory
   can both receive (and race to remove) the same file.
-- The directory is validated, not trusted: a session refuses to watch it
-  and reports the reason if ownership, group, mode or symlink status is not
-  exactly as above, rather than repairing a directory it does not control.
-  A missing directory is created `2770` by the first session that starts.
+- The directory is validated, not trusted. A session requires it to be owned
+  by its own uid, to belong to the `pi` group (gid 10001 on both platforms),
+  and to give the owner and the group `rwx` with nothing at all for other
+  users. Setgid is requested when the directory is created (so entries
+  producers create stay group `pi`) but is not required, because not every
+  platform or filesystem stores it. A missing directory is created that way by
+  the first session that starts. An existing directory that fails the checks
+  is only taken over when this session owns it and it is empty (its group and
+  mode are corrected and the session says so); a directory owned by someone
+  else, or one with anything in it, is refused and reported instead, never
+  repaired.
 - Errors (directory rejected, watch failed, message unreadable, send
   rejected, file unremovable) surface as a Pi notification/error, never
   silently.
+
+If a session reports that it is refusing the directory, the fix is to remove
+it and let the next session create it:
+
+```sh
+sudo rm -rf /tmp/pi-agent-messages
+```
+
+Do not create it by hand and do not `chown`/`chmod` an existing one: a
+hand-made directory keeps the creating process's group — under `sudo` on
+macOS that is `wheel`, not `pi` — and is exactly the state a session refuses.
+If the session instead reports that it cannot create the directory in the `pi`
+group, the `pi` user's primary group on that host is not `pi` (gid 10001);
+that is host provisioning (`nix/mono-flake`), not something the session can or
+should fix.
 
 Manual fallback when nothing arrives (extension disabled, directory
 rejected, session predates the extension): read the file yourself and give

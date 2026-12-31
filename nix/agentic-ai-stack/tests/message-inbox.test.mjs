@@ -6,6 +6,12 @@
  * last case drives the real `fs.watch` through the protocol's
  * hidden-tempfile-then-rename sequence and skips where the filesystem delivers
  * no watch events at all. See nix/agentic-ai-stack/README.md, "Message inbox".
+ *
+ * The directory cases pin the permissions a real inbox needs: the pinned `pi`
+ * gid, owner and group `rwx` with no access for others, setgid optional, and a
+ * takeover only ever of an empty directory the session owns. A harness cannot
+ * create a directory in the `pi` group, so it injects the owner the filesystem
+ * really produces (`processOwner`) and the pinned gid is asserted on its own.
  */
 
 import assert from "node:assert/strict";
@@ -17,11 +23,13 @@ import { test } from "node:test";
 import {
 	createMessage,
 	createMessageInbox,
-	currentOwner,
 	CUSTOM_TYPE,
 	DELIVERY,
+	expectedOwner,
 	INBOX_DIRECTORY,
+	INBOX_GID,
 	INBOX_MODE,
+	INBOX_PERMISSIONS,
 	inspectDirectory,
 	isMessageHeader,
 	validateDirectory,
@@ -49,8 +57,7 @@ function setup(t, overrides = {}) {
 	const deliveries = [];
 	const notices = [];
 	const watcher = fakeWatcher();
-	const mode = storableMode(root);
-	const expected = { ...currentOwner(), mode };
+	const expected = processOwner();
 	const inbox = createMessageInbox({
 		directory,
 		send: (message) => {
@@ -68,23 +75,21 @@ function setup(t, overrides = {}) {
 		inbox.stop();
 		fs.rmSync(root, { recursive: true, force: true });
 	});
-	return { root, directory, deliveries, notices, inbox, watcher, mode, expected };
+	return { root, directory, deliveries, notices, inbox, watcher, expected };
 }
 
 /**
- * The inbox mode this filesystem can actually store. A volume that silently
- * drops the setgid bit (the Nix build volume does) can still exercise every
- * other property, so the expectations follow what a chmod really yields.
+ * The owner a fixture directory actually gets: this process's own uid and gid.
+ * A harness cannot create a directory in the `pi` group, so it injects the
+ * owner the filesystem will really produce and the group/mode rules are
+ * exercised against that (the pinned `pi` gid is asserted separately, as a
+ * pure expectation).
  */
-function storableMode(root) {
-	const probe = path.join(root, "mode-probe");
-	fs.mkdirSync(probe);
-	try {
-		fs.chmodSync(probe, INBOX_MODE);
-		return fs.statSync(probe).mode & 0o7777;
-	} finally {
-		fs.rmSync(probe, { recursive: true, force: true });
-	}
+function processOwner() {
+	return {
+		uid: typeof process.getuid === "function" ? process.getuid() : -1,
+		gid: typeof process.getgid === "function" ? process.getgid() : -1,
+	};
 }
 
 /** A watch whose events a test fires by hand; `close` is recorded. */
@@ -128,19 +133,35 @@ test("only non-hidden file names are message headers", () => {
 	assert.equal(isMessageHeader(undefined), false);
 });
 
+test("the expected owner pins the pi group, not the process group", () => {
+	// The group is the deployed `pi` group on both platforms; taking it from the
+	// process's own egid is what let a macOS session hand the inbox to `wheel`.
+	assert.equal(INBOX_GID, 10001);
+	assert.equal(INBOX_PERMISSIONS, 0o770);
+	assert.equal(INBOX_MODE, 0o2770);
+	assert.deepEqual(expectedOwner(), {
+		uid: process.getuid(),
+		gid: INBOX_GID,
+	});
+});
+
 test("directory validation pins ownership, group, mode and symlinks", () => {
 	const expected = { uid: 10001, gid: 10001 };
 
 	assert.deepEqual(validateDirectory(fakeStat(), expected), []);
+	// Setgid is requested on creation but is not part of the boundary: a
+	// directory that stores the permission bits without it is still usable.
+	assert.deepEqual(validateDirectory(fakeStat({ mode: 0o40770 }), expected), []);
 
 	assert.deepEqual(validateDirectory(fakeStat({ uid: 7 }), expected), [
 		"is owned by uid 7, expected 10001",
 	]);
-	assert.deepEqual(validateDirectory(fakeStat({ gid: 12 }), expected), [
-		"belongs to gid 12, expected 10001",
+	// gid 0 is `wheel`, the macOS group this check exists to keep out.
+	assert.deepEqual(validateDirectory(fakeStat({ gid: 0 }), expected), [
+		"belongs to gid 0, expected 10001",
 	]);
 
-	for (const mode of [0o40770, 0o42750, 0o42777, 0o40700]) {
+	for (const mode of [0o40750, 0o40700, 0o40771, 0o40774, 0o40777]) {
 		const problems = validateDirectory(fakeStat({ mode }), expected);
 		assert.equal(problems.length, 1, `mode ${mode.toString(8)} must be refused`);
 		assert.match(problems[0], /has mode /);
@@ -159,13 +180,13 @@ test("inspection reports a missing directory instead of failing", (t) => {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "message-inbox-"));
 	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
-	assert.deepEqual(inspectDirectory(path.join(root, "absent"), currentOwner()), {
+	assert.deepEqual(inspectDirectory(path.join(root, "absent"), expectedOwner()), {
 		state: "missing",
 		problems: [],
 	});
 });
 
-test("an unsafe existing directory is reported and never repaired", (t) => {
+test("a directory with content is refused, never taken over", (t) => {
 	const { directory, deliveries, notices, inbox } = setup(t);
 	fs.mkdirSync(directory, { mode: 0o755 });
 	fs.chmodSync(directory, 0o755);
@@ -181,8 +202,47 @@ test("an unsafe existing directory is reported and never repaired", (t) => {
 	assert.ok(fs.existsSync(path.join(directory, "existing")));
 });
 
+test("an empty directory this session owns is taken over", async (t) => {
+	const { directory, deliveries, notices, inbox, expected } = setup(t);
+	fs.mkdirSync(directory);
+	fs.chmodSync(directory, 0o750);
+
+	assert.equal(inbox.start(), true, describeStart(notices));
+
+	assert.equal(notices.length, 1);
+	assert.equal(notices[0].type, "warning");
+	assert.match(notices[0].text, /took over/);
+	assert.deepEqual(inspectDirectory(directory, expected), {
+		state: "safe",
+		problems: [],
+	});
+	const taken = fs.statSync(directory).mode & 0o777;
+	assert.equal(taken, INBOX_PERMISSIONS, `mode ${taken.toString(8)}`);
+
+	// Taking it over is not the end of it: it has to be a working inbox.
+	fs.writeFileSync(path.join(directory, "after-takeover"), "body\n");
+	await inbox.scan();
+	assert.equal(deliveries.length, 1);
+	assert.equal(deliveries[0].details.header, "after-takeover");
+});
+
+test("a directory this session does not own is refused, never taken over", (t) => {
+	const { directory, deliveries, notices, inbox } = setup(t, {
+		expected: { ...processOwner(), uid: processOwner().uid + 1 },
+	});
+	fs.mkdirSync(directory);
+	fs.chmodSync(directory, 0o755);
+
+	assert.equal(inbox.start(), false);
+	assert.equal(notices.length, 1);
+	assert.match(notices[0].text, /refusing to use/);
+	assert.match(notices[0].text, /is owned by uid \d+, expected \d+/);
+	assert.equal(fs.statSync(directory).mode & 0o777, 0o755);
+	assert.deepEqual(deliveries, []);
+});
+
 test("a missing directory is created group-writable despite the umask", (t) => {
-	const { directory, notices, inbox, mode, expected } = setup(t);
+	const { directory, notices, inbox, expected } = setup(t);
 	const previous = process.umask(0o077);
 	try {
 		assert.equal(inbox.start(), true, describeStart(notices));
@@ -193,13 +253,12 @@ test("a missing directory is created group-writable despite the umask", (t) => {
 	const created = fs.statSync(directory).mode & 0o7777;
 	assert.equal(created & 0o770, 0o770, `mode ${created.toString(8)} lost owner/group access`);
 	assert.equal(created & 0o007, 0, `mode ${created.toString(8)} grants access to others`);
-	if (mode & 0o2000) {
-		assert.equal(created & 0o2000, 0o2000, `mode ${created.toString(8)} lost setgid`);
-	}
+	assert.equal(fs.statSync(directory).gid, expected.gid);
 	assert.deepEqual(inspectDirectory(directory, expected), {
 		state: "safe",
 		problems: [],
 	});
+	assert.deepEqual(notices, []);
 });
 
 test("a directory that cannot be created is reported", (t) => {

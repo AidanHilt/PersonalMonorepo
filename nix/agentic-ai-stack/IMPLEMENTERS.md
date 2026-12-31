@@ -1147,17 +1147,32 @@ Two files, split by testability rather than by taste:
 
 Properties that make it correct:
 
-- **The directory is validated, never trusted.** Owner must be the
-  session's own uid, group its own gid (`pi`/`pi`, gid 10001 on both
-  platforms — `users.groups.pi` in nix/mono-flake), mode exactly `2770`,
-  and the entry must not be a symlink. A directory that exists but fails
-  any of those is reported and NOT repaired, and no watcher is started
-  over it; repairing it would mean writing into a directory whose
-  ownership the session does not control.
-- **A missing directory is created `2770` explicitly.** `mkdirSync`'s
-  mode is masked by the umask, so the creation is followed by an
-  unconditional `chmodSync` — otherwise a `0022` umask would silently
-  drop group write and producers could not publish.
+- **The directory is validated, never trusted, and the expectation is
+  pinned.** Owner must be the session's own uid, group the `pi` group
+  (`INBOX_GID`, gid 10001 on both platforms — `users.groups.pi` in
+  nix/mono-flake, deliberately NOT the process's egid, which on macOS is
+  typically `wheel`), and the entry must not be a symlink. Permissions are
+  compared on the `0770` bits only: owner and group `rwx`, nothing for
+  others. Setgid is requested on creation (`INBOX_MODE` is `2770`) so entries
+  producers create stay group `pi`, but it is never required — several
+  platforms and filesystems do not keep it, and the boundary does not depend
+  on it.
+- **A missing directory is created with the pinned group and mode
+  explicitly.** `mkdirSync`'s mode is masked by the umask and its group comes
+  from the process, so creation is followed by a group change when the gid is
+  not already `pi` and an unconditional `chmodSync` — otherwise a `0022` umask
+  would silently drop group write, and a macOS session would hand the
+  directory to its own primary group. If the process is not allowed to set
+  the `pi` group, the failure is reported instead of accepting the wrong
+  directory.
+- **Only an empty directory the session owns is taken over.** A directory
+  that exists but fails validation is corrected (`chown` to the pinned gid,
+  `chmod` back to `2770`) and announced with a warning when — and only when —
+  the session owns it and it is empty, so nothing another writer planted is
+  adopted with it. A directory owned by another uid, or one with anything in
+  it, is reported and NOT repaired, and no watcher is started over it;
+  repairing it would mean writing into a directory whose ownership the
+  session does not control.
 - **Only non-hidden regular files are messages.** Entries come from
   `readdir` with `withFileTypes`, so hidden temporary files
   (`.<name>`, the producers' in-progress state), directories, FIFOs and

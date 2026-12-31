@@ -140,9 +140,14 @@ delivers each one as a custom message. See
   says a message was sent and nothing arrived, check the directory yourself
   (`ls -a /tmp/pi-agent-messages`), read the file, and remove it after
   handling it -- that is the manual fallback, and it needs no host command.
-- A directory whose ownership, group, mode (`2770`) or symlink status is wrong
-  makes this session refuse to watch it, with an error notification; ask the
-  user to fix the directory on the host instead of chmod'ing it yourself.
+- The extension needs `/tmp/pi-agent-messages` to be owned by the `pi` user,
+  in the `pi` group, with group `rwx` and no access for other users; a
+  directory owned by someone else, or one with anything in it, makes this
+  session refuse to watch it and notify you. Never `chown`/`chmod` it
+  yourself: ask the user to remove it (`sudo rm -rf /tmp/pi-agent-messages`) so
+  the next session creates it correctly, and if it reports that it cannot
+  create the directory, the host's `pi` user is misprovisioned (see the stack
+  README, "Message inbox").
 
 ## Environment
 

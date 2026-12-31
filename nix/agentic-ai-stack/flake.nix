@@ -1690,10 +1690,10 @@
           # The message inbox extension (config/agent/extensions/message-inbox;
           # see IMPLEMENTERS.md and README.md, "Message inbox"). Its logic is
           # plain .mjs, so `node --test` drives it without a TypeScript
-          # toolchain: directory validation, entry filtering, one delivery per
-          # publication, removal only after delivery, failure reporting,
-          # lifecycle cleanup and the delivery options. index.ts is then asserted
-          # to be wired to the payload the tests ran.
+          # toolchain: directory validation and takeover, entry filtering, one
+          # delivery per publication, removal only after delivery, failure
+          # reporting, lifecycle cleanup and the delivery options. index.ts is
+          # then asserted to be wired to the payload the tests ran.
           message-inbox =
             pkgs.runCommand "message-inbox-check"
               {
