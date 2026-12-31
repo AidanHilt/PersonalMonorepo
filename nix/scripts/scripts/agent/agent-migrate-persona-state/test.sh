@@ -13,7 +13,8 @@
 #     cannot create a directory owned by another user; the ownership REFUSAL is
 #     still exercised, by pointing the expectation at a name nothing is owned by.
 #   - PI_STACK_NONO_STATE_ROOT is a fixture directory and NONO_BIN is a fixture
-#     stub, so no real nono process and no real sudo are ever involved.
+#     stub that answers 'nono ps --json' with $FAKE_NONO_PS_JSON (an empty array
+#     by default), so no real nono process and no real sudo are ever involved.
 #
 # Every fixture directory is writable by this user, so the script's one write
 # succeeds unprivileged and its sudo escalation path is never entered here.
@@ -140,14 +141,21 @@ PERSONA="$PI_HOME/agent-work"
 NONO_STATE="$ROOT/nono-state"
 IDLE_NONO="$ROOT/nono-idle"
 
-# Fixture `nono ps`: prints $FAKE_NONO_PS_OUTPUT when that is set and nothing at
-# all otherwise (which the script reads as "no live session").
+# Fixture `nono ps --json`: prints $FAKE_NONO_PS_JSON verbatim (an empty array
+# by default, which is what nono answers when no session exists), records the
+# arguments it was given in $FAKE_NONO_ARGV_FILE when that is set, writes
+# $FAKE_NONO_PS_ERROR to stderr, and exits with $FAKE_NONO_PS_STATUS. Every flag
+# is accepted and ignored: which one the script passes is the script's business.
 cat >"$IDLE_NONO" <<'STUB'
 #!/bin/bash
-if [[ -n "${FAKE_NONO_PS_OUTPUT:-}" ]]; then
-  printf '%s\n' "$FAKE_NONO_PS_OUTPUT"
+if [[ -n "${FAKE_NONO_ARGV_FILE:-}" ]]; then
+  printf '%s\n' "$*" >>"$FAKE_NONO_ARGV_FILE"
 fi
-exit 0
+if [[ -n "${FAKE_NONO_PS_ERROR:-}" ]]; then
+  printf '%s\n' "$FAKE_NONO_PS_ERROR" >&2
+fi
+printf '%s\n' "${FAKE_NONO_PS_JSON-[]}"
+exit "${FAKE_NONO_PS_STATUS:-0}"
 STUB
 chmod 0755 "$IDLE_NONO"
 
@@ -157,6 +165,9 @@ export PI_STACK_NONO_STATE_ROOT="$NONO_STATE"
 export NONO_BIN="$IDLE_NONO"
 
 cleanup() {
+  # The unreadable-state-dir fixture removes its own mode again, but a mode that
+  # survives an aborted run must not keep the tree from being deleted.
+  chmod -R u+rwX -- "$ROOT" 2>/dev/null || true
   rm -rf -- "$ROOT"
 }
 trap cleanup EXIT
@@ -170,7 +181,8 @@ reset_fixture() {
   printf '%s\n' '{"fixture":"fixture credential placeholder"}' >"$LEGACY/auth.json"
   export PI_STACK_PI_USER="$RUN_USER"
   export NONO_BIN="$IDLE_NONO"
-  unset FAKE_NONO_PS_OUTPUT
+  export FAKE_NONO_PS_JSON='[]'
+  unset FAKE_NONO_ARGV_FILE FAKE_NONO_PS_ERROR FAKE_NONO_PS_STATUS
 }
 
 run_migrate() {
@@ -256,11 +268,16 @@ scenario_migrates_and_is_repeatable() {
   local out="$ROOT/migrate.out" err="$ROOT/migrate.err" status
 
   reset_fixture
+  rm -f -- "$ROOT/nono-argv"
+  export FAKE_NONO_ARGV_FILE="$ROOT/nono-argv"
 
   status="$(run_migrate "$out" "$err")"
   assert_status "$status" 0 "migrate"
   assert_output_contains "$out" "Created '$PERSONA' -> 'agent'" "migrate: the created link"
   assert_output_contains "$out" "Migration complete" "migrate: the completion line"
+  # The probe has to ask nono for its JSON answer: the array is what tells an
+  # empty session list apart from "could not run at all".
+  assert_output_contains "$ROOT/nono-argv" "--json" "migrate: the probe asks for JSON"
   assert_alias "migrate"
   assert_legacy_intact "migrate"
   # Both names now reach the same data: the fixture credential file is visible
@@ -377,12 +394,12 @@ scenario_active_session_refusal() {
   local out="$ROOT/session.out" err="$ROOT/session.err" status
 
   reset_fixture
-  export FAKE_NONO_PS_OUTPUT="pi-20260101T000000 work-shell running"
+  export FAKE_NONO_PS_JSON='[{"name":"pi-20260101T000000","status":"running","persona":"work"}]'
 
   status="$(run_migrate "$out" "$err")"
   assert_status "$status" 1 "active session"
   assert_output_contains "$out" "Refusing to migrate while a session may be live" "active session"
-  assert_output_contains "$out" "work-shell" "active session: the session it reported"
+  assert_output_contains "$out" "pi-20260101T000000" "active session: the session it reported"
   assert_absent "$PERSONA" "active session"
   assert_legacy_intact "active session"
 
@@ -392,7 +409,99 @@ scenario_active_session_refusal() {
   assert_status "$status" 0 "active session: dry run"
   assert_absent "$PERSONA" "active session: dry run"
 
-  unset FAKE_NONO_PS_OUTPUT
+  # Two sessions are refused the same way as one, and both are reported.
+  reset_fixture
+  export FAKE_NONO_PS_JSON='[{"name":"pi-a","status":"running"},{"name":"pi-b","status":"detached"}]'
+  status="$(run_migrate "$out" "$err")"
+  assert_status "$status" 1 "two active sessions"
+  assert_output_contains "$out" "pi-b" "two active sessions: the second session"
+  assert_absent "$PERSONA" "two active sessions"
+
+  export FAKE_NONO_PS_JSON='[]'
+}
+
+scenario_any_empty_json_array_is_quiet() {
+  # An array with no entries is the only quiet answer, whatever whitespace nono
+  # surrounds it with.
+  local out="$ROOT/quiet.out" err="$ROOT/quiet.err" status variant
+
+  for variant in '[]' '[ ]' $'[\n]'; do
+    reset_fixture
+    export FAKE_NONO_PS_JSON="$variant"
+    status="$(run_migrate "$out" "$err")"
+    assert_status "$status" 0 "empty array '$variant'"
+    assert_alias "empty array '$variant'"
+    assert_legacy_intact "empty array '$variant'"
+  done
+
+  export FAKE_NONO_PS_JSON='[]'
+}
+
+scenario_unreadable_session_answer_refuses() {
+  # Every answer that is not a single JSON array is "cannot establish": the
+  # probe fails closed instead of reading an unparsed answer as consent. The
+  # bare-text line is what 'nono ps' prints on an empty state, so a probe that
+  # silently lost its --json flag would be refused too.
+  local out="$ROOT/answer.out" err="$ROOT/answer.err" status answer
+
+  for answer in \
+    '' \
+    'No running or detached sessions. Use --all to include exited sessions.' \
+    '{"sessions":[]}' \
+    '[] []' \
+    '[' \
+    'null'; do
+    reset_fixture
+    export FAKE_NONO_PS_JSON="$answer"
+    status="$(run_migrate "$out" "$err")"
+    assert_status "$status" 1 "unreadable answer '$answer'"
+    assert_output_contains "$out" "did not answer with a single JSON array" "unreadable answer '$answer'"
+    assert_absent "$PERSONA" "unreadable answer '$answer'"
+    assert_legacy_intact "unreadable answer '$answer'"
+  done
+
+  export FAKE_NONO_PS_JSON='[]'
+}
+
+scenario_failing_nono_probe_refuses() {
+  local out="$ROOT/nono-fail.out" err="$ROOT/nono-fail.err" status
+
+  reset_fixture
+  export FAKE_NONO_PS_STATUS=1
+  export FAKE_NONO_PS_ERROR='nono: Failed to write config to the state dir'
+
+  status="$(run_migrate "$out" "$err")"
+  assert_status "$status" 1 "failing nono probe"
+  assert_output_contains "$out" "'nono ps --json' against '$NONO_STATE' failed" "failing nono probe"
+  assert_output_contains "$out" "Nothing was changed" "failing nono probe: the reassurance"
+  assert_absent "$PERSONA" "failing nono probe"
+  assert_legacy_intact "failing nono probe"
+
+  export FAKE_NONO_PS_STATUS=0
+}
+
+scenario_unreadable_state_dir_refuses() {
+  # The probe runs in place only when the state dir is readable here, and once
+  # as the pi user otherwise. A build sandbox can do neither, and a directory it
+  # cannot enter must never read as "nothing running".
+  local out="$ROOT/unreadable.out" err="$ROOT/unreadable.err" status
+
+  if [[ "$(id -u)" -eq 0 ]]; then
+    # root reads a 0000 directory regardless, so the branch under test is
+    # unreachable and the fixture would simply migrate.
+    printf '%s\n' 'note: skipping the unreadable state dir case, which needs a non-root user' >&2
+    return 0
+  fi
+
+  reset_fixture
+  chmod 0000 "$NONO_STATE"
+  status="$(run_migrate "$out" "$err")"
+  chmod 0700 "$NONO_STATE"
+
+  assert_status "$status" 1 "unreadable state dir"
+  assert_output_contains "$out" "Cannot establish whether a session is running" "unreadable state dir"
+  assert_absent "$PERSONA" "unreadable state dir"
+  assert_legacy_intact "unreadable state dir"
 }
 
 scenario_unestablishable_session_status_refuses() {
@@ -421,6 +530,10 @@ scenario_legacy_is_a_symlink
 scenario_foreign_owner
 scenario_state_tree_is_a_symlink
 scenario_active_session_refusal
+scenario_any_empty_json_array_is_quiet
+scenario_unreadable_session_answer_refuses
+scenario_failing_nono_probe_refuses
+scenario_unreadable_state_dir_refuses
 scenario_unestablishable_session_status_refuses
 
 if [[ "$failures" -ne 0 ]]; then

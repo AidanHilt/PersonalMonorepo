@@ -80,8 +80,8 @@ this is an explicit pre-launch step on a host configured before the rename.
 Run it once, by hand, with every session of the stack stopped:
 
 ```sh
-nono ps                                 # whatever it lists is still running
-nono stop <name>                        # each name, until `nono ps` is empty
+nono ps --json                          # [] means nothing is running
+nono stop <name>                        # each name it lists, until it prints []
 agent-migrate-persona-state --dry-run   # report the decision, change nothing
 agent-migrate-persona-state             # create the link
 ```
@@ -95,14 +95,21 @@ the link as it is. A fresh installation (no `agent/` directory) is a successful
 no-op that creates no link, so no link ever points at nothing.
 
 It refuses, changing neither location, whenever it cannot establish that the
-migration is safe: a session may still be live (any `nono ps` output counts as
-one, and `nono ps` has to be runnable, through `sudo -u pi` when the state dir
-needs it); `agent-work` already exists as a real directory or file, which would
-mean both locations hold state of their own; `agent-work` is a symlink pointing
-somewhere else or dangling; `agent` or `/var/lib/pi/.pi` is a symlink, not a
-directory, or owned by someone other than `pi`. Two trees that both hold state
-are a human decision — the script never guesses which one is authoritative and
-never merges them.
+migration is safe: a session may still be live (the script asks `nono ps
+--json`, and only an empty JSON array means "no session": a populated array is
+reported, and so are malformed or non-array output, a `nono` that cannot be run
+— through `sudo -u pi` when the state dir needs it — and a failing probe);
+`agent-work` already exists as a real directory or file, which would mean both
+locations hold state of their own; `agent-work` is a symlink pointing somewhere
+else or dangling; `agent` or `/var/lib/pi/.pi` is a symlink, not a directory, or
+owned by someone other than `pi`. Two trees that both hold state are a human
+decision — the script never guesses which one is authoritative and never merges
+them.
+
+The session probe is a snapshot taken just before the link is created, not a
+lock, so do not start a session of the stack between the two commands above.
+The `--json` answer is parsed with `jq`, which the installed script carries
+itself; nothing extra has to be on your `PATH`.
 
 Limitations: this is host tooling for this deployment's fixed state tree, not a
 general-purpose mover. It migrates no other persona, touches no session history

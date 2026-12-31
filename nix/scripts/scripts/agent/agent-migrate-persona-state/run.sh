@@ -96,16 +96,20 @@ safe.
 Live sessions:
 
   The migration is a pre-launch step, so it refuses to change anything while
-  any session of this stack may be live. It runs 'nono ps' against the shared
-  nono state dir and treats ANY output as a live session, the same conservative
-  rule this deployment applies elsewhere (nono's "nothing running" output is
-  not documented in this checkout). The probe runs in place only when the state
-  dir is readable there, and once as __PI_USER__ otherwise. A missing nono
-  binary, a failing 'nono ps', or one that cannot be run as __PI_USER__ is
-  "cannot establish" and also stops the run. 'nono ps' does not report a
-  persona, so the check covers every persona rather than just work.
+  any session of this stack may be live. It runs 'nono ps --json' against the
+  shared nono state dir and reads the answer as a JSON array: ONLY an empty
+  array means "no session". A populated array is reported as a live session,
+  while malformed output, a non-array document, a second JSON value, a missing
+  nono binary, a failing 'nono ps --json', or a probe that cannot be run as
+  __PI_USER__ is "cannot establish" and stops the run as well -- an unreadable
+  answer is never consent. The probe runs in place only when the state dir is
+  readable there, and once as __PI_USER__ otherwise. 'nono ps' does not report
+  a persona, so the check covers every persona rather than just work.
 
-  Stop every session first: 'nono stop <name>' for each name 'nono ps' lists.
+  Stop every session first: 'nono stop <name>' for each name 'nono ps --json'
+  lists. The probe is a snapshot taken just before the link is created, not a
+  lock: do not start a session of this stack in between.
+
 
 Privileges:
 
@@ -127,7 +131,9 @@ there is nothing to migrate; 1 when the run refused to change anything, with a
 message naming what to fix.
 
 Requires bash and coreutils (stat, readlink, ln) plus, for the live-session
-check, nono -- set NONO_BIN to its path when it is not on PATH.
+check, nono -- set NONO_BIN to its path when it is not on PATH. The JSON answer
+is parsed with jq, which the flake build embeds, so nothing else has to be on
+PATH.
 
 Test-only overrides, never needed on a real host:
   PI_STACK_PI_HOME           state tree to migrate (default __PI_HOME__)
@@ -267,6 +273,11 @@ classify_state() {
 
 # --- live sessions ---------------------------------------------------------
 
+# nono's JSON answer is parsed rather than pattern-matched. Declared as a
+# runtime dependency, so the flake build substitutes an absolute path and the
+# installed script carries its own jq instead of trusting PATH.
+: "${EXE_jq:=}" # runtime-dependency placeholder, substituted at build time
+
 # nono_state_dir: the ONE nono XDG_STATE_HOME every session of this stack
 # shares, so a single 'nono ps' sees all of them (see nix/agentic-ai-stack's
 # scripts/libs/session).
@@ -293,11 +304,11 @@ nono_bin() {
 }
 
 # require_no_live_sessions: returns only when every session of this stack can be
-# shown to be gone, and exits 1 with the reason when it cannot. Any non-empty
-# 'nono ps' output counts as a live session, so an unreadable answer is never
-# turned into consent.
+# shown to be gone, and exits 1 with the reason when it cannot. 'nono ps --json'
+# answers with a JSON array, and only an empty one means no session, so a
+# populated, malformed or non-array answer is never turned into consent.
 require_no_live_sessions() {
-  local nono="" state_dir="" output=""
+  local nono="" state_dir="" output="" verdict=""
 
   if ! nono="$(nono_bin)"; then
     print_error "Cannot establish whether a session is running: no usable nono binary (set NONO_BIN to the nono executable, e.g. from the agentic stack's devShell). Nothing was changed"
@@ -310,19 +321,19 @@ require_no_live_sessions() {
     return 0
   fi
 
-  # The state dir belongs to the pi user, so an unprivileged `nono ps` against a
-  # directory this process cannot even read would answer "nothing running" for
-  # the wrong reason. Only an enumeration right here is trusted; otherwise the
-  # probe runs once as the pi user.
+  # The state dir belongs to the pi user, so an unprivileged `nono ps --json`
+  # against a directory this process cannot even read would answer "nothing
+  # running" for the wrong reason. Only an enumeration right here is trusted;
+  # otherwise the probe runs once as the pi user.
   if [[ -r "$state_dir" ]] && [[ -x "$state_dir" ]]; then
-    if ! output="$(env XDG_STATE_HOME="$state_dir" "$nono" ps 2>/dev/null)"; then
-      print_error "Cannot establish whether a session is running: 'nono ps' against '$state_dir' failed. Nothing was changed"
+    if ! output="$(env XDG_STATE_HOME="$state_dir" "$nono" ps --json 2>/dev/null)"; then
+      print_error "Cannot establish whether a session is running: 'nono ps --json' against '$state_dir' failed. Nothing was changed"
       exit 1
     fi
   elif [[ "$EUID" -ne 0 ]] && command -v sudo >/dev/null 2>&1; then
-    print_status "'$state_dir' is not readable here; asking 'nono ps' as '$PI_USER'"
-    if ! output="$(sudo -u "$PI_USER" env XDG_STATE_HOME="$state_dir" "$nono" ps 2>/dev/null)"; then
-      print_error "Cannot establish whether a session is running: 'nono ps' as '$PI_USER' against '$state_dir' failed. Nothing was changed"
+    print_status "'$state_dir' is not readable here; asking 'nono ps --json' as '$PI_USER'"
+    if ! output="$(sudo -u "$PI_USER" env XDG_STATE_HOME="$state_dir" "$nono" ps --json 2>/dev/null)"; then
+      print_error "Cannot establish whether a session is running: 'nono ps --json' as '$PI_USER' against '$state_dir' failed. Nothing was changed"
       exit 1
     fi
   else
@@ -330,14 +341,30 @@ require_no_live_sessions() {
     exit 1
   fi
 
-  if [[ -n "$output" ]]; then
-    print_error "Refusing to migrate while a session may be live; 'nono ps' against '$state_dir' reported:"
+  # One JSON array and nothing else. A second value, a non-array document or
+  # output jq rejects is "cannot establish", never an empty session list.
+  if ! verdict="$(printf '%s\n' "$output" | "${EXE_jq}" -r -s '
+    if length != 1 or (.[0] | type) != "array" then "invalid"
+    elif (.[0] | length) == 0 then "empty"
+    else "live" end' 2>/dev/null)"; then
+    verdict="invalid"
+  fi
+
+  case "$verdict" in
+  empty)
+    print_status "No live session reported by 'nono ps --json' against '$state_dir'"
+    ;;
+  live)
+    print_error "Refusing to migrate while a session may be live; 'nono ps --json' against '$state_dir' reported:"
     printf '%s\n' "$output"
     print_error "Stop every session first ('nono stop <name>' for each name above), then run this again. Nothing was changed"
     exit 1
-  fi
-
-  print_status "No live session reported by 'nono ps' against '$state_dir'"
+    ;;
+  *)
+    print_error "Cannot establish whether a session is running: 'nono ps --json' against '$state_dir' did not answer with a single JSON array. Nothing was changed"
+    exit 1
+    ;;
+  esac
 }
 
 # --- the one write ---------------------------------------------------------

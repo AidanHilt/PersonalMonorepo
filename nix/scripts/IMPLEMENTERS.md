@@ -852,17 +852,32 @@ no migration code of its own.
   resolving anywhere else or dangling; and a legacy dir that is absent while
   the standard name exists, so a fresh installation gets no link rather than a
   link to nothing.
-- **The live-session check is whole-stack, and only runs before a write.** It
-  asks `nono ps` against the shared nono state dir (`nono_state_dir`, honoring
-  the same `PI_STACK_NONO_STATE_ROOT` override the stack uses) and treats ANY
-  output as a live session, mirroring `nono_any_session_running`; `nono ps` does
-  not report a persona, so attributing a session to `work` is impossible and
-  every session blocks the migration. A missing or unusable `nono` (`NONO_BIN`
-  wins, and is never silently skipped for PATH when it is not executable), a
-  failing `nono ps`, or one that cannot be run as the pi user is "cannot
-  establish" and refuses too; the probe runs in place only when the state dir is
-  readable there, and once as the pi user otherwise. `--dry-run` skips the check
-  instead of escalating, which is why its report is the file-level decision only.
+- **The live-session check is whole-stack, asks for JSON, and only runs before
+  a write.** It runs `nono ps --json` against the shared nono state dir
+  (`nono_state_dir`, honoring the same `PI_STACK_NONO_STATE_ROOT` override the
+  stack uses) and reads the answer with `jq` as a JSON array: an EMPTY array is
+  the only answer that means "no session". A populated array is reported
+  verbatim as a live session; malformed output, a non-array document, a second
+  JSON value, a missing or unusable `nono` (`NONO_BIN` wins, and is never
+  silently skipped for PATH when it is not executable), a failing
+  `nono ps --json`, or a probe that cannot be run as the pi user are all "cannot
+  establish" and refuse too. The array is what separates an idle stack from an
+  unreadable answer: `nono` 0.82.0 prints
+  `No running or detached sessions. Use --all to include exited sessions.` on an
+  empty state and `[]` only under `--json`, so the text form carries no session
+  data to count. The probe runs in place only when the state dir is readable
+  there, and once as the pi user otherwise. `nono ps` does not report a persona,
+  so every session blocks the migration. `--dry-run` skips the check instead of
+  escalating, which is why its report is the file-level decision only. The check
+  is a snapshot taken immediately before the link is created, not a lock, so not
+  starting a new session in between stays the operator's responsibility; neither
+  the help text nor the README may imply otherwise.
+- **`jq` is a declared runtime dependency, not an ambient one.** The
+  `:=` placeholder line sits in the live-session section, so `substitutePackages`
+  puts the flake's `jq` into the script's `runtimeInputs` and the installed
+  script carries an absolute jq path. No `PATH` fallback exists: a copy of the
+  raw file would have no jq and the probe fails closed, which is the correct
+  answer for a run that cannot read the session list.
 - **One sudo escalation, once, never in a loop.** The state tree belongs to the
   pi sandbox user while the sanctioned runner is the host user, so the
   unprivileged `ln -s` is attempted first and only its failure escalates, once,
@@ -877,8 +892,15 @@ no migration code of its own.
   user cannot create a directory owned by another user, so it points the
   ownership expectation at its own user while the ownership REFUSAL is still
   exercised (by expecting a user nothing is owned by). Its `nono` is a fixture
-  stub and every fixture tree is writable by the build user, so the script's
-  one write succeeds unprivileged and the sudo branch is never entered.
+  stub: it accepts any flags (so the probe's `--json` is the script's business,
+  and `--json` in its recorded arguments is asserted), answers with
+  `FAKE_NONO_PS_JSON` (an empty array by default, and the malformed and
+  non-array answers the probe must refuse), can exit non-zero through
+  `FAKE_NONO_PS_STATUS`, and every fixture tree is writable by the build user,
+  so the script's one write succeeds unprivileged and the sudo branch is never
+  entered. An unreadable state dir covers the branch that has to ask as the pi
+  user (skipped when the harness runs as root, which can read a `0000`
+  directory regardless).
 - The one-time pre-launch procedure itself is user-facing and lives in
   [README.md](README.md#one-time-legacy-work-persona-state).
 
