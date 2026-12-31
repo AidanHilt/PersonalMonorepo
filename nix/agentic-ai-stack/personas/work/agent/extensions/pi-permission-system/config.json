@@ -24,8 +24,8 @@
       "/home/pi/.cache": "allow",
       "/tmp/*": "allow",
       "/private/tmp/*": "allow",
-      "/var/lib/pi/.pi/agent/agents/*": "allow",
-      "/private/var/lib/pi/.pi/agent/agents/*": "allow"
+      "/var/lib/pi/.pi/agent-work/agents/*": "allow",
+      "/private/var/lib/pi/.pi/agent-work/agents/*": "allow"
     },
     "read": "allow",
     "find": "deny",

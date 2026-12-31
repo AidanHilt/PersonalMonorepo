@@ -1,0 +1,6 @@
+{
+  "gitIdentity": "optional",
+  "go": false,
+  "mediatedNix": false,
+  "auth": "shared"
+}

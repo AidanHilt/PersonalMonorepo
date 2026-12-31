@@ -15,7 +15,7 @@ every persona shares live in `personas/shared/` (e.g.
 `/var/lib/pi/.pi/web-search.json`).
 
 The two persona trees never overlap: a work launch seeds
-`/var/lib/pi/.pi/agent/` from `personas/work/agent/`, a DM launch seeds
+`/var/lib/pi/.pi/agent-work/` from `personas/work/agent/`, a DM launch seeds
 `/var/lib/pi/.pi/agent-dm/` from here. What they DO share, deliberately,
 is the runtime side:
 

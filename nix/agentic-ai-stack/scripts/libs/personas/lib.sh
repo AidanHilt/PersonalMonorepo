@@ -1,7 +1,5 @@
 #include stack-paths
 
-#include stack-paths
-
 # The personas hierarchy: one directory per persona, plus one reserved shared
 # directory (see personas/README.md).
 #
@@ -10,10 +8,12 @@
 #   $PERSONAS_DIR/shared/web-search.json    pi's web-search config, shared
 #   $PERSONAS_DIR/<name>/profile.base.json  the persona's own nono profile
 #   $PERSONAS_DIR/<name>/agent/             the persona's pi agent config tree
+#   $PERSONAS_DIR/<name>/runtime.json       its launcher runtime settings
+#                                           (optional -- absent means defaults)
 #
-# Nothing outside this library names a persona directory, its profile file or
-# its agent directory: discovery is a listing of $PERSONAS_DIR, and every path
-# is derived from a validated persona name.
+# Nothing outside this library names a persona directory, its profile file, its
+# agent directory or its runtime settings: discovery is a listing of
+# $PERSONAS_DIR, and every path is derived from a validated persona name.
 #
 # Discovery is a plain directory read, so the safety rules are about what it
 # REFUSES. A persona name has to match PERSONA_NAME_PATTERN -- lowercase
@@ -35,10 +35,22 @@ PERSONA_NAME_PATTERN="^[a-z][a-z0-9-]*$"
 PERSONA_PROFILE_BASENAME="profile.base.json"
 # shellcheck disable=SC2034 # read by the scripts that source this library
 PERSONA_AGENT_SUBDIR="agent"
-# The personas whose RUNTIME behaviour is defined, and so the only ones that
-# can launch; discovery may well return more (see persona_require_supported).
+# Per-persona launcher runtime settings. Optional: an absent file means the
+# documented minimal defaults below, which is what a new persona gets until it
+# opts into more. Deliberately the SMALLEST possible surface -- every field
+# changes what the launcher prepares for the payload and nothing here can grant
+# a nono permission (those live in the persona's profile.base.json alone).
 # shellcheck disable=SC2034 # read by the scripts that source this library
-SUPPORTED_PERSONAS="work dm"
+PERSONA_RUNTIME_BASENAME="runtime.json"
+# shellcheck disable=SC2034 # read by the scripts that source this library
+PERSONA_RUNTIME_GIT_IDENTITY_DEFAULT="optional"
+# shellcheck disable=SC2034 # read by the scripts that source this library
+PERSONA_RUNTIME_GO_DEFAULT="false"
+# shellcheck disable=SC2034 # read by the scripts that source this library
+PERSONA_RUNTIME_MEDIATED_NIX_DEFAULT="false"
+# shellcheck disable=SC2034 # read by the scripts that source this library
+PERSONA_RUNTIME_AUTH_DEFAULT="shared"
+# The persona a launch gets when --profile is not given.
 # shellcheck disable=SC2034 # read by the scripts that source this library
 DEFAULT_PERSONA="work"
 
@@ -164,33 +176,146 @@ persona_config_dir_for() {
   printf '%s/%s\n' "$dir" "$PERSONA_AGENT_SUBDIR"
 }
 
-# persona_supported NAME: NAME's RUNTIME behaviour is defined, so it can
-# launch. Every other discovered persona is recognised but refused: no persona
-# is ever inferred to behave like work or dm.
+# persona_runtime_file_for NAME: the persona's runtime settings file, whether or
+# not it exists (absence means the documented defaults).
 # shellcheck disable=SC2329
-persona_supported() {
-  case " ${SUPPORTED_PERSONAS} " in
-  *" ${1:-} "*) return 0 ;;
-  esac
-  return 1
+persona_runtime_file_for() {
+  local dir
+  dir="$(persona_dir_for "${1:?persona_runtime_file_for requires a persona name}")" || return 1
+  printf '%s/%s\n' "$dir" "$PERSONA_RUNTIME_BASENAME"
 }
 
-# persona_require_supported NAME: NAME is both discoverable and launchable. The
-# failure modes (unknown, reserved, discovered-but-unsupported) each get their
-# own message, because they call for different fixes.
+# persona_runtime_problem NAME: prints a one-line reason why the persona's
+# runtime settings file is unusable, or nothing when it is either absent (the
+# defaults apply) or valid. Never exits.
+#
+# The file is a JSON object with any subset of the four documented fields, so
+# every failure mode a typo can produce is refused here rather than resolving
+# into a silent behaviour change: a symlink (never followed), a non-regular
+# file, invalid JSON, a non-object, an unknown field, and a wrong type or
+# out-of-range value for a known one.
 # shellcheck disable=SC2329
-persona_require_supported() {
-  local name="${1:?persona_require_supported requires a persona name}"
+persona_runtime_problem() {
+  local name="${1:-}" file problem
+  file="$PERSONAS_DIR/$name/$PERSONA_RUNTIME_BASENAME"
+  if [ -L "$file" ]; then
+    printf '%s is a symlink\n' "$file"
+    return 0
+  fi
+  if [ ! -e "$file" ]; then
+    return 0
+  fi
+  if [ ! -f "$file" ]; then
+    printf '%s is not a regular file\n' "$file"
+    return 0
+  fi
+  problem="$(jq -r '
+    . as $doc
+    | if ($doc | type) != "object" then
+        "is not a JSON object"
+      else
+        (($doc | keys_unsorted) - ["gitIdentity", "go", "mediatedNix", "auth"]) as $unknown
+        | if ($unknown | length) > 0 then
+            "has unknown field(s): \($unknown | join(", "))"
+          elif ($doc | has("gitIdentity"))
+            and ((["required", "optional"] | index($doc.gitIdentity)) == null) then
+            "gitIdentity must be \"required\" or \"optional\""
+          elif ($doc | has("go")) and (($doc.go | type) != "boolean") then
+            "go must be true or false"
+          elif ($doc | has("mediatedNix")) and (($doc.mediatedNix | type) != "boolean") then
+            "mediatedNix must be true or false"
+          elif ($doc | has("auth"))
+            and ((["shared", "local"] | index($doc.auth)) == null) then
+            "auth must be \"shared\" or \"local\""
+          else
+            ""
+          end
+      end' "$file" 2>/dev/null)" || {
+    printf 'is not valid JSON\n'
+    return 0
+  }
+  [ -z "$problem" ] || printf '%s\n' "$problem"
+}
+
+# persona_runtime_field NAME FIELD: the persona's resolved setting for FIELD,
+# falling back to its documented default. FIELD is one of gitIdentity, go,
+# mediatedNix, auth.
+# shellcheck disable=SC2329
+persona_runtime_field() {
+  local name="${1:?persona_runtime_field requires a persona name}"
+  local field="${2:?persona_runtime_field requires a field name}"
+  local default file value
+  case "$field" in
+  gitIdentity) default="$PERSONA_RUNTIME_GIT_IDENTITY_DEFAULT" ;;
+  go) default="$PERSONA_RUNTIME_GO_DEFAULT" ;;
+  mediatedNix) default="$PERSONA_RUNTIME_MEDIATED_NIX_DEFAULT" ;;
+  auth) default="$PERSONA_RUNTIME_AUTH_DEFAULT" ;;
+  *)
+    echo "error: persona_runtime_field: unknown field '$field'" >&2
+    return 1
+    ;;
+  esac
+  file="$PERSONAS_DIR/$name/$PERSONA_RUNTIME_BASENAME"
+  if [ ! -f "$file" ] || [ -L "$file" ]; then
+    printf '%s\n' "$default"
+    return 0
+  fi
+  value="$(jq -r --arg field "$field" 'if has($field) then .[$field] else empty end' "$file" 2>/dev/null)" || value=""
+  if [ -z "$value" ]; then
+    printf '%s\n' "$default"
+  else
+    printf '%s\n' "$value"
+  fi
+}
+
+# persona_git_identity_required NAME: the persona's launch aborts when the
+# workdir's effective git author identity cannot be resolved. Off (the default)
+# means a missing identity only warns.
+# shellcheck disable=SC2329
+persona_git_identity_required() {
+  [ "$(persona_runtime_field "${1:?persona_git_identity_required requires a persona name}" gitIdentity)" = "required" ]
+}
+
+# persona_go_enabled NAME: the launcher creates the Go cache/module directories
+# and exports GOCACHE/GOPATH for this persona's sessions.
+# shellcheck disable=SC2329
+persona_go_enabled() {
+  [ "$(persona_runtime_field "${1:?persona_go_enabled requires a persona name}" go)" = "true" ]
+}
+
+# persona_mediated_nix_enabled NAME: the launcher creates the mediated `nix`
+# command's scratch HOME for this persona's sessions. The mediated policy itself
+# is the persona profile's business; this only prepares the directory it needs.
+# shellcheck disable=SC2329
+persona_mediated_nix_enabled() {
+  [ "$(persona_runtime_field "${1:?persona_mediated_nix_enabled requires a persona name}" mediatedNix)" = "true" ]
+}
+
+# persona_auth_mode NAME: "shared" points the persona's auth.json at the one
+# shared OAuth store (only when the persona has none), "local" leaves the
+# persona's own credentials untouched.
+# shellcheck disable=SC2329
+persona_auth_mode() {
+  persona_runtime_field "${1:?persona_auth_mode requires a persona name}" auth
+}
+
+# persona_require_launchable NAME: NAME is discoverable AND its runtime settings
+# are usable. Every valid persona launches through the same settings mechanism,
+# so there is no allow-list here -- the settings alone decide what a launch
+# prepares. Broken hierarchy entries and unusable settings are hard errors, and
+# they are always raised before the launcher creates or modifies any state.
+# shellcheck disable=SC2329
+persona_require_launchable() {
+  local name="${1:?persona_require_launchable requires a persona name}" problem
   # Enumerate the WHOLE hierarchy first: a persona directory that cannot be
   # used is a hard error for every launch, not just the broken one, so a
   # half-visible tree never gets silently narrowed to the entries that parse.
   persona_discover >/dev/null || return 1
-  if ! persona_dir_for "$name" >/dev/null; then
+  persona_dir_for "$name" >/dev/null || return 1
+  problem="$(persona_runtime_problem "$name")"
+  if [ -n "$problem" ]; then
+    echo "error: persona '$name' has an unusable runtime settings file $PERSONAS_DIR/$name/$PERSONA_RUNTIME_BASENAME: $problem. Fix it, or remove it to launch with the minimal defaults (gitIdentity $PERSONA_RUNTIME_GIT_IDENTITY_DEFAULT, go $PERSONA_RUNTIME_GO_DEFAULT, mediatedNix $PERSONA_RUNTIME_MEDIATED_NIX_DEFAULT, auth $PERSONA_RUNTIME_AUTH_DEFAULT) -- see $PERSONAS_DIR/README.md." >&2
     return 1
   fi
-  if persona_supported "$name"; then
-    return 0
-  fi
-  echo "error: persona '$name' was discovered at $PERSONAS_DIR/$name but cannot be launched yet: only the personas whose runtime behaviour is defined ($SUPPORTED_PERSONAS) launch, and '$name' is not one of them. Running it as 'work' or 'dm' would silently grant the wrong reach (agent dir, credentials, toolchain environment, launcher wrapper), so this launcher refuses it. Define those pieces in a separate change first -- see $PERSONAS_DIR/README.md." >&2
-  return 1
+  return 0
 }

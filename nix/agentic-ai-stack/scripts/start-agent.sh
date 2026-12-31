@@ -29,7 +29,7 @@ set -euo pipefail
 GEN_PROFILE_SH="$STACK_DIR/scripts/gen-profile.sh"
 # BASE_PROFILE/CONFIG_AGENT_DIR/AGENT_DIR are per-persona and resolved together
 # from PROFILE_FLAG by the personas library after argument parsing -- there is no
-# per-persona case list here. The shared nono base both persona profiles extend
+# per-persona case list here. The shared nono base every persona profile extends
 # BY NAME, the web-search config every persona gets, and the name that base is
 # installed as all come from that library too: nono resolves an `extends` entry
 # that is not a built-in profile relative to the extending profile's own
@@ -55,15 +55,26 @@ SECRET_ARGS=() # "NAME=VALUE" pairs from --secret, applied after the namespace s
 
 parse_args "$@"
 
-# The persona is resolved by discovery, never by a case list: `work` and `dm`
-# launch, any other discovered persona is recognised and refused (its runtime
-# behaviour is not defined), and an unknown name fails naming what WAS
-# discovered. AGENT_DIR comes from agent_dir_for's own mapping (`work` keeps
-# agent/, every other persona is agent-<persona>).
-persona_require_supported "$PROFILE_FLAG"
+# The persona is resolved by discovery, never by a case list: every valid
+# persona launches (an unknown name fails naming what WAS discovered, and a
+# broken hierarchy entry fails every launch). AGENT_DIR is derived uniformly as
+# agent-<persona>.
+persona_require_launchable "$PROFILE_FLAG"
 BASE_PROFILE="$(persona_profile_for "$PROFILE_FLAG")"
 CONFIG_AGENT_DIR="$(persona_config_dir_for "$PROFILE_FLAG")"
 AGENT_DIR="$(agent_dir_for "$PROFILE_FLAG")"
+# The persona's runtime settings (personas/<persona>/runtime.json, or the
+# documented minimal defaults when that file is absent) are the ONLY per-persona
+# behaviour switches in this launcher. They decide what is prepared for the
+# payload -- never a nono permission, which only the persona's profile.base.json
+# can change.
+GIT_IDENTITY_MODE=""
+persona_git_identity_required "$PROFILE_FLAG" || GIT_IDENTITY_MODE="--optional"
+GO_ENABLED=0
+if persona_go_enabled "$PROFILE_FLAG"; then GO_ENABLED=1; fi
+MEDIATED_NIX_ENABLED=0
+if persona_mediated_nix_enabled "$PROFILE_FLAG"; then MEDIATED_NIX_ENABLED=1; fi
+AUTH_MODE="$(persona_auth_mode "$PROFILE_FLAG")"
 
 # Voice is a macOS mechanism and its helper must share this launcher's
 # lifetime, so the combination is refused rather than silently narrowed.
@@ -110,8 +121,6 @@ for clone_path in "${CLONE_PATHS[@]:-}"; do
 done
 
 git_safe_dir_env "${SHARE_PATHS[@]}"
-GIT_IDENTITY_MODE=""
-[ "$PROFILE_FLAG" = "dm" ] && GIT_IDENTITY_MODE="--optional"
 # shellcheck disable=SC2086 # intentionally unquoted: empty means "no flag"
 git_author_identity_env "$WORKDIR" $GIT_IDENTITY_MODE
 
@@ -201,10 +210,10 @@ for exec_dir in "${EXEC_DIRS[@]:-}"; do
 done
 
 PRESERVE_LIST="$PRESERVE_LIST,SSL_CERT_FILE,NIX_SSL_CERT_FILE,NODE_EXTRA_CA_CERTS"
-# GOCACHE/GOPATH are exported and preserved for the work profile only: DM
-# declares no Go toolchain, so it gets neither the directories, the --add grant
-# below, nor these env entries.
-if [ "$PROFILE_FLAG" != "dm" ]; then
+# GOCACHE/GOPATH are exported and preserved only where this persona's runtime
+# settings enable the Go toolchain: a persona without it gets neither the
+# directories, the --add grant below, nor these env entries.
+if [ "$GO_ENABLED" = "1" ]; then
   PRESERVE_LIST="$PRESERVE_LIST,GOCACHE,GOPATH"
 fi
 
@@ -232,8 +241,11 @@ fi
 
 echo "==> Seeding $PROFILE_FLAG's agent dir $AGENT_DIR and this session's own transient state under $RUN_DIR (idempotent -- existing pi/session state is kept)..." >&2
 SEED_DIRS=("$AGENT_DIR/extensions" "$AGENT_DIR/skills" "$STATE_DIR/sessions" "$NONO_STATE_DIR")
-if [ "$PROFILE_FLAG" != "dm" ]; then
-  SEED_DIRS+=("$GO_CACHE_DIR" "$GO_PATH_DIR" "$NIX_COMMAND_HOME")
+if [ "$GO_ENABLED" = "1" ]; then
+  SEED_DIRS+=("$GO_CACHE_DIR" "$GO_PATH_DIR")
+fi
+if [ "$MEDIATED_NIX_ENABLED" = "1" ]; then
+  SEED_DIRS+=("$NIX_COMMAND_HOME")
 fi
 sudo -u pi mkdir -p "${SEED_DIRS[@]}"
 # Both personas get the same bundle, so whichever one runs, picrophone needs
@@ -290,14 +302,19 @@ if [ -f "$CONFIG_WEB_SEARCH" ]; then
   sudo -u pi mkdir -p "$(dirname "$FIXED_WEB_SEARCH_FILE")"
   write_as_pi "$FIXED_WEB_SEARCH_FILE" "$CONFIG_WEB_SEARCH"
 fi
-# DM only: point this agent dir's auth.json at the one shared OAuth store.
-# Work keeps its own in-place auth.json.
-if [ "$PROFILE_FLAG" = "dm" ]; then
+# A shared-auth persona points this agent dir's auth.json at the one shared
+# OAuth store, and only when it has none; a local-auth persona keeps its own
+# credentials untouched. Either way an existing auth.json is never overwritten,
+# merged, deleted or logged.
+if [ "$AUTH_MODE" = "shared" ]; then
   seed_shared_auth_link "$AGENT_DIR"
 fi
 
-EXTRA_GEN_ARGS=(--add "$FIXED_PI_HOME" --add "/tmp")
-if [ "$PROFILE_FLAG" != "dm" ]; then
+# --common-profile is what lets gen-profile.sh repeat the shared base's deny-only
+# command policy into a launch profile whose persona file declares none of its
+# own, so the --exec-dir entries are never silently dropped.
+EXTRA_GEN_ARGS=(--common-profile "$COMMON_PROFILE" --add "$FIXED_PI_HOME" --add "/tmp")
+if [ "$GO_ENABLED" = "1" ]; then
   EXTRA_GEN_ARGS+=(--add "$GO_CACHE_DIR")
 fi
 while IFS= read -r shell_env_path; do
@@ -392,8 +409,9 @@ if [ "$DETACHED_FLAG" != "1" ]; then
   export SSL_CERT_FILE="$CA_BUNDLE"
   export NIX_SSL_CERT_FILE="$CA_BUNDLE"
   export NODE_EXTRA_CA_CERTS="$CA_BUNDLE"
-  # Work only -- see the PRESERVE_LIST comment above.
-  if [ "$PROFILE_FLAG" != "dm" ]; then
+  # Only where the runtime settings enable Go -- see the PRESERVE_LIST comment
+  # above.
+  if [ "$GO_ENABLED" = "1" ]; then
     export GOCACHE="$GO_CACHE_DIR"
     export GOPATH="$GO_PATH_DIR"
   fi
@@ -428,9 +446,10 @@ NONO_RUN_EXTRA_FLAGS=""
 PI_RESUME_SUFFIX=""
 [ "$RESUME_FLAG" = "1" ] && PI_RESUME_SUFFIX=" --resume"
 # GO_ENV_EXPORTS: Go toolchain env lines for the generated supervisor, empty
-# under --profile dm (no Go toolchain), same condition as the foreground path.
+# when this persona's runtime settings do not enable Go, same condition as the
+# foreground path.
 GO_ENV_EXPORTS=""
-if [ "$PROFILE_FLAG" != "dm" ]; then
+if [ "$GO_ENABLED" = "1" ]; then
   GO_ENV_EXPORTS="export GOCACHE=\"$GO_CACHE_DIR\"
 export GOPATH=\"$GO_PATH_DIR\""
 fi

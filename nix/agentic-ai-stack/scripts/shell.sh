@@ -36,12 +36,13 @@ session/helper is still alive.
 
 The shell FOLLOWS the persona the run was launched with (recorded in
 $SESSIONS_ROOT/<name>/profile-flag): it points PI_CODING_AGENT_DIR at
-that persona's own agent dir (/var/lib/pi/.pi/agent for work,
-/var/lib/pi/.pi/agent-<persona> for every other one -- agent-dm for dm), and
-makes the same persona-specific
-skips start-agent.sh makes (no mediated-nix scratch HOME creation for
-dm, and a dm run's git author-identity lookup only warns). A run with no
-recorded flag is treated as a work run.
+that persona's own agent dir (/var/lib/pi/.pi/agent-<persona> --
+/var/lib/pi/.pi/agent-work for work, agent-dm for dm), and makes the same
+preparations start-agent.sh makes from that persona's own runtime settings
+(personas/<persona>/runtime.json, minimal defaults when absent): the Go
+cache/module directories, the mediated-nix scratch HOME, whether a missing
+git author identity warns or aborts, and shared vs local auth. A run with
+no recorded flag is treated as a work run.
 
 Re-shares (not re-copies) the run's own recorded workdir and every
 --add/--clone extra with `pi` for the lifetime of this shell session
@@ -203,7 +204,8 @@ if [ "$DRY_RUN" = "1" ]; then
   echo "  bash:          $BASH_BIN" >&2
   echo "  run dir:       $RUN_DIR" >&2
   echo "  profile:       <recorded in $RUN_DIR/profile-flag -- 'work' if absent>" >&2
-  echo "  agent dir:     <resolved from $RUN_DIR/profile-flag: /var/lib/pi/.pi/agent for work, /var/lib/pi/.pi/agent-<persona> otherwise>" >&2
+  echo "  agent dir:     <resolved from $RUN_DIR/profile-flag: /var/lib/pi/.pi/agent-<persona>, i.e. agent-work for work>" >&2
+  echo "  runtime settings: <that persona's personas/<persona>/runtime.json -- gitIdentity/go/mediatedNix/auth; minimal defaults when absent>" >&2
   echo "  state dir:     $STATE_DIR" >&2
   echo "  nono process HOME:  $HOME (inherited untouched -- nono's own environment is never rewritten)" >&2
   echo "  payload HOME:   $PI_USER_HOME (the 'pi' user's own home; assigned to the bash command nono launches, never to nono itself. The invoking user's HOME=$HOME stays host-side only.)" >&2
@@ -228,18 +230,23 @@ if [ "$DRY_RUN" = "1" ]; then
 fi
 
 # Follow the run's own recorded profile. Read after the --dry-run exit,
-# since profile_flag_read is a `sudo -u pi cat`.
+# since profile_flag_read is a `sudo -u pi cat`. The persona is gated exactly
+# as a launch gates it (discovery plus usable runtime settings), and the
+# settings decide what this shell prepares -- never a nono permission.
 PROFILE_FLAG="$(profile_flag_read "$RUN_DIR")"
+persona_require_launchable "$PROFILE_FLAG"
 AGENT_DIR="$(agent_dir_for "$PROFILE_FLAG")"
+GIT_IDENTITY_MODE=""
+persona_git_identity_required "$PROFILE_FLAG" || GIT_IDENTITY_MODE="--optional"
 
-if [ "$PROFILE_FLAG" != "dm" ]; then
+if persona_mediated_nix_enabled "$PROFILE_FLAG"; then
   sudo -u pi mkdir -p "$NIX_COMMAND_HOME"
 fi
 
 # helm's config/cache/data dirs and the seeded repositories.yaml, repeated
-# here so a /tmp sweep can't leave this shell's helm without a config. No dm
-# skip: every persona's profile carries the HELM_* set_vars (they live in the
-# shared base).
+# here so a /tmp sweep can't leave this shell's helm without a config. No
+# per-persona skip: every persona's profile carries the HELM_* set_vars (they
+# live in the shared base).
 helm_seed_repositories "$HELM_CHARTS_DIR"
 
 if ! sudo -u pi test -f "$RUN_PROFILE"; then
@@ -271,8 +278,6 @@ for shared_path in "${SHARED_PATHS[@]}"; do
   share_path_check "$shared_path" >/dev/null
 done
 git_safe_dir_env "${SHARED_PATHS[@]}"
-GIT_IDENTITY_MODE=""
-[ "$PROFILE_FLAG" = "dm" ] && GIT_IDENTITY_MODE="--optional"
 # shellcheck disable=SC2086 # intentionally unquoted: empty means "no flag"
 git_author_identity_env "$WORKDIR" $GIT_IDENTITY_MODE
 PRESERVE_LIST="PI_CODING_AGENT_DIR,XDG_STATE_HOME,SSL_CERT_FILE,NIX_SSL_CERT_FILE,NODE_EXTRA_CA_CERTS"

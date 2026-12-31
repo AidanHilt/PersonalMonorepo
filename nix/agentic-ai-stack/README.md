@@ -22,10 +22,13 @@ personas/                # one directory per persona, plus the shared one
     web-search.json      # shared by every persona
   work/
     profile.base.json    # flake-owned base nono profile: coding sessions
+    runtime.json         # launcher runtime settings: git identity, Go,
+                         # mediated nix, shared/local auth (see personas/README.md)
     agent/               # that persona's pi agent config tree (1:1 mirror
                          # of PI_CODING_AGENT_DIR, layered at launch)
   dm/
     profile.base.json    # flake-owned base nono profile: DM/PF2e persona
+    runtime.json
     agent/
 scripts/
   start-agent.sh, attach.sh, ps.sh, stop.sh, shell.sh
@@ -49,37 +52,83 @@ extensions/, extra-extensions.nix   # pre-built npm/git extensions pipeline
 extra-skills.nix          # build-time pinned agent skills bundle (same)
 ```
 
-## Two personas: work and DM
+## Personas: work, DM, and any you add
 
-This stack runs two independent, separately-launched personas. They are
-separate **configurations** on top of one shared runtime — same flake, same
-`pi`/`nono` builds, same extension/skill bundle, same `auth.json` — and each
-has its own nono persona profile, its own agent config tree, and its own
-persistent agent dir under `/var/lib/pi/.pi/`. All three of those live in
+This stack runs personas as separate **configurations** on top of one shared
+runtime — same flake, same `pi`/`nono` builds, same extension/skill bundle, one
+optional shared `auth.json` — and each has its own nono persona profile, its
+own agent config tree, its own
+persistent agent dir under `/var/lib/pi/.pi/`, and its own launcher runtime
+settings. All four of those live in
 one directory per persona under `personas/` (see
-[personas/README.md](personas/README.md)).
+[personas/README.md](personas/README.md)). Two ship today: `work` (the coding
+persona, the default) and `dm` (Pathfinder 2e planning).
 
 A persona directory is DISCOVERED from `personas/`, never listed: `--profile
-<name>` derives the profile file, the config tree and the agent dir from the
-name. Only `work` and `dm` are launchable, because only their runtime
-behaviour is defined; any other persona directory is recognised and refused
-with a message naming it, and a broken one fails the launch outright rather
-than being skipped.
+<name>` derives the profile file, the config tree, the agent dir and the
+settings from the name. Every valid persona launches, and a broken one fails
+the launch outright rather than being skipped. Nothing about a persona's
+behaviour is inferred from its name — what differs is its
+`personas/<name>/runtime.json`, whose four fields default to the minimal
+setup (a missing git identity only warns, no Go toolchain, no mediated `nix`,
+shared auth):
+
+```json
+{
+  "gitIdentity": "required",
+  "go": true,
+  "mediatedNix": true,
+  "auth": "local"
+}
+```
+
+See [personas/README.md](personas/README.md) for the field table, the defaults
+and the validation rules (an unknown field or a bad value fails the launch,
+never silently falls back).
 
 | | work | DM |
 |---|---|---|
 | launcher (`nix/scripts`) | `start-pi-agent` | `start-dm-agent` |
 | `start-agent.sh --profile` | `work` (default) | `dm` |
 | base nono profile | `personas/work/profile.base.json` | `personas/dm/profile.base.json` |
+| runtime settings | `personas/work/runtime.json` | `personas/dm/runtime.json` |
 | shared base (every persona) | `personas/shared/common.base.json`, resolved as `pi-sandbox-common` | same |
 | agent config tree | `personas/work/agent/` | `personas/dm/agent/` |
-| agent dir (`PI_CODING_AGENT_DIR`) | `/var/lib/pi/.pi/agent/` | `/var/lib/pi/.pi/agent-dm/` |
+| agent dir (`PI_CODING_AGENT_DIR`) | `/var/lib/pi/.pi/agent-work/` | `/var/lib/pi/.pi/agent-dm/` |
+| git author identity | required (the launch aborts without one) | optional (only warns) |
+| OAuth store | its own `auth.json` (`"auth": "local"`) | the shared store (`"auth": "shared"`) |
 | workdir | your cwd (a repo checkout) | a campaign folder |
 | Nix daemon / mediated `nix` | yes | **no** |
 | Go toolchain env (`GOCACHE`/`GOPATH`) | yes | **no** |
 | helm config/cache (`HELM_*`) | `/tmp/pi-helm`, seeded from this repo's `Chart.lock` files | same — see "Helm in the sandbox" (persona-independent) |
 | Kubernetes API `open_port` | 6443 | **none** |
 | allow-listed egress | the shared list (Ollama Cloud, exa.ai, `auth.openai.com`, helm chart repos, LAN) plus GitHub, Go proxy, Nix caches | the shared list plus `aonprd.com`, `2e.aonprd.com`, `paizo.com` |
+
+> **Upgrading an existing installation**: the persistent agent dir is now
+> derived uniformly as `agent-<persona>`, so work's is
+> `/var/lib/pi/.pi/agent-work` rather than the pre-hierarchy
+> `/var/lib/pi/.pi/agent`. A host that has run an older version holds its state
+> in `agent/`, and this stack carries no migration logic of its own: make the
+> two names refer to the same data ONCE, by hand, BEFORE the first launch of
+> this version, with `nix/scripts`' host-side command:
+>
+> ```sh
+> nono ps                                 # whatever it lists is still running
+> nono stop <name>                        # each name, until `nono ps` is empty
+> agent-migrate-persona-state --dry-run   # report the decision, change nothing
+> agent-migrate-persona-state             # create the link
+> ```
+>
+> It creates exactly one symlink, `/var/lib/pi/.pi/agent-work -> agent`, and
+> only after checking that no session is live, that `agent/` is a real
+> `pi`-owned directory and that `agent-work` holds nothing at all. Nothing is
+> moved, copied, merged, overwritten or deleted, and pi's own files —
+> `auth.json` included — are neither read nor modified; running it again
+> reports `already migrated`. A host that never ran this stack needs no step
+> at all, and a fresh installation creates no link. There is no legacy alias in
+> the launcher either — it only ever names the standard path, so a launch that
+> cannot find `agent-work/` starts a fresh directory, exactly as a first-time
+> install does. See `nix/scripts/README.md` for what the command refuses.
 
 The two persona files carry only their own reach: both `extends` one
 shared base by name (`pi-sandbox-common`, i.e. the repo file
@@ -498,18 +547,19 @@ OAuth: run `nix run .#start-agent` (or a `start-*-agent` wrapper) as
 normal, then trigger `pi`'s own
 `/login` command once inside that session — there is no separate login
 flow or flake app. `auth.json` lands straight in that persona's own
-persistent agent dir (`/var/lib/pi/.pi/agent/auth.json` for work,
+persistent agent dir (`/var/lib/pi/.pi/agent-work/auth.json` for work,
 `/var/lib/pi/.pi/agent-dm/auth.json` for DM), which persists across
 every future launch of that persona (and every `--name`), so OAuth only
 needs to be done once.
 
-Both personas share ONE OAuth store: the DM agent dir's `auth.json` is a
+A persona whose runtime settings say `"auth": "shared"` (DM, and the default)
+shares ONE OAuth store: its `auth.json` is a
 symlink to the shared file at `/var/lib/pi/.pi/auth.json` (created on the
-first DM launch if absent, pi-owned, mode 0600), so logging in once is
-the intent for both. A work-profile `auth.json` that already exists as a
-real file is left exactly where it is — the symlink is never created
-over it, so an existing work login keeps working unchanged (and a DM
-session then needs its own `/login` once).
+first such launch if absent, pi-owned, mode 0600), so logging in once is
+the intent for all of them. A persona that already has a real `auth.json` —
+work's `"auth": "local"` setting, or any earlier login — keeps it exactly
+where it is: the symlink is never created over an existing credential, and
+nothing is ever merged, rewritten or logged.
 
 > **Migration note**: `/var/lib/pi/login` and `/var/lib/pi/auth` are
 > artifacts of an old, separate login flow and are no longer used — they
@@ -528,7 +578,7 @@ that directory surviving a reboot or a `/tmp` cleaner sweep. What
 actually makes `--resume` (forwarded to `pi` itself) meaningful across
 launches is that **every** session of a given profile, whatever its
 `--name`, shares that profile's own fixed, persistent
-`PI_CODING_AGENT_DIR` — `/var/lib/pi/.pi/agent/` for work,
+`PI_CODING_AGENT_DIR` — `/var/lib/pi/.pi/agent-work/` for work,
 `/var/lib/pi/.pi/agent-dm/` for DM — never deleted, only ever
 added/overwritten on each launch (idempotent
 seeding — see IMPLEMENTERS.md).
@@ -748,7 +798,8 @@ swapping engines. macOS 13 or newer is required.
 ### Wake phrase, voice and speaking rate
 
 Three session settings live in `PI_CODING_AGENT_DIR/picrophone.json` (inside
-the sandbox that is `/var/lib/pi/.pi/agent/picrophone.json`), the file
+the sandbox that is `/var/lib/pi/.pi/agent-<persona>/picrophone.json` --
+`agent-work/picrophone.json` for work), the file
 picrophone seeds on its first `/voice`. Both new sections are optional, so a
 file written before they existed still loads and simply gets the defaults.
 
@@ -816,7 +867,7 @@ wake phrases, which are read per utterance.
 listen to them. From the host, as yourself (the pinned binary is readable):
 
 ```sh
-BIN=/var/lib/pi/.pi/agent/extensions/node_modules/picrophone-darwin/bin/picrophone
+BIN=/var/lib/pi/.pi/agent-work/extensions/node_modules/picrophone-darwin/bin/picrophone
 "$BIN" voices                                   # one JSON line per installed voice
 # av: an absolute AVSpeechUtterance rate, 0..1, where 0.5 is the default
 "$BIN" tts --voice 'com.apple.voice.compact.en-US.Samantha' --rate 0.65 <<< "This is the reply you would hear."
@@ -1027,13 +1078,13 @@ Both binaries — `picrophone-darwin/bin/picrophone` and
 extension reads the helper's version by running `picrophone version`, and the
 app is started through `open`. The bundle in the Nix store ships them `0555`;
 the launcher's seeding copy is what carries that mode into the agent dir
-(`agent/` for work, `agent-dm/` under `--profile dm`), so the copy preserves
+(`agent-work/` for work, `agent-dm/` under `--profile dm`), so the copy preserves
 modes and then restores owner write, because that directory is reseeded in
 place on every launch. If `/voice` reports `picrophone: failed to read
 version; rebuild the binary.`, check the deployed modes first:
 
 ```sh
-ls -l /var/lib/pi/.pi/agent/extensions/node_modules/picrophone-darwin/bin/
+ls -l /var/lib/pi/.pi/agent-work/extensions/node_modules/picrophone-darwin/bin/
 ```
 
 A relaunch repairs an already-flattened `0644` file. Changing a file's mode

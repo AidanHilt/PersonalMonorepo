@@ -4,7 +4,7 @@ This directory is a direct, 1:1 mirror of the final `PI_CODING_AGENT_DIR`
 tree the launcher seeds: every file already lives at its final relative
 path (`settings.json`, `AGENTS.md`, `agents/*`,
 `extensions/<name>/config.json`, ...), so `start-agent.sh` lays it onto
-the one fixed, shared agent directory (`/var/lib/pi/.pi/agent/` — see
+the one fixed, shared agent directory (`/var/lib/pi/.pi/agent-work/` — see
 IMPLEMENTERS.md's "Fixed agent dir" section) with a single recursive
 copy — no per-file translation. It is the `agent/` half of this persona's
 directory, beside the nono profile it runs under

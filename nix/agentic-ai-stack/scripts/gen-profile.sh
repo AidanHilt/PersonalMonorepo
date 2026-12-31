@@ -7,24 +7,35 @@ Usage: gen-profile.sh --base <profile.base.json> --out <file> \
   --webhook-url <url> --workdir <path> \
   [--add <path>]... [--clone <path>]... [--state-dir <path>] \
   [--read <path>]... [--allow-var NAME]... [--exec-dir <path>]... \
-  [--unix-socket <path>]... [--os linux|darwin]
+  [--common-profile <path>] [--unix-socket <path>]... [--os linux|darwin]
        gen-profile.sh --self-test
 
   --allow-var NAME   Allow-list the environment variable NAME in the
                       generated profile's top-level environment.
                       allow_vars (repeatable). NAMES only -- values are
                       never passed here or written to the profile.
+  --common-profile PATH
+                      The shared base profile this persona's profile
+                      extends by name. Read only when --exec-dir is given
+                      and the base profile declares no
+                      command_policies.commands of its own: its deny-only
+                      commands object is then repeated verbatim into the
+                      generated document, which is what licenses
+                      executable_dirs there. A deny declared locally
+                      resolves identically to the same deny inherited, so
+                      nothing is granted; without it the composition fails
+                      rather than dropping the exec-dir entries.
   --exec-dir PATH    Append PATH to the generated profile's top-level
                       command_policies.executable_dirs array (repeatable),
                       creating that array if the base profile has none.
                       Used for multi-call tools' libexec directories (e.g.
                       git's libexec/git-core), which nono's tool sandbox
                       denies for exec unless they are reachable through
-                      PATH or listed in executable_dirs. The base profile
-                      must declare its own command_policies.commands
-                      object: nono validates a profile document before it
-                      resolves extends and rejects executable_dirs on one
-                      that has no commands of its own.
+                      PATH or listed in executable_dirs. The profile
+                      document nono is handed must declare its own
+                      command_policies.commands object, because nono
+                      validates a document before it resolves extends; see
+                      --common-profile for the inherited case.
   --unix-socket PATH Append PATH to filesystem.unix_socket -- the CONNECT
                       grant -- (repeatable), creating that array if the
                       base profile has none. Used for a per-launch host
@@ -44,6 +55,7 @@ CLONE_PATHS=()
 READ_PATHS=()
 ALLOW_VARS=()
 EXEC_DIRS=()
+COMMON_PROFILE_SRC=""
 UNIX_SOCKETS=()
 SELF_TEST=0
 
@@ -97,6 +109,10 @@ while [[ $# -gt 0 ]]; do
     ;;
   --exec-dir)
     EXEC_DIRS+=("${2:?--exec-dir requires a path argument}")
+    shift 2
+    ;;
+  --common-profile)
+    COMMON_PROFILE_SRC="${2:?--common-profile requires a path argument}"
     shift 2
     ;;
   --unix-socket)
@@ -201,11 +217,13 @@ build_profile() {
   exec_dirs_file="$(mktemp)"
   local exec_dirs_profile
   exec_dirs_profile="$(mktemp)"
+  local common_commands_file
+  common_commands_file="$(mktemp)"
   local unix_sockets_file
   unix_sockets_file="$(mktemp)"
   local unix_sockets_profile
   unix_sockets_profile="$(mktemp)"
-  trap 'rm -f "${tmp_profile:-}" "${reads_file:-}" "${merged_file:-}" "${cp_file:-}" "${allow_vars_file:-}" "${exec_dirs_file:-}" "${exec_dirs_profile:-}" "${unix_sockets_file:-}" "${unix_sockets_profile:-}"; trap - RETURN' RETURN
+  trap 'rm -f "${tmp_profile:-}" "${reads_file:-}" "${merged_file:-}" "${cp_file:-}" "${allow_vars_file:-}" "${exec_dirs_file:-}" "${exec_dirs_profile:-}" "${common_commands_file:-}" "${unix_sockets_file:-}" "${unix_sockets_profile:-}"; trap - RETURN' RETURN
 
   process_read_arg() {
     local rp="$1" closure_out
@@ -283,24 +301,45 @@ build_profile() {
     else . end
   ' "$cp_file" >"$allow_vars_file"
 
+  # Step 7: nono validates the document it is handed BEFORE it resolves
+  # `extends`, and rejects command_policies.executable_dirs on one that declares
+  # no command_policies.commands of its own (inherited commands do not count).
+  # A persona profile that inherits its commands from the shared base therefore
+  # gets that base's deny-only commands repeated here verbatim -- a deny declared
+  # locally resolves identically to the same deny inherited, so this grants
+  # nothing and merely makes the document self-licensing. Without such a base the
+  # composition fails rather than dropping the exec-dir entries.
+  local exec_base="$allow_vars_file"
   if [[ "${#exec_dir_paths[@]}" -gt 0 ]]; then
-    # Step 7: nono validates the document it is handed BEFORE it resolves
-    # `extends`, and rejects command_policies.executable_dirs on one that
-    # declares no command_policies.commands of its own (inherited commands do
-    # not count), so refuse here rather than emit a profile nono will reject.
     if ! jq -e '((.command_policies.commands | type) == "object") and ((.command_policies.commands | length) > 0)' \
-      "$allow_vars_file" >/dev/null 2>&1; then
-      echo "gen-profile.sh: $base declares no command_policies.commands of its own, so nono would reject the --exec-dir entries (${exec_dir_paths[*]}): declare the profile's deny-only command policy in the profile file itself, as personas/dm/profile.base.json does." >&2
-      return 1
+      "$exec_base" >/dev/null 2>&1; then
+      if [[ -z "$COMMON_PROFILE_SRC" ]]; then
+        echo "gen-profile.sh: $base declares no command_policies.commands of its own, so nono would reject the --exec-dir entries (${exec_dir_paths[*]}): declare the profile's deny-only command policy in the profile file itself, as personas/dm/profile.base.json does, or pass --common-profile <the shared base it extends>." >&2
+        return 1
+      fi
+      if [[ ! -f "$COMMON_PROFILE_SRC" ]]; then
+        echo "gen-profile.sh: --common-profile does not name a file: $COMMON_PROFILE_SRC" >&2
+        return 1
+      fi
+      if ! jq -e '((.command_policies.commands | type) == "object") and ((.command_policies.commands | length) > 0)' \
+        "$COMMON_PROFILE_SRC" >/dev/null 2>&1; then
+        echo "gen-profile.sh: neither $base nor its shared base $COMMON_PROFILE_SRC declares a non-empty command_policies.commands, so nono would reject the --exec-dir entries (${exec_dir_paths[*]}) and there is nothing to repeat." >&2
+        return 1
+      fi
+      jq --slurpfile common "$COMMON_PROFILE_SRC" '
+        .command_policies = ((.command_policies // {}) + {"commands": $common[0].command_policies.commands})
+      ' "$allow_vars_file" >"$common_commands_file"
+      exec_base="$common_commands_file"
+      echo "gen-profile.sh: note: $base declares no command_policies.commands of its own, so the shared base's deny-only commands were repeated into this launch profile to license command_policies.executable_dirs (nono validates the document before it resolves extends)." >&2
     fi
     {
-      jq -r '(.command_policies.executable_dirs // []) | .[]' "$allow_vars_file"
+      jq -r '(.command_policies.executable_dirs // []) | .[]' "$exec_base"
       printf '%s\n' "${exec_dir_paths[@]}"
     } | order_preserving_dedupe >"$exec_dirs_file"
     jq --rawfile exec_dirs "$exec_dirs_file" '
       .command_policies.executable_dirs =
         ($exec_dirs | split("\n") | map(select(length > 0)))
-    ' "$allow_vars_file" >"$exec_dirs_profile"
+    ' "$exec_base" >"$exec_dirs_profile"
   else
     cp "$allow_vars_file" "$exec_dirs_profile"
   fi
@@ -560,6 +599,72 @@ EOF
       fail=1
     fi
   done
+
+  # The inherited-common-base case: a persona profile that declares no commands
+  # of its own still launches when the shared base it extends carries the
+  # deny-only policy. That policy is repeated into the generated document
+  # verbatim -- a deny declared locally resolves identically to the same deny
+  # inherited -- so the --exec-dir entries are never dropped and nothing is
+  # granted.
+  local common_with_denies="$tmp_dir/common-with-denies.json"
+  cat >"$common_with_denies" <<'EOF'
+{
+  "command_policies": {
+    "commands": {
+      "update": { "from": { "session": "deny" } },
+      "nixos-rebuild": { "from": { "session": "deny" } }
+    }
+  }
+}
+EOF
+  local expected_repeated
+  expected_repeated="$(jq -c '.command_policies.commands' "$common_with_denies")"
+  for variant in no-commands empty-commands; do
+    COMMON_PROFILE_SRC="$common_with_denies"
+    local out_common="$tmp_dir/out-common-$variant.json"
+    if ! GEN_PROFILE_CLOSURE_CMD="bash $fake_closure" build_profile \
+      "$out_common" "$tmp_dir/base-$variant.json" "http://127.0.0.1:9999/tok" "darwin" \
+      "$tmp_dir/workdir" "" -- -- -- -- \
+      "/nix/store/git-pkg/libexec/git-core" >/dev/null; then
+      echo "self-test FAIL: --exec-dir was refused for a profile inheriting its commands from the shared base ($variant)" >&2
+      fail=1
+    elif [[ ! -f "$out_common" ]]; then
+      echo "self-test FAIL: an accepted --exec-dir composition wrote nothing ($variant)" >&2
+      fail=1
+    else
+      local repeated_commands
+      repeated_commands="$(jq -c '.command_policies.commands' "$out_common")"
+      if [[ "$repeated_commands" != "$expected_repeated" ]]; then
+        echo "self-test FAIL: the shared base's deny-only commands were not repeated verbatim ($variant): got $repeated_commands want $expected_repeated" >&2
+        fail=1
+      fi
+      local exec_dirs_common
+      exec_dirs_common="$(jq -c '.command_policies.executable_dirs' "$out_common")"
+      if [[ "$exec_dirs_common" != '["/nix/store/git-pkg/libexec/git-core"]' ]]; then
+        echo "self-test FAIL: --exec-dir was not composed for a profile inheriting its commands ($variant): $exec_dirs_common" >&2
+        fail=1
+      fi
+    fi
+  done
+
+  # A shared base that declares no commands of its own either licenses nothing:
+  # refuse, and write no output.
+  local common_no_commands="$tmp_dir/common-no-commands.json"
+  jq 'del(.command_policies)' "$common_with_denies" >"$common_no_commands"
+  COMMON_PROFILE_SRC="$common_no_commands"
+  local out_common_none="$tmp_dir/out-common-none.json"
+  if GEN_PROFILE_CLOSURE_CMD="bash $fake_closure" build_profile \
+    "$out_common_none" "$tmp_dir/base-no-commands.json" "http://127.0.0.1:9999/tok" "darwin" \
+    "$tmp_dir/workdir" "" -- -- -- -- \
+    "/nix/store/git-pkg/libexec/git-core" >/dev/null 2>&1; then
+    echo "self-test FAIL: --exec-dir was accepted for a shared base with no command_policies.commands either" >&2
+    fail=1
+  fi
+  if [[ -e "$out_common_none" ]]; then
+    echo "self-test FAIL: a rejected --exec-dir composition still wrote $out_common_none" >&2
+    fail=1
+  fi
+  COMMON_PROFILE_SRC=""
 
   local extends_scalar
   extends_scalar="$(jq -c '.extends' "$out_linux")"

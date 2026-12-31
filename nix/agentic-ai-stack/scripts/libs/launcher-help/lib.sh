@@ -11,12 +11,13 @@ Starts one nono-sandboxed `pi` session as the untrusted `pi` user (nix run
 section for the full architecture writeup.
 
 Flags:
-  --profile work|dm          Which persona to launch: its flake-owned nono
+  --profile <persona>        Which persona to launch: its flake-owned nono
                              profile (personas/<name>/profile.base.json),
                              its pi agent config tree
-                             (personas/<name>/agent/) and so its agent
-                             dir, network and command policy. Default
-                             "work": coding sessions against the
+                             (personas/<name>/agent/), its launcher runtime
+                             settings (personas/<name>/runtime.json) and so
+                             its agent dir, network and command policy.
+                             Default "work": coding sessions against the
                              monorepo, with the Nix daemon,
                              GitHub/Go/exa egress and the mediated `nix`
                              command. "dm": a Pathfinder 2e planning
@@ -24,18 +25,23 @@ Flags:
                              folder, with NO Nix access (no daemon
                              socket, no mediated `nix`, no Go toolchain
                              env) and only the PF2 reference sites
-                             allow-listed. The two personas keep
+                             allow-listed. The personas keep
                              completely separate PI_CODING_AGENT_DIRs
-                             (see "Idempotent per-run seeding" below) but
-                             share one auth.json and one
-                             extensions/skills bundle.
+                             (see "Idempotent per-run seeding" below);
+                             one whose settings say "auth": "shared"
+                             shares one auth.json, and all of them share
+                             one extensions/skills bundle.
                              A persona directory is DISCOVERED, not
-                             listed here: any other one is recognised and
-                             refused, because only work and dm have a
-                             defined runtime behaviour -- see
-                             personas/README.md. An unknown name is an
-                             error naming the personas that were found;
-                             nothing is ever inferred to be work or dm.
+                             listed here: any directory holding
+                             profile.base.json and agent/ launches, and
+                             what it prepares for the payload comes from
+                             its own runtime.json (gitIdentity, go,
+                             mediatedNix, auth -- minimal defaults when
+                             the file is absent), never from its name.
+                             An unknown name is an error naming the
+                             personas that were found; unusable runtime
+                             settings are an error naming the file and
+                             the field -- see personas/README.md.
   --workdir PATH             Use PATH as this session's live-shared
                              workdir (nono's own "workdir") instead of
                              the invoking shell's current directory. Goes
@@ -104,9 +110,9 @@ Flags:
                              ($PI_STACK_SESSIONS_ROOT/NAME-<timestamp>/,
                              default root /tmp/pi-sessions). Default root:
                              "pi". NOTE: this persona's own shared
-                             PI_CODING_AGENT_DIR (/var/lib/pi/.pi/agent
-                             for work, /var/lib/pi/.pi/agent-<persona>
-                             for the others --
+                             PI_CODING_AGENT_DIR
+                             (/var/lib/pi/.pi/agent-<persona> --
+                             agent-work for work, agent-dm for dm --
                              see "Idempotent per-run seeding / --resume"
                              below) is what
                              actually makes `--resume` meaningful now --
@@ -182,14 +188,15 @@ Live file sharing (workdir, --add, --clone):
   is forwarded into the sandbox -- both via GIT_CONFIG_* env vars, never a
   written .gitconfig -- since git refuses to operate in a directory it
   doesn't own by default, and the sandboxed `pi` user's own $HOME means
-  your global git config is not readable there. Under --profile dm that
-  author-identity lookup is best-effort only (a campaign folder is not a
-  git repository): a missing identity warns and the launch continues.
+  your global git config is not readable there. A persona whose
+  runtime.json sets "gitIdentity": "optional" (the default, and dm's
+  setting) treats that author-identity lookup as best-effort only (a
+  campaign folder is not a git repository): a missing identity warns and
+  the launch continues.
 
 Idempotent per-run seeding / --resume:
   Every launch re-syncs THIS PERSONA's own persistent agent dir --
-  /var/lib/pi/.pi/agent/ for work, /var/lib/pi/.pi/agent-<persona> for the
-  others (agent-dm for dm) --
+  /var/lib/pi/.pi/agent-<persona> (agent-work for work, agent-dm for dm) --
   (PI_CODING_AGENT_DIR, the same directory for every --name of that
   persona) from personas/<persona>/agent/, plus the
   pi-extra-extensions/pi-extra-skills build
@@ -198,10 +205,11 @@ Idempotent per-run seeding / --resume:
   (its own session history, included) survives across EVERY launch of
   that persona,
   whatever --name is given -- that's what makes --resume meaningful.
-  The personas never share an agent dir (work's own tree is not
-  touched by a dm launch), but they DO share one auth.json (the dm agent
-  dir's auth.json is a symlink to /var/lib/pi/.pi/auth.json, see
-  IMPLEMENTERS.md) and one extensions/skills bundle.
+  The personas never share an agent dir (one persona's tree is not
+  touched by another's launch), they share one extensions/skills bundle,
+  and a persona whose runtime.json sets "auth": "shared" gets its
+  auth.json linked to /var/lib/pi/.pi/auth.json (see IMPLEMENTERS.md); a
+  persona with "auth": "local" keeps its own credentials untouched.
   --name only affects the nono session name/this launch's own transient
   /tmp bookkeeping (its recorded workdir/--add/--clone paths), which are
   re-shared/merged per --name root as before.

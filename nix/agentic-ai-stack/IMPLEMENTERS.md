@@ -61,15 +61,18 @@ only `pi`'s own calls within the nono ceiling; subprocesses it spawns get
 the full nono ceiling, so a deterministic tool spawned as a subprocess may
 end up wider than the `pi` tool itself.
 
-## Personas: work, DM, and the shared base
+## Personas: the hierarchy and the shared base
 
-Two personas, each with its own flake-owned static profile, agent config
-tree, and agent dir, plus ONE shared base both of them extend. Each persona
-is one directory under `personas/`; the shared base and the shared web-search
-config live in the reserved `personas/shared/`. They share
+Each persona has its own flake-owned static profile, agent config tree,
+agent dir and runtime settings, plus ONE shared base all of them extend. Each
+persona is one directory under `personas/`; the shared base and the shared
+web-search config live in the reserved `personas/shared/`. They share
 the runtime as well (one `pi`/`nono` build, one
-`pi-extra-extensions`/`pi-extra-skills` bundle, one `auth.json` store) —
-the difference is entirely configuration-layer.
+`pi-extra-extensions`/`pi-extra-skills` bundle, one optional shared
+`auth.json` store) — the difference is entirely configuration-layer. Two
+personas ship today (`work`, the coding persona, and `dm`, the Pathfinder 2e
+planning assistant), and the launcher treats them exactly like any persona
+added tomorrow: see "Persona discovery" below.
 
 - `personas/shared/common.base.json` — the shared base: everything the two
   personas have in common. Groups (`node_runtime`,
@@ -136,7 +139,10 @@ the difference is entirely configuration-layer.
     `extends`, so `command_policies.executable_dirs` (the launcher's
     `--exec-dir` entry for multi-call tools) is only accepted in a file
     that declares a commands object of its own. That rule is
-    load-bearing here; see "Exec gate under command mediation" below;
+    load-bearing here; a persona file that declares none gets the same
+    effect from `gen-profile.sh --common-profile`, which repeats the
+    shared base's block into the generated document; see "Exec gate
+    under command mediation" below;
   - `groups.include` adds nothing, so `git_config` is absent (a campaign
     folder is not a git repository) while the base's groups stay;
   - `network.allow_domain` adds only the PF2 sites, with **no
@@ -209,12 +215,13 @@ personas/shared/common.base.json      the shared nono base (COMMON_PROFILE)
 personas/shared/web-search.json       CONFIG_WEB_SEARCH
 personas/<name>/profile.base.json     the persona's own nono profile
 personas/<name>/agent/                its pi agent config tree
+personas/<name>/runtime.json          its launcher runtime settings
 ```
 
 Nothing outside `scripts/libs/personas/lib.sh` names any of those: the
 launcher resolves `--profile <name>` by listing `personas/` and deriving the
-profile file and config tree from the name, and `agent_dir_for` derives the
-agent dir the same way. There is no per-persona `case` block and no
+profile file, config tree and settings file from the name, and `agent_dir_for`
+derives the agent dir the same way. There is no per-persona `case` block and no
 per-persona path constant left in any script (`persona-discovery` pins both).
 
 **What makes a directory a persona.** The name matches
@@ -227,30 +234,45 @@ outside the checkout is refused instead of followed. A top-level FILE (the
 directory's own `README.md`) and a `.*` scratch directory are not personas;
 every other entry that fails those rules — a directory whose name is not a
 persona name, or one missing `profile.base.json` or `agent/` — is a HARD
-error naming it. `persona_require_supported` enumerates the whole tree before
+error naming it. `persona_require_launchable` enumerates the whole tree before
 it resolves anything, so that error fails EVERY launch, not just one aimed at
 the broken directory: a hierarchy that cannot be enumerated fully is never
 silently narrowed into a working launch.
 
-**Discovered is not launchable.** `work` and `dm` are the personas whose
-RUNTIME behaviour is defined (agent dir, shared OAuth store, Go/Nix toolchain
-environment, the launcher wrapper that starts them) — `SUPPORTED_PERSONAS` in
-`scripts/libs/personas/lib.sh`. Any other discovered persona is recognised,
-gets `agent_dir_for`'s `agent-<persona>` mapping, and is then REFUSED by
-`persona_require_supported` with a message naming it and the personas that can
-launch. An unknown name is refused with the list of what WAS discovered.
-Nothing is ever inferred to be `work` or `dm`, because that inference is
-exactly how the wrong reach would be granted to a persona nobody defined.
-Promoting a discovered persona to launchable is a separate change: decide its
-agent dir's credential handling, its toolchain environment and its wrapper,
-add it to `SUPPORTED_PERSONAS`, and pin the result in `persona-discovery`.
+**Every valid persona launches.** There is no allow-list and no persona name
+is a behaviour switch: `work`, `dm` and a persona added tomorrow go through the
+same `persona_require_launchable` gate and the same settings mechanism. The
+gate is discovery plus the persona's own `runtime.json` — an unknown name is
+refused with the list of what WAS discovered, and an unusable settings file is
+refused with a message naming the persona, the file and the offending field,
+always before any directory, credential or grant is touched.
 
-**Agent dir mapping.** `work` keeps the pre-hierarchy `/var/lib/pi/.pi/agent`
-directory (not `agent-work`), and every other persona lives at
-`/var/lib/pi/.pi/agent-<persona>` — `agent-dm` for `dm`, unchanged. So the
-hierarchy is a source-layout change only: no deployed `auth.json`, session
-history or recorded `profile-flag` changes meaning, and `--resume` keeps
-working against the same directories.
+**Runtime settings (`personas/<name>/runtime.json`).** The whole per-persona
+behaviour surface, and deliberately small: `gitIdentity` (`required` |
+`optional`), `go` (boolean), `mediatedNix` (boolean) and `auth` (`shared` |
+`local`). Every field is optional and an absent file is the same as an empty
+object; both mean the minimal defaults — `gitIdentity: optional`, `go: false`,
+`mediatedNix: false`, `auth: shared`. The file only decides what the launcher
+PREPARES for the payload (the git-identity lookup's strictness, the Go
+cache/module directories and env, the mediated `nix` scratch `HOME`, and
+whether `auth.json` is linked to the shared store); it can never grant a nono
+permission, because those live in the persona's `profile.base.json` alone.
+A symlink, a non-regular file, invalid JSON, a non-object, an unknown field or
+a wrong type/value is a hard error, never a silent fallback to the defaults.
+`work` sets all four (`required`/`true`/`true`/`local`) and `dm` sets
+`optional`/`false`/`false`/`shared`, which is exactly the behaviour those two
+personas had when the launcher branched on their names.
+
+**Agent dir mapping.** The persistent agent dir is derived uniformly as
+`/var/lib/pi/.pi/agent-<persona>` — `agent-work` for `work`, `agent-dm` for
+`dm`, `agent-<name>` for anything new. `agent_dir_for` only ever names the
+standard path: it has no legacy alias and this stack carries no migration
+code. A host that installed the stack before the hierarchy existed holds its
+work state at `agent/`, and reaches it through the ONE symlink
+`agent-migrate-persona-state` (`nix/scripts`, a host-side command outside this
+stack) creates — `/var/lib/pi/.pi/agent-work -> agent` — exactly as documented
+in [README.md](README.md). Nothing in this stack moves, copies or merges state,
+and `auth.json` is neither read nor modified by that link.
 
 ## `gen-profile.sh` composition
 
@@ -326,14 +348,21 @@ mediation" below).
    profile already lists (in order) ahead of the new ones and passing the
    merged list through the same order-preserving dedupe as step 2, so
    re-listing an existing entry never duplicates it. Nothing is written
-   when no `--exec-dir` is given. When one IS given, the base profile must
-   declare a non-empty `command_policies.commands` object of its own, or
-   the step FAILS instead of composing: nono validates that document
-   before it resolves `extends` and rejects `executable_dirs` on one with
-   no commands ("invalid command_policies: inactive_non_empty"), so an
-   inherited deny-only `commands` object cannot license the field — the
-   two personas satisfy this with their own mediated `nix` policy (work)
-   and a verbatim repeat of the six deny-only entries (DM). These are
+   when no `--exec-dir` is given. When one IS given, the document it is
+   written into must declare a non-empty `command_policies.commands`
+   object: nono validates that document before it resolves `extends` and
+   rejects `executable_dirs` on one with no commands ("invalid
+   command_policies: inactive_non_empty"), so an inherited deny-only
+   `commands` object cannot license the field by inheritance alone. A
+   persona profile that declares commands of its own (work's mediated
+   `nix` policy, DM's verbatim repeat of the six deny-only entries) is
+   licensed as written; for one that inherits them, `--common-profile
+   <the shared base it extends>` makes this step repeat that base's
+   `command_policies.commands` into the generated document verbatim, which
+   is the same resolution (a deny declared locally resolves identically to
+   the same deny inherited) and grants nothing. Without either, the step
+   FAILS instead of dropping the entries, so a newly added persona can never
+   silently lose its exec dirs. These are
    multi-call tools' libexec directories (`git`'s `libexec/git-core`),
    which nono's tool sandbox denies for exec unless they are listed there
    — see "Exec gate under command mediation" below.
@@ -389,14 +418,17 @@ inactive_non_empty: command_policies has no policy-controlled commands but
 contains other command-policy fields`. The resolved profile's inherited
 commands do not count — the check is on the document as written. The work
 persona's file carries the mediated `nix` policy, so it satisfies the rule on
-its own. The DM persona's file repeats the shared base's six deny-only
-commands verbatim for exactly this reason (a deny declared locally resolves
-identically to the same deny inherited), so both personas' launch profiles —
+its own, and the DM persona's file repeats the shared base's six deny-only
+commands verbatim for the same reason (a deny declared locally resolves
+identically to the same deny inherited). A persona file that declares no
+commands of its own — the normal shape for a new, minimal persona — is handled
+by `gen-profile.sh --common-profile`, which repeats the shared base's
+`command_policies.commands` into the generated document before composing
+the exec dirs (step 7 above). So every persona's launch profile —
 and the shell profile `shell.sh` derives from `profile.json` by rewriting only
-the webhook URL — carry the launcher's `--exec-dir` entry and pass
-`nono profile validate`. `gen-profile.sh` refuses to compose the entry into a
-document that declares no commands of its own (step 7 above) rather than
-emitting a profile nono would reject at launch.
+the webhook URL — carries the launcher's `--exec-dir` entry and passes
+`nono profile validate`, without any persona having to hand-copy a policy it
+only inherits.
 
 **Nix daemon access** (work profile only — the DM profile has no daemon
 socket and no mediated `nix` command at all): the daemon socket plus read
@@ -567,43 +599,48 @@ directory creation/sudo/nono calls).
 **Per-persona wiring**: `PROFILE_FLAG` is resolved by DISCOVERY, not by a
 `case` block: `scripts/libs/personas/lib.sh` derives the base nono profile
 (`personas/<persona>/profile.base.json`), the agent config tree
-(`personas/<persona>/agent/`) and -- through
+(`personas/<persona>/agent/`) and the settings file
+(`personas/<persona>/runtime.json`), and -- through
 `scripts/lib-common.sh`'s `agent_dir_for` -- the agent dir from the persona
-name alone, and refuses any persona whose runtime behaviour is not defined
-(see "Persona discovery" below). Every launch additionally
+name alone. `persona_require_launchable` gates the launch on discovery plus a
+usable settings file (see "Persona discovery" above); there is no allow-list,
+so every valid persona launches. Every launch additionally
 installs `personas/shared/common.base.json` beside the generated launch profile as
 `pi-sandbox-common.json` (see "How nono resolves the shared base" above).
-Everything else that differs
-between personas hangs off the same flag, so there are no other
-hardcoded persona paths in the launcher:
+Everything else that differs between personas is a runtime setting, so there
+are no other hardcoded persona paths and no persona-name branches in the
+launcher:
 
-- the seeding destinations (`$AGENT_DIR`) and the DM-only steps below;
+- the seeding destinations (`$AGENT_DIR`);
   the seeding invariants are unchanged — never delete the agent dir,
   only add/overwrite specific paths, `sudo -u pi` for every write under
   `/var/lib/pi`, tar-pipe copies for the config trees — the
   extension/skills bundles go through the launcher's own `seed_bundle_as_pi`
   instead, which keeps the store's file modes; see "Voice input
   (`picrophone`, macOS only)" below);
-- **DM skips**: no `NIX_COMMAND_HOME` (`/tmp/pi-nix-home`) creation, no
-  `GOCACHE`/`GOPATH` export/creation, no `--add` grant or
-  `PRESERVE_LIST` entry for them, no Go env lines in the `--detached`
-  supervisor heredoc (the two modes stay consistent: the Go exports are
-  written into the heredoc from a precomputed string that is empty for
-  DM, the same trick `NONO_RUN_EXTRA_FLAGS` uses). NOT skipped, deliberately:
-  picrophone's socket directory (see "Voice input (`picrophone`, macOS
-  only)" below) is prepared on macOS for BOTH personas, because both share
-  one extension bundle;
-- **git identity demotion**: `git_author_identity_env` still runs for DM
-  but with `--optional`, so a campaign folder with no `user.name`/
-  `user.email` warns instead of aborting the launch (commits are not
-  part of that persona's usage). `git_safe_dir_env` still runs — it is
-  env-only and harmless without a repo. Work keeps the hard fail;
-- **shared auth**: after seeding, a DM launch makes `$AGENT_DIR/auth.json`
+- **`go`**: with the setting off, no `GOCACHE`/`GOPATH` export/creation, no
+  `--add` grant or `PRESERVE_LIST` entry for them, and no Go env lines in the
+  `--detached` supervisor heredoc (the two modes stay consistent: the Go
+  exports are written into the heredoc from a precomputed string that is empty
+  when the setting is off, the same trick `NONO_RUN_EXTRA_FLAGS` uses).
+  NOT a setting, deliberately: picrophone's socket directory (see "Voice input
+  (`picrophone`, macOS only)" below) is prepared on macOS for EVERY persona,
+  because they all share one extension bundle;
+- **`mediatedNix`**: with the setting off, no `NIX_COMMAND_HOME`
+  (`/tmp/pi-nix-home`) creation, in the launcher and in `shell.sh` alike. The
+  mediated command policy itself comes from the persona's own profile file;
+- **`gitIdentity`**: `git_author_identity_env` runs for every persona, with
+  `--optional` when the setting is `optional`, so a campaign folder with no
+  `user.name`/`user.email` warns instead of aborting the launch (commits are
+  not part of that persona's usage). `git_safe_dir_env` always runs — it is
+  env-only and harmless without a repo;
+- **`auth`**: after seeding, a `shared` persona gets `$AGENT_DIR/auth.json` as
   a symlink to the one shared store `/var/lib/pi/.pi/auth.json` (created
-  pi-owned, mode 0600, if absent). An `auth.json` that already exists in
-  the DM agent dir in any form — notably a real file from an earlier
-  login — is left untouched; the work agent dir is never touched at all
-  (see "Credentials" below).
+  pi-owned, mode 0600, if absent). An `auth.json` that already exists in that
+  agent dir in any form — notably a real file from an earlier login — is left
+  untouched, and nothing is ever merged, rewritten, deleted or logged. A
+  `local` persona keeps its own credentials and its agent dir is not touched at
+  all (see "Credentials" below).
 
 **Read-as-invoking-user / write-as-`pi` split**: every write under
 `/var/lib/pi` (the profile's agent dir and the launcher's own per-session
@@ -622,11 +659,20 @@ directories.
 **Fixed agent dir (one per persona)**: every `start-agent.sh`/`shell.sh`
 session of a given persona, whatever
 its `--name`, shares that persona's `PI_CODING_AGENT_DIR` —
-`/var/lib/pi/.pi/agent/` for work (`scripts/lib-common.sh`'s
-`FIXED_AGENT_DIR`) and `/var/lib/pi/.pi/agent-<persona>/` for every other
-discovered one (`agent-dm/` for DM; all resolved
-through `agent_dir_for`);
-there is no more per-run `pi/agent/` subtree. `PI_CODING_AGENT_DIR` is
+`/var/lib/pi/.pi/agent-<persona>/` for every persona
+(`agent-work/` for work, `agent-dm/` for DM), all resolved through
+`agent_dir_for`, which derives the name uniformly and special-cases nothing;
+`FIXED_PI_HOME` (in `scripts/libs/agent-dirs/lib.sh`) is their shared parent.
+there is no more per-run `pi/agent/` subtree. A pre-hierarchy installation's
+work state lives at the legacy `agent/` name, which
+`agent-migrate-persona-state` (`nix/scripts`) links to `agent-work/` ONCE,
+explicitly, before that installation's first launch of this version (see
+[README.md](README.md)); this stack contains no legacy-alias or migration logic
+of its own. Because the nono grant is `$FIXED_PI_HOME` — the parent, never a
+persona's own agent dir — a migrated `agent-work` symlink and the `agent/`
+directory it resolves to are both inside that one grant, and the shipped
+permission rules name the standard spelling and its `/private` realpath
+(`persona-discovery` pins all of that). `PI_CODING_AGENT_DIR` is
 still `export`ed explicitly by every script that launches `pi` or a
 shell inside the sandbox (`start-agent.sh`, `shell.sh`, the detached
 supervisor), rather than relying on `pi`'s own `$HOME`-relative default,
@@ -648,7 +694,7 @@ had access to their own agent dir; this has since been fixed).
 
 ```
 /var/lib/pi/.pi/                 <- FIXED_PI_HOME (granted whole, rw)
-  agent/                         <- work PI_CODING_AGENT_DIR (FIXED_AGENT_DIR)
+  agent-work/                    <- work PI_CODING_AGENT_DIR (agent_dir_for work)
     extensions/, skills/         <- pi-extra-extensions/pi-extra-skills
                                      build output (same bundle as agent-dm)
     settings.json, AGENTS.md, agents/*, extensions/pi-permission-system/
@@ -664,9 +710,10 @@ had access to their own agent dir; this has since been fixed).
                                     personas/dm/agent/ layered on top
     auth.json                    <- SYMLINK to ../auth.json (one shared
                                     OAuth store across personas)
-  auth.json                      <- the shared OAuth store both personas
-                                    can point at (DM always; work when
-                                    created that way)
+  auth.json                      <- the shared OAuth store a shared-auth
+                                    persona points at (DM today)
+  go/                            <- GOPATH where the runtime settings
+                                    enable Go (work today)
   web-search.json                <- personas/shared/web-search.json (every persona)
 ```
 
@@ -846,11 +893,12 @@ config` commands to fix it) instead of letting a later commit fail
 inside the sandbox. Nothing beyond `user.name`/`user.email` is forwarded,
 and no gitconfig (either user's) is ever written.
 
-`start-agent.sh` additionally pins `GOCACHE`/`GOPATH` explicitly for the
-WORK profile only (a DM launch neither creates those directories, exports
-these variables, preserves them, nor `--add`s the cache path — its base
-profile has no Go toolchain in `allow_vars` either) — now
-for determinism rather than because `$HOME` is wrong: Go's own defaults
+`start-agent.sh` additionally pins `GOCACHE`/`GOPATH` explicitly for a
+persona whose `runtime.json` sets `go: true` — `work` today, and nothing else
+(without it a launch neither creates those directories, exports
+these variables, preserves them, nor `--add`s the cache path — and a
+persona without Go has no `GO*` entry in its profile's `allow_vars` either) —
+now for determinism rather than because `$HOME` is wrong: Go's own defaults
 (`$HOME/Library/Caches/go-build` and `$HOME/go` on macOS) would land
 under the pi-owned home and be readable, but pinning them means a future
 `HOME` change can never silently relocate the build cache or module
@@ -881,10 +929,10 @@ process nono launches in its own minimal command sandbox gets it. See
 from the session), and note that its directory is created `sudo -u pi
 mkdir -p` by `start-agent.sh` next to the other pi-owned dirs, and again
 by `shell.sh` so a `/tmp` sweep can't leave the sandboxed `nix` command
-without a `HOME`. Both of those creations are WORK-only: a DM launch (and
-a shell attached to one) skips them entirely, since that profile has no
-mediated `nix` command to give a `HOME` to — see "Profiles: work and DM"
-above.
+without a `HOME`. Both of those creations are gated on the persona's
+`mediatedNix` runtime setting: with it off (the default, and `dm`'s setting) a
+launch and a shell attached to it skip them entirely, since that profile has
+no mediated `nix` command to give a `HOME` to — see "Persona discovery" above.
 
 ## Helm config/cache and chart repositories (`HELM_*`)
 
@@ -1019,22 +1067,27 @@ dependency-first order ahead of the script body. The layout is
   `PI_STACK_SESSIONS_ROOT` — transient, per-session bookkeeping only, see
   "Per-session state layout" above).
 - `personas` — the persona hierarchy: `PERSONAS_DIR`'s layout constants
-  (`PERSONA_PROFILE_BASENAME`, `PERSONA_AGENT_SUBDIR`, the reserved
-  `PERSONA_SHARED_NAME`), the shared `COMMON_PROFILE`/`COMMON_PROFILE_NAME`/
-  `CONFIG_WEB_SEARCH`, `SUPPORTED_PERSONAS`/`DEFAULT_PERSONA`, and the
-  discovery API (`persona_name_is_valid`, `persona_problem`, `persona_discover`,
+  (`PERSONA_PROFILE_BASENAME`, `PERSONA_AGENT_SUBDIR`, `PERSONA_RUNTIME_BASENAME`,
+  the reserved `PERSONA_SHARED_NAME`), the shared
+  `COMMON_PROFILE`/`COMMON_PROFILE_NAME`/`CONFIG_WEB_SEARCH`, `DEFAULT_PERSONA`,
+  the discovery API (`persona_name_is_valid`, `persona_problem`, `persona_discover`,
   `persona_dir_for`, `persona_profile_for`, `persona_config_dir_for`,
-  `persona_supported`, `persona_require_supported`) — see "Persona discovery"
-  below.
+  `persona_runtime_file_for`), the launch gate (`persona_require_launchable`),
+  and the runtime settings API (`persona_runtime_problem`,
+  `persona_runtime_field`, `persona_git_identity_required`,
+  `persona_go_enabled`, `persona_mediated_nix_enabled`, `persona_auth_mode` and
+  the `PERSONA_RUNTIME_*_DEFAULT` constants) — see "Persona discovery"
+  above.
 - `agent-dirs` — `PI_USER_HOME` (the `pi` user's actual home, `/var/lib/pi`,
   assigned to the sandboxed process's `HOME` — see "Sandbox `HOME` and the Go
-  toolchain env" above), `NIX_COMMAND_HOME`, `FIXED_AGENT_DIR`/`FIXED_PI_HOME`/
-  `FIXED_WEB_SEARCH_FILE` (the work persona's persistent agent dir, their
-  shared parent, and the shared web-search config file — see "Fixed agent dir"
+  toolchain env" above), `NIX_COMMAND_HOME`, `FIXED_PI_HOME`/
+  `FIXED_WEB_SEARCH_FILE` (the shared parent of every persona's persistent
+  agent dir, and the shared web-search config file — see "Fixed agent dir"
   above), and `agent_dir_for` (the single authority on per-persona agent dirs:
-  `work` -> `FIXED_AGENT_DIR`, every other persona ->
-  `$FIXED_PI_HOME/agent-<persona>` (`agent-dm` for `dm`), anything not a
-  discovered persona a hard error rather than a silent fall-back to work).
+  `$FIXED_PI_HOME/agent-<persona>` for every persona — `agent-work`, `agent-dm`
+  — derived from the name with no special case and no legacy alias; anything
+  not a discovered persona is a hard error rather than a silent fall-back to
+  work).
 - `session` — process and session handling: `resolve_or_die`/`resolve_stack_bin`,
   `validate_run_name` (anchors a run name to `^[A-Za-z0-9._-]+$`, rejecting path
   traversal), `require_run_dir`, `nono_state_dir` (the single, shared nono
@@ -1141,16 +1194,17 @@ and releases them on exit, but never while the run's own main session is
 still live and also shares that path.
 
 **Profile-following**: `shell.sh` reuses the run's own setup, so it reads
-that run's `profile-flag` back (see `scripts/lib-common.sh` above) and
-resolves `PI_CODING_AGENT_DIR` from it via `agent_dir_for` — a shell
-attached to a DM run points at `/var/lib/pi/.pi/agent-dm/`, not work's
-dir. The same flag drives the two DM skips this script shares with the
-launcher: it does NOT create `NIX_COMMAND_HOME` for a DM run (nothing
-would use it), and it runs `git_author_identity_env` with `--optional`
-there, so a campaign-folder shell only warns about a missing git
-identity instead of refusing to start. A run with no `profile-flag` file
-falls back to `work` and behaves exactly as it did before the DM profile
-existed. A shell session never carries voice: the voice launch helper is
+that run's `profile-flag` back (see `scripts/lib-common.sh` above),
+gates that persona through `persona_require_launchable` exactly as a launch
+does, and resolves `PI_CODING_AGENT_DIR` from it via `agent_dir_for` — a shell
+attached to a DM run points at `/var/lib/pi/.pi/agent-dm/`, and one attached to
+a work run at `agent-work/`. The same persona drives the settings this script
+shares with the launcher: it creates `NIX_COMMAND_HOME` only where
+`mediatedNix` is on, and it runs `git_author_identity_env` with `--optional`
+unless `gitIdentity` is `required`, so a campaign-folder shell only warns about
+a missing git identity instead of refusing to start. A run with no
+`profile-flag` file falls back to `work`. A shell session never carries voice:
+the voice launch helper is
 tied to the launcher process that started it, so `/voice` inside a shell
 reports the same "relaunch with `--voice`" warning a non-voice session
 does. `stop.sh` needs no profile knowledge
@@ -1237,17 +1291,28 @@ together:
   store from a previous design is no longer written to or read from
   anywhere in this stack and can be deleted.
 
-  Sharing one login across the two personas: `/var/lib/pi/.pi/auth.json`
-  is the ONE shared OAuth store. The work agent dir keeps its own
-  `agent/auth.json` exactly as it always has (pi writes it in place), so
-  an existing work login is untouched. On a DM launch,
-  `seed_shared_auth_link` in `start-agent.sh` makes
-  `agent-dm/auth.json` a symlink to that shared file, creating the file
+  Sharing one login across personas: `/var/lib/pi/.pi/auth.json`
+  is the ONE shared OAuth store, and a persona whose `runtime.json` sets
+  `"auth": "shared"` (the default, and `dm`'s setting today) points at it.
+  A persona with `"auth": "local"` (`work` today) keeps its own
+  `agent-<persona>/auth.json` exactly as it always has (pi writes it in
+  place), so an existing work login is untouched. For a shared-auth
+  persona, `seed_shared_auth_link` in the launcher makes
+  `agent-<persona>/auth.json` a symlink to that shared file, creating the file
   first if it doesn't exist (pi-owned, mode 0600, holding an empty JSON
-  object so the first read is valid JSON). If `agent-dm/auth.json`
+  object so the first read is valid JSON). If that `auth.json`
   already exists in any form — notably a real file from a login done
   before the shared store was introduced — it is left alone and no
-  symlink is created: a pre-existing real file always wins.
+  symlink is created: a pre-existing credential always wins, and nothing is
+  ever merged, rewritten, deleted or logged.
+
+  The stack never touches an existing work installation: its `agent/` tree
+  keeps its state, and the ONE symlink `agent-migrate-persona-state`
+  (`nix/scripts`) creates — `/var/lib/pi/.pi/agent-work -> agent` — is what
+  makes the standard name reach it, created by hand before that
+  installation's first launch of this version (see [README.md](README.md)).
+  There is deliberately no legacy-path alias and no migration code in this
+  stack.
 
 ## Configuration bundling
 
@@ -1926,12 +1991,15 @@ per-launch path) and record the evidence there.
 ## Making changes
 
 - **Adding a persona**: create `personas/<name>/` with `profile.base.json`
-  and `agent/` (see [personas/README.md](personas/README.md)). Discovery
-  picks it up immediately, but `--profile <name>` refuses it until its
-  RUNTIME behaviour exists too — add it to `SUPPORTED_PERSONAS` in
-  `scripts/libs/personas/lib.sh` only once its agent dir's credential
-  handling, toolchain environment and launcher wrapper are defined, and
-  pin the result in `checks/nix/persona-discovery.nix`.
+  and `agent/`, and optionally `runtime.json` (see
+  [personas/README.md](personas/README.md)). That is the whole change:
+  discovery picks it up, `--profile <name>` launches it through the same
+  settings mechanism as `work` and `dm`, and it gets the standard
+  `/var/lib/pi/.pi/agent-<name>` agent dir. Anything its `runtime.json` does
+  not set resolves to the minimal defaults (git identity optional, Go off,
+  mediated nix off, shared auth); pin the result in
+  `checks/nix/persona-discovery.nix` and, if it is meant to ship, in
+  `persona-launch-mapping`.
 - **Changing what EVERY persona gets**: edit
   `personas/shared/common.base.json`.
   That file is the shared `pi-sandbox-common` base both persona files extend
@@ -1948,8 +2016,8 @@ per-launch path) and record the evidence there.
   directly (static content) or
   `scripts/gen-profile.sh` (per-launch composition logic).
 - **Changing the DM profile**: edit `personas/dm/profile.base.json` (static
-  content) and/or the DM skips in `scripts/start-agent.sh`. The `dm-profile`
-  check pins the reductions that must survive
+  content) and/or `personas/dm/runtime.json` (its launcher settings). The
+  `dm-profile` check pins the reductions that must survive
   (no daemon socket, no mediated `nix`, six deny-only commands, PF2 egress, no
   `open_port`, no `GO*` env) — extend it, don't relax it, if a real
   requirement changes. Note what is deliberately NOT a DM/work
@@ -2176,12 +2244,13 @@ Current modules:
 | `package-checks.nix` | `approval-helper-tests`, `voice-launch-helper-tests` |
 | `profile-checks.nix` | `gen-profile-self-test`, `work-profile`, `dm-profile` |
 | `profile-inheritance.nix` | `profile-inheritance` |
-| `persona-discovery.nix` | `persona-discovery`, `persona-launch-mapping` |
+| `persona-discovery.nix` | `persona-discovery` |
+| `persona-launch-mapping.nix` | `persona-launch-mapping` |
 | `helm-repositories.nix` | `helm-repositories` |
 | `message-inbox.nix` | `message-inbox` |
 | `share-cleanup.nix` | `share-cleanup` |
 | `picrophone-socket-checks.nix` | `picrophone-socket-dir`, `picrophone-socket-acl` |
-| `launcher-checks.nix` | `voice-flag` |
+| `launcher-checks.nix` | `voice-flag`, `auth-seeding` |
 | `helpers.nix` | `helpers` |
 | `extension-checks.nix` | `picrophone-lockfile`, `picrophone-platform-gating`, `extension-bundle-modes` |
 | `extension-patch-checks.nix` | `extension-patch-discovery`, `extension-patch-validation`, `extension-patch-exports` |
@@ -2346,25 +2415,52 @@ Fixtures:
   `nono`; no `sudo`, npm, network or host launcher.
 - `persona-discovery` — the hierarchy itself, driven against a fixture tree
   rooted at `$PERSONAL_MONOREPO_LOCATION/nix/agentic-ai-stack/personas`: both
-  existing personas are discovered with their EXISTING agent dirs
-  (`/var/lib/pi/.pi/agent` and `/var/lib/pi/.pi/agent-dm`, so no deployed
-  `auth.json`, session history or recorded `profile-flag` changes meaning);
-  profile file, config tree and shared resources are DERIVED from the persona
-  name; a synthetic third persona is discovered and gets
-  `/var/lib/pi/.pi/agent-<name>` but is refused as a launch target; the
+  existing personas are discovered, and their agent dirs are DERIVED from the
+  names like every other persona's (`agent-work` and `agent-dm`), so nothing
+  about a persona's layout depends on which name it is; the profile file, the
+  config tree and the runtime settings file are derived the same way; the
   reserved `shared`, an unknown name and every malformed/unsafe name
   (`..`, `-rf`, `Alpha`, spaces) are refused before a path is derived from
   them; and a persona directory that is a symlink, carries a symlinked
-  profile or config tree, or lacks either entry fails discovery outright
-  rather than disappearing from it. It also pins that the launcher has no
-  per-persona `case` list and no hardcoded persona path left.
+  profile or config tree, or lacks an entry fails discovery outright rather
+  than disappearing from it. The runtime settings get their own coverage: the
+  absent file yields the documented minimal defaults (and is valid), every
+  field resolves on its own and together, a partial file keeps the defaults
+  for what it omits, and a symlinked, non-regular, non-JSON, non-object,
+  unknown-field or out-of-range settings file is refused with a message naming
+  the persona and its settings file. It also pins that a new persona is
+  LAUNCHABLE on those defaults (no allow-list), that the launcher and
+  `shell.sh` have no per-persona `case` list, hardcoded persona path or
+  persona-name branch left, that the detached supervisor and the shell share
+  the same settings mechanism (Go exports, mediated-nix scratch `HOME`, one
+  `seed_shared_auth_link` call site gated on the auth setting) and that both
+  gen-profile call sites hand over the shared base for the inherited
+  command-policy case; that the shipped personas' permission rules name
+  exactly the agent dir `agent_dir_for` derives (the `/var` spelling and its
+  `/private` realpath) with no legacy path behind; that the launcher never
+  deletes a persona's agent dir; and that the one pre-hierarchy alias
+  (`agent-work -> agent`, created outside this stack by
+  `agent-migrate-persona-state`) stays safe -- the nono grant is the shared
+  `.pi` parent, never a persona's own dir, and no script names the legacy path.
 - `persona-launch-mapping` — `--profile` resolution end to end through the
   real launcher's `--dry-run`, against a COPY of the stack tree so a
-  synthetic persona can exist: `work` and `dm` still resolve to exactly the
-  profile file, config tree, agent dir and installed `pi-sandbox-common.json`
-  they always did, the extra discovered persona is refused by name, an
-  unknown name is refused with the list of what WAS discovered, and a
+  synthetic persona can exist: `work` and `dm` resolve to their own profile
+  file, config tree, agent dir (the standard `agent-<persona>` location),
+  installed `pi-sandbox-common.json` and their shipped runtime settings; a
+  synthetic persona with no settings file resolves to `agent-<name>` and the
+  minimal defaults; its own `runtime.json` then changes exactly what it names;
+  unusable settings are refused before any grant, naming the persona and the
+  file; an unknown name is refused with the list of what WAS discovered; and a
   malformed persona directory fails even a `work` launch.
+- `auth-seeding` — `scripts/libs/launcher-prepare/lib.sh`'s
+  `seed_shared_auth_link`, sourced with a `sudo` shim and `FIXED_PI_HOME`
+  pointed at the build directory. Covered: a fresh persona creates the shared
+  store (mode 0600, an empty JSON object) and links `auth.json` to it; a
+  second persona reuses an existing store without rewriting it; an existing
+  real `auth.json` (an earlier login) is never read, merged, replaced by a
+  link or chmod'd; an existing link is left pointing where it pointed; and the
+  launcher calls the function exactly once, inside the `auth: shared` branch.
+  No `sudo`, `nono` or host launcher is involved.
 - `helm-repositories` — `scripts/lib-common.sh`'s
   `helm_repositories_yaml`, run hermetically against a fixture chart tree
   built inside the check, with the derived `repositories.yaml` pinned

@@ -1,13 +1,13 @@
-# The persona hierarchy: discovery, validation, and the launch mapping.
+# The persona hierarchy: discovery, validation, derivation, runtime settings.
 #
 # work-profile/dm-profile pin what each persona's RESOLVED nono profile is;
 # profile-inheritance pins the shared-base split. Neither says anything about
-# how a persona is FOUND. These two checks do: the first drives the personas
-# library against a fixture hierarchy (discovery, name/path validation, the two
-# existing persona mappings, a synthetic third persona that is recognised but
-# refused), the second drives the real launcher's --dry-run against a COPY of the
-# stack tree, so `--profile` resolution is exercised end to end without adding a
-# persona to the checkout.
+# how a persona is FOUND or what its runtime settings prepare. This check does:
+# it drives the personas library against a fixture hierarchy (discovery,
+# name/path validation, agent-dir derivation, the runtime settings file and its
+# defaults), and pins the launcher/shell wiring that consumes those settings.
+# `persona-launch-mapping` (checks/nix/persona-launch-mapping.nix) owns the
+# `--profile` mapping end to end through the real launcher's --dry-run.
 
 {
   pkgs,
@@ -19,8 +19,8 @@
 let
   # The launcher's BUILD-TIME assembled text: the checkout copy carries
   # `#include` directives, so it is not runnable on its own (see flake.nix's
-  # mkStackApp), and the launch-mapping check below needs the assembled
-  # `--dry-run` path.
+  # mkStackApp), and the wiring pinned below is only visible once they are
+  # resolved.
   assemble =
     name: script:
     self.inputs.scripts.lib.assembleScript {
@@ -31,6 +31,7 @@ let
   launcherText = pkgs.writeText "start-agent-assembled.sh" (
     assemble "start-agent" ../../scripts/start-agent.sh
   );
+  shellText = pkgs.writeText "shell-assembled.sh" (assemble "shell" ../../scripts/shell.sh);
   libCommon = ../../scripts/lib-common.sh;
   libs = ../../scripts/libs;
 in
@@ -47,9 +48,17 @@ in
           pkgs.coreutils
           pkgs.gawk
           pkgs.gnugrep
+          pkgs.jq
         ];
         launcher = launcherText;
+        shell = shellText;
         inherit libCommon libs;
+        # The REAL persona tree, read at build time: every shipped persona's
+        # settings are pinned through these files, so they have to be present
+        # (the assertions that read them are unconditional).
+        personasTree = ../../personas;
+        workPermissionConfig = ../../personas/work/agent/extensions/pi-permission-system/config.json;
+        dmPermissionConfig = ../../personas/dm/agent/extensions/pi-permission-system/config.json;
       }
       ''
         set -eu
@@ -94,51 +103,137 @@ in
         rmdir "$personas/.scratch/agent" "$personas/.scratch"
 
         # 2. Paths are DERIVED from the persona name, not listed: a persona
-        #    directory's own two entries, and the reserved directory's shared
-        #    ones. COMMON_PROFILE comes from ONE place, so the launch-time copy
-        #    and the `extends` name both personas carry cannot drift apart.
+        #    directory's own two entries, the reserved directory's shared
+        #    ones, and the persona's runtime settings file. COMMON_PROFILE comes
+        #    from ONE place, so the launch-time copy and the `extends` name every
+        #    persona carries cannot drift apart.
         expect "work profile" "$personas/work/profile.base.json" "$(persona_profile_for work)"
         expect "dm profile" "$personas/dm/profile.base.json" "$(persona_profile_for dm)"
         expect "work config tree" "$personas/work/agent" "$(persona_config_dir_for work)"
         expect "dm config tree" "$personas/dm/agent" "$(persona_config_dir_for dm)"
+        expect "work runtime settings" "$personas/work/runtime.json" "$(persona_runtime_file_for work)"
         expect "shared nono base" "$personas/shared/common.base.json" "$COMMON_PROFILE"
         expect "shared web-search config" "$personas/shared/web-search.json" "$CONFIG_WEB_SEARCH"
         expect "shared base name" "pi-sandbox-common" "$COMMON_PROFILE_NAME"
 
-        # 3. The two existing personas keep their EXISTING agent dirs, so no
-        #    deployed auth.json, session history or recorded profile-flag changes
-        #    meaning: work stays at agent/, dm at agent-dm.
-        expect "work agent dir" "/var/lib/pi/.pi/agent" "$(agent_dir_for work)"
+        # 3. The agent dir is derived UNIFORMLY from the persona name -- no
+        #    persona name is special-cased and no legacy path is aliased -- so
+        #    work, dm and a new persona all get agent-<name>.
+        expect "work agent dir" "/var/lib/pi/.pi/agent-work" "$(agent_dir_for work)"
         expect "dm agent dir" "/var/lib/pi/.pi/agent-dm" "$(agent_dir_for dm)"
 
-        # 4. A third persona is DISCOVERED, and gets the agent-<persona> dir, but
-        #    is refused as a launch target: its runtime behaviour is undefined and
-        #    it is never inferred to be work or dm.
+        # 4. Runtime settings: an absent file means the documented minimal
+        #    defaults, and every field of a present one resolves on its own.
+        expect "default gitIdentity" "optional" "$(persona_runtime_field work gitIdentity)"
+        expect "default go" "false" "$(persona_runtime_field work go)"
+        expect "default mediatedNix" "false" "$(persona_runtime_field work mediatedNix)"
+        expect "default auth" "shared" "$(persona_runtime_field work auth)"
+        persona_git_identity_required work &&
+          fail "an absent runtime.json required a git author identity"
+        persona_go_enabled work && fail "an absent runtime.json enabled the Go toolchain"
+        persona_mediated_nix_enabled work &&
+          fail "an absent runtime.json enabled the mediated nix scratch HOME"
+        expect "default auth mode" "shared" "$(persona_auth_mode work)"
+        expect "absent settings are valid" "" "$(persona_runtime_problem work)"
+        persona_require_launchable work || fail "a persona with no runtime.json is not launchable"
+
+        #    Every feature, one at a time and then all together.
+        printf '{\n  "gitIdentity": "required",\n  "go": true,\n  "mediatedNix": true,\n  "auth": "local"\n}\n' \
+          > "$personas/dm/runtime.json"
+        expect "declared gitIdentity" "required" "$(persona_runtime_field dm gitIdentity)"
+        expect "declared go" "true" "$(persona_runtime_field dm go)"
+        expect "declared mediatedNix" "true" "$(persona_runtime_field dm mediatedNix)"
+        expect "declared auth" "local" "$(persona_auth_mode dm)"
+        persona_git_identity_required dm || fail "a declared required gitIdentity was demoted"
+        persona_go_enabled dm || fail "a declared go setting was ignored"
+        persona_mediated_nix_enabled dm || fail "a declared mediatedNix setting was ignored"
+        persona_require_launchable dm || fail "a persona with valid runtime.json is not launchable"
+
+        #    A partial file keeps the defaults for the fields it omits.
+        printf '{ "go": true }\n' > "$personas/dm/runtime.json"
+        expect "partial file keeps the gitIdentity default" "optional" \
+          "$(persona_runtime_field dm gitIdentity)"
+        expect "partial file keeps the auth default" "shared" "$(persona_auth_mode dm)"
+        expect "partial file keeps go" "true" "$(persona_runtime_field dm go)"
+
+        #    Absent settings file, unusable settings files: every failure mode
+        #    is refused BEFORE any state is created, naming the persona.
+        rm -f "$personas/dm/runtime.json"
+        for bad in \
+          'not-json' \
+          '[]' \
+          '{"gitIdentity":"sometimes"}' \
+          '{"gitIdentity":true}' \
+          '{"go":"yes"}' \
+          '{"mediatedNix":1}' \
+          '{"auth":"kerberos"}' \
+          '{"auth":null}' \
+          '{"go":true,"wat":1}'; do
+          printf '%s\n' "$bad" > "$personas/dm/runtime.json"
+          set +e
+          output="$(persona_require_launchable dm 2>&1)"
+          status=$?
+          set -e
+          [ "$status" -ne 0 ] || fail "persona_require_launchable accepted unusable runtime settings: $bad"
+          case "$output" in
+          *"dm"*"runtime settings"*) ;;
+          *) fail "the refusal of '$bad' does not name the persona and its runtime settings: $output" ;;
+          esac
+        done
+
+        #    A symlinked or non-regular settings file is never followed.
+        rm -f "$personas/dm/runtime.json"
+        printf '{ "go": true }\n' > "$work/real-runtime.json"
+        ln -s "$work/real-runtime.json" "$personas/dm/runtime.json"
+        set +e
+        output="$(persona_require_launchable dm 2>&1)"
+        status=$?
+        set -e
+        [ "$status" -ne 0 ] || fail "persona_require_launchable followed a symlinked runtime.json"
+        case "$output" in
+        *symlink*) ;;
+        *) fail "the refusal of a symlinked runtime.json does not say so: $output" ;;
+        esac
+        rm -f "$personas/dm/runtime.json"
+        mkdir -p "$personas/dm/runtime.json"
+        set +e
+        persona_require_launchable dm >/dev/null 2>&1
+        status=$?
+        set -e
+        [ "$status" -ne 0 ] || fail "persona_require_launchable accepted a runtime.json that is a directory"
+        rmdir "$personas/dm/runtime.json"
+
+        #    The two shipped personas keep their existing behaviour through these
+        #    settings: the real files are read at build time, so a change to
+        #    either persona's behaviour has to go through this check.
+        for pair in work dm; do
+          cp "$personasTree/$pair/runtime.json" "$personas/$pair/runtime.json"
+          persona_require_launchable "$pair" || fail "the shipped $pair runtime.json is unusable"
+        done
+        expect "work keeps a hard git identity" "required" "$(persona_runtime_field work gitIdentity)"
+        expect "work keeps the Go toolchain" "true" "$(persona_runtime_field work go)"
+        expect "work keeps the mediated nix scratch HOME" "true" "$(persona_runtime_field work mediatedNix)"
+        expect "work keeps its own credentials" "local" "$(persona_auth_mode work)"
+        expect "dm keeps identity optional" "optional" "$(persona_runtime_field dm gitIdentity)"
+        expect "dm has no Go toolchain" "false" "$(persona_runtime_field dm go)"
+        expect "dm has no mediated nix" "false" "$(persona_runtime_field dm mediatedNix)"
+        expect "dm keeps the shared OAuth store" "shared" "$(persona_auth_mode dm)"
+        rm -f "$personas/work/runtime.json" "$personas/dm/runtime.json"
+
+        # 5. A third persona is DISCOVERED, gets the agent-<persona> dir, and --
+        #    with no runtime settings of its own -- launches on the minimal
+        #    defaults. There is no allow-list: nothing infers a persona to behave
+        #    like work or dm.
         mkdir -p "$personas/alpha/agent"
         printf '{}\n' > "$personas/alpha/profile.base.json"
         expect "discovered personas incl. alpha" "$(printf 'alpha\ndm\nwork')" "$(persona_discover)"
         expect "alpha agent dir" "/var/lib/pi/.pi/agent-alpha" "$(agent_dir_for alpha)"
-        if persona_supported alpha; then
-          fail "persona_supported accepts a persona with no defined runtime behaviour"
-        fi
-        set +e
-        refusal="$(persona_require_supported alpha 2>&1)"
-        status=$?
-        set -e
-        [ "$status" -ne 0 ] || fail "persona_require_supported accepted the discovered persona alpha"
-        case "$refusal" in
-        *"alpha"*"was discovered"*) ;;
-        *) fail "the refusal of a discovered-but-unsupported persona does not say it was discovered: $refusal" ;;
-        esac
-        case "$refusal" in
-        *"$SUPPORTED_PERSONAS"*) ;;
-        *) fail "the refusal does not name the personas that CAN launch ('$SUPPORTED_PERSONAS'): $refusal" ;;
-        esac
-        # The two defined personas stay launchable with a third one present.
-        persona_require_supported work || fail "work stopped being launchable with a third persona present"
-        persona_require_supported dm || fail "dm stopped being launchable with a third persona present"
+        persona_require_launchable alpha ||
+          fail "a new persona with minimal defaults is not launchable"
+        persona_require_launchable work || fail "work stopped being launchable with a third persona present"
+        persona_require_launchable dm || fail "dm stopped being launchable with a third persona present"
 
-        # 5. Unknown, reserved and malformed names are refused before any path is
+        # 6. Unknown, reserved and malformed names are refused before any path is
         #    derived from them -- the pattern is what keeps a derived path inside
         #    $PERSONAS_DIR.
         for bad in nosuch "$PERSONA_SHARED_NAME" ../escape .. . -rf 'with space' Alpha alpha2 UPPER; do
@@ -147,16 +242,16 @@ in
           fi
         done
         set +e
-        unknown="$(persona_require_supported nosuch 2>&1)"
+        unknown="$(persona_require_launchable nosuch 2>&1)"
         status=$?
         set -e
-        [ "$status" -ne 0 ] || fail "persona_require_supported accepted an unknown persona name"
+        [ "$status" -ne 0 ] || fail "persona_require_launchable accepted an unknown persona name"
         case "$unknown" in
         *"Discovered personas:"*alpha*) ;;
         *) fail "the unknown-persona error does not list what WAS discovered: $unknown" ;;
         esac
 
-        # 6. A persona directory that cannot be used is a HARD error, never a
+        # 7. A persona directory that cannot be used is a HARD error, never a
         #    silently skipped entry: profile file, agent directory and the
         #    persona directory itself all have to be real, and the name has to be
         #    a persona name.
@@ -198,12 +293,12 @@ in
         broken "persona directory that is a symlink" "linkedpersona"
         rm -f "$personas/linkedpersona"
 
-        # 7. The launcher has no per-persona case list left: the profile and the
+        # 8. The launcher has no per-persona case list left: the profile and the
         #    config tree come from the personas library, and no persona path is
         #    hardcoded anywhere in it.
         launcher=${launcherText}
-        grep -Fq 'persona_require_supported "$PROFILE_FLAG"' "$launcher" ||
-          fail "the launcher no longer gates --profile through persona_require_supported"
+        grep -Fq 'persona_require_launchable "$PROFILE_FLAG"' "$launcher" ||
+          fail "the launcher no longer gates --profile through persona_require_launchable"
         grep -Fq 'BASE_PROFILE="$(persona_profile_for "$PROFILE_FLAG")"' "$launcher" ||
           fail "the launcher no longer derives the persona's nono profile from its name"
         grep -Fq 'CONFIG_AGENT_DIR="$(persona_config_dir_for "$PROFILE_FLAG")"' "$launcher" ||
@@ -211,163 +306,94 @@ in
         if grep -Eq 'config/agent-dm|profiles/(work|dm|common)\.base\.json' "$launcher"; then
           fail "the launcher still hardcodes a persona path (profiles/*.base.json or config/agent*)"
         fi
-
-        touch $out
-      '';
-
-  # `--profile` resolution end to end: the real launcher's --dry-run against a
-  # COPY of the stack tree, so a synthetic third persona can be discovered without
-  # adding one to the checkout. Both existing personas must resolve to exactly the
-  # profile file, config tree and agent dir they always did.
-  persona-launch-mapping =
-    pkgs.runCommand "persona-launch-mapping-check"
-      {
-        nativeBuildInputs = [
-          pkgs.bash
-          pkgs.coreutils
-          pkgs.gawk
-          pkgs.gnugrep
-          pkgs.git
-        ];
-        launcher = launcherText;
-      }
-      ''
-        set -eu
-
-        fail() {
-          echo "persona-launch-mapping-check FAIL: $*" >&2
-          exit 1
-        }
-
-        launcher=${launcherText}
-        stack=${../..}
-        work="$PWD/work"
-        mkdir -p "$work/home" "$work/tmp" "$work/bin" "$work/repo" "$work/mono/nix"
-        export HOME="$work/home"
-        export TMPDIR="$work/tmp"
-
-        # A stand-in monorepo carrying a COPY of the stack tree, so a synthetic
-        # persona can be added: the launcher reads gen-profile.sh, personas/ and
-        # the personas library from $PERSONAL_MONOREPO_LOCATION.
-        cp -R "$stack" "$work/mono/nix/agentic-ai-stack"
-        stackcopy="$work/mono/nix/agentic-ai-stack"
-        chmod -R u+w "$stackcopy"
-        export PERSONAL_MONOREPO_LOCATION="$work/mono"
-        personas="$stackcopy/personas"
-
-        # Stub tool paths: resolve_stack_bin only needs absolute, resolvable
-        # paths, and --dry-run invokes none of them.
-        for tool in nono pi jq approval-helper voice-launch-helper; do
-          printf '#!/bin/sh\nexit 1\n' > "$work/bin/$tool"
-          chmod +x "$work/bin/$tool"
-        done
-        export PI_STACK_NONO_BIN="$work/bin/nono"
-        export PI_STACK_PI_BIN="$work/bin/pi"
-        export PI_STACK_JQ_BIN="$work/bin/jq"
-        export PI_STACK_APPROVAL_HELPER_BIN="$work/bin/approval-helper"
-        export PI_STACK_VOICE_LAUNCH_HELPER_BIN="$work/bin/voice-launch-helper"
-        printf 'ca\n' > "$work/ca-bundle.pem"
-        export PI_STACK_CA_BUNDLE="$work/ca-bundle.pem"
-
-        # --dry-run still resolves the workdir's git author identity (the work
-        # persona hard-fails without one), so the workdir is a repository that
-        # carries it.
-        git -C "$work/repo" init -q
-        git -C "$work/repo" config user.name "Persona Mapping Check"
-        git -C "$work/repo" config user.email "check@example.invalid"
-        cd "$work/repo"
-
-        # dry_run LABEL ARGS...: the launcher's whole --dry-run output.
-        dry_run() {
-          label="$1"
-          shift
-          bash "$launcher" --dry-run "$@" 2>&1 ||
-            fail "$label: the launcher's --dry-run failed (see above)"
-        }
-
-        # A discovered persona whose runtime behaviour is NOT defined: recognised
-        # for the whole run below, and refused as a launch target.
-        mkdir -p "$personas/alpha/agent"
-        cp "$personas/work/profile.base.json" "$personas/alpha/profile.base.json"
-        printf '# alpha\n' > "$personas/alpha/agent/AGENTS.md"
-
-        # 1. work keeps every path it had before the hierarchy existed: the same
-        #    profile file (now under its persona directory), the same agent
-        #    config tree and the same agent dir, and the shared base still
-        #    installed under the same name beside the launch profile.
-        work_out="$(dry_run "work" --profile work)"
-        for needle in \
-          "base profile:        $personas/work/profile.base.json" \
-          "agent config tree:   $personas/work/agent" \
-          "agent dir (PI_CODING_AGENT_DIR): /var/lib/pi/.pi/agent" \
-          "extends the shared base $personas/shared/common.base.json" \
-          "pi-sandbox-common.json beside the launch profile" \
-          "personas discovered: alpha dm work"
-        do
-          printf '%s\n' "$work_out" | grep -Fq -- "$needle" ||
-            fail "work --dry-run does not report '$needle': $work_out"
+        if grep -Eq 'SUPPORTED_PERSONAS|persona_supported|persona_require_supported' \
+          "$launcher" "$shell" "$libs/personas/lib.sh"; then
+          fail "the supported-personas allow-list is still present"
+        fi
+        #    The shipped personas' permission rules name the SAME agent dir the
+        #    launcher derives (both the /var spelling and its /private realpath),
+        #    and no legacy path is left behind.
+        for pair in "work:$workPermissionConfig" "dm:$dmPermissionConfig"; do
+          persona="''${pair%%:*}"
+          config="''${pair#*:}"
+          agent_dir="$(agent_dir_for "$persona")"
+          jq -e --arg a "$agent_dir/agents/*" --arg b "/private$agent_dir/agents/*" \
+            '.permission.path_write[$a] == "allow" and .permission.path_write[$b] == "allow"' \
+            "$config" >/dev/null ||
+            fail "$config does not allow writes in $agent_dir/agents/* (and its /private realpath)"
+          jq -e --arg a "/var/lib/pi/.pi/agent/agents/*" \
+            '.permission.path_write[$a] == null' "$config" >/dev/null ||
+            fail "$config still names the legacy /var/lib/pi/.pi/agent/agents/* path"
         done
 
-        # 2. dm likewise: its own profile file, config tree and agent dir.
-        dm_out="$(dry_run "dm" --profile dm)"
-        for needle in \
-          "base profile:        $personas/dm/profile.base.json" \
-          "agent config tree:   $personas/dm/agent" \
-          "agent dir (PI_CODING_AGENT_DIR): /var/lib/pi/.pi/agent-dm" \
-          "extends the shared base $personas/shared/common.base.json"
-        do
-          printf '%s\n' "$dm_out" | grep -Fq -- "$needle" ||
-            fail "dm --dry-run does not report '$needle': $dm_out"
+        # 9. No persona name is a behaviour switch any more: git identity, Go,
+        #    the mediated nix scratch HOME and auth all come from that persona's
+        #    runtime settings, in the launcher and in shell.sh alike.
+        shell=${shellText}
+        for script in "$launcher" "$shell"; do
+          if grep -Eq '"\$PROFILE_FLAG" (=|!=) "(work|dm)"' "$script"; then
+            fail "$(basename "$script") still branches on a persona name"
+          fi
         done
+        grep -Fq 'if [ "$GO_ENABLED" = "1" ]; then' "$launcher" ||
+          fail "the launcher no longer derives the Go setup from the runtime settings"
+        grep -Fq 'GO_ENV_EXPORTS="export GOCACHE' "$launcher" ||
+          fail "the detached supervisor's Go exports are no longer settings-derived"
+        grep -Fq 'GEN_ARGS_QUOTED="$(printf' "$launcher" ||
+          fail "the detached supervisor no longer shares the foreground gen-profile arguments"
+        grep -Fq '"''${EXTRA_GEN_ARGS[@]}"' "$launcher" ||
+          fail "the detached supervisor no longer builds its gen-profile arguments from EXTRA_GEN_ARGS"
+        [ "$(grep -c -F -- '--common-profile "$COMMON_PROFILE"' "$launcher")" = 1 ] ||
+          fail "the shared gen-profile arguments no longer carry --common-profile (both call sites share them)"
+        grep -Fq 'if persona_mediated_nix_enabled "$PROFILE_FLAG"; then' "$shell" ||
+          fail "shell.sh no longer creates the mediated nix scratch HOME from the runtime settings"
+        grep -Fq 'persona_require_launchable "$PROFILE_FLAG"' "$shell" ||
+          fail "shell.sh no longer gates the run's recorded persona"
+        grep -Fq 'if [ "$AUTH_MODE" = "shared" ]; then' "$launcher" ||
+          fail "the launcher no longer derives shared-auth seeding from the runtime settings"
+        #    Seeding is idempotent and never destructive: the persona's agent dir
+        #    survives every launch, which is what makes `pi --resume` meaningful.
+        if grep -Eq 'rm -[rf]* "?\$AGENT_DIR' "$launcher"; then
+          fail "the launcher deletes the persona's agent dir, losing pi's session history"
+        fi
 
-        # 3. A discovered-but-unsupported persona is refused clearly, before any
-        #    grant: never launched as work or dm.
-        set +e
-        alpha_out="$(bash "$launcher" --dry-run --profile alpha 2>&1)"
-        status=$?
-        set -e
-        [ "$status" -ne 0 ] || fail "the launcher accepted a persona with no defined runtime behaviour (alpha)"
-        case "$alpha_out" in
-        *"alpha"*"was discovered"*) ;;
-        *) fail "the alpha refusal does not say it was discovered: $alpha_out" ;;
+        # 10. The legacy agent-dir alias. A host that installed this stack before
+        #     the agent-<persona> hierarchy reaches its work state through ONE
+        #     symlink -- `agent-work -> agent` -- created by
+        #     agent-migrate-persona-state, which lives in nix/scripts and is not
+        #     part of this stack or of the flake. The fixture below is exactly
+        #     that layout, built in the check's own tree: nothing here touches a
+        #     live /var/lib/pi.
+        legacy="$work/pi/.pi"
+        mkdir -p "$legacy/agent/agents"
+        printf 'session history\n' >"$legacy/agent/agents/keep.md"
+        ln -s agent "$legacy/agent-work"
+        [ "$(readlink "$legacy/agent-work")" = "agent" ] ||
+          fail "the fixture legacy alias is not a relative link to agent/"
+        [ "$(realpath "$legacy/agent-work")" = "$(realpath "$legacy/agent")" ] ||
+          fail "the fixture legacy alias does not resolve to the legacy directory"
+        [ "$(cat "$legacy/agent-work/agents/keep.md")" = "session history" ] ||
+          fail "the fixture legacy alias does not reach the existing state"
+        #     The nono grant is the shared PARENT of every agent-<persona> dir,
+        #     never a persona's own dir, so the alias and the directory it
+        #     resolves to are both inside the one grant -- no symlink resolution
+        #     can step outside the sandbox ceiling, and no rule needs the legacy
+        #     spelling. The permission rules are keyed on the standard spelling a
+        #     launch actually uses (pinned in 8).
+        grep -Fq -- '--add "$FIXED_PI_HOME"' "$launcher" ||
+          fail "the launcher no longer live-shares the shared .pi parent (FIXED_PI_HOME)"
+        if grep -Fq -- '--add "$AGENT_DIR"' "$launcher"; then
+          fail "the launcher grants a persona's agent dir by name instead of the shared parent"
+        fi
+        #     Nothing resolves, copies or recreates the legacy tree: no script
+        #     names that path, and agent_dir_for only ever names the standard one.
+        case "$(agent_dir_for work)" in
+        "$FIXED_PI_HOME"/agent-work) ;;
+        *) fail "agent_dir_for work no longer names the standard agent-work dir" ;;
         esac
-
-        # 4. An unknown name is refused and names what WAS discovered.
-        set +e
-        unknown_out="$(bash "$launcher" --dry-run --profile nosuch 2>&1)"
-        status=$?
-        set -e
-        [ "$status" -ne 0 ] || fail "the launcher accepted an unknown persona name"
-        case "$unknown_out" in
-        *"Discovered personas:"*) ;;
-        *) fail "the unknown-persona refusal does not list what was discovered: $unknown_out" ;;
-        esac
-
-        # 5. A malformed persona directory fails even a work launch, rather than
-        #    being skipped into a silently narrower hierarchy.
-        mkdir -p "$personas/9bad/agent"
-        printf '{}\n' > "$personas/9bad/profile.base.json"
-        set +e
-        broken_out="$(bash "$launcher" --dry-run --profile work 2>&1)"
-        status=$?
-        set -e
-        [ "$status" -ne 0 ] || fail "a malformed persona directory did not fail a work launch"
-        case "$broken_out" in
-        *"9bad"*) ;;
-        *) fail "the malformed-persona error does not name it: $broken_out" ;;
-        esac
-        rm -rf "$personas/9bad"
-
-        # 6. The shared base and both persona profiles are still wired to each
-        #    other exactly as the checks above assume: the per-persona file
-        #    extends the shared base BY NAME, and the shared base is what the
-        #    launcher installs beside the launch profile.
-        for persona in work dm; do
-          grep -Fq '"pi-sandbox-common"' "$personas/$persona/profile.base.json" ||
-            fail "$persona/profile.base.json no longer extends the shared base by name"
-        done
-        grep -Fq '"extends"' "$personas/shared/common.base.json" ||
-          fail "the shared base no longer extends nono's built-in profile"
+        if grep -Fq -- '/var/lib/pi/.pi/agent/' "$launcher" "$shell" "$libs/agent-dirs/lib.sh"; then
+          fail "a script still names the legacy /var/lib/pi/.pi/agent/ path"
+        fi
 
         touch $out
       '';

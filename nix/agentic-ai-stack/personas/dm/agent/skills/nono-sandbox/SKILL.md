@@ -83,7 +83,8 @@ profile, not the agent or the sandboxed `pi` user):
   or reference the upstream nolabs-ai `pi` nono package's profile/package
   names (`nolabs-ai/pi`, `nono pull`, `nono profile init`); none of that
   applies here.
-- `PI_CODING_AGENT_DIR` is the ONE fixed, shared `/var/lib/pi/.pi/agent/`
+- `PI_CODING_AGENT_DIR` is the ONE fixed, per-persona
+  `/var/lib/pi/.pi/agent-<persona>/`
   (same directory regardless of session name -- see `IMPLEMENTERS.md`'s
   "Fixed agent dir" section), not `~/.pi`. This session's own transient
   bookkeeping (profile.json, etc.) lives under `/tmp/pi-sessions/<name>/`

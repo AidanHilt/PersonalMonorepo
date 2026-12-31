@@ -25,6 +25,8 @@ let
   );
   shellText = pkgs.writeText "shell-assembled.sh" (assemble "shell" ../../scripts/shell.sh);
   commonLib = ../../scripts/lib-common.sh;
+  piWritesLib = ../../scripts/libs/pi-writes/lib.sh;
+  launcherPrepareLib = ../../scripts/libs/launcher-prepare/lib.sh;
 in
 {
   # --voice is the launcher's ONLY path to picrophone's voice input: the
@@ -42,6 +44,7 @@ in
           pkgs.coreutils
           pkgs.git
           pkgs.gnugrep
+          pkgs.jq
         ];
       }
       ''
@@ -214,6 +217,117 @@ in
         gen_line="$(grep -n -F '"$GEN_PROFILE_SH" --base "$BASE_PROFILE"' "$launcher" | head -1 | cut -d: -f1)"
         [ -n "$helper_line" ] && [ -n "$gen_line" ] && [ "$helper_line" -lt "$gen_line" ] ||
           fail "the voice helper's socket is not bound before the profile that grants it is generated"
+
+        touch $out
+      '';
+
+  # Credential preservation: the shared-auth seeding the launcher runs is the
+  # only code path in this stack that touches a persona's auth.json, so it is
+  # exercised directly (the launcher's own seeding block is a `sudo -u pi` write
+  # sequence, reduced here to the command itself with a `sudo` shim).
+  auth-seeding =
+    pkgs.runCommand "auth-seeding-check"
+      {
+        nativeBuildInputs = [
+          pkgs.bash
+          pkgs.coreutils
+          pkgs.gnugrep
+          pkgs.jq
+        ];
+        launcher = launcherText;
+      }
+      ''
+        set -eu
+
+        fail() {
+          echo "auth-seeding-check FAIL: $*" >&2
+          exit 1
+        }
+
+        launcher=${launcherText}
+        work="$PWD/work"
+        mkdir -p "$work/pi/.pi"
+        export FIXED_PI_HOME="$work/pi/.pi"
+        export FIXED_WEB_SEARCH_FILE="$work/pi/.pi/web-search.json"
+
+        # The two libraries the seeding function lives in, sourced as the
+        # source-side aggregator would: `#include` lines are inert when a
+        # library is sourced, so the dependency order is explicit here.
+        # shellcheck source=/dev/null
+        . ${piWritesLib}
+        # shellcheck source=/dev/null
+        . ${launcherPrepareLib}
+
+        # sudo shim: every call in this function is `sudo -u pi <cmd>`, and the
+        # check runs as one user.
+        sudo() {
+          shift 2
+          "$@"
+        }
+
+        auth_json() { jq -c . "$1"; }
+
+        # 1. Fresh persona, no shared store: the store is created pi-side
+        #    (mode 0600, empty JSON object), and the persona's auth.json becomes
+        #    a link to it.
+        agent_dir="$work/pi/.pi/agent-alpha"
+        mkdir -p "$agent_dir"
+        seed_shared_auth_link "$agent_dir" >/dev/null 2>&1
+        [ -f "$FIXED_PI_HOME/auth.json" ] || fail "the shared auth store was not created"
+        [ "$(auth_json "$FIXED_PI_HOME/auth.json")" = "{}" ] ||
+          fail "the created shared auth store is not an empty JSON object"
+        [ "$(stat -c %a "$FIXED_PI_HOME/auth.json")" = "600" ] ||
+          fail "the created shared auth store is not mode 0600"
+        [ -L "$agent_dir/auth.json" ] || fail "the persona's auth.json was not linked to the shared store"
+        [ "$(readlink "$agent_dir/auth.json")" = "$FIXED_PI_HOME/auth.json" ] ||
+          fail "the persona's auth.json links somewhere other than the shared store"
+
+        # 2. An existing shared store is never rewritten.
+        printf '{"tokens":{"openai":"keep-me"}}\n' > "$FIXED_PI_HOME/auth.json"
+        agent_two="$work/pi/.pi/agent-beta"
+        mkdir -p "$agent_two"
+        seed_shared_auth_link "$agent_two" >/dev/null 2>&1
+        [ "$(auth_json "$FIXED_PI_HOME/auth.json")" = '{"tokens":{"openai":"keep-me"}}' ] ||
+          fail "an existing shared auth store was overwritten"
+        [ -L "$agent_two/auth.json" ] || fail "a second persona did not get the shared-auth link"
+
+        # 3. An auth.json that already exists -- as a real file from an earlier
+        #    login -- always wins: nothing is overwritten, removed or replaced by
+        #    a link.
+        agent_three="$work/pi/.pi/agent-gamma"
+        mkdir -p "$agent_three"
+        printf '{"own":"login"}\n' > "$agent_three/auth.json"
+        chmod 600 "$agent_three/auth.json"
+        seed_shared_auth_link "$agent_three" >/dev/null 2>&1
+        [ -L "$agent_three/auth.json" ] && fail "an existing real auth.json was replaced by a symlink"
+        [ "$(auth_json "$agent_three/auth.json")" = '{"own":"login"}' ] ||
+          fail "an existing real auth.json was modified"
+        [ "$(stat -c %a "$agent_three/auth.json")" = "600" ] ||
+          fail "an existing real auth.json lost its mode"
+
+        # 4. An existing link (of any target) is left exactly as it is.
+        agent_four="$work/pi/.pi/agent-delta"
+        mkdir -p "$agent_four"
+        printf '{}\n' > "$work/elsewhere-auth.json"
+        ln -s "$work/elsewhere-auth.json" "$agent_four/auth.json"
+        seed_shared_auth_link "$agent_four" >/dev/null 2>&1
+        [ "$(readlink "$agent_four/auth.json")" = "$work/elsewhere-auth.json" ] ||
+          fail "an existing auth.json link was retargeted"
+
+        # 5. Local auth is never seeded: the launcher calls the seeding function
+        #    exactly once, inside its shared-auth branch, so a local-auth persona
+        #    keeps whatever it has (including nothing at all).
+        [ "$(grep -c -F 'seed_shared_auth_link "$AGENT_DIR"' "$launcher")" = 1 ] ||
+          fail "the launcher no longer has exactly one seed_shared_auth_link call site"
+        grep -Fq 'if [ "$AUTH_MODE" = "shared" ]; then' "$launcher" ||
+          fail "the launcher no longer gates shared-auth seeding on the runtime setting"
+        grep -Fq 'AUTH_MODE="$(persona_auth_mode "$PROFILE_FLAG")"' "$launcher" ||
+          fail "the launcher no longer resolves the persona's auth mode"
+        #    The seeding never reads a credential file: a value that is never
+        #    read can be neither merged, rewritten nor logged.
+        if awk '/^seed_shared_auth_link\(\)/,/^}/' "${launcherPrepareLib}" | grep -Eq '\bcat\b'; then
+          fail "the shared-auth seeding reads a credential file"
+        fi
 
         touch $out
       '';

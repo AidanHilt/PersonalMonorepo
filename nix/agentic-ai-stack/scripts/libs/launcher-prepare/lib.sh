@@ -39,9 +39,11 @@ seed_bundle_as_pi() {
   sudo -u pi chmod -R u+w "$dest"
 }
 
-# seed_shared_auth_link AGENT_DIR: DM only -- points this agent dir's auth.json
-# at the one shared OAuth store. An auth.json that already exists in any form
-# (notably a real file from an earlier login) is left untouched.
+# seed_shared_auth_link AGENT_DIR: for a persona whose runtime settings select
+# the shared OAuth store -- points this agent dir's auth.json at
+# $FIXED_PI_HOME/auth.json. An auth.json that already exists in any form
+# (notably a real file from an earlier login) is left untouched: an existing
+# credential is never overwritten, merged, deleted or logged.
 # shellcheck disable=SC2329
 seed_shared_auth_link() {
   local agent_dir="$1" shared="$FIXED_PI_HOME/auth.json"
@@ -65,6 +67,7 @@ seed_shared_auth_link() {
 # shellcheck disable=SC2329
 print_dry_run() {
   local nono_run_line payload_line git_identity_note discovered
+  local runtime_file runtime_state go_note nix_note auth_note
   echo "==> --dry-run: no directories created, no helper started, no sudo/nono/setfacl/chmod commands run." >&2
   echo "Resolved (illustrative -- the real webhook URL/profile path are only known once this actually runs):" >&2
   # A broken persona directory has to fail the report, not print an empty
@@ -74,7 +77,29 @@ print_dry_run() {
   echo "  pi:                  $PI_BIN" >&2
   echo "  session name:        $SESSION_NAME" >&2
   echo "  profile:             $PROFILE_FLAG" >&2
-  echo "  personas discovered: $(printf '%s\n' "$discovered" | awk 'NF {printf "%s ", $0}')[launchable: $SUPPORTED_PERSONAS -- every other discovered persona is refused until its runtime behaviour is defined]" >&2
+  echo "  personas discovered: $(printf '%s\n' "$discovered" | awk 'NF {printf "%s ", $0}')[every discovered persona launches; behaviours come from personas/<name>/runtime.json, not from the name]" >&2
+  runtime_file="$PERSONAS_DIR/$PROFILE_FLAG/$PERSONA_RUNTIME_BASENAME"
+  if [ -f "$runtime_file" ]; then
+    runtime_state="present"
+  else
+    runtime_state="absent -- minimal defaults"
+  fi
+  echo "  runtime settings:    $runtime_file ($runtime_state): gitIdentity=$(persona_runtime_field "$PROFILE_FLAG" gitIdentity) go=$(persona_runtime_field "$PROFILE_FLAG" go) mediatedNix=$(persona_runtime_field "$PROFILE_FLAG" mediatedNix) auth=$(persona_runtime_field "$PROFILE_FLAG" auth)" >&2
+  if [ "$GO_ENABLED" = "1" ]; then
+    go_note="$GO_CACHE_DIR and $GO_PATH_DIR (created and exported)"
+  else
+    go_note="off for this persona"
+  fi
+  if [ "$MEDIATED_NIX_ENABLED" = "1" ]; then
+    nix_note="$NIX_COMMAND_HOME (created)"
+  else
+    nix_note="off for this persona"
+  fi
+  if [ "$AUTH_MODE" = "shared" ]; then
+    auth_note="linked to the shared store $FIXED_PI_HOME/auth.json unless this persona already has one"
+  else
+    auth_note="left alone (this persona keeps its own credentials)"
+  fi
   echo "  base profile:        $BASE_PROFILE (extends the shared base $COMMON_PROFILE, installed as $SESSIONS_ROOT/$SESSION_NAME/$COMMON_PROFILE_NAME.json beside the launch profile)" >&2
   echo "  agent config tree:   $CONFIG_AGENT_DIR" >&2
   echo "  agent dir (PI_CODING_AGENT_DIR): $AGENT_DIR" >&2
@@ -100,8 +125,11 @@ print_dry_run() {
   echo "  secrets (names only, values redacted): ${SECRET_NAMES[*]:-<none>}" >&2
   echo "  allow-listed into profile.json environment.allow_vars (names only): ${ALLOW_VAR_NAMES[*]:-<none>}" >&2
   git_identity_note=""
-  [ "$PROFILE_FLAG" = "dm" ] && git_identity_note=" (best-effort under --profile dm: a missing identity only warns)"
+  [ "$GIT_IDENTITY_MODE" = "--optional" ] && git_identity_note=" (best-effort for this persona: a missing identity only warns)"
   echo "  git config (GIT_CONFIG_* env): safe.directory for every shared path, plus the author identity (user.name/user.email) resolved from $WORKDIR$git_identity_note" >&2
+  echo "  Go toolchain env (GOCACHE/GOPATH): $go_note" >&2
+  echo "  mediated nix scratch HOME: $nix_note" >&2
+  echo "  auth.json:           $auth_note" >&2
   echo >&2
   echo "Live-sharing actions that would be run for each of: ${SHARE_PATHS[*]}" >&2
   case "$(uname -s)" in
