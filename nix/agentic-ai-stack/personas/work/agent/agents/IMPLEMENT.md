@@ -19,11 +19,11 @@ permission:
     "kubectl delete *": deny
     "kubectl exec *": deny
     "rm *": allow
-    "git rm *": allow,
-    "for *": allow,
-    "awk *": allow,
-    "sed *": allow,
-    "yamllint *": allow,
+    "git rm *": allow
+    "for *": allow
+    "awk *": allow
+    "sed *": allow
+    "yamllint *": allow
     "curl *": deny
     "wget *": deny
     "nix *": deny
