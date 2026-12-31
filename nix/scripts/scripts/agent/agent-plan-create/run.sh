@@ -119,7 +119,9 @@ agent definition and the plan file on a successful stage.
                             is allocated (a rejected value exits non-zero
                             with no agent definition and no plan file):
                             `ollama-cloud/deepseek-v4.1-flash`,
-                            `bbd-local/qwen3.5-35b-a3b`. Omitting the flag
+                            `bbd-local/qwen3.5-35b-a3b`,
+                            `ollama-cloud/glm-5.3-flash` (the work
+                            persona's failover model). Omitting the flag
                             leaves the template's model and its lock
                             untouched; giving it rewrites only `.model` in
                             the per-dispatch definition, so `locked: true`
@@ -271,7 +273,11 @@ run_create() {
   # The models a dispatch may be pinned to. An unlisted id is rejected here,
   # before a slot exists, because it would otherwise fail at the provider as a
   # broken dispatch rather than as the bad flag it is.
-  local -a allowed_models=("ollama-cloud/deepseek-v4.1-flash" "bbd-local/qwen3.5-35b-a3b")
+  local -a allowed_models=(
+    "ollama-cloud/deepseek-v4.1-flash"
+    "bbd-local/qwen3.5-35b-a3b"
+    "ollama-cloud/glm-5.3-flash"
+  )
   if [[ -n "$model" ]] && ! array_contains "$model" "${allowed_models[@]}"; then
     print_error "Unsupported --model value: $model"
     print_error "Allowed models: ${allowed_models[*]}. Omit --model to keep the template's own model."

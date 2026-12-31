@@ -662,15 +662,19 @@ scripts:
   agent, so `subagent`'s own `model` parameter cannot change what an
   `IMPLEMENT-<n>` dispatch runs on. `agent-plan-create --model <id>` is the
   supported way to pick one: it validates `<id>` against an explicit
-  allow-list (`ollama-cloud/deepseek-v4.1-flash`, `bbd-local/qwen3.5-35b-a3b`)
-  before any slot is allocated, then rewrites only `.model` in the per-dispatch
+  allow-list (`ollama-cloud/deepseek-v4.1-flash`, `bbd-local/qwen3.5-35b-a3b`,
+  `ollama-cloud/glm-5.3-flash`) before any slot is allocated, then rewrites
+  only `.model` in the per-dispatch
   definition via `yq` (with the value passed through `strenv`, never into the
   expression text), so `locked: true` and the template's permission rules are
   kept and the base template itself is never touched. A rejected or missing
   value exits non-zero with no definition and no plan file written; a failed
   frontmatter rewrite releases the slot instead of leaking it. Omitting the
   flag changes nothing, so the default dispatch keeps the template's model
-  exactly as before. A model added here must exist in the provider config
+  exactly as before. `ollama-cloud/glm-5.3-flash` is the same failover model
+  the work persona's router falls back to, so a dispatch can be pinned to what
+  the planning session itself runs on when the primary is out of window. A
+  model added here must exist in the provider config
   first -- an id the provider does not serve fails at dispatch, not at flag
   validation.
 - **`agent-slot-cleanup`** frees one dispatch slot at the file level,
