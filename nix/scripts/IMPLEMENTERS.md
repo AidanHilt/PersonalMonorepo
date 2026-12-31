@@ -865,26 +865,46 @@ no migration code of its own.
   unreadable answer: `nono` 0.82.0 prints
   `No running or detached sessions. Use --all to include exited sessions.` on an
   empty state and `[]` only under `--json`, so the text form carries no session
-  data to count. The probe runs in place only when the state dir is readable
-  there, and once as the pi user otherwise. `nono ps` does not report a persona,
-  so every session blocks the migration. `--dry-run` skips the check instead of
-  escalating, which is why its report is the file-level decision only. The check
-  is a snapshot taken immediately before the link is created, not a lock, so not
-  starting a new session in between stays the operator's responsibility; neither
-  the help text nor the README may imply otherwise.
+  data to count. `nono ps` does not report a persona, so every session blocks
+  the migration. `--dry-run` skips the check instead of escalating, which is why
+  its report is the file-level decision only. The check is a snapshot taken
+  immediately before the link is created, not a lock, so not starting a new
+  session in between stays the operator's responsibility; neither the help text
+  nor the README may imply otherwise.
+- **The probe always runs in the pi account's context, and readability from
+  here decides nothing.** nono validates the *caller's* ownership of its session
+  state, so a probe run as anyone else answers about that account's uid rather
+  than about this stack's sessions — observed on a real host as `state is owned
+  by uid 10001, expected 501`, with the identical probe succeeding as pi. The
+  script therefore asks `id -un` which account it is and runs the probe in place
+  only when that is `PI_USER`; every other caller, root included, gets it once
+  through `sudo -u <pi user>`, which is the same least-privilege transition the
+  write uses (and the reason the previous "in place whenever the state dir is
+  readable" rule was wrong: a pi-owned store below a parent the host user cannot
+  traverse looked *absent* rather than unreadable, and a readable one produced a
+  foreign-uid answer). Root is no longer special-cased into a refusal: it simply
+  needs no password. Three outcomes are kept apart rather than collapsed: the
+  probe's own JSON (parsed as above), the one token the elevated program prints
+  when the state dir does not exist (`NO_STATE_DIRECTORY`, the successful "no
+  session has ever registered" no-op — decided inside the pi context, since a
+  directory this caller cannot stat is indistinguishable from a missing one), and
+  a failing status, which covers both a failing `nono` and a refused privilege
+  transition. An identity that `id -un` cannot establish is itself "cannot
+  establish" and refuses before the probe runs.
 - **`jq` is a declared runtime dependency, not an ambient one.** The
   `:=` placeholder line sits in the live-session section, so `substitutePackages`
   puts the flake's `jq` into the script's `runtimeInputs` and the installed
   script carries an absolute jq path. No `PATH` fallback exists: a copy of the
   raw file would have no jq and the probe fails closed, which is the correct
   answer for a run that cannot read the session list.
-- **One sudo escalation, once, never in a loop.** The state tree belongs to the
-  pi sandbox user while the sanctioned runner is the host user, so the
-  unprivileged `ln -s` is attempted first and only its failure escalates, once,
-  through `sudo -u <pi user>`; the root branch reports instead of re-execing (no
-  second attempt is reachable), and a host without sudo on PATH gets the exact
+- **One sudo escalation for the write, once, never in a loop.** The state tree
+  belongs to the pi sandbox user while the sanctioned runner is the host user, so
+  the unprivileged `ln -s` is attempted first and only its failure escalates,
+  once, through `sudo -u <pi user>`; the root branch reports instead of re-execing
+  (no second attempt is reachable), and a host without sudo on PATH gets the exact
   `sudo -u ... ln -s ...` command printed. Same shape as
-  `agent-slot-cleanup`'s removal escalation.
+  `agent-slot-cleanup`'s removal escalation, and the same transition the
+  live-session probe takes (see above).
 - **Test-only overrides**, in the style of `AGENT_PLAN_DIR`: `PI_STACK_PI_HOME`
   (the state tree), `PI_STACK_PI_USER` (the owner it must be attributed to),
   `PI_STACK_NONO_STATE_ROOT` and `NONO_BIN`. The harness
@@ -895,12 +915,30 @@ no migration code of its own.
   stub: it accepts any flags (so the probe's `--json` is the script's business,
   and `--json` in its recorded arguments is asserted), answers with
   `FAKE_NONO_PS_JSON` (an empty array by default, and the malformed and
-  non-array answers the probe must refuse), can exit non-zero through
-  `FAKE_NONO_PS_STATUS`, and every fixture tree is writable by the build user,
-  so the script's one write succeeds unprivileged and the sudo branch is never
-  entered. An unreadable state dir covers the branch that has to ask as the pi
-  user (skipped when the harness runs as root, which can read a `0000`
-  directory regardless).
+  non-array answers the probe must refuse), and can exit non-zero through
+  `FAKE_NONO_PS_STATUS`; every fixture tree is writable by the build user, so
+  the script's one write succeeds unprivileged and the sudo branch *for the
+  link* is never entered.
+- **The harness reaches both probe contexts through PATH, not through real
+  privileges.** Because the probe is now decided by which account the script
+  runs as, a fixture directory is prepended to the harness's `PATH` for each
+  script invocation, holding two stubs: `id` (answers `-un` with
+  `FAKE_ID_USER`, i.e. this user — "already pi" — by default, and fails under
+  `FAKE_ID_STATUS`) and `sudo` (records what it was asked to run into
+  `FAKE_SUDO_ARGV_FILE`, fails under `FAKE_SUDO_STATUS`, and otherwise drops the
+  `-u <user>` pair and runs the rest in place). That is what makes the escalated
+  context assertable hermetically: the harness checks that the transition was
+  asked for `PI_USER` with `--json` intact, then the fixture `nono` proves the
+  probe really executed. Covered this way: in-place probing (no sudo asked at
+  all), a host-readable state dir whose probe still goes to pi (the regression),
+  a live-session refusal reached *through* the transition, the root context,
+  an identity that cannot be established (failing and empty `id`), a refused
+  transition, an absent state dir answered from either context, and a state dir
+  this caller cannot enter (mode `0000`) deciding nothing. The one branch left
+  unexercised is a missing `sudo` on `PATH`: a stub is what makes the transition
+  assertable at all, and removing it would fall through to whatever real `sudo`
+  the build host happens to have, so it is guarded the same way as the write's
+  long-standing no-sudo branch instead.
 - The one-time pre-launch procedure itself is user-facing and lives in
   [README.md](README.md#one-time-legacy-work-persona-state).
 

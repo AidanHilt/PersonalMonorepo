@@ -14,10 +14,18 @@
 #     still exercised, by pointing the expectation at a name nothing is owned by.
 #   - PI_STACK_NONO_STATE_ROOT is a fixture directory and NONO_BIN is a fixture
 #     stub that answers 'nono ps --json' with $FAKE_NONO_PS_JSON (an empty array
-#     by default), so no real nono process and no real sudo are ever involved.
+#     by default), so no real nono process is ever involved.
+#   - a fixture directory is prepended to PATH, holding an `id` stub that decides
+#     which account the script believes it runs as ($FAKE_ID_USER, this user by
+#     default) and a `sudo` stub that records what it was asked to run and then
+#     runs it here. That is what makes both contexts of the live-session probe
+#     reachable without this harness changing its own identity or privileges: as
+#     the pi account the probe runs in place, and as anyone else it is handed to
+#     the pi account through the one sudo transition.
 #
 # Every fixture directory is writable by this user, so the script's one write
-# succeeds unprivileged and its sudo escalation path is never entered here.
+# succeeds unprivileged and its sudo escalation path for the LINK is never
+# entered here; the probe's transition is the fixture above, never the real one.
 #
 # Nothing here invokes Nix, Git, agent-validate, or a project formatter or
 # linter. Assertion helpers always return 0 and only count failures, so one
@@ -124,6 +132,33 @@ assert_output_contains() {
   return 0
 }
 
+assert_no_sudo() {
+  # assert_no_sudo <label>: the probe ran in place, as this very account.
+  local label="$1"
+  if [[ -s "$SUDO_ARGV" ]]; then
+    fail "$label: expected no privilege transition, but sudo was asked for: $(tr '\n' ';' <"$SUDO_ARGV")"
+  fi
+  return 0
+}
+
+assert_sudo_as_pi() {
+  # assert_sudo_as_pi <label>: the probe was handed to the pi account through
+  # exactly the transition under test, with the JSON flag intact. Recorded by the
+  # fixture sudo, which then runs what it was given here.
+  local label="$1"
+  if [[ ! -s "$SUDO_ARGV" ]]; then
+    fail "$label: expected the probe to run as '$RUN_USER' through sudo, but sudo was never asked"
+    return 0
+  fi
+  if ! grep -q -F -- "-u $RUN_USER " "$SUDO_ARGV"; then
+    fail "$label: expected sudo to be asked for '$RUN_USER', got: $(tr '\n' ';' <"$SUDO_ARGV")"
+  fi
+  if ! grep -q -F -- "--json" "$SUDO_ARGV"; then
+    fail "$label: expected the transitioned probe to ask nono for JSON, got: $(tr '\n' ';' <"$SUDO_ARGV")"
+  fi
+  return 0
+}
+
 # --- fixture ---------------------------------------------------------------
 
 if [[ -z "${SCRIPT_PACKAGE:-}" ]]; then
@@ -140,6 +175,8 @@ LEGACY="$PI_HOME/agent"
 PERSONA="$PI_HOME/agent-work"
 NONO_STATE="$ROOT/nono-state"
 IDLE_NONO="$ROOT/nono-idle"
+STUB_BIN="$ROOT/stubbin"
+SUDO_ARGV="$ROOT/sudo-argv"
 
 # Fixture `nono ps --json`: prints $FAKE_NONO_PS_JSON verbatim (an empty array
 # by default, which is what nono answers when no session exists), records the
@@ -172,6 +209,45 @@ cleanup() {
 }
 trap cleanup EXIT
 
+install_stubs() {
+  # The PATH prefix the script runs with. `id` reports whichever account the
+  # scenario is about and `sudo` records the transition it was asked for and then
+  # runs it here -- so a probe "as pi" really executes, just not as another user.
+  # Either stub can be made to fail, which is how "cannot assume the pi identity"
+  # is exercised without this harness changing its own identity or privileges.
+  mkdir -p "$STUB_BIN"
+  cat >"$STUB_BIN/id" <<'STUB'
+#!/bin/bash
+if [[ -n "${FAKE_ID_STATUS:-}" ]]; then
+  exit "$FAKE_ID_STATUS"
+fi
+if [[ "${1:-}" != "-un" ]]; then
+  printf 'fixture id: only -un is supported, got: %s\n' "$*" >&2
+  exit 64
+fi
+printf '%s\n' "${FAKE_ID_USER:-}"
+STUB
+  cat >"$STUB_BIN/sudo" <<'STUB'
+#!/bin/bash
+if [[ -n "${FAKE_SUDO_ARGV_FILE:-}" ]]; then
+  printf '%s\n' "$*" >>"$FAKE_SUDO_ARGV_FILE"
+fi
+if [[ -n "${FAKE_SUDO_ERROR:-}" ]]; then
+  printf '%s\n' "$FAKE_SUDO_ERROR" >&2
+fi
+if [[ -n "${FAKE_SUDO_STATUS:-}" ]]; then
+  exit "$FAKE_SUDO_STATUS"
+fi
+if [[ "${1:-}" != "-u" ]] || [[ -z "${2:-}" ]]; then
+  printf 'fixture sudo: expected -u USER, got: %s\n' "$*" >&2
+  exit 64
+fi
+shift 2
+exec "$@"
+STUB
+  chmod 0755 "$STUB_BIN/id" "$STUB_BIN/sudo"
+}
+
 reset_fixture() {
   # A host configured before the persona hierarchy: the pi state tree exists,
   # the legacy work agent dir holds state (including a credential file this
@@ -179,10 +255,16 @@ reset_fixture() {
   rm -rf -- "$PI_HOME" "$NONO_STATE" "$ROOT/elsewhere" "$ROOT/real-agent"
   mkdir -p "$LEGACY" "$NONO_STATE"
   printf '%s\n' '{"fixture":"fixture credential placeholder"}' >"$LEGACY/auth.json"
+  install_stubs
+  : >"$SUDO_ARGV"
   export PI_STACK_PI_USER="$RUN_USER"
   export NONO_BIN="$IDLE_NONO"
   export FAKE_NONO_PS_JSON='[]'
+  # The script runs as this account by default, i.e. already pi.
+  export FAKE_ID_USER="$RUN_USER"
+  export FAKE_SUDO_ARGV_FILE="$SUDO_ARGV"
   unset FAKE_NONO_ARGV_FILE FAKE_NONO_PS_ERROR FAKE_NONO_PS_STATUS
+  unset FAKE_ID_STATUS FAKE_SUDO_STATUS FAKE_SUDO_ERROR
 }
 
 run_migrate() {
@@ -193,7 +275,7 @@ run_migrate() {
   local out="$1" err="$2"
   shift 2
   local status=0
-  if "$MIGRATE" "$@" >"$out" 2>"$err" </dev/null; then
+  if PATH="$STUB_BIN:$PATH" "$MIGRATE" "$@" >"$out" 2>"$err" </dev/null; then
     status=0
   else
     status=$?
@@ -480,28 +562,174 @@ scenario_failing_nono_probe_refuses() {
   export FAKE_NONO_PS_STATUS=0
 }
 
-scenario_unreadable_state_dir_refuses() {
-  # The probe runs in place only when the state dir is readable here, and once
-  # as the pi user otherwise. A build sandbox can do neither, and a directory it
-  # cannot enter must never read as "nothing running".
-  local out="$ROOT/unreadable.out" err="$ROOT/unreadable.err" status
+scenario_probe_runs_in_place_as_pi() {
+  # The common case: this run already is the account that owns the session store,
+  # so the probe runs directly and nothing is escalated -- not even for the probe.
+  local out="$ROOT/inplace.out" err="$ROOT/inplace.err" status
 
-  if [[ "$(id -u)" -eq 0 ]]; then
-    # root reads a 0000 directory regardless, so the branch under test is
-    # unreachable and the fixture would simply migrate.
-    printf '%s\n' 'note: skipping the unreadable state dir case, which needs a non-root user' >&2
-    return 0
-  fi
+  reset_fixture
+  export FAKE_NONO_ARGV_FILE="$ROOT/nono-argv"
+  rm -f -- "$ROOT/nono-argv"
+
+  status="$(run_migrate "$out" "$err")"
+  assert_status "$status" 0 "probe in place"
+  assert_output_contains "$ROOT/nono-argv" "--json" "probe in place: the probe asks for JSON"
+  assert_no_sudo "probe in place"
+  assert_alias "probe in place"
+  assert_legacy_intact "probe in place"
+}
+
+scenario_probe_runs_as_pi_when_the_caller_is_not_pi() {
+  # The case this regression is about: the session state belongs to the pi account
+  # while the caller is somebody else. nono answers about the caller's uid, so the
+  # probe is handed to pi even when the state dir is perfectly readable here --
+  # probing in place made nono report the state as "owned by uid 10001, expected
+  # 501" instead of listing this stack's sessions.
+  local out="$ROOT/aspi.out" err="$ROOT/aspi.err" status
+
+  reset_fixture
+  export FAKE_ID_USER="not-the-pi-account"
+  export FAKE_NONO_ARGV_FILE="$ROOT/nono-argv"
+  rm -f -- "$ROOT/nono-argv"
+
+  status="$(run_migrate "$out" "$err")"
+  assert_status "$status" 0 "probe as pi"
+  assert_output_contains "$out" "Asking 'nono ps --json' as '$RUN_USER'" "probe as pi: the transition is announced"
+  assert_sudo_as_pi "probe as pi"
+  # The fixture nono is the only thing that can record the probe, and the fixture
+  # sudo only forwards: this is the probe actually running, once, with --json.
+  assert_output_contains "$ROOT/nono-argv" "--json" "probe as pi: the probe asks for JSON"
+  assert_alias "probe as pi"
+  assert_legacy_intact "probe as pi"
+
+  # The escalated context decides exactly what the in-place one does: an empty
+  # array is quiet, and a populated one is a refusal that reports its sessions.
+  reset_fixture
+  export FAKE_ID_USER="not-the-pi-account"
+  export FAKE_NONO_PS_JSON='[{"name":"pi-20260101T000000","status":"running"}]'
+
+  status="$(run_migrate "$out" "$err")"
+  assert_status "$status" 1 "probe as pi: live session"
+  assert_output_contains "$out" "Refusing to migrate while a session may be live" "probe as pi: live session"
+  assert_output_contains "$out" "pi-20260101T000000" "probe as pi: the session it reported"
+  assert_sudo_as_pi "probe as pi: live session"
+  assert_absent "$PERSONA" "probe as pi: live session"
+  assert_legacy_intact "probe as pi: live session"
+}
+
+scenario_probe_runs_as_pi_when_root() {
+  # Root is not a special case for the probe: it is not the pi account either, so
+  # the answer is still asked for as pi. Refusing outright instead left a host
+  # where the migration ran as root unable to migrate at all.
+  local out="$ROOT/root.out" err="$ROOT/root.err" status
+
+  reset_fixture
+  export FAKE_ID_USER="root"
+
+  status="$(run_migrate "$out" "$err")"
+  assert_status "$status" 0 "root context"
+  assert_sudo_as_pi "root context"
+  assert_alias "root context"
+  assert_legacy_intact "root context"
+}
+
+scenario_probe_identity_unestablished_refuses() {
+  # The probe has to know whether it already is pi. An identity that cannot be
+  # established is "cannot establish whether a session is running", never a guess
+  # at either context -- and the probe is not run at all.
+  local out="$ROOT/identity.out" err="$ROOT/identity.err" status
+
+  reset_fixture
+  export FAKE_ID_STATUS=1
+  export FAKE_NONO_ARGV_FILE="$ROOT/nono-argv"
+  rm -f -- "$ROOT/nono-argv"
+
+  status="$(run_migrate "$out" "$err")"
+  assert_status "$status" 1 "unestablished identity"
+  assert_output_contains "$out" "cannot determine which account it is" "unestablished identity"
+  assert_absent "$ROOT/nono-argv" "unestablished identity: the probe never ran"
+  assert_absent "$PERSONA" "unestablished identity"
+  assert_legacy_intact "unestablished identity"
+
+  # An identity that answers with nothing at all is just as unestablished.
+  reset_fixture
+  unset FAKE_ID_STATUS
+  export FAKE_ID_USER=""
+
+  status="$(run_migrate "$out" "$err")"
+  assert_status "$status" 1 "empty identity"
+  assert_output_contains "$out" "cannot determine which account it is" "empty identity"
+  assert_absent "$PERSONA" "empty identity"
+}
+
+scenario_probe_refused_transition_refuses() {
+  # A transition that is refused (no password, no such account, sudo's own error)
+  # is not an empty session list: it stops the run like any other unreadable
+  # answer, and nothing is written.
+  local out="$ROOT/transition.out" err="$ROOT/transition.err" status
+
+  reset_fixture
+  export FAKE_ID_USER="not-the-pi-account"
+  export FAKE_SUDO_STATUS=1
+  export FAKE_SUDO_ERROR='sudo: a password is required'
+
+  status="$(run_migrate "$out" "$err")"
+  assert_status "$status" 1 "refused transition"
+  assert_output_contains "$out" "could not be run as '$RUN_USER'" "refused transition"
+  assert_output_contains "$out" "Nothing was changed" "refused transition: the reassurance"
+  assert_absent "$PERSONA" "refused transition"
+  assert_legacy_intact "refused transition"
+}
+
+scenario_absent_state_dir_is_answered_as_pi() {
+  # "No session has registered yet" is an answer about the state, so it comes from
+  # the pi account's context too. Deciding it here would turn a state dir this
+  # caller cannot see into one that does not exist.
+  local out="$ROOT/absent.out" err="$ROOT/absent.err" status
+
+  reset_fixture
+  rm -rf -- "$NONO_STATE"
+
+  status="$(run_migrate "$out" "$err")"
+  assert_status "$status" 0 "absent state dir, in place"
+  assert_output_contains "$out" "No nono state directory" "absent state dir, in place"
+  assert_no_sudo "absent state dir, in place"
+  assert_alias "absent state dir, in place"
+
+  reset_fixture
+  rm -rf -- "$NONO_STATE"
+  export FAKE_ID_USER="not-the-pi-account"
+
+  status="$(run_migrate "$out" "$err")"
+  assert_status "$status" 0 "absent state dir, as pi"
+  assert_output_contains "$out" "No nono state directory" "absent state dir, as pi"
+  assert_sudo_as_pi "absent state dir, as pi"
+  assert_alias "absent state dir, as pi"
+}
+
+scenario_caller_readability_never_decides() {
+  # A state dir this caller cannot enter is neither a reason to skip the probe nor
+  # an answer on its own: the probe is asked as pi regardless, and its answer -- a
+  # quiet empty array here -- is what decides.
+  local out="$ROOT/readability.out" err="$ROOT/readability.err" status
 
   reset_fixture
   chmod 0000 "$NONO_STATE"
   status="$(run_migrate "$out" "$err")"
   chmod 0700 "$NONO_STATE"
+  assert_status "$status" 0 "unreadable-by-caller state dir, in place"
+  assert_alias "unreadable-by-caller state dir, in place"
+  assert_legacy_intact "unreadable-by-caller state dir, in place"
 
-  assert_status "$status" 1 "unreadable state dir"
-  assert_output_contains "$out" "Cannot establish whether a session is running" "unreadable state dir"
-  assert_absent "$PERSONA" "unreadable state dir"
-  assert_legacy_intact "unreadable state dir"
+  reset_fixture
+  chmod 0000 "$NONO_STATE"
+  export FAKE_ID_USER="not-the-pi-account"
+  status="$(run_migrate "$out" "$err")"
+  chmod 0700 "$NONO_STATE"
+  assert_status "$status" 0 "unreadable-by-caller state dir, as pi"
+  assert_sudo_as_pi "unreadable-by-caller state dir, as pi"
+  assert_alias "unreadable-by-caller state dir, as pi"
+  assert_legacy_intact "unreadable-by-caller state dir, as pi"
 }
 
 scenario_unestablishable_session_status_refuses() {
@@ -530,10 +758,16 @@ scenario_legacy_is_a_symlink
 scenario_foreign_owner
 scenario_state_tree_is_a_symlink
 scenario_active_session_refusal
+scenario_probe_runs_in_place_as_pi
+scenario_probe_runs_as_pi_when_the_caller_is_not_pi
+scenario_probe_runs_as_pi_when_root
+scenario_probe_identity_unestablished_refuses
+scenario_probe_refused_transition_refuses
+scenario_absent_state_dir_is_answered_as_pi
+scenario_caller_readability_never_decides
 scenario_any_empty_json_array_is_quiet
 scenario_unreadable_session_answer_refuses
 scenario_failing_nono_probe_refuses
-scenario_unreadable_state_dir_refuses
 scenario_unestablishable_session_status_refuses
 
 if [[ "$failures" -ne 0 ]]; then

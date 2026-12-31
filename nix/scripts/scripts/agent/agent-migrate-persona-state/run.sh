@@ -43,6 +43,12 @@ readonly PERSONA_AGENT_DIR="$PI_HOME/agent-work"
 # non-symlinked tree can be relocated without repointing it.
 readonly LINK_TARGET="agent"
 
+# What the live-session probe prints from inside the pi account's context when
+# the shared nono state dir does not exist at all: the one answer that means "no
+# session of this stack has ever registered". Only that program produces it and
+# it is never a nono answer, so the two cannot be mistaken for one another.
+readonly NO_STATE_DIRECTORY="no-state-directory"
+
 # Filled in by classify_state: the action this run takes, and the one-line
 # explanation printed with it.
 STATE_ACTION=""
@@ -102,9 +108,13 @@ Live sessions:
   while malformed output, a non-array document, a second JSON value, a missing
   nono binary, a failing 'nono ps --json', or a probe that cannot be run as
   __PI_USER__ is "cannot establish" and stops the run as well -- an unreadable
-  answer is never consent. The probe runs in place only when the state dir is
-  readable there, and once as __PI_USER__ otherwise. 'nono ps' does not report
-  a persona, so the check covers every persona rather than just work.
+  answer is never consent. The probe always runs as __PI_USER__: in place when
+  this run already is that account, and once through 'sudo -u __PI_USER__'
+  otherwise, root included. nono validates the caller's ownership of its session
+  state, so any other caller is answered about that account instead of about
+  this stack's sessions, and whether the state dir is readable here decides
+  nothing. 'nono ps' does not report a persona, so the check covers every
+  persona rather than just work.
 
   Stop every session first: 'nono stop <name>' for each name 'nono ps --json'
   lists. The probe is a snapshot taken just before the link is created, not a
@@ -113,13 +123,13 @@ Live sessions:
 
 Privileges:
 
-  Reads run as the invoking user, except the 'nono ps' probe when the state dir
-  is not readable there (that one runs once as __PI_USER__). The one write --
-  the symlink -- is attempted directly, and only if that fails is it retried ONCE
-  through 'sudo -u __PI_USER__', because the state tree belongs to the pi sandbox
-  user. If sudo is not on PATH the exact command to run by hand is printed
-  instead. No ownership, group or mode is ever changed, and the link is created
-  without -f, so a target that appears concurrently is never overwritten.
+  Reads run as the invoking user, except the 'nono ps' probe, which runs once as
+  __PI_USER__ when this run is not that account. The one write -- the symlink --
+  is attempted directly, and only if that fails is it retried ONCE through
+  'sudo -u __PI_USER__', because the state tree belongs to the pi sandbox user.
+  If sudo is not on PATH the exact command to run by hand is printed instead. No
+  ownership, group or mode is ever changed, and the link is created without -f,
+  so a target that appears concurrently is never overwritten.
 
     --dry-run, -n  Report what would happen and change nothing. A dry run never
                    escalates, so it does not evaluate the live-session check;
@@ -130,10 +140,11 @@ Exit status: 0 when the link was created, when it was already correct, or when
 there is nothing to migrate; 1 when the run refused to change anything, with a
 message naming what to fix.
 
-Requires bash and coreutils (stat, readlink, ln) plus, for the live-session
-check, nono -- set NONO_BIN to its path when it is not on PATH. The JSON answer
-is parsed with jq, which the flake build embeds, so nothing else has to be on
-PATH.
+Requires bash and coreutils (stat, readlink, ln, id), plus 'sudo' to ask the
+live-session probe as __PI_USER__ (and to create the link when this run cannot
+write the state tree), and nono itself -- set NONO_BIN to its path when it is
+not on PATH. The JSON answer is parsed with jq, which the flake build embeds, so
+nothing else has to be on PATH.
 
 Test-only overrides, never needed on a real host:
   PI_STACK_PI_HOME           state tree to migrate (default __PI_HOME__)
@@ -303,42 +314,84 @@ nono_bin() {
   command -v nono 2>/dev/null
 }
 
+# current_user: the name of the account this run is, or a non-zero return when
+# it cannot be established. The probe has to know whether it already is the pi
+# account, so an unanswerable identity fails the check closed instead of guessing
+# which context the probe would run in.
+current_user() {
+  local name=""
+  if ! name="$(id -un 2>/dev/null)"; then
+    return 1
+  fi
+  if [[ -z "$name" ]]; then
+    return 1
+  fi
+  printf '%s\n' "$name"
+}
+
+# report_no_state_dir: the one answer for "no session of this stack has ever
+# registered", which is a successful no-op rather than a refusal.
+report_no_state_dir() {
+  print_status "No nono state directory at '$1', so no session of this stack has registered"
+}
+
 # require_no_live_sessions: returns only when every session of this stack can be
 # shown to be gone, and exits 1 with the reason when it cannot. 'nono ps --json'
 # answers with a JSON array, and only an empty one means no session, so a
 # populated, malformed or non-array answer is never turned into consent.
+#
+# The probe always runs in the pi account's context, because nono validates the
+# caller's ownership of its session state: asked as anyone else it answers about
+# that account's uid instead of about this stack's sessions (seen as "state is
+# owned by uid 10001, expected 501"). Readability from here decides nothing -- a
+# state dir below a parent the invoking user cannot traverse looks absent rather
+# than unreadable.
 require_no_live_sessions() {
-  local nono="" state_dir="" output="" verdict=""
+  local nono="" state_dir="" run_user="" output="" verdict="" probe_status=0
 
   if ! nono="$(nono_bin)"; then
     print_error "Cannot establish whether a session is running: no usable nono binary (set NONO_BIN to the nono executable, e.g. from the agentic stack's devShell). Nothing was changed"
     exit 1
   fi
 
-  state_dir="$(nono_state_dir)"
-  if [[ ! -d "$state_dir" ]]; then
-    print_status "No nono state directory at '$state_dir', so no session of this stack has registered"
-    return 0
+  if ! run_user="$(current_user)"; then
+    print_error "Cannot establish whether a session is running: this run cannot determine which account it is, so it cannot tell whether it already is '$PI_USER'. Nothing was changed"
+    exit 1
   fi
 
-  # The state dir belongs to the pi user, so an unprivileged `nono ps --json`
-  # against a directory this process cannot even read would answer "nothing
-  # running" for the wrong reason. Only an enumeration right here is trusted;
-  # otherwise the probe runs once as the pi user.
-  if [[ -r "$state_dir" ]] && [[ -x "$state_dir" ]]; then
+  state_dir="$(nono_state_dir)"
+
+  if [[ "$run_user" == "$PI_USER" ]]; then
+    if [[ ! -d "$state_dir" ]]; then
+      report_no_state_dir "$state_dir"
+      return 0
+    fi
     if ! output="$(env XDG_STATE_HOME="$state_dir" "$nono" ps --json 2>/dev/null)"; then
       print_error "Cannot establish whether a session is running: 'nono ps --json' against '$state_dir' failed. Nothing was changed"
       exit 1
     fi
-  elif [[ "$EUID" -ne 0 ]] && command -v sudo >/dev/null 2>&1; then
-    print_status "'$state_dir' is not readable here; asking 'nono ps --json' as '$PI_USER'"
-    if ! output="$(sudo -u "$PI_USER" env XDG_STATE_HOME="$state_dir" "$nono" ps --json 2>/dev/null)"; then
-      print_error "Cannot establish whether a session is running: 'nono ps --json' as '$PI_USER' against '$state_dir' failed. Nothing was changed"
+  else
+    if ! command -v sudo >/dev/null 2>&1; then
+      print_error "Cannot establish whether a session is running: this run is '$run_user', not '$PI_USER', which owns '$state_dir', and sudo is not on PATH to ask as '$PI_USER'. Nothing was changed; run the probe by hand, then retry:"
+      print_error "  sudo -u $PI_USER env XDG_STATE_HOME=$state_dir $nono ps --json"
       exit 1
     fi
-  else
-    print_error "Cannot establish whether a session is running: '$state_dir' is not readable here and the probe cannot be retried as '$PI_USER' (no sudo on PATH, or already root). Nothing was changed"
-    exit 1
+    print_status "Asking 'nono ps --json' as '$PI_USER' (this run is '$run_user'): nono validates the caller's ownership of the session state"
+    # One sh program, run once as the pi account: it answers with nono's JSON, or
+    # with NO_STATE_DIRECTORY when the state dir does not exist, so that "nothing
+    # has registered" is decided in the context that owns the state instead of
+    # from what this user happens to see. A refused transition is a failing status
+    # here, never an empty session list.
+    # shellcheck disable=SC2016 # the program is sh's own, not this shell's
+    output="$(sudo -u "$PI_USER" sh -c 'if [ ! -d "$1" ]; then printf "%s\n" "$3"; exit 0; fi; exec env XDG_STATE_HOME="$1" "$2" ps --json' sh "$state_dir" "$nono" "$NO_STATE_DIRECTORY" 2>/dev/null)" || probe_status=$?
+    if [[ "$probe_status" -ne 0 ]]; then
+      print_error "Cannot establish whether a session is running: 'nono ps --json' could not be run as '$PI_USER' against '$state_dir' (the probe failed, or the transition to '$PI_USER' was refused). Nothing was changed"
+      exit 1
+    fi
+    if [[ "$output" == "$NO_STATE_DIRECTORY" ]]; then
+      report_no_state_dir "$state_dir"
+      return 0
+    fi
   fi
 
   # One JSON array and nothing else. A second value, a non-array document or

@@ -80,11 +80,19 @@ this is an explicit pre-launch step on a host configured before the rename.
 Run it once, by hand, with every session of the stack stopped:
 
 ```sh
-nono ps --json                          # [] means nothing is running
-nono stop <name>                        # each name it lists, until it prints []
+NONO_PI='sudo -u pi env XDG_STATE_HOME=/var/lib/pi/nono-xdg-state nono'
+$NONO_PI ps --json                      # [] means nothing is running
+$NONO_PI stop <name>                    # each name it lists, until it prints []
 agent-migrate-persona-state --dry-run   # report the decision, change nothing
 agent-migrate-persona-state             # create the link
 ```
+
+Reading the session list as `pi` is not optional: `nono` validates who owns its
+state, so asked as anyone else — root included — it reports the shared state as
+owned by a foreign uid instead of listing sessions. The script asks for it that
+way itself (`sudo -u pi`), so the check it runs is authoritative whatever account
+you invoke it from, and it does not depend on whether you can see the state dir
+at all.
 
 It creates exactly one symlink, `/var/lib/pi/.pi/agent-work -> agent`, and only
 when `/var/lib/pi/.pi/agent` is a real directory owned by the `pi` user and
@@ -96,15 +104,15 @@ no-op that creates no link, so no link ever points at nothing.
 
 It refuses, changing neither location, whenever it cannot establish that the
 migration is safe: a session may still be live (the script asks `nono ps
---json`, and only an empty JSON array means "no session": a populated array is
-reported, and so are malformed or non-array output, a `nono` that cannot be run
-— through `sudo -u pi` when the state dir needs it — and a failing probe);
-`agent-work` already exists as a real directory or file, which would mean both
-locations hold state of their own; `agent-work` is a symlink pointing somewhere
-else or dangling; `agent` or `/var/lib/pi/.pi` is a symlink, not a directory, or
-owned by someone other than `pi`. Two trees that both hold state are a human
-decision — the script never guesses which one is authoritative and never merges
-them.
+--json` as `pi`, and only an empty JSON array means "no session": a populated
+array is reported, and so are malformed or non-array output, a `nono` that cannot
+be run, a probe that cannot be run as `pi`, and an answer that cannot be read
+back); `agent-work` already exists as a real directory or file, which would mean
+both locations hold state of their own; `agent-work` is a symlink pointing
+somewhere else or dangling; `agent` or `/var/lib/pi/.pi` is a symlink, not a
+directory, or owned by someone other than `pi`. Two trees that both hold state are
+a human decision — the script never guesses which one is authoritative and never
+merges them.
 
 The session probe is a snapshot taken just before the link is created, not a
 lock, so do not start a session of the stack between the two commands above.
