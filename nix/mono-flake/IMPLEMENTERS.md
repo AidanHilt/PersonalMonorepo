@@ -197,7 +197,10 @@ Set by `modules/roles/universal/_personal-monorepo-constants.nix`
 `modules/roles/universal/development-machine.nix`) and directly by
 `modules/roles/darwin/personal.nix`. The scripts referenced throughout
 this doc require it (via the `nix/scripts` `env-checks` lib's
-`require_monorepo`).
+`require_monorepo`). `finish-setup` — a `nix/scripts` leaf
+(`scripts/finish-setup`) that `modules/roles/darwin/_guided-setup.nix`
+installs from the `scripts` input — uses it for its `git pull` and its
+`darwin-rebuild switch --flake <location>/nix/mono-flake`.
 
 ### The `pi` user
 

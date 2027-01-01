@@ -85,9 +85,11 @@ the GitHub flake reference
 `github:AidanHilt/PersonalMonorepo/<branch>?dir=nix/mono-flake`, where
 `<branch>` is the script's first argument, defaulting to `main` (the same
 branch used to list hostnames). Afterwards, open a new terminal and run
-`finish-setup` (installed by `modules/roles/darwin/_guided-setup.nix`) to
-set up your Firefox profile, agenix secrets, and an rclone sync of a
-couple of personal directories.
+`finish-setup` to set up your Firefox profile, agenix secrets, and an
+rclone sync of a couple of personal directories. The script lives in
+`nix/scripts` (`scripts/finish-setup`), and
+`modules/roles/darwin/_guided-setup.nix` installs it from the `scripts`
+flake input.
 
 **Known issues** (see [IMPROVEMENTS.md](IMPROVEMENTS.md) for the full
 list and more detail):

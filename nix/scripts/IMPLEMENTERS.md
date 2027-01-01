@@ -1131,7 +1131,10 @@ it:
   release/versioning meaning.
 - `x86_64-darwin` is excluded from the flake's systems; scripts should
   still be written to work on both Linux and macOS (the other darwin
-  variant).
+  variant). A script that only works on macOS (`finish-setup`,
+  `linux-builder-clean`) is still built and shellchecked for every system,
+  so it can be installed from `inputs.scripts.packages.${pkgs.system}` on
+  `aarch64-darwin` hosts only.
 - Scripts that only work in a specific environment (e.g. the agent
   sandbox, NixOS hosts) should document that constraint in their own
   `README.md`.
