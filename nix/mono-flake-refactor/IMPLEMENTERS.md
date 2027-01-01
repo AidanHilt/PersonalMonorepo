@@ -257,6 +257,20 @@ that same pair. Branch and flake directory are rejected if they contain
 anything outside `A-Za-z0-9._/-`. The script assumes `/usr/bin/jq` exists in
 the VM and does not install it.
 
+Setting `DARWIN_INSTALL_UTM_RUN_ID` opts the installer into UTM test-run mode,
+which is refused for any flake directory other than `nix/mono-flake-refactor`:
+after a successful rebuild it clones or reuses `/Users/test/PersonalMonorepo` at
+the selected branch, then `exec`s the test-only `utm-test-finish` wrapper
+(`modules/test-configs/utm-test-finish.nix`) in the same Terminal instead of
+printing the "run finish-setup" reminder. The wrapper runs
+`finish-setup --no-reboot` and records `phase`, `finish-setup.log` and an
+atomic `finish-setup.ok` marker under `/Users/test/utm-test-runs/<run-id>` once
+that command exits successfully, which is the whole meaning of the marker. The
+guest-side workflow — template preparation, public keys, Remote Login, the
+interactive boundaries and the monitoring paths — is
+[docs/UTM-TESTING.md](docs/UTM-TESTING.md); `finish-setup`'s `--no-reboot` flag
+is documented in that `nix/scripts` leaf's own README.
+
 ### comin (GitOps auto-update)
 
 `modules/roles/nixos/server/gitops-updater.nix` (imported by

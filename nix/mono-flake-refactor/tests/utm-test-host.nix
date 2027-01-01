@@ -25,6 +25,16 @@ let
       value = homeManagerUser.programs.git.settings.safe.directory;
     in
     if builtins.isList value then value else [ value ];
+
+  authorizedKeys = hostConfig.users.users.${username}.openssh.authorizedKeys.keys;
+
+  hasKey = suffix: lib.any (key: lib.hasInfix suffix key) authorizedKeys;
+
+  isFinishWrapper =
+    package:
+    (package.pname or null) == "utm-test-finish" || (package.name or null) == "utm-test-finish";
+
+  managedEtc = builtins.attrNames hostConfig.environment.etc;
 in
 {
   problems =
@@ -54,9 +64,27 @@ in
     ++ check "git trusts the test user's checkout" true (
       builtins.elem "/Users/${username}/PersonalMonorepo" gitSafeDirectories
     )
+    ++ check "Hyperion's public key authorizes the test user" true (hasKey "aidan@hyperion")
+    ++ check "Big Boy Desktop's public key authorizes the test user" true (
+      hasKey "aidan@big-boi-desktop"
+    )
+    ++ check "nix-darwin leaves the system sshd config alone" false (
+      builtins.hasAttr "ssh/sshd_config" hostConfig.environment.etc
+    )
+    ++ check "nix-darwin supplies sshd drop-ins" true (
+      builtins.any (lib.hasPrefix "ssh/sshd_config.d/") managedEtc
+    )
+    ++ check "the UTM finish wrapper is installed" true (
+      lib.any isFinishWrapper hostConfig.environment.systemPackages
+    )
     ++ check "the system package list evaluates" true (
       builtins.all (package: package != null) hostConfig.environment.systemPackages
     );
+
+  wrapper =
+    lib.findFirst isFinishWrapper
+      (throw "utm-test-host: machines/aarch64-darwin/${hostName} installs no utm-test-finish wrapper")
+      hostConfig.environment.systemPackages;
 
   cases = [
     "identity"
@@ -64,5 +92,7 @@ in
     "linux-builder"
     "home-manager"
     "system-packages"
+    "ssh-access"
+    "finish-wrapper"
   ];
 }

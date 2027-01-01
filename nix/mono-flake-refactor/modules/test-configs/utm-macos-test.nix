@@ -17,6 +17,7 @@ in
 {
   imports = [
     ../roles/darwin/hosts.nix
+    ./utm-test-finish.nix
   ];
 
   environment = {

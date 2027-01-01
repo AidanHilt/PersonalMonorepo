@@ -58,17 +58,29 @@ directly with `nix build .#checks.<system>.<name>`:
   `utm-test-host` fixture's dry runs; the interactive flow still ends in a
   `darwin-rebuild` switch, which belongs to a real machine.
 - `utm-test-host` — asserts the `utm-macos-test` host evaluates to what the VM
-  test needs, then drives `darwin-install.sh` in dry-run mode. The assertions
+  test needs, then drives `darwin-install.sh` in dry-run mode and the test-only
+  `utm-test-finish` wrapper against a stubbed `finish-setup`. The assertions
   (`tests/utm-test-host.nix`) run in evaluation: hostname, primary user, Home
   Manager wired to `test`, no `age.secrets`, no rclone agents, no SMB map,
   `nix.linux-builder` off with no GC daemon, the retained Home Manager modules,
-  the git checkout path, and a fully evaluated `environment.systemPackages`.
+  the git checkout path, the Hyperion and Big Boy Desktop public keys on the
+  test user, nix-darwin leaving `/etc/ssh/sshd_config` alone while supplying
+  `sshd_config.d` drop-ins (Remote Login stays the template's own server), the
+  installed wrapper, and a fully evaluated `environment.systemPackages`.
   The dry runs (`DARWIN_INSTALL_DRY_RUN=1`, a mock `curl` that pins the GitHub
   API URL it is asked for, and `pkgs.jq`) cover the default
   `nix/mono-flake`/`main` reference, an explicit branch, the
   `nix/mono-flake-refactor` override with a slash-containing branch, and
-  rejection of a branch or flake directory that would corrupt the URL. Nothing
-  is installed, fetched from GitHub, synced or activated.
+  rejection of a branch or flake directory that would corrupt the URL; with
+  `DARWIN_INSTALL_UTM_RUN_ID` set they also cover a fresh checkout, an invalid
+  run id, the wrong flake directory, a non-checkout path, a checkout on another
+  branch (both via `pkgs.git`), and a matching checkout to reuse. The wrapper
+  then runs against a stubbed `finish-setup`: success (marker, phase, log,
+  `--no-reboot`, no stray files), failure (exit status propagated, no marker, a
+  stale marker from an earlier run removed), an invalid run id, and a missing
+  checkout. Nothing is installed, fetched from GitHub, synced or activated, and
+  no VM, SSH connection or GUI is involved — see
+  [UTM-TESTING.md](UTM-TESTING.md).
 - `lua-config` — `stylua --check` plus `luacheck --no-color` over
   `modules/home-manager/config-files`, which today holds only
   `hammerspoon-init.lua`. Nothing else in this flake (or `nix/scripts`) lints

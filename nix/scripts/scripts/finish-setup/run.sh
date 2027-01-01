@@ -6,8 +6,12 @@
 
 set -euo pipefail
 
+NO_REBOOT=false
+
 args_description "Finish setting up a freshly installed Mac: agenix secrets, an rclone sync, wallpaper, login items, Firefox and a reboot."
 args_example "$(basename "$0")"
+args_example "$(basename "$0") --no-reboot"
+args_flag "" "--no-reboot" NO_REBOOT "Leave the machine running instead of prompting for a reboot"
 
 args_parse "$@" || {
   rc=$?
@@ -70,7 +74,9 @@ sleep 2
 open -a "Firefox" || true
 sleep 3
 
-if get_confirmation "🔄 Would you like to reboot now?"; then
+if [[ "$NO_REBOOT" == true ]]; then
+  echo "✨ Setup complete! Reboot skipped, the machine keeps running."
+elif get_confirmation "🔄 Would you like to reboot now?"; then
   echo "Rebooting in 5 seconds... Press Ctrl+C to cancel."
   sleep 5
   sudo reboot
