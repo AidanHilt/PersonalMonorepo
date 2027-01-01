@@ -16,16 +16,6 @@ let
     machine-config.rcloneSync.atilsConfigDir
       or "${machine-config.userBase}/${machine-config.username}/.atils";
 
-  windowsDocumentsDir =
-    machine-config.rcloneSync.windowsDocumentsDir or "/mnt/d/Users/aidan/Documents";
-  windowsHomeDir =
-    if machine-config ? rcloneSync.windowsHomeDirDir then
-      machine-config.rcloneSync.windowsHomeDir
-    else
-      "/mnt/d/Users/aidan";
-  windowsGHubConfigDir =
-    machine-config.rcloneSync.windowsGHubConfigDir or "${windowsHomeDir}/AppData/local/LGHUB";
-
   syncAtilsConfigDir = pkgs.writeShellScriptBin "sync-atils-config" ''
     rclone bisync drive:Atils $ATILS_CONFIG_DIRECTORY/contexts --drive-skip-gdocs --resilient --create-empty-src-dirs --fix-case --slow-hash-sync-only --resync
   '';
@@ -38,54 +28,18 @@ let
     rclone bisync drive:KeePass $KEEPASS_DIR --drive-skip-gdocs --resilient --create-empty-src-dirs --fix-case --slow-hash-sync-only --resync
   '';
 
-  syncDocuments = pkgs.writeShellScriptBin "sync-documents" ''
-    rclone sync $WINDOWS_DOCUMENTS_DIR drive:Documents --drive-skip-gdocs --create-empty-src-dirs --fix-case
+  syncDownloadAll = pkgs.writeShellScriptBin "sync-download-all" ''
+    mkdir $WALLPAPER_DIR
+    mkdir $KEEPASS_DIR
+
+    sync-wallpapers
+    sync-keepass
   '';
-
-  syncGHub = pkgs.writeShellScriptBin "sync-g-hub" ''
-    rclone sync $WINDOWS_GHUB_CONFIG_DIR drive:GHUB-Windows--drive-skip-gdocs --create-empty-src-dirs --fix-case
-  '';
-
-  wsl = machine-config.configSwitches.wsl or false;
-
-  wslScripts =
-    if wsl then
-      [
-        syncDocuments
-        syncGHub
-      ]
-    else
-      [ ];
-
-  syncDownloadAll =
-    if wsl then
-      pkgs.writeShellScriptBin "sync-download-all" ''
-        mkdir $WALLPAPER_DIR
-        mkdir $KEEPASS_DIR
-        mkdir $WINDOWS_GHUB_CONFIG_DIR
-
-        sync-wallpapers
-        sync-keepass
-        sync-documents
-        sync-g-hub
-      ''
-    else
-      pkgs.writeShellScriptBin "sync-download-all" ''
-        mkdir $WALLPAPER_DIR
-        mkdir $KEEPASS_DIR
-
-        sync-wallpapers
-        sync-keepass
-      '';
 in
 
 {
   inherit wallpaperDir;
   inherit keePassDir;
-
-  inherit windowsDocumentsDir;
-  inherit windowsHomeDir;
-  inherit windowsGHubConfigDir;
 
   inherit syncAtilsConfigDir;
 
@@ -97,44 +51,16 @@ in
     rclone bisync drive:KeePass $KEEPASS_DIR --drive-skip-gdocs --resilient --create-empty-src-dirs --fix-case --slow-hash-sync-only --resync
   '';
 
-  syncDocuments = pkgs.writeShellScriptBin "sync-documents" ''
-    rclone sync $WINDOWS_DOCUMENTS_DIR drive:Documents --drive-skip-gdocs --create-empty-src-dirs --fix-case
+  syncDownloadAll = pkgs.writeShellScriptBin "sync-download-all" ''
+    mkdir $WALLPAPER_DIR
+    mkdir $KEEPASS_DIR
+
+    sync-wallpapers
+    sync-keepass
   '';
-
-  syncGHub = pkgs.writeShellScriptBin "sync-g-hub" ''
-    rclone sync $WINDOWS_GHUB_CONFIG_DIR drive:GHUB-Windows--drive-skip-gdocs --create-empty-src-dirs --fix-case
-  '';
-
-  inherit wsl;
-
-  inherit wslScripts;
-
-  syncDownloadAll =
-    if wsl then
-      pkgs.writeShellScriptBin "sync-download-all" ''
-        mkdir $WALLPAPER_DIR
-        mkdir $KEEPASS_DIR
-        mkdir $WINDOWS_GHUB_CONFIG_DIR
-
-        sync-wallpapers
-        sync-keepass
-        sync-documents
-        sync-g-hub
-      ''
-    else
-      pkgs.writeShellScriptBin "sync-download-all" ''
-        mkdir $WALLPAPER_DIR
-        mkdir $KEEPASS_DIR
-
-        sync-wallpapers
-        sync-keepass
-      '';
 
   environmentVariables = {
     WALLPAPER_DIR = wallpaperDir;
     KEEPASS_DIR = keePassDir;
-    WINDOWS_DOCUMENTS_DIR = (lib.mkIf wsl) windowsDocumentsDir;
-    WINDOWS_GHUB_CONFIG_DIR = (lib.mkIf wsl) windowsGHubConfigDir;
   };
-
 }

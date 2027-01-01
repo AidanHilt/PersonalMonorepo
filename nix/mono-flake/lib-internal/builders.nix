@@ -29,7 +29,6 @@ let
       platformModules =
         if moduleType == "nixosModules" then
           [
-            inputs.wsl.nixosModules.wsl
             inputs.disko.nixosModules.disko
             inputs.nixos-lima.nixosModules.lima
           ]

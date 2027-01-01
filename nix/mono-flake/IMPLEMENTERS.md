@@ -65,7 +65,7 @@ discovers and builds every host.
   otherwise `nixpkgs.lib.nixosSystem`. Every host always gets
   `home-manager`, `agenix` and `comin`'s module, plus
   `nixpkgs.pkgs = pkgsFor.<system>`; NixOS hosts (anything not
-  `aarch64-darwin`) additionally get the `wsl`, `disko` and `nixos-lima`
+  `aarch64-darwin`) additionally get the `disko` and `nixos-lima`
   modules, whether or not the host actually uses them.
 - `specialArgs` passed to every host module: `machine-config` (see
   below), `inputs`, `globals`, `machineDir = "<system>/<name>"` (used
@@ -349,6 +349,13 @@ see `nix/scripts/IMPLEMENTERS.md`).
   before): there is no script for this. Add an entry (name +
   `publicKeys`) to `secrets/secrets.nix` by hand, then run
   `agenix -e <file>.age` from `nix/mono-flake/secrets/`.
+- **Removed recipients keep access until a rekey.** Dropping a recipient
+  from `secrets/secrets.nix` only changes which keys future encryptions
+  use: every existing `*.age` file stays encrypted to the recipients it
+  already had, and repository history keeps the older ciphertext. The
+  former WSL recipients are in exactly that state after WSL support was
+  removed; revoking them requires a human-authorized `agenix -r` rekey
+  (see IMPROVEMENTS.md, "Secrets").
 - Don't confuse this with `app-creator-add-secret` (`nix/scripts`) —
   that script adds a secret to the Kubernetes `vault-config` Helm chart,
   which is unrelated to agenix/`secrets.nix`.

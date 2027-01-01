@@ -74,6 +74,14 @@ specification.
   `nix/mono-flake/secrets/`. Only adding a host's key and rekeying the
   existing files is scripted (`nixos-key-retrieval`). Improve the tooling
   so creating a secret is one command.
+- **WSL recipients outlive the removed WSL host.** The WSL machine and its
+  keys are gone from `secrets/secrets.nix`, but `agenix -r` has not been
+  run: every `*.age` file under `secrets/` is still encrypted to
+  `wsl-user` and `wsl-system`, so the old WSL install can still decrypt
+  all of them, and repository history keeps that ciphertext either way.
+  Revoking that access is a human-authorized rekey of every secret
+  (`agenix -r` from `nix/mono-flake/secrets/`), together with a decision
+  on whether the old WSL keypair should be considered burned.
 
 ## Kubeconfig provisioning
 
@@ -104,11 +112,11 @@ specification.
   invocations are spelled out in three places:
   `modules/roles/universal/_rclone-constants.nix` builds the interactive
   wrappers (`sync-atils-config`, `sync-wallpapers`, `sync-keepass`,
-  `sync-documents`, `sync-g-hub`, `sync-download-all`) with
+  `sync-download-all`) with
   `writeShellScriptBin`, and defines several of them twice — once in `let`,
   once in the returned attribute set;
   `modules/roles/nixos/rclone.nix` repeats them inline as systemd oneshot
-  services with 5- and 30-minute timers, running as root;
+  services with 5-minute timers, running as root;
   `modules/roles/darwin/rclone.nix` repeats them again as launchd agents
   calling rclone directly. Per-remit settings (remote, local directory,
   flag set) therefore live three times, and the copies have already drifted:

@@ -12,17 +12,14 @@ let
 in
 
 {
-  environment.systemPackages =
-    with constants;
-    [
-      syncAtilsConfigDir
-      syncDownloadAll
-      syncKeepass
-      syncWallpapers
+  environment.systemPackages = with constants; [
+    syncAtilsConfigDir
+    syncDownloadAll
+    syncKeepass
+    syncWallpapers
 
-      pkgs.rclone
-    ]
-    ++ wslScripts;
+    pkgs.rclone
+  ];
 
   environment.variables = constants.environmentVariables;
 
