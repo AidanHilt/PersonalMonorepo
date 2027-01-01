@@ -21,6 +21,7 @@ let
         inherit
           pkgs
           lib
+          inputs
           root
           hostReport
           monoLib
@@ -72,6 +73,10 @@ let
 
         shared-groups-integration = sharedGroupCheck "shared-groups-integration-check" (
           import ./shared-groups-integration.nix context
+        );
+
+        migrated-foundation = sharedGroupCheck "migrated-foundation-check" (
+          import ./migrated-foundation.nix context
         );
       };
 
