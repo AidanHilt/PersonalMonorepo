@@ -29,8 +29,12 @@ namespace — see "The internal library namespace" below.
   overlay sets, `pkgsFor`/`extraPkgsFor`, `buildAllConfigs`, and the
   `checks` wiring into `checks/`.
 - `checks/` — one file per per-system check, plus `snippets.nix` (see
-  "Checks" below).
-- `tests/` — the shared-group fixtures (see "Shared groups" above).
+  [docs/CHECKS.md](docs/CHECKS.md)).
+- `docs/` — implementation documentation split out of this file once it grew
+  past the size limit (see [docs/CHECKS.md](docs/CHECKS.md)).
+- `tests/` — evaluation-time fixtures rendered into a build output by a
+  `checks/*.nix` fixture: the shared-group cases (see "Shared groups" above)
+  and the `utm-macos-test` host assertions.
 - `machines/<system>/<name>/` — per-host configuration. A directory only
   becomes a host if it has a `configuration.nix` (that's the entire
   discovery rule — see "How it works").
@@ -44,6 +48,8 @@ namespace — see "The internal library namespace" below.
     directly.
   - `modules/shared-values` — shared `machine-config` fragments (see
     "Values / machine-config merge" below).
+  - `modules/test-configs` — modules only the VM test host imports (see
+    "The `utm-macos-test` host" below).
   - `modules/packages/` — tools this flake packages itself as plain
     `callPackage`-able derivations, for tools nixpkgs doesn't (or doesn't yet)
     carry. Every regular `.nix` file here is exposed automatically as
@@ -208,6 +214,35 @@ reached as `monoLib.*` in `flake/outputs.nix`, host and home-manager modules as 
   `modules/home-manager/modules/hammerspoon.nix`) and is tuned via the `TUNING`
   table at the top of that file — see the README's "Accelerated
   arrow-key repeat" note for the one-time Accessibility grant.
+
+### The `utm-macos-test` host
+
+`machines/aarch64-darwin/utm-macos-test` is the VM test host: a clean macOS
+user `test`, bootstrapped from `nix/mono-flake-refactor` on a branch, to
+exercise a personal-Mac configuration without a second physical machine. It
+imports `darwin-universal.nix`, `roles/universal/ttrpgs.nix` and
+`modules/test-configs/utm-macos-test.nix`, which reproduces what
+`roles/darwin/personal.nix`, `roles/universal/development-machine.nix`,
+`roles/universal/personal-development.nix` and
+`roles/universal/kubernetes-admin.nix` give hyperion, minus everything that
+needs agenix: no `age.secrets` at all (so no `_smb-mount.nix`, no `rclone.nix`,
+no `github-token`, `llama-server-key` or `kubeconfig`), no `sync-kubeconfig`,
+no `nix.extraOptions` include, and no `nix.linux-builder` or its GC daemon.
+`trusted-users` names `machine-config.username` rather than `aidan`, and the
+host's `home.nix` re-points `programs.git.settings.safe.directory` at
+`/Users/test/PersonalMonorepo`, because `modules/home-manager/modules/git.nix`
+hardcodes the Linux checkout. The casks, dock apps and Home Manager modules
+otherwise match hyperion. The test host deliberately duplicates rather than
+imports the live personal roles, so the ongoing side-by-side migration and
+`personal.nix` stay untouched.
+
+Install it with `bash installer <branch> nix/mono-flake-refactor` and select
+`utm-macos-test`: the first positional argument is the branch (`main` by
+default), the second is the flake directory (`nix/mono-flake` by default), and
+the GitHub host listing and the `darwin-rebuild` reference are both built from
+that same pair. Branch and flake directory are rejected if they contain
+anything outside `A-Za-z0-9._/-`. The script assumes `/usr/bin/jq` exists in
+the VM and does not install it.
 
 ### comin (GitOps auto-update)
 
@@ -590,132 +625,19 @@ generated/derived state in this flake beyond what's described above.
 path at or below this flake's root is validated by building that aggregate
 instead of the legacy per-file lint/build checks.
 
-The aggregate is the `agent-validate` **attribute**, pointing at the
-`aggregate-check` **derivation**. The attribute name is fixed by the
-contract; the derivation name is deliberately different (the same convention
-as `nix/scripts` and `nix/agentic-ai-stack`) so it is never confused with the
-`agent-validate` script package from the scripts flake. It is an
-empty-marker `runCommand` whose `buildInputs` are every fixture below, so
-`nix build .#checks.<system>.agent-validate` builds — and thereby validates —
-all of them.
-
 `checks/default.nix` is `mkChecksForSystem`: it builds the per-system context
-(`pkgs`, `lib`, this flake's root path, `hostReport`, `monoLib`, `allConfigs`,
-the shared-group module, and the two `snippets.nix` extras) and hands it to one
-file per fixture. `checks/snippets.nix` slices the embedded `staging-rke2.nix`
-bodies back out for the two `staging-*` fixtures.
+and hands it to one file per fixture. Every fixture is also exposed under its
+own attribute, so one can be debugged directly with
+`nix build .#checks.<system>.<name>`.
 
-Every fixture is also exposed under its own attribute, so one can be debugged
-directly with `nix build .#checks.<system>.<name>`:
-
-- `host-evaluation` — forces evaluation of EVERY entry in
-  `nixosConfigurations` and `darwinConfigurations` and writes a JSON report
-  (`$out/hosts.json`) keyed by hostname whose values are each host's
-  `config.system.build.toplevel.name`. Reading `.name` is what forces the
-  host's complete module evaluation (option fixpoint, every imported module,
-  every package reference), and a derivation's `name` is a plain string
-  rather than a store path, so no host's toplevel output enters the build
-  graph. In other words: every host is evaluated, no host is built.
-- `library-namespace` — evaluates the assembled `monoLib` (see "The internal
-  library namespace" above) and asserts, for every host, that both its
-  system modules and each of its home-manager users received `monoLib` with
-  the full discovered part set, that both still see `lib`'s core nixpkgs
-  helpers with no flake-injected `mono` attribute, and that home-manager
-  users still see their own `lib.hm`. It re-evaluates each host through the
-  module system's own `extendModules` with a probe module and a
-  `home-manager.sharedModules` entry, so the probe reads the real
-  `specialArgs` and `home-manager.extraSpecialArgs` wiring rather than a
-  re-declared copy of it; that costs an evaluation per host, never a build,
-  and needs no live host. The part names are asserted against a literal list,
-  so a part that stops being discovered, a stray file that becomes one, or a
-  resurrected dead helper fails here. On mismatch the check `throw`s with the
-  offending host and attribute, so the failure names itself instead of being a
-  bare derivation failure. Otherwise it writes a JSON report (`$out`) of the
-  discovered parts and the host names.
-- `statix` — `statix check` over the complete mono-flake Nix source tree, not
-  just the files a change happens to touch. The scaffolding templates are
-  `nix/scripts` files, not mono-flake ones, so nothing here is excluded.
-- `darwin-install-sh` — `bash -n` plus `shellcheck --shell=bash
-  --severity=error` on `darwin-install.sh`, which has no other automated
-  coverage. Coverage is deliberately limited: the script is `bash` and stays
-  within what the Bash 3.2 that ships with macOS supports, so no zsh-specific
-  codes are excluded any more. Only error-severity findings gate, and
-  warning/style-level advice is not enforced. No behavioural test drives the
-  script — hostname discovery hits the GitHub API and the flow ends in a
-  `darwin-rebuild` switch, so exercising it end to end belongs to a real
-  machine, not to this check (see [IMPROVEMENTS.md](IMPROVEMENTS.md)'s
-  "Darwin install flow").
-- `lua-config` — `stylua --check` plus `luacheck --no-color` over
-  `modules/home-manager/config-files`, which today holds only
-  `hammerspoon-init.lua`. Nothing else in this flake (or `nix/scripts`) lints
-  Lua, and because the file is flake-owned, `agent-validate` suppresses its
-  legacy `luacheck` check entirely — this fixture is what replaces it.
-  `stylua --check` is read-only on purpose: reformatting is the `lua`
-  `FORMAT` profile's job in `nix/scripts`' `agent-format`, so a stale
-  formatting here fails the check rather than being silently rewritten. The
-  `.luacheckrc` at this flake's root configures luacheck: it selects
-  `std = "lua54"`, pins `max_line_length = 120` to match the `column_width`
-  stylua is given here (so the two tools cannot disagree about line length),
-  and declares the Hammerspoon-injected `hs` global read-only for the one file
-  that needs it. `stylua.toml`, alongside it, is what supplies that
-  `column_width` and the rest of the formatter profile (`indent_type =
-  "Spaces"`, `indent_width = 2`) — without it stylua would fall back to its
-  tab-indented defaults, which is the same file the `lua` `FORMAT` profile in
-  `nix/scripts`' `agent-format` picks up. Keep it tracked: it is what makes the
-  fixture and the formatter agree.
-- `staging-application-health` — runs the staging cluster's ArgoCD
-  `Application` health customization against stub Applications: an annotated
-  child's reported health reaches its parent, an unannotated one reports
-  `Healthy` and keeps its own status. The body is Lua embedded in the
-  bootstrap-manifest string in
-  `modules/roles/nixos/server/staging-rke2.nix`, so nothing else in this flake
-  (or `nix/scripts`) would ever run it; `checks/snippets.nix`'s
-  `stagingApplicationHealthLua` slices it back out between the
-  `application-health: begin`/`end` comment markers that file carries. The
-  indentation of the manifest is left in place, since Lua ignores it — that is
-  also why the whole body is indented to the YAML block's column in that file.
-- `staging-rke2-helper-status` — runs the staging cluster's helper `status`
-  classification, which `nix/scripts`' `staging-cluster-teardown` asks before a
-  kubeconfig or its backup gate: `absent` (server not up, no leftover rke2
-  process, neither data directory present), `present` (server up, or on its way
-  up or down), `incomplete` (everything else). The body is shell embedded in the
-  helper script in `modules/roles/nixos/server/staging-rke2.nix`, where nothing
-  else in this flake (or `nix/scripts`) would ever run it; `checks/snippets.nix`'s
-  `stagingRke2HelperStatus` slices it back out between the `rke2-status:
-  begin`/`end` comment markers, and the fixture runs it against stub
-  `systemctl`/`pgrep` binaries and fixture directories. It takes its service
-  name, both data-directory paths and its `pgrep` as arguments for exactly that
-  reason. The one case a Nix build has and the host's root run does not — a
-  directory this user may not search — is skipped where the lock does not hold.
-- `shared-groups-system` and `shared-groups-integration` — evaluate the
-  shared-group foundation (`tests/`, see "Shared groups" above) and report the
-  case names each exercised. Every case
-  is an in-evaluation module-system assertion, so a failing case `throw`s with
-  the case name and the expected and actual values instead of surfacing as a
-  bare derivation failure; no host is built and nothing is deployed. Home
-  Manager cases run inside a real `nixosSystem` and a real `darwinSystem` with
-  option checking left on. A genuine indirect cycle between a role's activation
-  and its own group cannot be evaluated without aborting the whole evaluation,
-  so the cyclic designs are covered by their supported alternatives only.
-- `migrated-home` — evaluates the migrated Home Manager roles (see "Migrated
-  Home Manager roles" above) in a real `nixosSystem` and a real
-  `darwinSystem` with option checking left on, compares each role with the old
-  module it replaces, and runs the `updateConfig` activation block against a
-  temporary home: an absent file is seeded, an existing one is preserved, and a
-  dry run writes nothing.
-- `helmfmt` — `pkgs.local.helmfmt`. Only the hosts that install the
-  `personal-development` role realize it, so this fixture is what actually
-  fetches the pinned upstream release tarball, and therefore what verifies its
-  per-system hash. Those checksums are upstream's own published release
-  checksums, re-fetched whenever `version` in `modules/packages/helmfmt.nix` is
-  bumped.
-
-These are explicit fixtures, not a discovery framework: adding a check means
-adding `checks/<name>.nix` and an attribute to `fixtureChecks` in
-`checks/default.nix`. Every fixture touches
-`$out` only on success, so a failing tool fails the check, and the aggregate
-stays lazy/acyclic because `fixtureChecks` never references `checks` or
-`aggregate-check`.
+The aggregate's own definition, the wiring, and what each fixture asserts are
+documented in [docs/CHECKS.md](docs/CHECKS.md) — `host-evaluation`,
+`library-namespace`, `statix`, `darwin-install-sh`, `utm-test-host`,
+`lua-config`, the two `staging-*` fixtures, the two `shared-groups-*` fixtures,
+`migrated-home` and `helmfmt`. Adding one means a `checks/<name>.nix` file plus
+an attribute in `checks/default.nix`'s `fixtureChecks`; every fixture touches
+`$out` only on success, and the aggregate stays lazy/acyclic because
+`fixtureChecks` never references `checks` or `aggregate-check`.
 
 ## Gotchas
 

@@ -54,6 +54,8 @@ let
 
         darwin-install-sh = import ./darwin-install-sh.nix context;
 
+        utm-test-host = import ./utm-test-host.nix context;
+
         lua-config = import ./lua-config.nix context;
 
         migrated-home = import ./migrated-home.nix context;

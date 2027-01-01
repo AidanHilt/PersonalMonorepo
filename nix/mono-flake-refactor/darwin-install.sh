@@ -1,22 +1,44 @@
 #!/usr/bin/env bash
 set -e
 
-if [ ! -d /nix ]; then
-  curl --proto '=https' --tlsv1.2 -sSf -L https://nixos.org/nix/install | sh -s -- --daemon
-fi
-
-if [ ! -d /opt/homebrew ]; then
-  /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-fi
+curl_bin="${DARWIN_INSTALL_CURL:-/usr/bin/curl}"
+jq_bin="${DARWIN_INSTALL_JQ:-/usr/bin/jq}"
+dry_run="${DARWIN_INSTALL_DRY_RUN:-0}"
 
 repo_owner="AidanHilt"
 repo_name="PersonalMonorepo"
-flake_dir="nix/mono-flake"
-hosts_path="$flake_dir/machines/aarch64-darwin"
 branch="${1:-main}"
+flake_dir="${2:-nix/mono-flake}"
+hosts_path="$flake_dir/machines/aarch64-darwin"
 
-hostnames_raw=$(/usr/bin/curl -fsS "https://api.github.com/repos/$repo_owner/$repo_name/contents/$hosts_path?ref=$branch" |
-  /usr/bin/jq -r 'if type != "array" then error("unexpected GitHub API response") else .[] | select(.type=="dir") | .name end') || {
+is_valid_ref() {
+  case "$1" in
+  '' | -* | . | .. | /* | */ | *..* | *[!A-Za-z0-9._/-]*) return 1 ;;
+  esac
+}
+
+if ! is_valid_ref "$flake_dir"; then
+  echo "Error: invalid flake directory '$flake_dir'" >&2
+  exit 1
+fi
+
+if ! is_valid_ref "$branch"; then
+  echo "Error: invalid branch '$branch'" >&2
+  exit 1
+fi
+
+if [ "$dry_run" != "1" ]; then
+  if [ ! -d /nix ]; then
+    "$curl_bin" --proto '=https' --tlsv1.2 -sSf -L https://nixos.org/nix/install | sh -s -- --daemon
+  fi
+
+  if [ ! -d /opt/homebrew ]; then
+    /bin/bash -c "$("$curl_bin" -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+  fi
+fi
+
+hostnames_raw=$("$curl_bin" -fsS "https://api.github.com/repos/$repo_owner/$repo_name/contents/$hosts_path?ref=$branch" |
+  "$jq_bin" -r 'if type != "array" then error("unexpected GitHub API response") else .[] | select(.type=="dir") | .name end') || {
   echo "Error: failed to fetch repository contents from GitHub" >&2
   exit 1
 }
@@ -68,6 +90,13 @@ done
 
 printf '\nYou selected: %s\n' "$selected_hostname"
 
+flake_ref="github:$repo_owner/$repo_name/$branch?dir=$flake_dir#$selected_hostname"
+
+if [ "$dry_run" = "1" ]; then
+  printf 'flake dir: %s\nbranch: %s\nhost: %s\nreference: %s\n' "$flake_dir" "$branch" "$selected_hostname" "$flake_ref"
+  exit 0
+fi
+
 if [ -f /etc/auto_master ]; then
   /usr/bin/sudo /bin/mv /etc/auto_master /etc/auto_master.before-nix-darwin
 fi
@@ -80,6 +109,6 @@ if [ ! -f "$HOME/Library/Application Support/Firefox/profiles.ini" ]; then
   /usr/bin/touch "$HOME/Library/Application Support/Firefox/profiles.ini"
 fi
 
-/usr/bin/sudo /nix/var/nix/profiles/default/bin/nix run nix-darwin#darwin-rebuild -- switch --flake "github:$repo_owner/$repo_name/$branch?dir=$flake_dir#$selected_hostname"
+/usr/bin/sudo /nix/var/nix/profiles/default/bin/nix run nix-darwin#darwin-rebuild -- switch --flake "$flake_ref"
 
 echo "Open a new terminal and run 'finish-setup' to finalize the setup"
