@@ -8,7 +8,7 @@
     nixpkgs-unstable.url = "github:NixOS/nixpkgs/nixos-unstable";
 
     scripts = {
-      url = "github:aidanhilt/PersonalMonorepo/project-lockstep/agent-refactor?dir=nix/scripts";
+      url = "path:../scripts";
       inputs.nixpkgs.follows = "nixpkgs";
     };
 

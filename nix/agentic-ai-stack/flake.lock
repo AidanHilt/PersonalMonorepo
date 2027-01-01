@@ -108,21 +108,14 @@
         ]
       },
       "locked": {
-        "dir": "nix/scripts",
-        "lastModified": 1798699749,
-        "narHash": "sha256-rczk51NsCD8k4sSI+aDCrWwiilWrQ89l2JGV+teeX/c=",
-        "owner": "aidanhilt",
-        "repo": "PersonalMonorepo",
-        "rev": "d80ca5a8afb0fa6c51ef0901b49f28f02b1aff21",
-        "type": "github"
+        "path": "../scripts",
+        "type": "path"
       },
       "original": {
-        "dir": "nix/scripts",
-        "owner": "aidanhilt",
-        "ref": "project-lockstep/agent-refactor",
-        "repo": "PersonalMonorepo",
-        "type": "github"
-      }
+        "path": "../scripts",
+        "type": "path"
+      },
+      "parent": []
     },
     "skills-golang": {
       "flake": false,
