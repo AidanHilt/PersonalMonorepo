@@ -55,6 +55,8 @@ let
 
         lua-config = import ./lua-config.nix context;
 
+        migrated-home = import ./migrated-home.nix context;
+
         staging-application-health = import ./staging-application-health.nix context;
 
         staging-rke2-helper-status = import ./staging-rke2-helper-status.nix context;

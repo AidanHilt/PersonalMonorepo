@@ -460,6 +460,53 @@ home-manager.extraSpecialArgs.sharedGroups = {
 Manager contribution depends on may force `config.machine.<group>` — in
 particular not the `home-manager.users` key — or the two evaluations recurse.
 
+### Migrated Home Manager roles (`modules/home-manager/roles-migrated`)
+
+Side-by-side replacements for `modules/home-manager/modules/*` and the two
+`shared-configs` bundles. No host imports them yet: a host opts in by adding
+these files to `home-manager.sharedModules` and setting `roles.<name>.enable`
+in its `home.nix`, at which point it can drop the old module import. Each role
+is a flat `roles.<name>.enable` in the Home Manager namespace, off by default
+except `universalBase`. `_role.nix` is the shared shape: it registers the role
+with `homeManagerParticipant` (an empty group list when the role reads no
+shared group) and wraps the whole settings attrset in one `lib.mkIf`, so a
+disabled role contributes nothing at all — no option, `home.file` entry or
+activation block survives it.
+
+- `universalBase` — what both old bundles had in common: the vim and zsh
+  configuration, also available standalone as `roles.vim` and `roles.zsh`, plus
+  `programs.home-manager.enable`. It sets no `stateVersion`, username or home
+  directory; hosts keep owning those. Enabling a role whose configuration
+  `universalBase` already provides duplicates its list options (zsh plugins),
+  so a migrated host enables `universalBase` and neither of the two. A
+  bootstrap ISO root that adopts these roles turns `universalBase` off so it
+  gains no programs.
+- `firefox` — reads `roles.firefox.identity.workMachine` for its add-on set and
+  contributes nothing to `identity`. That replaces
+  `machine-config.configSwitches.workMachine`, which the work MacBook never
+  set (`configSwitches.work` instead): the work host sets
+  `machine.identity.workMachine` when it migrates. The Darwin profiles.ini
+  rewrite now hangs off `writeBoundary` rather than the old misspelled
+  `writeBoundry`.
+- `git` — still reads `machine-config.git.{email,username}` with the old
+  fallbacks, until a group carries a git identity.
+- `updateConfig` — off by default, enabled by the applicable non-server hosts
+  in their own migration. Its activation seeds `.atils/update-config.env` with
+  the hostname and the `nix/mono-flake` location through `run install -Dm0644`
+  and only when the file is absent, so a user or update-tool edit survives and
+  a dry run writes nothing. It is deliberately not a `home.file` entry, whose
+  store symlink would be read-only.
+- `hammerspoon`, `keepassxc`, `kubernetes`, `vim`, `vscode`, `zsh` — the old
+  module bodies unchanged, inside the role's guard. The old `vscode.nix`
+  computed a `platformSpecificExtensions` binding it never used; the role keeps
+  the effective extension set rather than starting to apply it.
+
+`checks/migrated-home.nix` (fixture `tests/migrated-home.nix`) evaluates real
+NixOS and Darwin `nixosSystem`/`darwinSystem` configurations with option
+checking on: every role enabled and disabled, both Firefox branches driven
+through the shared group, parity against the old modules, and the update-config
+seed run against absent, edited and dry-run homes.
+
 ## Secrets
 
 `secrets/secrets.nix` defines age recipient groups (lists of SSH public
@@ -650,6 +697,12 @@ directly with `nix build .#checks.<system>.<name>`:
   option checking left on. A genuine indirect cycle between a role's activation
   and its own group cannot be evaluated without aborting the whole evaluation,
   so the cyclic designs are covered by their supported alternatives only.
+- `migrated-home` — evaluates the migrated Home Manager roles (see "Migrated
+  Home Manager roles" above) in a real `nixosSystem` and a real
+  `darwinSystem` with option checking left on, compares each role with the old
+  module it replaces, and runs the `updateConfig` activation block against a
+  temporary home: an absent file is seeded, an existing one is preserved, and a
+  dry run writes nothing.
 - `helmfmt` — `pkgs.local.helmfmt`. Only the hosts that install the
   `personal-development` role realize it, so this fixture is what actually
   fetches the pinned upstream release tarball, and therefore what verifies its
