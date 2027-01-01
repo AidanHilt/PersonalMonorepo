@@ -2,6 +2,8 @@
 
 #include printing-and-output
 #include agent-plan-classify
+#include agent-plan-create-help
+#include agent-plan-create-frontmatter
 
 set -euo pipefail
 
@@ -20,150 +22,6 @@ readonly PLAN_DIR="${AGENT_PLAN_DIR:-/tmp/pi-agent-plans}"
 # nix/agentic-ai-stack/personas/work/agent/subagents-worktrees.json -- that's what
 # actually gives each slot its own worktree.
 MAX_DISPATCH_SLOTS=10
-
-show_help() {
-  # The help text names the plan directory, so it is templated on the value this
-  # run actually uses (PLAN_DIR above) instead of restating the default.
-  local help
-  help="$(
-    cat <<'EOF'
-Usage:
-  agent-plan-create --paths <list> --context <text> --steps <text> --out-of-scope <text> \
-                     [--new-paths <list>] [--style-guide <text>] [--notes <text>] \
-                     [--research <text>] [--tools <comma-list>] \
-                     [--allow-bash <cmd>]... [--model <id>]
-
-Primary mode: writes a self-contained IMPLEMENT-subagent plan file to
-__PLAN_DIR__/IMPLEMENT-<n>.md and prints ONLY that absolute path to
-stdout (status/diagnostics, plus the slot number n on its own line, go to
-stderr). The write is atomic (temporary file in the same directory, then
-rename), so a reader never sees a half-written plan. /tmp is shared with
-the subagent's isolated worktree, so the plan file is readable there even
-though uncommitted repository files are not. Dispatch subagent_type
-IMPLEMENT-n with a short prompt telling it to read the printed path before
-doing anything else, e.g.:
-
-  Read __PLAN_DIR__/IMPLEMENT-<n>.md before doing anything else. It
-  contains your complete implementation plan and validation command.
-
-It also allocates a per-dispatch agent definition: it picks the first free
-slot n in 1..MAX_DISPATCH_SLOTS for which ${agents_dir}/IMPLEMENT-n.md does not
-already exist (agents_dir resolves to
-${PI_CODING_AGENT_DIR:-/var/lib/pi/.pi/agent}/agents -- the persistent
-agent tree this deployment keeps under the pi sandbox user's home, not
-under the invoking user's home), copies the global
-${agents_dir}/IMPLEMENT.md template to ${agents_dir}/IMPLEMENT-n.md, and
-grants that copy permission to run exactly one bash command: plain
-`agent-validate` (no arguments), via an exact-match permission.bash allow
-rule. If the frontmatter rewrite or the plan-file write fails after a slot
-is allocated, that per-dispatch agent definition is removed
-again so the slot is not leaked. `agent-stage --slot <n>` removes both the
-agent definition and the plan file on a successful stage.
-
-  --paths <list>           Required. Space- and/or comma-separated list of
-                            files/directories that will be touched. Every
-                            entry is resolved relative to the CURRENT
-                            WORKING DIRECTORY (or used as-is if absolute),
-                            NOT relative to the repo root, then converted
-                            to a repo-relative path. It is a HARD ERROR
-                            (exit non-zero, before any slot is allocated)
-                            for a --paths entry to not exist on disk --
-                            double-check your cwd if you hit this. Planning
-                            metadata only: it picks the required tools and
-                            is recorded as a repo-relative list in the
-                            generated plan. It is NOT turned into
-                            agent-validate arguments -- the dispatched
-                            subagent runs plain `agent-validate`, which
-                            discovers the actual changed files itself at
-                            run time.
-  --new-paths <list>       Optional. Same comma/space separated syntax as
-                            --paths, also cwd-relative or absolute: paths
-                            the dispatched subagent is expected to CREATE,
-                            so they are not required to exist yet. They
-                            skip --paths' existence check, are converted to
-                            repo-relative paths the same way, and are
-                            recorded in the generated plan as a separate
-                            expected-to-be-created list. Like --paths they
-                            are planning metadata, never agent-validate
-                            arguments. --paths is still required;
-                            --new-paths alone is not sufficient to dispatch.
-  --context <text>         Required. Free text for the "Context" section.
-  --steps <text>           Required. Free text for the "Steps" section.
-  --out-of-scope <text>    Required. Free text for the "Out of scope" section.
-  --style-guide <text>     Optional. Adds a "Style guide" section.
-  --notes <text>           Optional. Adds a "Notes" section.
-  --research <text>        Optional. Adds a "Research" section.
-  --tools <comma-list>     Optional. Extra tool names (besides the ones
-                            inferred from --paths/--new-paths) required on
-                            PATH.
-  --allow-bash <cmd>       Optional, repeatable. An extra exact-match bash
-                            allow rule for the dispatched subagent, on top
-                            of the plain `agent-validate` rule every
-                            dispatch gets. <cmd> is granted verbatim (the
-                            whole command string must match exactly), and
-                            rules are merged into the per-dispatch agent
-                            definition in the order the flags are given --
-                            last match wins, so a specific allow lands after
-                            the template's broader denies. These are
-                            planning metadata: decide the grants while
-                            writing the plan, because there is deliberately
-                            no after-the-fact amendment mode.
-  --model <id>             Optional. Pin the dispatched subagent to <id>
-                            instead of the template's own model. The
-                            template carries `locked: true`, and a locked
-                            agent ignores dispatch-time model overrides,
-                            so the model has to be written into the
-                            per-dispatch definition before pi loads it --
-                            which is all this flag does. <id> is validated
-                            against an explicit allow-list BEFORE any slot
-                            is allocated (a rejected value exits non-zero
-                            with no agent definition and no plan file):
-                            `ollama-cloud/deepseek-v4.1-flash`,
-                            `bbd-local/qwen3.5-35b-a3b`,
-                            `ollama-cloud/glm-5.3-flash` (the work
-                            persona's failover model). Omitting the flag
-                            leaves the template's model and its lock
-                            untouched; giving it rewrites only `.model` in
-                            the per-dispatch definition, so `locked: true`
-                            and every permission rule are kept.
-
-Required-tools handling: the tool list is computed from the file-type
-profiles detected in --paths, plus --tools. Every tool is checked with
-`command -v` in THIS environment (the one the subagent worktree will
-share). If any are missing, they are printed to stderr as a list and the
-command exits non-zero WITHOUT writing a plan file or allocating a slot --
-ask the user to add them to nix/mono-flake (host system packages) and run
-update, then retry.
-
-Unlike the old generated-validate.sh flow, `agent-validate` discovers which
-files to validate AT RUN TIME when the subagent runs it: the dispatched
-subagent is granted exactly plain `agent-validate`, which asks Git for the
-files changed or created since HEAD and validates those. So files the
-subagent creates during the work are covered too -- not just what existed at
-dispatch time -- and the --paths/--new-paths lists never become runtime
-arguments.
-
-Permission grants: the per-dispatch definition is granted exactly plain
-`agent-validate` (no arguments), plus one exact-match bash allow rule per
-`--allow-bash <cmd>` flag occurrence, merged into its frontmatter in the
-order given -- the validate rule first, then the user rules. Each rule is
-written as a single-line double-quoted mapping key (`.permission.bash[
-"<cmd>"] = "allow"`, then rewritten in place -- see the --allow-bash case
-in run_frontmatter for why), so the pi permission system can parse it.
-Requires the "yq" (mikefarah/yq) binary on PATH. There is no separate
-amendment mode: grants are planning metadata, so they belong in the same
-invocation that writes the plan, and only the per-dispatch definition this
-run allocated is ever written to.
-
-Model pinning: `--model <id>` rewrites only the `model` key of the
-per-dispatch definition, leaving the template's `locked: true` and every
-permission rule in place; the base template itself is never modified, and
-an omitted --model leaves the copy's model exactly as the template has it.
-<id> is checked against the allow-list before a slot is allocated.
-EOF
-  )"
-  printf '%s\n' "${help//__PLAN_DIR__/$PLAN_DIR}"
-}
 
 # --- per-dispatch agents dir ---------------------------------------------
 
@@ -194,7 +52,7 @@ resolve_agents_dir() {
 
 run_create() {
   local paths="" new_paths="" context="" steps="" out_of_scope="" style_guide="" notes=""
-  local research="" extra_tools="" model=""
+  local research="" extra_tools="" model="" max_turns=""
   # Extra exact-match bash allow rules for this dispatch, in the order the
   # --allow-bash flags were given. Merged after the always-on plain
   # `agent-validate` rule, so a later, more specific allow wins.
@@ -254,6 +112,14 @@ run_create() {
       model="$2"
       shift 2
       ;;
+    --max-turns)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        print_error "--max-turns requires a positive integer value"
+        exit 1
+      fi
+      max_turns="$2"
+      shift 2
+      ;;
     --help | -h)
       show_help
       exit 0
@@ -281,6 +147,15 @@ run_create() {
   if [[ -n "$model" ]] && ! array_contains "$model" "${allowed_models[@]}"; then
     print_error "Unsupported --model value: $model"
     print_error "Allowed models: ${allowed_models[*]}. Omit --model to keep the template's own model."
+    exit 1
+  fi
+
+  # A turn limit is written into the per-dispatch definition as a plain YAML
+  # integer, so anything that would not survive that (or would mean "no limit")
+  # is rejected here, before a slot exists.
+  if [[ -n "$max_turns" ]] && ! is_positive_turn_limit "$max_turns"; then
+    print_error "Unsupported --max-turns value: $max_turns"
+    print_error "Allowed values: one positive integer no greater than 2147483647 (no sign, leading zero, fraction or exponent; there is no unlimited mode). Omit --max-turns to keep the template's own max_turns."
     exit 1
   fi
 
@@ -436,14 +311,17 @@ run_create() {
     merge_args+=(--allow-bash "$rule")
   done
 
-  # --model is passed through only when given, so an omission cannot rewrite
-  # anything the template already says about the model or its lock.
-  local -a model_args=()
+  # --model and --max-turns are passed through only when given, so an omission
+  # cannot rewrite anything the template already says about either.
+  local -a override_args=()
   if [[ -n "$model" ]]; then
-    model_args=(--model "$model")
+    override_args+=(--model "$model")
+  fi
+  if [[ -n "$max_turns" ]]; then
+    override_args+=(--max-turns "$max_turns")
   fi
 
-  if ! run_frontmatter "$per_dispatch_file" "${merge_args[@]+"${merge_args[@]}"}" "${model_args[@]+"${model_args[@]}"}"; then
+  if ! run_frontmatter "$per_dispatch_file" "${merge_args[@]+"${merge_args[@]}"}" "${override_args[@]+"${override_args[@]}"}"; then
     print_error "Could not rewrite '$per_dispatch_file'; releasing dispatch slot IMPLEMENT-$slot (removing it); nothing was dispatched."
     rm -f -- "$per_dispatch_file"
     exit 1
@@ -451,6 +329,9 @@ run_create() {
 
   if [[ -n "$model" ]]; then
     print_status "Pinned model $model in $per_dispatch_file"
+  fi
+  if [[ -n "$max_turns" ]]; then
+    print_status "Set max_turns $max_turns in $per_dispatch_file"
   fi
 
   print_status "Allocated dispatch slot IMPLEMENT-$slot ($per_dispatch_file)"
@@ -565,179 +446,6 @@ run_create() {
   print_status "Plan written to $plan_file (slot IMPLEMENT-$slot)"
   print_status "Dispatch subagent_type IMPLEMENT-$slot with a short prompt telling it to read that file before doing anything else."
   printf '%s\n' "$plan_file"
-}
-
-# --- per-dispatch frontmatter rewrite (internal helper) --------------------
-
-run_frontmatter() {
-  # Internal to run_create ONLY: it merges the dispatch's exact-match bash
-  # allow rules, and an optional model pin, into the per-dispatch agent
-  # definition run_create just created. The target is never caller-supplied (it
-  # is always the ${agents_dir}/IMPLEMENT-<n>.md this run allocated), so there
-  # is no outside-the-agents-dir write path here and no public subcommand that
-  # reaches this helper: both are planning metadata, supplied on the same
-  # invocation that writes the plan.
-  #
-  # Every rule arrives as `--allow-bash <cmd>`, in merge order: the always-on
-  # plain `agent-validate` rule first, then any user rules in the order they
-  # were given (so a more specific allow lands after a broader one).
-  # `--model <id>` writes `.model` and nothing else.
-  #
-  # Returns non-zero on failure instead of exiting: a failed merge must not
-  # leak the slot run_create just allocated, so the caller removes the
-  # definition.
-  local agent_file="$1"
-  shift
-
-  if ! command -v yq >/dev/null 2>&1; then
-    print_error "'yq' (mikefarah/yq) is required on PATH for frontmatter merging but was not found"
-    return 1
-  fi
-
-  if [[ ! -f "$agent_file" ]]; then
-    print_error "Internal error: per-dispatch agent definition '$agent_file' does not exist"
-    return 1
-  fi
-
-  # Locate the frontmatter delimiters: line 1 must be exactly "---", and
-  # the next bare "---" line closes the block.
-  local first_line
-  first_line="$(sed -n '1p' "$agent_file")"
-  if [[ "$first_line" != "---" ]]; then
-    print_error "'$agent_file' does not start with a '---' frontmatter delimiter"
-    return 1
-  fi
-
-  local end_line
-  end_line="$(awk 'NR>1 && $0=="---" {print NR; exit}' "$agent_file")"
-  if [[ -z "$end_line" ]]; then
-    print_error "'$agent_file' has no closing '---' frontmatter delimiter"
-    return 1
-  fi
-
-  local tmp_dir
-  tmp_dir="$(mktemp -d)"
-  # shellcheck disable=SC2064 # intentional: expand tmp_dir now so cleanup
-  # does not depend on the local variable's scope at EXIT time
-  trap "rm -rf '$tmp_dir'" EXIT
-
-  local frontmatter_file="$tmp_dir/frontmatter.yaml"
-  local body_file="$tmp_dir/body.md"
-
-  sed -n "2,$((end_line - 1))p" "$agent_file" >"$frontmatter_file"
-  sed -n "$((end_line + 1)),\$p" "$agent_file" >"$body_file"
-
-  local cmd escaped_cmd expected_allow_line model=""
-  local -a expected_allow_lines=()
-  local placeholder_key='__AGENT_PLAN_ALLOW_PLACEHOLDER__'
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-    --allow-bash)
-      if [[ $# -lt 2 || -z "$2" ]]; then
-        print_error "--allow-bash requires a non-empty value"
-        return 1
-      fi
-      cmd="$2"
-      print_debug "Allowing bash command '$cmd'"
-
-      # go-yaml's emitter (mikefarah/yq v4) switches to YAML's explicit-key
-      # form ('? key' / ': allow') for any mapping key longer than 128
-      # chars, which the pi permission system does not parse, silently
-      # falling through to deny. A user --allow-bash rule can be arbitrarily
-      # long (plain `agent-validate` never is, but every merged rule goes
-      # through the same path so none can slip through), so we can't let yq
-      # write a long key directly: set a short placeholder key instead (short
-      # keys keep yq's plain one-line form), then hand-rewrite that one line
-      # into a single-line double-quoted key via awk, with the real command
-      # value passed through the environment (never interpolated into the awk
-      # program text).
-      yq eval -i ".permission.bash[\"${placeholder_key}\"] = \"allow\"" "$frontmatter_file" || {
-        print_error "Could not merge the allow rule '$cmd' into '$frontmatter_file'"
-        return 1
-      }
-
-      if ! grep -q -F -- "$placeholder_key" "$frontmatter_file"; then
-        print_error "Internal error: placeholder key '$placeholder_key' not found in '$frontmatter_file' after yq merge"
-        return 1
-      fi
-
-      # Escape backslash then double-quote for a YAML double-quoted scalar.
-      escaped_cmd="${cmd//\\/\\\\}"
-      escaped_cmd="${escaped_cmd//\"/\\\"}"
-
-      PLACEHOLDER="$placeholder_key" ESCAPED_CMD="$escaped_cmd" awk '
-        index($0, ENVIRON["PLACEHOLDER"]) {
-          match($0, /^[ \t]*/)
-          indent = substr($0, RSTART, RLENGTH)
-          print indent "\"" ENVIRON["ESCAPED_CMD"] "\": allow"
-          next
-        }
-        { print }
-      ' "$frontmatter_file" >"$frontmatter_file.tmp"
-      mv "$frontmatter_file.tmp" "$frontmatter_file"
-
-      expected_allow_lines+=("\"${escaped_cmd}\": allow")
-      shift 2
-      ;;
-    --model)
-      if [[ $# -lt 2 || -z "$2" ]]; then
-        print_error "--model requires a non-empty value"
-        return 1
-      fi
-      model="$2"
-      shift 2
-      ;;
-    *)
-      print_error "Internal error: unexpected argument '$1' (run_frontmatter accepts only --allow-bash <cmd> and --model <id>)"
-      return 1
-      ;;
-    esac
-  done
-
-  for expected_allow_line in "${expected_allow_lines[@]+"${expected_allow_lines[@]}"}"; do
-    if ! grep -q -F -- "$expected_allow_line" "$frontmatter_file"; then
-      print_error "Internal error: expected allow rule line not found in '$frontmatter_file' after merge"
-      return 1
-    fi
-  done
-  if grep -q '^[[:space:]]*? ' "$frontmatter_file"; then
-    print_error "Internal error: '$frontmatter_file' contains a YAML explicit-key ('? ') line after merge -- the allow rule would not be parsed by the permission system"
-    return 1
-  fi
-
-  if [[ -n "$model" ]]; then
-    print_debug "Pinning model '$model'"
-    # The lock is what makes the pin stick -- a locked agent ignores
-    # dispatch-time overrides -- so it has to survive the rewrite untouched.
-    local locked_before written_model
-    locked_before="$(yq eval '.locked' "$frontmatter_file" 2>/dev/null || true)"
-    # strenv keeps the value in the environment instead of the yq expression,
-    # so an id containing quotes or spaces cannot change the expression.
-    if ! AGENT_MODEL="$model" yq eval -i '.model = strenv(AGENT_MODEL)' "$frontmatter_file"; then
-      print_error "Could not pin model '$model' in '$frontmatter_file'"
-      return 1
-    fi
-    written_model="$(yq eval '.model' "$frontmatter_file" 2>/dev/null || true)"
-    if [[ "$written_model" != "$model" ]]; then
-      print_error "Internal error: model '$model' was not written to '$frontmatter_file' (read back '$written_model')"
-      return 1
-    fi
-    if [[ "$(yq eval '.locked' "$frontmatter_file" 2>/dev/null || true)" != "$locked_before" ]]; then
-      print_error "Internal error: the 'locked' key of '$frontmatter_file' changed while pinning the model"
-      return 1
-    fi
-  fi
-
-  {
-    printf -- '---\n'
-    cat "$frontmatter_file"
-    printf -- '---\n'
-    cat "$body_file"
-  } >"$tmp_dir/merged.md"
-
-  mv "$tmp_dir/merged.md" "$agent_file"
-
-  print_status "Merged frontmatter into $agent_file"
 }
 
 # --- entry point -----------------------------------------------------------
