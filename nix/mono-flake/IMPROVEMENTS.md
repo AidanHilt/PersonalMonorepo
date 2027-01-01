@@ -137,12 +137,6 @@ specification.
   with three codes excluded for the zsh-only constructs it uses. Neither
   its zsh syntax nor its behaviour is verified anywhere. Add a proper zsh
   syntax check and behavioural coverage.
-- **README invocation.** The tl;dr fetches the script from
-  `staging-cluster-k8s-work` and executes `/tmp/installer` directly, so
-  the installer revision and the configuration it installs can come from
-  different branches. It should fetch from `main`, invoke the script
-  under `zsh`, and document that its first argument selects the branch
-  installed (default `main`). Requested for separate dispatch.
 
 ## Inputs and pinning
 

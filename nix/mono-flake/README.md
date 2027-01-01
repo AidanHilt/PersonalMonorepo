@@ -73,7 +73,7 @@ tell you so.
 ## Darwin setup
 
 tl;dr:
-`curl https://raw.githubusercontent.com/AidanHilt/PersonalMonorepo/refs/heads/staging-cluster-k8s-work/nix/mono-flake/darwin-install.sh -o /tmp/installer && /tmp/installer`
+`curl https://raw.githubusercontent.com/AidanHilt/PersonalMonorepo/refs/heads/main/nix/mono-flake/darwin-install.sh -o /tmp/installer && zsh /tmp/installer`
 
 This runs [`darwin-install.sh`](darwin-install.sh), a `zsh` script that
 installs Nix (via the [official Nix
@@ -84,20 +84,20 @@ the host you select. Selection and rebuild both come from the same place:
 the GitHub flake reference
 `github:AidanHilt/PersonalMonorepo/<branch>?dir=nix/mono-flake`, where
 `<branch>` is the script's first argument, defaulting to `main` (the same
-branch used to list hostnames). Afterwards, open a new terminal and run
-`finish-setup` to set up your Firefox profile, agenix secrets, and an
-rclone sync of a couple of personal directories. The script lives in
-`nix/scripts` (`scripts/finish-setup`), and
+branch used to list hostnames). To install from another branch, pass it as
+that argument: `zsh /tmp/installer <branch>`. The argument selects the
+branch nix reads, not the branch the script was downloaded from — the URL
+above fetches the script from `main`, so change its `refs/heads/` path if
+you need a different revision of the script itself. Afterwards, open a new
+terminal and run `finish-setup` to set up your Firefox profile, agenix
+secrets, and an rclone sync of a couple of personal directories. The script
+lives in `nix/scripts` (`scripts/finish-setup`), and
 `modules/roles/darwin/_guided-setup.nix` installs it from the `scripts`
 flake input.
 
 **Known issues** (see [IMPROVEMENTS.md](IMPROVEMENTS.md) for the full
 list and more detail):
 
-- The tl;dr command above fetches the script itself from
-  `staging-cluster-k8s-work`, while the script installs from `main`
-  unless you pass another branch — the installer revision and the
-  configuration it installs can come from different branches.
 - The rebuild resolves the GitHub flake reference, not a local checkout,
   so the branch has to be pushed to GitHub for an install to work, and
   uncommitted local edits are not picked up.
