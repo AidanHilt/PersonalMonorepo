@@ -12,6 +12,7 @@
     "@ff-labs/pi-fff": "0.11.0",
     "pi-ollama-cloud": "0.13.1",
     "picrophone": "0.10.3",
-    "yaml": "2.9.0"
+    "yaml": "2.9.0",
+    "@john95ac/pi-sound-notify-custom": "1.0.2"
   }
 }
