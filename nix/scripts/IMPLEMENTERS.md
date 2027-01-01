@@ -1261,3 +1261,76 @@ definition, installing `inputs.scripts.packages.${pkgs.system}.kubernetes-clear-
 from the same `environment.systemPackages`, and bumping the `scripts` input to a
 revision containing this package — a stale pin evaluates clean (`host-evaluation`
 never forces `environment.systemPackages`) and fails only on a real host build.
+
+## Validating a mono flake (`mono-flake-validate`)
+
+`scripts/mono-flake/mono-flake-validate` builds every host toplevel and every
+check derivation a mono flake exports. Its Nix-facing half — discovery reads,
+configuration parsing and builder matching — is the
+`mono-flake-validate-capability` lib beside it (`#include`d, so the split has no
+runtime meaning); the script keeps the CLI, the target table, the build
+scheduler and the summary. The user-facing contract is
+[README.md](README.md#validating-a-mono-flake); what matters when changing it:
+
+- **Discovery is `nix eval` per level, and never a guess.** Host identities come
+  from `.#nixosConfigurations` and `.#darwinConfigurations` (`--apply
+  builtins.attrNames`), check identities from `.#checks` and then
+  `.#checks.<system>`; each target's requirements come from a separate
+  `--apply 'd: { system = d.system; features = d.requiredSystemFeatures or null; }'`
+  on that target's own derivation. A failed evaluation is a `discovery error`
+  category of its own: it names the last line of Nix's stderr, it does not stop
+  the other targets, and it makes the run exit non-zero.
+- **Attribute names are quoted, never interpolated raw.** A name matching
+  `[A-Za-z_][A-Za-z0-9_-]*` goes into the attribute path bare; everything else
+  becomes a Nix double-quoted attribute name with `\` and `"` escaped, so a host
+  called `odd host` or a check called `check.with.dots` is not read as a nested
+  attribute path. The flake is always resolved to an absolute path
+  (`cd` plus `pwd`, logical so a fixture path stays byte-identical), so no
+  installable argument can ever be read as an option.
+- **Capability is the target's system plus its features, on both sides.** Local
+  systems are `system` plus `extra-platforms`, local features
+  `system-features`. One remote builder is one `builders` entry — `uri systems
+  key max-jobs speed supported-features mandatory-features public-host-key`,
+  systems and features comma-separated — and matches when it lists the target's
+  system, provides every required feature, and `mandatory` requires nothing the
+  target does not declare. `@file` entries are read; `@` alone means
+  `/etc/nix/machines`.
+- **Undeterminable means fatal, never "unsupported".** A `nix config show`
+  (falling back to `nix show-config`) failure, an unreadable `@file`, a
+  `builders` entry with no parsable systems list, or a line with more than
+  eight fields (which cannot be one machine, so the value's machine boundaries
+  are ambiguous) all abort before discovery with a `cannot determine builder
+  capability` message and nothing built. Two outcomes stay apart on purpose: no
+  builder provides a target (skip, success) versus the configuration cannot be
+  read (error).
+- **Unknown features warn and build.** If Nix does not expose
+  `requiredSystemFeatures`, that target is matched by system only, one warning
+  names how many targets were affected, and a wrong guess surfaces as a build
+  failure rather than as a skip.
+- **Builds are self-scheduled and never re-configured.** Every buildable target
+  gets its own `nix build --no-link`, at most `--max-parallel` at a time
+  (default: `nproc`, then `sysctl -n hw.ncpu`, then 4), one subshell per target
+  writing a status file. Nix's own builder, substituter and `max-jobs` settings
+  are untouched. Interrupts kill the started builds, remove the log directory
+  and exit 130.
+- **The flake-level phase cannot build.** `nix flake check --no-build
+  --all-systems <flake>` evaluates every declared system's checks and builds
+  none of them — which is what keeps a foreign-system check from becoming a
+  failure in the phase that is supposed to skip it. Its failure is reported as
+  a `flake check:` line and makes the run non-zero.
+- **`MONO_FLAKE_VALIDATE_NIX` is a harness knob, not a runtime option.** It
+  replaces the `nix` runtime dependency so
+  `scripts/mono-flake/mono-flake-validate/test.sh` can run a fixture `nix` that
+  answers `config show`, `eval`, `build` and `flake check` from a `mktemp -d`
+  table, counts its own concurrency with an `mkdir` lock, and can fail a named
+  target. That fixture, the fixture tables it answers from and the harness's
+  assertion helpers are the `mono-flake-validate-harness` lib beside it
+  (`#include`d by the harness only, so no harness file outgrows a readable
+  length). The harness covers local, `extra-platforms` and builder matches,
+  feature shortfalls on both sides, an absent `requiredSystemFeatures`, unknown
+  configuration, unreadable and ambiguous `builders`, discovery errors, build
+  failures, a failed flake-level check, skip-only success, attribute quoting,
+  `--max-parallel` 1 and 2, `--log-dir` retention, temporary cleanup, and the
+  flake path both given and defaulted (absolute and relative). It never calls
+  Nix, Git or the network, and as with every `test.sh`, a harness untracked at
+  dispatch time is not built by that dispatch.

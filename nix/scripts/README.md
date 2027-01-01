@@ -205,6 +205,64 @@ just work, because `nono ps` does not report a persona. `--dry-run` never
 escalates, so it reports the file-level decision without evaluating the
 live-session check.
 
+## Validating a mono flake
+
+`mono-flake-validate` (group `mono-flake`) builds every host toplevel and
+every check derivation a mono flake exports, so a flake-wide refactor can be
+verified on a machine that is not the one it targets:
+
+```sh
+mono-flake-validate                                    # $PERSONAL_MONOREPO_LOCATION/nix/mono-flake-refactor
+mono-flake-validate ~/src/PersonalMonorepo/nix/mono-flake
+mono-flake-validate -n 2 --log-dir ./validate-logs
+```
+
+The flake path is the one argument; without it the tool requires
+`PERSONAL_MONOREPO_LOCATION` and validates `nix/mono-flake-refactor` in that
+checkout, and it refuses to run when it has neither. Targets are
+`nixosConfigurations.<host>.config.system.build.toplevel`,
+`darwinConfigurations.<host>.config.system.build.toplevel` and every
+`checks.<system>.<name>`. Each is discovered with `nix eval` and built with
+its own `nix build --no-link` (no `result` symlink is ever created), in
+separate concurrent jobs: the CPU count by default, `-n`/`--max-parallel`
+to change it. One target failing does not stop the rest; the run ends with a
+per-target summary and per-category counts.
+
+A target is skipped only when no local or configured remote builder can
+provide the system and required features it asks for. The local side comes
+from `system`, `extra-platforms` and `system-features` in the caller's Nix
+configuration, the remote side from `builders` (including an `@file`
+reference, and each builder's system list, supported features and mandatory
+features). Skips alone are a successful run: `built: 0, skipped: 3` exits 0.
+The exit status is non-zero for a failed build, a discovery error, or a
+failed flake-level evaluation — never for a skip.
+
+Before any target is built the tool runs `nix flake check --no-build
+--all-systems`, which is its flake-level validation: the whole flake is
+evaluated for every system it declares, and nothing is built there. That is
+the deliberate difference from plain `nix flake check --all-systems`, which
+would also try to build the checks of systems this host cannot build and
+report them as failures; the per-target builds below replace it.
+
+Limits worth knowing before trusting a green run:
+
+- Capability detection reads only the target derivation's own `system` and
+  `requiredSystemFeatures`. A dependency that needs a different system, or
+  extra features, is not analysed: the run says such a target is buildable
+  and the build then fails.
+- It reads the Nix configuration of whoever runs it (`nix config show`), so
+  a trusted-user setting, an `--option` on another command, or a system-wide
+  `nix.conf` the caller cannot see is invisible here.
+- Configured builders are assumed reachable. A builder that is down, out of
+  space or misconfigured turns into a build failure — which is a failure,
+  never a silent skip.
+- Nothing is overridden: no `--builders`, no `--option`, no `--max-jobs`, so
+  substitutes, caches and builder settings stay exactly as configured.
+
+Per-target logs go to a temporary directory that is removed when the run
+ends, and the tail of every failed build's log is printed with the summary;
+`--log-dir DIR` keeps them instead.
+
 ## Runtime dependencies
 
 A `run.sh`/`lib.sh` can declare a package it needs inline, right where
