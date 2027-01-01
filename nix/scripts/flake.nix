@@ -621,10 +621,46 @@
             };
           };
 
+          # Same mechanism for `kubernetes-update-kubeconfig`, whose harness has
+          # to drive two processes a build sandbox cannot: `nix` (evaluating
+          # secrets.nix) and `age` (encrypting). Both are replaced at build time
+          # only, in the harness's variant of the script.
+          kubernetesUpdateKubeconfigHarnessStubs = {
+            placeholders = {
+              nix = pkgs.writeShellApplication {
+                name = "kubernetes-update-kubeconfig-test-nix";
+                text = ''
+                  if [ -n "''${FAKE_NIX_STATUS:-}" ]; then
+                    printf '%s\n' 'kubernetes-update-kubeconfig-test-nix: forced failure' >&2
+                    exit "$FAKE_NIX_STATUS"
+                  fi
+                  printf '%s' "''${FAKE_NIX_JSON:-}"
+                '';
+              };
+              age = pkgs.writeShellApplication {
+                name = "kubernetes-update-kubeconfig-test-age";
+                runtimeInputs = [ pkgs.coreutils ];
+                text = ''
+                  if [ -n "''${FAKE_AGE_STATUS:-}" ]; then
+                    printf '%s\n' 'kubernetes-update-kubeconfig-test-age: forced failure' >&2
+                    exit "$FAKE_AGE_STATUS"
+                  fi
+                  cat
+                '';
+              };
+            };
+          };
+
           # Per-leaf harness stubs; every other leaf has none, so its harness
           # exercises its own shipped package.
           harnessStubsFor =
-            name: if name == "start-agent" then startAgentHarnessStubs else { placeholders = { }; };
+            name:
+            if name == "start-agent" then
+              startAgentHarnessStubs
+            else if name == "kubernetes-update-kubeconfig" then
+              kubernetesUpdateKubeconfigHarnessStubs
+            else
+              { placeholders = { }; };
 
           # Optional per-leaf harness, for every leaf kind. A sibling test.sh is
           # both the opt-in marker (`hasTest` on the entry) and the harness
