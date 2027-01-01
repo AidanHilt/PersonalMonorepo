@@ -215,6 +215,19 @@ reached as `monoLib.*` in `flake/outputs.nix`, host and home-manager modules as 
   table at the top of that file — see the README's "Accelerated
   arrow-key repeat" note for the one-time Accessibility grant.
 
+### Homebrew activation on Darwin
+
+`roles/darwin/darwin-universal.nix` and its `roles-migrated` counterpart set
+`homebrew.onActivation.autoUpdate = true` next to `upgrade = true`, so
+activation refreshes Homebrew's own metadata before `brew bundle` upgrades the
+packages the host declares. `upgrade = true` alone is not enough: nix-darwin
+defaults `autoUpdate` to false, so an upgrade run against whatever metadata
+Homebrew last fetched can treat a cask with stale formula data as already
+current and skip it. The cost is that every activation reaches the network and
+mutates Homebrew's package state, so a rebuild is not a purely local,
+reproducible operation. `tests/migrated-foundation.nix` asserts both settings
+apply while the platform role is enabled and neither survives its opt-out.
+
 ### The `utm-macos-test` host
 
 `machines/aarch64-darwin/utm-macos-test` is the VM test host: a clean macOS

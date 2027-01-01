@@ -106,6 +106,7 @@ in
           enable = true;
 
           onActivation = {
+            autoUpdate = true;
             cleanup = "none";
             upgrade = true;
           };

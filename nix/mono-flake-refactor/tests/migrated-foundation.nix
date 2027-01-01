@@ -378,6 +378,10 @@ in
         darwinFoundation.config.security.pam.services.sudo_local.touchIdAuth
       )
       (check "homebrew is enabled" true darwinFoundation.config.homebrew.enable)
+      (check "homebrew activation refreshes metadata" true
+        darwinFoundation.config.homebrew.onActivation.autoUpdate
+      )
+      (check "homebrew activation upgrades" true darwinFoundation.config.homebrew.onActivation.upgrade)
       (check "the shared casks are installed" true (
         lib.any (cask: cask.name == "firefox") darwinFoundation.config.homebrew.casks
       ))
@@ -425,6 +429,10 @@ in
       )
       (check "no primary user is declared" null darwinOptOut.config.system.primaryUser)
       (check "homebrew stays off" false darwinOptOut.config.homebrew.enable)
+      (check "no homebrew upgrade is configured" false darwinOptOut.config.homebrew.onActivation.upgrade)
+      (check "no homebrew metadata refresh is configured" false
+        darwinOptOut.config.homebrew.onActivation.autoUpdate
+      )
       (check "no dock defaults are managed" null
         darwinOptOut.config.system.defaults.dock.expose-group-apps
       )
