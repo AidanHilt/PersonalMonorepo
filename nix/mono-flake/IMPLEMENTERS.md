@@ -254,9 +254,7 @@ membership, and is reached only via `sudo -u pi` from
 `overlays/nono.nix`) and any `platformOverlays.<system>` from `flake.nix`
 (currently just a `nodejs_22` override on `aarch64-darwin`). Both
 `genPkgsFor` and `genExtraPkgsFor` (below) share config (allowUnfree, nvidia
-licensing, `permittedInsecurePackages`) via a common `mkPkgs` helper;
-`config.permittedInsecurePackages` hardcodes two exact `lima`
-package-version strings.
+licensing) via a common `mkPkgs` helper.
 
 `flake.nix`'s `extraPkgsInputs` is the single place new, unoverlaid package
 sets get declared — currently just `unstable = inputs.nixpkgs-unstable`.

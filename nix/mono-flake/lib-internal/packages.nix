@@ -11,9 +11,8 @@ let
 
   # Shared pkgs-building logic: every package set in this flake (the main
   # per-system pkgs, and any extra flake input built via genExtraPkgsFor) goes
-  # through here, so the config knobs (allowUnfree, nvidia licensing, the lima
-  # insecure-package allowances) stay in one place instead of drifting between
-  # package sets.
+  # through here, so the config knobs (allowUnfree, nvidia licensing) stay in
+  # one place instead of drifting between package sets.
   mkPkgs =
     {
       input,
@@ -25,10 +24,6 @@ let
       config = {
         allowUnfree = true;
         nvidia.acceptLicense = true;
-        permittedInsecurePackages = [
-          "lima-full-1.2.2"
-          "lima-additional-guestagents-1.2.2"
-        ];
       };
     };
 in
