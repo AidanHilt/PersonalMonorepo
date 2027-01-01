@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -82,11 +83,16 @@ func TestValidateAbsoluteFileRejectsUnsafeTargets(t *testing.T) {
 	}
 }
 
-func TestValidatePlaybackNamesTheFixedPair(t *testing.T) {
+func TestValidatePlaybackNamesTheFixedSequence(t *testing.T) {
 	if playbackBinary != "/usr/bin/afplay" {
 		t.Fatalf("the playback binary is %q, it is fixed", playbackBinary)
 	}
-	if alertSound != "/System/Library/Sounds/Ping.aiff" {
-		t.Fatalf("the alert sound is %q, it is fixed", alertSound)
+	wanted := []string{
+		"/System/Library/Sounds/Ping.aiff",
+		"/System/Library/Sounds/Submarine.aiff",
+		"/System/Library/Sounds/Submarine.aiff",
+	}
+	if !slices.Equal(alertSounds, wanted) {
+		t.Fatalf("the alert sounds are %q, the fixed sequence is %q", alertSounds, wanted)
 	}
 }

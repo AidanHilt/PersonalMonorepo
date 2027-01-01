@@ -386,9 +386,12 @@ sound directory:
 
 - macOS: through the host-side `sound-alert-helper`, run as **you**. It takes
   one bounded, token-authenticated request on a per-session socket and runs the
-  fixed `/usr/bin/afplay` on the built-in `/System/Library/Sounds/Ping.aiff`,
-  waiting for it to finish. No filename, executable, argument or text can
-  travel, so the alert cannot be turned into arbitrary playback.
+  fixed `/usr/bin/afplay` once per sound of the fixed built-in sequence
+  `/System/Library/Sounds/Ping.aiff`, `/System/Library/Sounds/Submarine.aiff`,
+  `/System/Library/Sounds/Submarine.aiff`, in that order, waiting for each to
+  finish and stopping at the first one that fails. No filename, executable,
+  argument or text can travel, so the alert cannot be turned into arbitrary
+  playback.
 - Linux: the terminal bell, rung only when the request comes from an
   interactive terminal; otherwise `system-ping` reports unavailable. Nothing is
   written into a piped or redirected output.
@@ -422,9 +425,9 @@ that one path, nothing wider. A `nix run .#shell` session starts no helper, so
 **Not verified on hardware.** To accept it by hand on a macOS host:
 
 1. `nix run .#start-agent -- --profile work`, then have the session run
-   `sound_play system-ping` — you should hear one Ping, and the session should
-   stay responsive (the helper waits for playback; the tool does not block the
-   turn on it).
+   `sound_play system-ping` — you should hear Ping, then Submarine twice, and
+   the session should stay responsive (the helper waits for playback; the tool
+   does not block the turn on it).
 2. `sound_play` with an ordinary file name, `sound_list`, `sound_config`
    (`show`) and `/sound-help` still behave exactly as upstream.
 3. `sound_config show` reports `"events": {}` before you configure anything,

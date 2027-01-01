@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log"
 	"net"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -45,10 +46,12 @@ func (c *fakeConn) answer(t *testing.T) alertResponse {
 }
 
 func harness(line string) (*server, *fakeConn, *[]string) {
-	played := make([]string, 0, 1)
-	srv := newServer(context.Background(), "/fixed/binary", "/fixed/sound.aiff", "session-token", log.New(&bytes.Buffer{}, "", 0))
-	srv.play = func(_ context.Context, binary, sound string) error {
-		played = append(played, binary+"|"+sound)
+	played := make([]string, 0, len(alertSounds))
+	srv := newServer(context.Background(), "/fixed/binary", alertSounds, "session-token", log.New(&bytes.Buffer{}, "", 0))
+	srv.play = func(_ context.Context, binary string, sounds []string) error {
+		for _, sound := range sounds {
+			played = append(played, binary+"|"+sound)
+		}
 		return nil
 	}
 	conn := &fakeConn{in: bytes.NewReader([]byte(line))}
@@ -103,15 +106,17 @@ func TestHandleRejectsAMalformedOrUnauthorizedRequestWithoutPlaying(t *testing.T
 	}
 }
 
-func TestHandlePlaysTheFixedSoundForTheSessionToken(t *testing.T) {
+func TestHandlePlaysTheFixedSequenceForTheSessionToken(t *testing.T) {
 	srv, conn, played := harness(`{"token":"session-token"}` + "\n")
 	srv.handle(conn)
 
-	if len(*played) != 1 {
-		t.Fatalf("the authorized request played %d times", len(*played))
+	wanted := []string{
+		"/fixed/binary|/System/Library/Sounds/Ping.aiff",
+		"/fixed/binary|/System/Library/Sounds/Submarine.aiff",
+		"/fixed/binary|/System/Library/Sounds/Submarine.aiff",
 	}
-	if (*played)[0] != "/fixed/binary|/fixed/sound.aiff" {
-		t.Fatalf("the authorized request played %q, not the helper's fixed pair", (*played)[0])
+	if !slices.Equal(*played, wanted) {
+		t.Fatalf("the authorized request played %q, not the helper's fixed sequence %q", *played, wanted)
 	}
 	answer := conn.answer(t)
 	if !answer.OK || answer.Error != "" {
@@ -120,15 +125,23 @@ func TestHandlePlaysTheFixedSoundForTheSessionToken(t *testing.T) {
 }
 
 func TestHandleReportsAPlaybackFailure(t *testing.T) {
-	srv, conn, _ := harness(`{"token":"session-token"}` + "\n")
-	srv.play = func(_ context.Context, _, _ string) error {
-		return errors.New("/usr/bin/afplay exited with status 1")
+	srv, conn, played := harness(`{"token":"session-token"}` + "\n")
+	calls := 0
+	srv.play = func(_ context.Context, _ string, _ []string) error {
+		calls++
+		return errors.New("/usr/bin/afplay /System/Library/Sounds/Ping.aiff exited with status 1")
 	}
 	srv.handle(conn)
 
 	answer := conn.answer(t)
 	if answer.OK || !strings.Contains(answer.Error, "status 1") {
 		t.Fatalf("the playback failure was answered with %+v", answer)
+	}
+	if calls != 1 {
+		t.Fatalf("a failed playback was attempted %d times", calls)
+	}
+	if len(*played) != 0 {
+		t.Fatalf("a failed playback still reached the fixed sequence")
 	}
 }
 
@@ -141,28 +154,69 @@ func TestReadRequestLineBoundsTheRequest(t *testing.T) {
 	}
 }
 
-func TestPlayAlertRunsTheFixedSoundAndReportsFailure(t *testing.T) {
+func TestPlayAlertRunsTheFixedSequenceInOrder(t *testing.T) {
 	real := runPlaybackCommand
 	t.Cleanup(func() { runPlaybackCommand = real })
 
-	var argv []string
+	var ran [][]string
 	runPlaybackCommand = func(_ context.Context, binary string, got []string) (string, error) {
-		argv = got
+		if binary != "/fixed/binary" {
+			t.Fatalf("the playback ran %q, the binary is fixed", binary)
+		}
+		ran = append(ran, got)
 		return "", nil
 	}
 
-	if err := playAlert(context.Background(), "/fixed/binary", "/fixed/sound.aiff"); err != nil {
+	if err := playAlert(context.Background(), "/fixed/binary", alertSounds); err != nil {
 		t.Fatalf("playing the fixed alert failed: %v", err)
 	}
-	if len(argv) != 1 || argv[0] != "/fixed/sound.aiff" {
-		t.Fatalf("the playback argv is %q, it must carry the fixed sound and nothing else", argv)
+	if len(ran) != len(alertSounds) {
+		t.Fatalf("the playback ran %d times, the fixed sequence carries %d sounds", len(ran), len(alertSounds))
 	}
+	for i, got := range ran {
+		if len(got) != 1 || got[0] != alertSounds[i] {
+			t.Fatalf("playback %d is %q, it must carry %q and nothing else", i, got, alertSounds[i])
+		}
+	}
+}
+
+func TestPlayAlertStopsAtTheFirstFailedSound(t *testing.T) {
+	real := runPlaybackCommand
+	t.Cleanup(func() { runPlaybackCommand = real })
+
+	for failAt := 0; failAt < 2; failAt++ {
+		failed := alertSounds[failAt]
+		attempted := 0
+		runPlaybackCommand = func(_ context.Context, _ string, got []string) (string, error) {
+			attempted++
+			if got[0] == failed {
+				return "AudioQueueStart failed", errors.New("exit status 1")
+			}
+			return "", nil
+		}
+
+		err := playAlert(context.Background(), "/fixed/binary", alertSounds)
+		runPlaybackCommand = real
+		if err == nil {
+			t.Fatalf("a failure on sound %d was reported as success", failAt)
+		}
+		if !strings.Contains(err.Error(), failed) {
+			t.Fatalf("a failure on sound %d was reported as %q, which does not name it", failAt, err)
+		}
+		if attempted != failAt+1 {
+			t.Fatalf("a failure on sound %d ran %d playbacks, the sequence must stop there", failAt, attempted)
+		}
+	}
+}
+
+func TestPlayAlertReportsASpawnFailure(t *testing.T) {
+	real := runPlaybackCommand
+	t.Cleanup(func() { runPlaybackCommand = real })
 
 	runPlaybackCommand = func(context.Context, string, []string) (string, error) {
 		return "AudioQueueStart failed", errors.New("exit status 1")
 	}
-	err := playAlert(context.Background(), "/fixed/binary", "/fixed/sound.aiff")
-	if err == nil || !strings.Contains(err.Error(), "could not run") {
+	if err := playAlert(context.Background(), "/fixed/binary", alertSounds); err == nil || !strings.Contains(err.Error(), "could not run") {
 		t.Fatalf("a failed playback was reported as %v", err)
 	}
 }

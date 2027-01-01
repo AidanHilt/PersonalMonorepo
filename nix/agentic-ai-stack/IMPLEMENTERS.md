@@ -506,10 +506,11 @@ every regeneration (see [extensions/README.md](extensions/README.md)).
 `patches/pi-sound-notify-custom/` branches that tool into `system-alert.mjs`,
 leaving every other name, tool, command and event handler upstream. macOS goes
 through `sound-alert-helper` (stdlib-only Go, run as the invoker): fixed
-`/usr/bin/afplay`, a constant-time token over one bounded `{token}` request, the
-voice helper's two verified `pi` ACL entries, and a parent-liveness poll; it
-starts before the profile is composed, and the detached wrapper hands its socket
-to the pi-owned supervisor through the environment only. Linux rings the
+`/usr/bin/afplay` once per sound of the pinned sequence, a constant-time token
+over one bounded `{token}` request, the voice helper's two verified `pi` ACL
+entries, and a parent-liveness poll; it starts before the profile is composed,
+and the detached wrapper hands its socket to the pi-owned supervisor through the
+environment only. Linux rings the
 terminal bell on an interactive terminal and reports unavailable otherwise;
 `shell.sh` carries no helper. The silent
 `/var/lib/pi/.pi/agent/sound/sounds.json` is written only when absent, because

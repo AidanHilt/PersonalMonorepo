@@ -8,24 +8,32 @@ import (
 	"strings"
 )
 
-const (
-	playbackBinary = "/usr/bin/afplay"
+const playbackBinary = "/usr/bin/afplay"
 
-	alertSound = "/System/Library/Sounds/Ping.aiff"
+var (
+	alertSounds = []string{
+		"/System/Library/Sounds/Ping.aiff",
+		"/System/Library/Sounds/Submarine.aiff",
+		"/System/Library/Sounds/Submarine.aiff",
+	}
+
+	filesystemRoot = "/"
 )
 
-var filesystemRoot = "/"
-
-func validatePlayback() (string, string, error) {
+func validatePlayback() (string, []string, error) {
 	binary, err := validateAbsoluteFile(playbackBinary, true)
 	if err != nil {
-		return "", "", fmt.Errorf("the fixed playback binary: %w", err)
+		return "", nil, fmt.Errorf("the fixed playback binary: %w", err)
 	}
-	sound, err := validateAbsoluteFile(alertSound, false)
-	if err != nil {
-		return "", "", fmt.Errorf("the fixed alert sound: %w", err)
+	sounds := make([]string, 0, len(alertSounds))
+	for _, sound := range alertSounds {
+		real, err := validateAbsoluteFile(sound, false)
+		if err != nil {
+			return "", nil, fmt.Errorf("the fixed alert sound %q: %w", sound, err)
+		}
+		sounds = append(sounds, real)
 	}
-	return binary, sound, nil
+	return binary, sounds, nil
 }
 
 func validateAbsoluteFile(path string, executable bool) (string, error) {

@@ -18,7 +18,16 @@ var runPlaybackCommand = func(ctx context.Context, binary string, argv []string)
 	return stderr.excerpt(), err
 }
 
-func playAlert(ctx context.Context, binary, sound string) error {
+func playAlert(ctx context.Context, binary string, sounds []string) error {
+	for _, sound := range sounds {
+		if err := playSound(ctx, binary, sound); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func playSound(ctx context.Context, binary, sound string) error {
 	ctx, cancel := context.WithTimeout(ctx, playbackTimeout)
 	defer cancel()
 	tail, err := runPlaybackCommand(ctx, binary, []string{sound})
@@ -26,9 +35,9 @@ func playAlert(ctx context.Context, binary, sound string) error {
 		return nil
 	}
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return fmt.Errorf("%s produced no completion within %s", binary, playbackTimeout)
+		return fmt.Errorf("%s %s produced no completion within %s", binary, sound, playbackTimeout)
 	}
-	reason := binary + " " + describeExit(err)
+	reason := binary + " " + sound + " " + describeExit(err)
 	if tail != "" {
 		reason += ": " + tail
 	}

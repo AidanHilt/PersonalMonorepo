@@ -17,18 +17,18 @@ import (
 type server struct {
 	ctx    context.Context
 	binary string
-	sound  string
+	sounds []string
 	token  string
 	logger *log.Logger
-	play   func(ctx context.Context, binary, sound string) error
+	play   func(ctx context.Context, binary string, sounds []string) error
 	wg     sync.WaitGroup
 }
 
-func newServer(ctx context.Context, binary, sound, token string, logger *log.Logger) *server {
+func newServer(ctx context.Context, binary string, sounds []string, token string, logger *log.Logger) *server {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return &server{ctx: ctx, binary: binary, sound: sound, token: token, logger: logger}
+	return &server{ctx: ctx, binary: binary, sounds: sounds, token: token, logger: logger}
 }
 
 func (s *server) handle(conn net.Conn) {
@@ -78,7 +78,7 @@ func (s *server) startPlayback() error {
 	if play == nil {
 		play = playAlert
 	}
-	return play(s.ctx, s.binary, s.sound)
+	return play(s.ctx, s.binary, s.sounds)
 }
 
 func (s *server) respond(conn net.Conn, body alertResponse) {

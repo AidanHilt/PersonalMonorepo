@@ -57,7 +57,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	if *infoFile == "" {
 		return errors.New("--info-file is required: it is the only channel the session token reaches the launcher through")
 	}
-	binary, sound, err := validatePlayback()
+	binary, sounds, err := validatePlayback()
 	if err != nil {
 		return err
 	}
@@ -135,8 +135,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		listener.Close()
 	}()
 
-	srv := newServer(ctx, binary, sound, token, logger)
-	defer srv.wait(playbackTimeout + 2*time.Second)
+	srv := newServer(ctx, binary, sounds, token, logger)
+	defer srv.wait(playbackTimeout*time.Duration(len(sounds)) + 2*time.Second)
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
