@@ -2,12 +2,11 @@
   nixpkgs,
   darwin,
   inputs,
+  monoLib,
 }:
 
 let
   inherit (nixpkgs) lib;
-
-  discovery = import ./discovery.nix { inherit nixpkgs darwin inputs; };
 
   # Shared pkgs-building logic: every package set in this flake (the main
   # per-system pkgs, and any extra flake input built via genExtraPkgsFor) goes

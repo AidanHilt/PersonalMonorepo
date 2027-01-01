@@ -1,6 +1,7 @@
 {
   config,
   pkgs,
+  monoLib,
   machine-config,
   inputs,
   lib,
@@ -30,6 +31,7 @@
         inputs
         globals
         pkgs
+        monoLib
         machine-config
         ;
     };
@@ -38,6 +40,7 @@
         inputs
         globals
         pkgs
+        monoLib
         machine-config
         ;
       inherit (pkgs) system;

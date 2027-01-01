@@ -2,6 +2,7 @@
   nixpkgs,
   darwin,
   inputs,
+  monoLib,
 }:
 
 let
@@ -26,9 +27,4 @@ in
       ) systemDirNames;
     in
     systemHosts;
-
-  # Get all hosts for all systems
-  getAllHosts =
-    machinesDir: systems:
-    lib.genAttrs systems (system: builtins.discovery.getConfigsForSystem system machinesDir);
 }

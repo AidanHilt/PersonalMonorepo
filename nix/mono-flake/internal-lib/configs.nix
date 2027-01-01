@@ -2,13 +2,11 @@
   nixpkgs,
   darwin,
   inputs,
+  monoLib,
 }:
 
 let
   inherit (nixpkgs) lib;
-
-  builders = import ./builders.nix { inherit nixpkgs darwin inputs; };
-  discovery = import ./discovery.nix { inherit nixpkgs darwin inputs; };
 in
 
 {
@@ -29,7 +27,7 @@ in
       hostsBySystem = lib.genAttrs systems (
         system:
         if builtins.pathExists (machinesDir + "/${system}") then
-          discovery.getConfigsForSystem system machinesDir
+          monoLib.discovery.getConfigsForSystem system machinesDir
         else
           { }
       );
@@ -37,7 +35,7 @@ in
       # Build configurations for each system
       configsBySystem = lib.mapAttrs (
         system: hosts:
-        builders.mkSystemsForArch {
+        monoLib.builders.mkSystemsForArch {
           inherit
             system
             hosts

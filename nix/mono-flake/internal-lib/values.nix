@@ -2,6 +2,7 @@
   nixpkgs,
   darwin,
   inputs,
+  monoLib,
 }:
 
 let

@@ -15,8 +15,10 @@ It computes `systems` as the subset of `inputs.systems` (the
 [nix-systems](https://github.com/nix-systems/default) list) that have a
 `machines/<system>/` directory, builds a `pkgsFor.<system>` package set
 per system (with overlays — see "Overlays and pinned inputs" below), and
-hands everything to `lib-internal/configs.nix`'s `buildAllConfigs`, which
-discovers and builds every host.
+hands everything to `internal-lib/configs.nix`'s `buildAllConfigs`, which
+discovers and builds every host. The flake's own helpers and every
+system/home-manager module read that code through the single `monoLib`
+namespace — see "The internal library namespace" below.
 
 ## Directory layout
 
@@ -41,8 +43,8 @@ discovers and builds every host.
     upstream's prebuilt release tarballs (per-system asset/checksum map).
 - `modules/home-manager/{modules,shared-configs,config-files}` — home-manager
   modules and shared config consumed by per-host `home.nix` files.
-- `lib-internal/` — internal Nix library code used by this flake (see
-  below).
+- `internal-lib/` — internal Nix library code used by this flake, assembled
+  into one `monoLib` namespace (see below).
 - `secrets/*.age` + `secrets/secrets.nix` — agenix-encrypted secrets (see
   "Secrets" below).
 
@@ -50,16 +52,12 @@ discovers and builds every host.
 
 ### Discovery and `mkSystem`
 
-- `lib-internal/discovery.nix`'s `getConfigsForSystem system machinesDir`
+- `internal-lib/discovery.nix`'s `getConfigsForSystem system machinesDir`
   lists every subdirectory of `machines/<system>` that contains a
   `configuration.nix`; that's the full host list for that system. This is
   the function `configs.nix` actually uses.
-  `discovery.getAllHosts` is dead/broken code — it calls
-  `builtins.discovery.getConfigsForSystem`, which doesn't exist as a Nix
-  builtin, and nothing in the flake calls `getAllHosts`. See
-  [IMPROVEMENTS.md](IMPROVEMENTS.md).
-- `lib-internal/configs.nix`'s `buildAllConfigs` runs discovery per
-  system, then `lib-internal/builders.nix`'s `mkSystemsForArch` /
+- `internal-lib/configs.nix`'s `buildAllConfigs` runs discovery per
+  system, then `internal-lib/builders.nix`'s `mkSystemsForArch` /
   `mkSystem` build each host.
 - `mkSystem` picks `darwin.lib.darwinSystem` for `aarch64-darwin`,
   otherwise `nixpkgs.lib.nixosSystem`. Every host always gets
@@ -68,7 +66,8 @@ discovers and builds every host.
   `aarch64-darwin`) additionally get the `disko` and `nixos-lima`
   modules, whether or not the host actually uses them.
 - `specialArgs` passed to every host module: `machine-config` (see
-  below), `inputs`, `globals`, `machineDir = "<system>/<name>"` (used
+  below), `inputs`, `globals`, `monoLib` (see "The internal library
+  namespace" below), `machineDir = "<system>/<name>"` (used
   by `_home-manager.nix`, to resolve `machines/<machineDir>/home.nix`, and
   by `roles/universal/kubernetes-admin.nix` as a config-free way to tell a
   NixOS host from a darwin one — see the `isNixOS` comment there),
@@ -76,16 +75,42 @@ discovers and builds every host.
   "Overlays and pinned inputs" below) — e.g. `pkgs-unstable`, so any
   NixOS/darwin module can take it as an argument without re-declaring the
   input itself. `mkSystem` also sets `home-manager.extraSpecialArgs` to the
-  same `pkgs-<name>` attrs inline, since home-manager modules read their
-  special args from `home-manager.extraSpecialArgs`, not from the host's own
-  `specialArgs` above — this is a second place `extraSpecialArgs` gets
-  assembled, alongside `_home-manager.nix`; both merge harmlessly as plain
-  attrsets, which is why it's kept inline in `builders.nix` rather than
-  threaded through the other one.
+  same `pkgs-<name>` attrs plus `monoLib` inline, since home-manager modules
+  read their special args from `home-manager.extraSpecialArgs`, not from the
+  host's own `specialArgs` above — this is a second place
+  `extraSpecialArgs` gets assembled, alongside `_home-manager.nix` and the
+  two bootstrap ISO `configuration.nix` files; all of them merge harmlessly
+  as plain attrsets, which is why it's kept inline in `builders.nix` rather
+  than threaded through the others.
+
+### The internal library namespace
+
+`internal-lib/default.nix` is the whole assembly step: it reads its own
+directory, takes every regular `*.nix` file except `default.nix` itself,
+and exposes each one as `monoLib.<basename>`. Today that is `builders`,
+`configs`, `discovery`, `packages` and `values`. Adding a part is dropping
+in a file — `default.nix` needs no edit.
+
+Each part is imported with `{ nixpkgs, darwin, inputs, monoLib }`, so a
+part reads its siblings as `monoLib.<part>.<function>` instead of importing
+them itself, and there is exactly one copy of the library in the
+configuration. Discovery only reads file names (`builtins.readDir` plus an
+attribute-set constructor), so it never forces a part's import: listing
+`monoLib`'s names costs nothing, and a part is imported on first access to
+it.
+
+`monoLib` deliberately does not extend `nixpkgs.lib` or home-manager's own
+`lib`. Nixpkgs reserves `specialArgs.lib` for its standard library and
+home-manager extends that same argument with `lib.hm`, so a flake-owned
+namespace is a separate special arg (`monoLib`) that leaves both
+untouched; `pkgs.lib` is likewise unmodified. Flake-level helpers are
+reached as `monoLib.*` in `flake.nix`, host and home-manager modules as a
+`monoLib` argument, and the per-host `home.nix` files are imported with
+`monoLib` passed explicitly alongside `inputs`/`globals`/`pkgs`.
 
 ### Values / `machine-config` merge
 
-`lib-internal/values.nix`'s `getMachineConfig name system` builds the
+`internal-lib/values.nix`'s `getMachineConfig name system` builds the
 `machine-config` attrset every module receives, by merging, in order
 (host wins via `lib.recursiveUpdate`):
 
@@ -249,7 +274,7 @@ membership, and is reached only via `sudo -u pi` from
 
 ### Overlays and pinned inputs
 
-`lib-internal/packages.nix`'s `genPkgsFor` applies, per system:
+`internal-lib/packages.nix`'s `genPkgsFor` applies, per system:
 `baseOverlays` (nur, agenix, nix-vscode-extensions, nix-cachyos-kernel,
 `overlays/nono.nix`) and any `platformOverlays.<system>` from `flake.nix`
 (currently just a `nodejs_22` override on `aarch64-darwin`). Both
@@ -278,7 +303,7 @@ threads each one into `specialArgs` (and `home-manager.extraSpecialArgs`) as
 package set (e.g. a second nixpkgs checkout, or a different flake entirely)
 is just another `extraPkgsInputs` entry; no other file needs to change.
 
-`lib-internal/packages.nix` previously also applied a fixed `patches`
+`internal-lib/packages.nix` previously also applied a fixed `patches`
 overlay that re-hashed two `grub2` patches and disabled `aiohttp`'s test
 suite (`doCheck = false`). Both were temporary pins against a specific
 nixpkgs revision; they were removed once `nixpkgs` moved to a revision that
@@ -391,7 +416,7 @@ See the [README](README.md#common-tasks) for the full list with
 descriptions, and "Secrets" above for the one common manual step (new
 secret *file*). Everything else not covered by a script (editing a
 `modules/roles/*` file, wiring a new `shared-machine-configs/*.nix`
-bundle, adjusting `lib-internal/`) is a normal hand-edit — there's no
+bundle, adjusting `internal-lib/`) is a normal hand-edit — there's no
 generated/derived state in this flake beyond what's described above.
 
 ## Checks
@@ -422,6 +447,22 @@ directly with `nix build .#checks.<system>.<name>`:
   every package reference), and a derivation's `name` is a plain string
   rather than a store path, so no host's toplevel output enters the build
   graph. In other words: every host is evaluated, no host is built.
+- `library-namespace` — evaluates the assembled `monoLib` (see "The internal
+  library namespace" above) and asserts, for every host, that both its
+  system modules and each of its home-manager users received `monoLib` with
+  the full discovered part set, that both still see `lib`'s core nixpkgs
+  helpers with no flake-injected `mono` attribute, and that home-manager
+  users still see their own `lib.hm`. It re-evaluates each host through the
+  module system's own `extendModules` with a probe module and a
+  `home-manager.sharedModules` entry, so the probe reads the real
+  `specialArgs` and `home-manager.extraSpecialArgs` wiring rather than a
+  re-declared copy of it; that costs an evaluation per host, never a build,
+  and needs no live host. The part names are asserted against a literal list,
+  so a part that stops being discovered, a stray file that becomes one, or a
+  resurrected dead helper fails here. On mismatch the check `throw`s with the
+  offending host and attribute, so the failure names itself instead of being a
+  bare derivation failure. Otherwise it writes a JSON report (`$out`) of the
+  discovered parts and the host names.
 - `statix` — `statix check` over the complete mono-flake Nix source tree, not
   just the files a change happens to touch. The scaffolding templates are
   `nix/scripts` files, not mono-flake ones, so nothing here is excluded.
@@ -492,9 +533,10 @@ stays lazy/acyclic because `fixtureChecks` never references `checks` or
 
 ## Gotchas
 
-- `discovery.getAllHosts` is broken (see "How it works") — don't build
-  on it; use `getConfigsForSystem` (what `configs.nix` actually calls)
-  if you need the host list for a system.
+- `internal-lib/default.nix` takes every regular `*.nix` file in its own
+  directory as a library part, named after the file — a scratch file or a
+  backup copy left there becomes `monoLib.<name>` and fails the
+  `library-namespace` check.
 - `modules/shared-machine-configs/bootstrap-image.nix` (the ISO image
   config) permits root SSH login with an empty password — intentional
   for an unattended installer image, but don't reuse the module for

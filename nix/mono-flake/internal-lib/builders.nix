@@ -2,12 +2,11 @@
   nixpkgs,
   darwin,
   inputs,
+  monoLib,
 }:
 
 let
   inherit (nixpkgs) lib;
-
-  values = import ./values.nix { inherit nixpkgs darwin inputs; };
 
   # Create a system configuration
   mkSystem =
@@ -35,7 +34,7 @@ let
         else
           [ ];
 
-      machine-config = values.getMachineConfig name system;
+      machine-config = monoLib.values.getMachineConfig name system;
 
       # Any extra package sets declared in flake.nix's extraPkgsInputs (e.g.
       # `unstable`), built for this system, renamed `pkgs-<name>` so they can
@@ -50,7 +49,12 @@ let
       "${name}" = systemFunction {
         inherit system;
         specialArgs = {
-          inherit machine-config inputs globals;
+          inherit
+            machine-config
+            inputs
+            globals
+            monoLib
+            ;
           # This is only used in _home-manager.nix, to allow it to correctly import the right home.nix. This means our home-manager imports are defined in one place,
           # and it's infinitely flexible. Not 100% on it being worth it, but as long as its just me using it, we should be good
           machineDir = "${system}/${name}";
@@ -62,7 +66,11 @@ let
           inputs.agenix.${moduleType}.default
           { nixpkgs.pkgs = pkgsFor.${system}; }
           inputs.comin.${moduleType}.comin
-          { home-manager.extraSpecialArgs = extraSpecialArgs; }
+          {
+            home-manager.extraSpecialArgs = extraSpecialArgs // {
+              inherit monoLib;
+            };
+          }
         ]
         ++ platformModules;
       };

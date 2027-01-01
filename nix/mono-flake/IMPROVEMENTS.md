@@ -19,18 +19,6 @@ specification.
   discovery keeps keying off a directory containing `configuration.nix`,
   and per-host files are neither generated nor moved.
 
-## Future refactor: library and package assembly
-
-- `lib-internal/` is a folder of hand-imported files (`default.nix` lists
-  `builders`, `configs`, `discovery`, `packages`, `values`). Rename it
-  (to `lib` or `internal-lib`), assemble its parts automatically rather
-  than by hand, and expose a single namespaced `lib.mono` extension usable
-  from both system and Home Manager modules. The attribute wiring and the
-  collision behaviour against `nixpkgs.lib` and home-manager's own `lib`
-  need verifying before the namespace is introduced.
-- Remove `lib-internal/discovery.nix`'s dead `getAllHosts` (see "Dead
-  code" below) as part of that rename rather than carrying it across.
-
 ## Final refactor: size and comment compliance
 
 - **Last, after the refactors above.** Inventory every file in this flake
@@ -157,15 +145,6 @@ specification.
   a deliberate non-`main` rollout channel or converges on `main` too.
   Evaluate the live GitOps impact before changing it: what comin tracks
   determines what every homelab node deploys.
-
-## Dead code
-
-- `lib-internal/discovery.nix`'s `getAllHosts` calls
-  `builtins.discovery.getConfigsForSystem`, which is not a real Nix
-  builtin. Nothing calls `getAllHosts` — `flake.nix` and
-  `lib-internal/configs.nix` use `getConfigsForSystem` directly — so it
-  is dead and broken. Remove it, ideally as part of the library rename
-  above.
 
 ## Documentation drift
 
