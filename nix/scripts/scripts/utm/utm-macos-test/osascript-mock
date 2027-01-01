@@ -1,0 +1,165 @@
+# Stands in for osascript: dispatches on the action tag in the script UTM is
+# handed, and keeps its fake VMs in FAKE_UTM_VMS_FILE. The harness prepends the
+# interpreter line, so this file is a body, not an executable.
+set -o pipefail
+
+script=""
+argv=()
+while [[ "$#" -gt 0 ]]; do
+  case "$1" in
+  -e)
+    script="$2"
+    shift 2
+    ;;
+  *)
+    argv+=("$1")
+    shift
+    ;;
+  esac
+done
+
+action=""
+first_line="${script%%$'\n'*}"
+case "$first_line" in
+'-- utm-macos-test:'*) action="${first_line#-- utm-macos-test:}" ;;
+esac
+
+{
+  printf 'ACTION %s\n' "$action"
+  for arg in ${argv[@]+"${argv[@]}"}; do
+    printf 'ARG %s\n' "$arg"
+  done
+} >>"$FAKE_UTM_LOG"
+
+vm_field() {
+  local line="$1" index="$2"
+  local -a parts=()
+  IFS=$'\t' read -r -a parts <<<"$line"
+  printf '%s' "${parts[$index]:-}"
+}
+
+read_vms() {
+  local line
+  VMS=()
+  if [[ -f "$FAKE_UTM_VMS_FILE" ]]; then
+    while IFS= read -r line; do
+      VMS+=("$line")
+    done <"$FAKE_UTM_VMS_FILE"
+  fi
+}
+
+write_vms() {
+  local line
+  : >"$FAKE_UTM_VMS_FILE"
+  for line in ${VMS[@]+"${VMS[@]}"}; do
+    printf '%s\n' "$line" >>"$FAKE_UTM_VMS_FILE"
+  done
+}
+
+vm_index_by_id() {
+  local want="$1" i
+  for i in "${!VMS[@]}"; do
+    if [[ "$(vm_field "${VMS[$i]}" 0)" == "$want" ]]; then
+      printf '%s' "$i"
+      return 0
+    fi
+  done
+  return 1
+}
+
+next_id() {
+  local count=0
+  if [[ -s "$FAKE_UTM_COUNTER_FILE" ]]; then
+    read -r count <"$FAKE_UTM_COUNTER_FILE"
+  fi
+  count=$((count + 1))
+  printf '%s\n' "$count" >"$FAKE_UTM_COUNTER_FILE"
+  printf 'fixture-vm-%s' "$count"
+}
+
+case "$action" in
+host-info)
+  printf '%s\n' "$FAKE_UTM_ARCH" "$FAKE_UTM_CPUS" "$FAKE_UTM_PRODUCT" "$FAKE_UTM_OS_VERSION"
+  ;;
+utm-version)
+  if [[ -z "${FAKE_UTM_UTM_VERSION:-}" ]]; then
+    printf 'fixture UTM: UTM is not installed\n' >&2
+    exit 1
+  fi
+  printf '%s\n' "$FAKE_UTM_UTM_VERSION"
+  ;;
+list-vms)
+  read_vms
+  for line in ${VMS[@]+"${VMS[@]}"}; do
+    printf '%s\t%s\n' "$(vm_field "$line" 0)" "$(vm_field "$line" 1)"
+  done
+  ;;
+vm-status)
+  read_vms
+  index="$(vm_index_by_id "${argv[0]:-}")" || {
+    printf 'fixture UTM: no virtual machine with id %s\n' "${argv[0]:-}" >&2
+    exit 1
+  }
+  printf '%s\n' "$(vm_field "${VMS[$index]}" 2)"
+  ;;
+create-template-vm)
+  read_vms
+  id="$(next_id)"
+  VMS+=("$(printf '%s\t%s\t%s' "$id" "${argv[0]}" stopped)")
+  write_vms
+  printf '%s\n' "$id"
+  ;;
+install)
+  ;;
+install-progress)
+  if [[ ! -s "$FAKE_UTM_SEQUENCE_FILE" ]]; then
+    printf 'fixture UTM: the install progress sequence is exhausted\n' >&2
+    exit 1
+  fi
+  progress="$(head -n 1 "$FAKE_UTM_SEQUENCE_FILE")"
+  tail -n +2 "$FAKE_UTM_SEQUENCE_FILE" >"$FAKE_UTM_SEQUENCE_FILE.next"
+  mv -f "$FAKE_UTM_SEQUENCE_FILE.next" "$FAKE_UTM_SEQUENCE_FILE"
+  if [[ "$progress" == "fail" ]]; then
+    printf 'fixture UTM: the macOS install failed\n' >&2
+    exit 1
+  fi
+  printf '%s\n' "$progress"
+  ;;
+duplicate)
+  read_vms
+  vm_index_by_id "${argv[0]:-}" >/dev/null || {
+    printf 'fixture UTM: no virtual machine with id %s\n' "${argv[0]:-}" >&2
+    exit 1
+  }
+  id="$(next_id)"
+  VMS+=("$(printf '%s\t%s\t%s' "$id" "${argv[1]}" stopped)")
+  write_vms
+  printf '%s\n' "$id"
+  ;;
+stop)
+  read_vms
+  index="$(vm_index_by_id "${argv[0]:-}")" || exit 1
+  if [[ "${FAKE_UTM_STOP_IGNORED:-}" != "1" ]]; then
+    VMS[$index]="$(printf '%s\t%s\t%s' "$(vm_field "${VMS[$index]}" 0)" "$(vm_field "${VMS[$index]}" 1)" stopped)"
+    write_vms
+  fi
+  ;;
+delete)
+  read_vms
+  index="$(vm_index_by_id "${argv[0]:-}")" || exit 1
+  if [[ "${FAKE_UTM_DELETE_IGNORED:-}" != "1" ]]; then
+    kept=()
+    for i in "${!VMS[@]}"; do
+      if [[ "$i" != "$index" ]]; then
+        kept+=("${VMS[$i]}")
+      fi
+    done
+    VMS=(${kept[@]+"${kept[@]}"})
+    write_vms
+  fi
+  ;;
+*)
+  printf 'fixture UTM: unexpected action %s\n' "$action" >&2
+  exit 90
+  ;;
+esac

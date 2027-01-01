@@ -1,0 +1,158 @@
+#!/bin/bash
+
+# UTM's AppleScript dictionary; see this script's README for the capability
+# caveats. Each snippet's first line is the action tag its harness dispatches on.
+#shellcheck disable=SC2329
+utm_automation_script() {
+  case "$1" in
+  host-info)
+    cat <<'APPLESCRIPT'
+-- utm-macos-test:host-info
+return do shell script "uname -m; sysctl -n hw.physicalcpu; sw_vers -productName; sw_vers -productVersion"
+APPLESCRIPT
+    ;;
+  utm-version)
+    cat <<'APPLESCRIPT'
+-- utm-macos-test:utm-version
+tell application "UTM" to get version
+APPLESCRIPT
+    ;;
+  list-vms)
+    cat <<'APPLESCRIPT'
+-- utm-macos-test:list-vms
+set out to ""
+tell application "UTM"
+  repeat with vm in (every virtual machine)
+    set out to out & (id of vm as text) & tab & (name of vm as text) & linefeed
+  end repeat
+end tell
+return out
+APPLESCRIPT
+    ;;
+  vm-status)
+    cat <<'APPLESCRIPT'
+-- utm-macos-test:vm-status
+on run argv
+  set targetId to item 1 of argv
+  tell application "UTM"
+    repeat with vm in (every virtual machine)
+      if (id of vm as text) is targetId then return (status of vm as text)
+    end repeat
+  end tell
+  error "no virtual machine with id " & targetId number 1728
+end run
+APPLESCRIPT
+    ;;
+  create-template-vm)
+    cat <<'APPLESCRIPT'
+-- utm-macos-test:create-template-vm
+on run argv
+  set vmName to item 1 of argv
+  set ipswPath to item 2 of argv
+  set memoryMiB to (item 3 of argv) as integer
+  set cpuCount to (item 4 of argv) as integer
+  set diskMiB to (item 5 of argv) as integer
+  tell application "UTM"
+    set vm to make new virtual machine with backend:apple with configuration {name:vmName, memory:memoryMiB, cpu cores:cpuCount, mac recovery ipsw file:(POSIX file ipswPath), drives:{{name:"Root", guest size:diskMiB}}}
+    return id of vm as text
+  end tell
+end run
+APPLESCRIPT
+    ;;
+  install)
+    cat <<'APPLESCRIPT'
+-- utm-macos-test:install
+on run argv
+  set targetId to item 1 of argv
+  tell application "UTM"
+    install (first virtual machine whose id is targetId)
+  end tell
+end run
+APPLESCRIPT
+    ;;
+  install-progress)
+    cat <<'APPLESCRIPT'
+-- utm-macos-test:install-progress
+on run argv
+  set targetId to item 1 of argv
+  tell application "UTM"
+    return (install progress of (first virtual machine whose id is targetId)) as text
+  end tell
+end run
+APPLESCRIPT
+    ;;
+  duplicate)
+    cat <<'APPLESCRIPT'
+-- utm-macos-test:duplicate
+on run argv
+  set sourceId to item 1 of argv
+  set newName to item 2 of argv
+  tell application "UTM"
+    set newVm to duplicate (first virtual machine whose id is sourceId) with properties {name:newName}
+    return id of newVm as text
+  end tell
+end run
+APPLESCRIPT
+    ;;
+  stop)
+    cat <<'APPLESCRIPT'
+-- utm-macos-test:stop
+on run argv
+  set targetId to item 1 of argv
+  tell application "UTM"
+    stop (first virtual machine whose id is targetId)
+  end tell
+end run
+APPLESCRIPT
+    ;;
+  delete)
+    cat <<'APPLESCRIPT'
+-- utm-macos-test:delete
+on run argv
+  set targetId to item 1 of argv
+  tell application "UTM"
+    delete (first virtual machine whose id is targetId)
+  end tell
+end run
+APPLESCRIPT
+    ;;
+  *)
+    print_error "Unknown UTM automation action: $1"
+    return 1
+    ;;
+  esac
+}
+
+#shellcheck disable=SC2329
+utm_host_facts() {
+  utm_automation host-info || return 1
+  local line
+  local -a lines=()
+  while IFS= read -r line; do
+    lines+=("$line")
+  done <<<"$UTM_REPLY"
+  #shellcheck disable=SC2034
+  UTM_HOST_ARCH="${lines[0]:-}"
+  #shellcheck disable=SC2034
+  UTM_HOST_CPUS="${lines[1]:-}"
+  #shellcheck disable=SC2034
+  UTM_HOST_PRODUCT="${lines[2]:-}"
+  #shellcheck disable=SC2034
+  UTM_HOST_VERSION="${lines[3]:-}"
+  return 0
+}
+
+#shellcheck disable=SC2329
+utm_automation() {
+  local action="$1"
+  shift
+  local script
+  if ! script="$(utm_automation_script "$action")"; then
+    return 1
+  fi
+  if ! UTM_REPLY="$("${UTM_OSASCRIPT:-osascript}" -e "$script" "$@" 2>&1)"; then
+    print_error "UTM automation ($action) failed: $UTM_REPLY"
+    return 1
+  fi
+  return 0
+}

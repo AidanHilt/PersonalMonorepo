@@ -91,6 +91,35 @@ package still evaluates cleanly and fails only when a host is built.
 binary. It exists so the script's own test harness can run without a cluster;
 it is not a supported runtime knob.
 
+## A throwaway macOS test VM
+
+`utm-macos-test` (group `utm`) manages the disposable macOS VM that the Darwin
+bootstrap test runs in, on Apple Silicon hosts only:
+
+```sh
+utm-macos-test create-template --ipsw-path ~/Downloads/UniversalMac.ipsw
+utm-macos-test mark-prepared
+utm-macos-test create-vm        # the disposable test VM
+utm-macos-test recreate         # destroy + recreate it, one confirmation
+utm-macos-test destroy
+```
+
+The template is built from an IPSW you already have on disk — nothing here
+downloads one — and installed through UTM's Apple virtualization backend. You
+then finish Setup Assistant by hand, create a clean local user named `test`,
+install nothing in the guest, shut it down, and run `mark-prepared`; that
+manual baseline is the whole point, so the steps are never automated. The
+guest's bootstrap is the test's job, not this script's.
+
+Each VM the script creates is recorded by UTM id and name in
+`${XDG_STATE_HOME:-$HOME/.local/state}/utm-macos-test/state`. `destroy` and
+`recreate` print their target and require an interactive confirmation, stop a
+running test VM and verify it stopped before deleting, and refuse on a
+missing, renamed or ambiguous target rather than deleting an unknown VM. The
+template is never a delete target. See
+[the script's README](scripts/utm/utm-macos-test/README.md) for the UTM
+version and scripting caveats, this state's recovery story, and its harness.
+
 ## Completion notifications
 
 `kommit` (`scripts/kommit`, the conventional-commit wrapper) publishes one
