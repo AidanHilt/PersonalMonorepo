@@ -8,7 +8,6 @@
 }:
 
 let
-  # TODO(scripts-lib): migrate to scripts.lib.mkScript (nix/scripts flake) so shared libs/#include can be used
   update = pkgs.writeShellScriptBin "update" ''
     #!/bin/bash
     # Helper functions

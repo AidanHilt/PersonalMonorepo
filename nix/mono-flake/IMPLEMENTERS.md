@@ -352,6 +352,13 @@ roughly this order of how often you'll need them:
 - New host's SSH key / rekey: `nixos-key-retrieval`.
 - Bootstrap ISOs: `nixos-build-x86_64-iso` / `nixos-build-aarch64-iso`.
 
+A command that moves out of a module into `nix/scripts` is installed as
+`inputs.scripts.packages.${pkgs.system}.<name>`, which makes it exist only when
+the `scripts` input's locked revision contains that script's directory. A host
+therefore gains the command after `nix flake update scripts` once it lands on
+that input's branch, while a local `update` sees a checkout straight away
+through its `--override-input scripts`.
+
 Scaffolding templates live inside the `nix/scripts` leaf that uses them
 (`mono-flake-new-machine/blank-machine/`, `mono-flake-new-module/*.nix.tmpl`),
 not here: `nix/scripts`' `readDirScript` rewrites a leaf's `./` paths to that

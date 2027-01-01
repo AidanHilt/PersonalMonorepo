@@ -571,6 +571,14 @@ Prefer these scripts (all under `nix/scripts/scripts/`, all require
 - **Generate a hashed password** (for a machine's `values.nix` /
   `modules/shared-values/*.nix`):
   [`system-tasks-generate-hashed-password`](../scripts/scripts/system-tasks/system-tasks-generate-hashed-password).
+- **Reclaim Docker disk space**: `docker-reset` — prunes stopped
+  containers, then unused images, then the build cache, stopping at the
+  first failure. It lives at
+  [`docker-reset`](../scripts/scripts/docker-reset) and is installed by
+  `modules/roles/universal/development-machine.nix` from `inputs.scripts`, so
+  a host has the command only once `flake.lock` pins a revision of that input
+  containing it; a local `update` layers your own `nix/scripts` checkout on
+  top (see "Day-to-day updates") and provides it straight away.
 - **Commit your changes**: `kommit` (see the root
   [IMPLEMENTERS.md](../../IMPLEMENTERS.md) for repo-wide tooling).
 

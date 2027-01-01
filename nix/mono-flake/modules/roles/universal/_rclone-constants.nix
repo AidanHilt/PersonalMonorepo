@@ -26,27 +26,22 @@ let
   windowsGHubConfigDir =
     machine-config.rcloneSync.windowsGHubConfigDir or "${windowsHomeDir}/AppData/local/LGHUB";
 
-  # TODO(scripts-lib): migrate to scripts.lib.mkScript (nix/scripts flake) so shared libs/#include can be used
   syncAtilsConfigDir = pkgs.writeShellScriptBin "sync-atils-config" ''
     rclone bisync drive:Atils $ATILS_CONFIG_DIRECTORY/contexts --drive-skip-gdocs --resilient --create-empty-src-dirs --fix-case --slow-hash-sync-only --resync
   '';
 
-  # TODO(scripts-lib): migrate to scripts.lib.mkScript (nix/scripts flake) so shared libs/#include can be used
   syncWallpapers = pkgs.writeShellScriptBin "sync-wallpapers" ''
     rclone bisync drive:Wallpapers $WALLPAPER_DIR --drive-skip-gdocs --resilient --create-empty-src-dirs --fix-case --slow-hash-sync-only --resync
   '';
 
-  # TODO(scripts-lib): migrate to scripts.lib.mkScript (nix/scripts flake) so shared libs/#include can be used
   syncKeepass = pkgs.writeShellScriptBin "sync-keepass" ''
     rclone bisync drive:KeePass $KEEPASS_DIR --drive-skip-gdocs --resilient --create-empty-src-dirs --fix-case --slow-hash-sync-only --resync
   '';
 
-  # TODO(scripts-lib): migrate to scripts.lib.mkScript (nix/scripts flake) so shared libs/#include can be used
   syncDocuments = pkgs.writeShellScriptBin "sync-documents" ''
     rclone sync $WINDOWS_DOCUMENTS_DIR drive:Documents --drive-skip-gdocs --create-empty-src-dirs --fix-case
   '';
 
-  # TODO(scripts-lib): migrate to scripts.lib.mkScript (nix/scripts flake) so shared libs/#include can be used
   syncGHub = pkgs.writeShellScriptBin "sync-g-hub" ''
     rclone sync $WINDOWS_GHUB_CONFIG_DIR drive:GHUB-Windows--drive-skip-gdocs --create-empty-src-dirs --fix-case
   '';
@@ -62,7 +57,6 @@ let
     else
       [ ];
 
-  # TODO(scripts-lib): migrate to scripts.lib.mkScript (nix/scripts flake) so shared libs/#include can be used
   syncDownloadAll =
     if wsl then
       pkgs.writeShellScriptBin "sync-download-all" ''
@@ -95,22 +89,18 @@ in
 
   inherit syncAtilsConfigDir;
 
-  # TODO(scripts-lib): migrate to scripts.lib.mkScript (nix/scripts flake) so shared libs/#include can be used
   syncWallpapers = pkgs.writeShellScriptBin "sync-wallpapers" ''
     rclone bisync drive:Wallpapers $WALLPAPER_DIR --drive-skip-gdocs --resilient --create-empty-src-dirs --fix-case --slow-hash-sync-only --resync
   '';
 
-  # TODO(scripts-lib): migrate to scripts.lib.mkScript (nix/scripts flake) so shared libs/#include can be used
   syncKeepass = pkgs.writeShellScriptBin "sync-keepass" ''
     rclone bisync drive:KeePass $KEEPASS_DIR --drive-skip-gdocs --resilient --create-empty-src-dirs --fix-case --slow-hash-sync-only --resync
   '';
 
-  # TODO(scripts-lib): migrate to scripts.lib.mkScript (nix/scripts flake) so shared libs/#include can be used
   syncDocuments = pkgs.writeShellScriptBin "sync-documents" ''
     rclone sync $WINDOWS_DOCUMENTS_DIR drive:Documents --drive-skip-gdocs --create-empty-src-dirs --fix-case
   '';
 
-  # TODO(scripts-lib): migrate to scripts.lib.mkScript (nix/scripts flake) so shared libs/#include can be used
   syncGHub = pkgs.writeShellScriptBin "sync-g-hub" ''
     rclone sync $WINDOWS_GHUB_CONFIG_DIR drive:GHUB-Windows--drive-skip-gdocs --create-empty-src-dirs --fix-case
   '';
@@ -119,7 +109,6 @@ in
 
   inherit wslScripts;
 
-  # TODO(scripts-lib): migrate to scripts.lib.mkScript (nix/scripts flake) so shared libs/#include can be used
   syncDownloadAll =
     if wsl then
       pkgs.writeShellScriptBin "sync-download-all" ''

@@ -14,13 +14,6 @@ let
 
   rebuild-app = if pkgs.system == "aarch64-darwin" then "darwin-rebuild" else "nixos-rebuild";
 
-  # TODO(scripts-lib): migrate to scripts.lib.mkScript (nix/scripts flake) so shared libs/#include can be used
-  reset-docker = pkgs.writeShellScriptBin "reset-docker" ''
-    docker container prune --force
-    docker image prune -a --force
-    docker builder prune --force
-  '';
-
   personalMonorepoLocation = "${machine-config.userBase}/${machine-config.username}/PersonalMonorepo";
 
 in
@@ -51,7 +44,7 @@ in
       yarn
       yq-go
 
-      reset-docker
+      inputs.scripts.packages.${pkgs.system}.docker-reset
     ]
     ++ platform-apps;
 
