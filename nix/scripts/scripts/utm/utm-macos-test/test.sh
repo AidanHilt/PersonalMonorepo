@@ -201,7 +201,9 @@ scenario_install_outcomes() {
   fixture "" "true:0.1 fail"
   status="$(run_script "$out" "" -- create-template)"
   assert_status "$status" 1 "install query failure"
-  assert_output_contains "$out" "was not installed into it" "install query failure: the error"
+  assert_output_contains "$out" "install status of template utm-macos-template (fixture-vm-1) could not be read" "install query failure: the status is reported as unknown"
+  assert_output_contains "$out" "may still be running" "install query failure: the install might continue"
+  assert_output_lacks "$out" "was not installed into it" "install query failure: an unreadable query is not reported as a finished-failed install"
   assert_state_has "template_id=fixture-vm-1" "install query failure: the created template is still recorded"
   assert_state_lacks "template_baseline=installed" "install query failure: no baseline is recorded"
   assert_no_action delete "install query failure: the template is not deleted"
@@ -211,19 +213,32 @@ scenario_install_outcomes() {
   status="$(run_script "$out" "" -- create-template)"
   assert_status "$status" 1 "install aborted"
   assert_output_contains "$out" "stopped at progress '0.4' without completing" "install aborted: the error"
+  assert_output_contains "$out" "stopped before completing" "install aborted: a stopped-early install is reported as such"
+  assert_output_lacks "$out" "could not be read" "install aborted: a stopped-early install is not an unreadable query"
   assert_state_lacks "template_baseline=installed" "install aborted: no baseline is recorded"
+  assert_no_action delete "install aborted: the template is not deleted"
+  assert_no_action start "install aborted: nothing boots the template"
 
   fixture "" "true:1 true:1 true:1"
   status="$(run_script "$out" "" -- create-template)"
   assert_status "$status" 1 "install still running"
   assert_output_contains "$out" "had not finished after 3 install-state checks" "install still running: the error"
+  assert_output_lacks "$out" "could not be read" "install still running: a still-running install is not an unreadable query"
   assert_state_lacks "template_baseline=installed" "install still running: no baseline is recorded"
+  assert_no_action delete "install still running: the template is not deleted"
+  assert_no_action start "install still running: nothing boots the template"
 
   fixture "" "true:0.2 true:0.4 false:1.0"
   status="$(run_script "$out" "" -- create-template)"
   assert_status "$status" 0 "install finishing between checks"
   assert_output_contains "$out" "install progress: 0.4" "install finishing between checks: progress is reported"
   assert_state_has "template_baseline=installed" "install finishing between checks: the baseline is recorded"
+  assert_script_contains '    set installingText to (installing of installState) as text' "install finishing between checks: installing is read inside the UTM tell block"
+  assert_script_contains '    set progressText to (progress of installState) as text' "install finishing between checks: progress is read inside the UTM tell block"
+  assert_script_contains '    return installingText & tab & progressText' "install finishing between checks: the tab-separated interface is returned inside the UTM tell block"
+  if grep -q -E '^  [^ ].*of installState' "$SCRIPT_LOG"; then
+    fail "install finishing between checks: the install state record is never dereferenced outside the UTM tell block"
+  fi
 }
 
 scenario_legacy_state_fails_closed() {

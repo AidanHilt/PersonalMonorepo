@@ -49,10 +49,14 @@ Defaults: template name `utm-macos-template`, test VM name `utm-macos-test`,
   Progress may sit at `0` for a long time while UTM downloads the image, which
   the wait says plainly once it has repeated. The template is recorded as the
   baseline **only** if the install finished and UTM reports the VM `stopped`,
-  so the recorded baseline is a stopped VM that macOS has never booted. A
-  failed or unreadable install state, a still-running install, or a template
-  that is not stopped leaves no baseline recorded, and an existing template is
-  never overwritten.
+  so the recorded baseline is a stopped VM that macOS has never booted. An
+  install state that cannot be read leaves the installation status **unknown**,
+  and UTM's install task may still be running; that is reported as unknown
+  rather than as a failed install, and the template stays recorded so it can be
+  inspected. An install observed to stop before completing is reported
+  separately, as is one still running at the poll limit. In every one of those
+  cases no baseline is recorded, the template is never deleted or started, and
+  an existing template is never overwritten.
 - **`create-vm`** clones the recorded baseline into the test VM and records the
   clone's id as `pending`. It refuses a template without a recorded baseline, a
   running template, and a test VM that is already recorded. `recreate` is the
@@ -145,7 +149,9 @@ and `utm-macos-monitor` the strictly verified SSH monitor. They follow UTM
   record is built in that block because `os:macOS` and `guest size` are UTM's
   own terms: built outside it, the snippet does not compile;
 - `install` and `query install`, the latter returning an `installing` /
-  `progress` record;
+  `progress` record whose properties are only readable **inside** the `tell
+  application "UTM"` block: read outside it, UTM's record terms do not resolve
+  and the query fails with `-1700` even though the query itself succeeded;
 - `duplicate ... with properties {configuration:{name:...}}`;
 - `update registry <vm> with {(POSIX file <path>)}`, where the direct object is
   the virtual machine itself — the dictionary has no registry-entry object —
@@ -233,7 +239,9 @@ IPSW option, the full create/install flow including the AppleScript selectors
 UTM is sent and the configuration record being built inside the `tell
 application "UTM"` block, an install that is still running at full progress,
 an install that
-stops before completing, an install whose state cannot be read, the
+stops before completing, an install whose state cannot be read (reported as an
+unknown status rather than a failed install, with the record dereferenced
+inside the `tell application "UTM"` block), the
 never-booted-baseline gate, cloning, first-boot provisioning (including that
 the password reaches `utmctl` on stdin only and is absent from stdout, argv and
 an xtrace), a provisioning that must never be retried, `start-vm` and `vm-ip`

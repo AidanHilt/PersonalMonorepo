@@ -79,8 +79,10 @@ on run argv
   set targetId to item 1 of argv
   tell application "UTM"
     set installState to (query install (first virtual machine whose id is targetId))
+    set installingText to (installing of installState) as text
+    set progressText to (progress of installState) as text
+    return installingText & tab & progressText
   end tell
-  return ((installing of installState) as text) & tab & ((progress of installState) as text)
 end run
 APPLESCRIPT
     ;;

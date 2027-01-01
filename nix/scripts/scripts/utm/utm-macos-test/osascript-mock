@@ -137,6 +137,10 @@ create-template-vm)
 install)
   ;;
 install-state)
+  if printf '%s\n' "$script" | grep -q -E '^  [^ ].*of installState'; then
+    printf 'fixture UTM: the install state record is dereferenced outside the UTM tell block\n' >&2
+    exit 1
+  fi
   if ! state="$(pop_line "$FAKE_UTM_SEQUENCE_FILE")"; then
     printf 'fixture UTM: the install state sequence is exhausted\n' >&2
     exit 1

@@ -158,8 +158,9 @@ cmd_create_template() {
   utm_install_wait "$id" "template" "$INSTALL_POLL_SECONDS" "$INSTALL_POLL_ATTEMPTS" "$INSTALL_QUIET_CHECKS" || install_rc=$?
   case "$install_rc" in
   0) ;;
+  2) fail "The macOS install in $TEMPLATE_NAME ($id) stopped before completing; inspect it in UTM, delete it there, and remove $STATE_FILE before trying again" ;;
   3) fail "The macOS install in $TEMPLATE_NAME ($id) had not finished after $INSTALL_POLL_ATTEMPTS install-state checks; let it finish in UTM, then run '$(basename "$0") create-template' again only after deleting that VM and $STATE_FILE" ;;
-  *) fail "The template $TEMPLATE_NAME ($id) exists but macOS was not installed into it; inspect it in UTM, delete it there, and remove $STATE_FILE before trying again" ;;
+  *) fail "The install status of template $TEMPLATE_NAME ($id) could not be read, so it is unknown and UTM's install task may still be running. The template is still recorded in $STATE_FILE; inspect it in UTM before deleting it or trying again" ;;
   esac
   status="$(utm_vm_status "$id")" || fail "Could not read the status of template $TEMPLATE_NAME ($id) after the install"
   if [[ "$status" != "stopped" ]]; then
