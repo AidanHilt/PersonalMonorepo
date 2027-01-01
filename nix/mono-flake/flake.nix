@@ -15,17 +15,10 @@
 
     nur.url = "github:nix-community/nur";
 
-    personalMonorepo = {
-      url = "github:aidanhilt/PersonalMonorepo/project-rockhard/backup-audit";
-      flake = false;
-    };
-
-    scripts = {
-      url = "github:aidanhilt/PersonalMonorepo/project-rockhard/backup-audit?dir=nix/scripts";
-    };
+    scripts.url = "path:../scripts";
 
     pf2tools-nix = {
-      url = "github:aidanhilt/PersonalMonorepo/project-rockhard/backup-audit?dir=nix/pf2tools-nix";
+      url = "path:../pf2tools-nix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
@@ -85,7 +78,6 @@
       monoLib = import ./internal-lib/default.nix { inherit nixpkgs darwin inputs; };
 
       globals = {
-        nixConfig = inputs.personalMonorepo + "/nix";
         personalMonorepoBranch = "project-rockhard/backup-audit";
         personalMonorepoURL = "https://github.com/AidanHilt/PersonalMonorepo";
       };

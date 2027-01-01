@@ -505,23 +505,6 @@
         "type": "github"
       }
     },
-    "personalMonorepo": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1798586321,
-        "narHash": "sha256-bW4E/pL6O9G7P1BOHo6OpBL8wKfcOs0g6pkIshjayLQ=",
-        "owner": "aidanhilt",
-        "repo": "PersonalMonorepo",
-        "rev": "bbcd377a71636021cab2d238d4b7c9897cd28ec8",
-        "type": "github"
-      },
-      "original": {
-        "owner": "aidanhilt",
-        "ref": "project-rockhard/backup-audit",
-        "repo": "PersonalMonorepo",
-        "type": "github"
-      }
-    },
     "pf2tools-nix": {
       "inputs": {
         "nixpkgs": [
@@ -529,21 +512,14 @@
         ]
       },
       "locked": {
-        "dir": "nix/pf2tools-nix",
-        "lastModified": 1798586321,
-        "narHash": "sha256-bW4E/pL6O9G7P1BOHo6OpBL8wKfcOs0g6pkIshjayLQ=",
-        "owner": "aidanhilt",
-        "repo": "PersonalMonorepo",
-        "rev": "bbcd377a71636021cab2d238d4b7c9897cd28ec8",
-        "type": "github"
+        "path": "../pf2tools-nix",
+        "type": "path"
       },
       "original": {
-        "dir": "nix/pf2tools-nix",
-        "owner": "aidanhilt",
-        "ref": "project-rockhard/backup-audit",
-        "repo": "PersonalMonorepo",
-        "type": "github"
-      }
+        "path": "../pf2tools-nix",
+        "type": "path"
+      },
+      "parent": []
     },
     "plasma-manager": {
       "inputs": {
@@ -582,7 +558,6 @@
         "nixpkgs-darwin": "nixpkgs-darwin",
         "nixpkgs-unstable": "nixpkgs-unstable_2",
         "nur": "nur",
-        "personalMonorepo": "personalMonorepo",
         "pf2tools-nix": "pf2tools-nix",
         "plasma-manager": "plasma-manager",
         "scripts": "scripts",
@@ -595,21 +570,14 @@
         "nixpkgs": "nixpkgs_6"
       },
       "locked": {
-        "dir": "nix/scripts",
-        "lastModified": 1798586321,
-        "narHash": "sha256-bW4E/pL6O9G7P1BOHo6OpBL8wKfcOs0g6pkIshjayLQ=",
-        "owner": "aidanhilt",
-        "repo": "PersonalMonorepo",
-        "rev": "bbcd377a71636021cab2d238d4b7c9897cd28ec8",
-        "type": "github"
+        "path": "../scripts",
+        "type": "path"
       },
       "original": {
-        "dir": "nix/scripts",
-        "owner": "aidanhilt",
-        "ref": "project-rockhard/backup-audit",
-        "repo": "PersonalMonorepo",
-        "type": "github"
-      }
+        "path": "../scripts",
+        "type": "path"
+      },
+      "parent": []
     },
     "systems": {
       "locked": {
