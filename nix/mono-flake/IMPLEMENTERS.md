@@ -407,13 +407,14 @@ directly with `nix build .#checks.<system>.<name>`:
   just the files a change happens to touch. The scaffolding templates are
   `nix/scripts` files, not mono-flake ones, so nothing here is excluded.
 - `darwin-install-sh` — `bash -n` plus `shellcheck --shell=bash
-  --severity=error --exclude=SC2296,SC2066,SC1087` on `darwin-install.sh`,
-  which has no other automated coverage. Coverage is deliberately limited:
-  the script is `zsh`, shellcheck has no zsh dialect, and the three excluded
-  codes are artifacts of the zsh-only syntax it actually uses (`${(f)...}`
-  splitting and `"$array[@]"` loops). Only error-severity findings gate, and
-  warning/style-level bash advice is not enforced — enforcing it would mean
-  rewriting the script for bash (see [IMPROVEMENTS.md](IMPROVEMENTS.md)'s
+  --severity=error` on `darwin-install.sh`, which has no other automated
+  coverage. Coverage is deliberately limited: the script is `bash` and stays
+  within what the Bash 3.2 that ships with macOS supports, so no zsh-specific
+  codes are excluded any more. Only error-severity findings gate, and
+  warning/style-level advice is not enforced. No behavioural test drives the
+  script — hostname discovery hits the GitHub API and the flow ends in a
+  `darwin-rebuild` switch, so exercising it end to end belongs to a real
+  machine, not to this check (see [IMPROVEMENTS.md](IMPROVEMENTS.md)'s
   "Darwin install flow").
 - `lua-config` — `stylua --check` plus `luacheck --no-color` over
   `home-manager/config-files`, which today holds only

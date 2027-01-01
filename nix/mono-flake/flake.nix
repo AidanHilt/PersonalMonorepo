@@ -207,7 +207,7 @@
                 }
                 ''
                   bash -n ${./darwin-install.sh}
-                  shellcheck --shell=bash --severity=error --exclude=SC2296,SC2066,SC1087 ${./darwin-install.sh}
+                  shellcheck --shell=bash --severity=error ${./darwin-install.sh}
                   touch $out
                 '';
 
