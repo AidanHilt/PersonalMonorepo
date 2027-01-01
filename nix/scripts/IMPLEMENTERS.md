@@ -1218,3 +1218,41 @@ Five properties of the gate matter when changing it:
 csireconcile}`, and the ledger shape from
   `nix/custom-images/images/pvc-restore-audit/internal/ledger`. A field that
   changes there changes what the gate asserts.
+
+## Clearing a namespace (`kubernetes-clear-namespace`)
+
+`scripts/kubernetes/kubernetes-clear-namespace` does the same job as the
+standalone `clear-namespace` heredoc `nix/mono-flake`'s
+`modules/roles/universal/kubernetes-admin.nix` carries (that definition is
+removed in the accompanying mono-flake change): delete every deletable
+namespaced resource type in one namespace with `kubectl delete --all`, leaving
+the namespace object itself in place. Three properties are new and are what a
+change to it must preserve:
+
+- **The context is confirmed, then pinned.** `kubectl config current-context` is
+  read once, the context and namespace are printed, and an interactive `y`/`yes`
+  is required before anything is deleted. Every later call carries
+  `--context <that context>`, so a context switch after the prompt cannot
+  redirect the deletions. An absent or empty context, end of input, and a
+  refusal all exit non-zero before any API call past the context lookup.
+- **Discovery is the whole work list, and a failed one is fatal.** The types come
+  from `kubectl api-resources --verbs=delete --namespaced=true -o name`, sorted;
+  if that call fails the run stops rather than deleting nothing quietly or
+  guessing types. A single failed deletion is collected, the remaining types are
+  still attempted, and the run then exits non-zero naming them.
+- **`KUBERNETES_CLEAR_NAMESPACE_KUBECTL` redirects every call at a stub** — the
+  same test-only override `staging-cluster-teardown` and `backup-stack-tests`
+  use, and what lets `test.sh` cover help, the missing argument, refusal and end
+  of input, absent and empty context, an unreadable namespace, a failed
+  discovery, the successful delete order with the context pinned on every call,
+  and one failing resource type without touching a cluster. The harness is
+  untracked while the dispatch that adds it runs, so the dispatch's own check
+  builds `run.sh` only; the harness is covered from the next run after staging.
+
+`kubectl` is a `${EXE_kubectl}` runtime-dependency placeholder; `sort` is the
+ambient coreutils the rest of this flake already relies on. The command is not
+installed by any host yet: wiring it in means deleting the mono-flake's own
+definition, installing `inputs.scripts.packages.${pkgs.system}.kubernetes-clear-namespace`
+from the same `environment.systemPackages`, and bumping the `scripts` input to a
+revision containing this package — a stale pin evaluates clean (`host-evaluation`
+never forces `environment.systemPackages`) and fails only on a real host build.

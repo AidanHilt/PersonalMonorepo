@@ -57,6 +57,40 @@ that only works in a specific environment (e.g. the agent sandbox, a
 NixOS host) documents that constraint in its own `README.md` — check
 there before relying on a script outside the obvious context.
 
+## Clearing a Kubernetes namespace
+
+`kubernetes-clear-namespace` (group `kubernetes`) deletes every deletable
+resource in one namespace:
+
+```sh
+kubernetes-clear-namespace my-namespace
+```
+
+It is DESTRUCTIVE and irreversible: the namespace's workloads, Services,
+PersistentVolumeClaims and the data behind them, Secrets and ConfigMaps are all
+deleted, and nothing puts them back. The namespace object itself is kept, so the
+name stays reserved for the next GitOps sync.
+
+The run always targets the kubectl context that is current when it starts. It
+prints that context and the namespace, requires an interactive `y`/`yes`
+confirmation, and then pins the confirmed context on every API call, so a
+context switch during the run cannot redirect the deletions at another cluster.
+It fails closed — nothing deleted — on an absent or empty context, end of input
+or a refusal, a namespace the cluster will not answer for, or a failed resource
+discovery. A deletion that fails is reported per resource type and the remaining
+types are still attempted; the run then exits non-zero.
+
+Hosts reach it through this flake only (`nix run .#kubernetes-clear-namespace`)
+until two things land in `nix/mono-flake`: the standalone `clear-namespace` that
+its `modules/roles/universal/kubernetes-admin.nix` carries is removed in favour
+of installing this package, and the flake's `scripts` input is bumped to a
+revision that contains it. That pin bump is required — a pin predating this
+package still evaluates cleanly and fails only when a host is built.
+
+`KUBERNETES_CLEAR_NAMESPACE_KUBECTL` points every call at a different kubectl
+binary. It exists so the script's own test harness can run without a cluster;
+it is not a supported runtime knob.
+
 ## Completion notifications
 
 `kommit` (`scripts/kommit`, the conventional-commit wrapper) publishes one
