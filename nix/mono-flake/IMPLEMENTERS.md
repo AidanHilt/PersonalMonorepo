@@ -183,12 +183,13 @@ discovers and builds every host.
 globals.personalMonorepoURL`. Two tracked branches:
 
 - `main` (comin's local branch name) tracks the remote branch named
-  `"master"`.
+  `"main"`.
 - `testing` tracks the remote branch named `globals.personalMonorepoBranch`
-  (hardcoded to `"main"` in `flake.nix`), with `operation = "switch"`.
+  (hardcoded to `"project-rockhard/backup-audit"` in `flake.nix`), with
+  `operation = "switch"`.
 
-This naming is confusing by design of the current code, not a typo in
-this doc — see [IMPROVEMENTS.md](IMPROVEMENTS.md).
+`testing` is the only branch whose local and remote names differ — see
+[IMPROVEMENTS.md](IMPROVEMENTS.md).
 
 ### `PERSONAL_MONOREPO_LOCATION`
 

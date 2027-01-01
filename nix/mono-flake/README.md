@@ -172,11 +172,12 @@ Homelab nodes (anything importing
 [comin](https://github.com/nlewo/comin)
 (`modules/roles/nixos/server/gitops-updater.nix`), which polls this
 repo's `nix/mono-flake` subdirectory and auto-switches: its `main` branch
-tracks the `master` branch of this repo, and its `testing` branch tracks
-whatever `globals.personalMonorepoBranch` is currently set to (`main`,
-hardcoded in `flake.nix`) with a `switch` operation. See
-[IMPROVEMENTS.md](IMPROVEMENTS.md) for the branch-naming inconsistency
-this creates.
+tracks the `main` branch of this repo, and its `testing` branch tracks
+whatever `globals.personalMonorepoBranch` is currently set to
+(`project-rockhard/backup-audit`, hardcoded in `flake.nix`) with a
+`switch` operation. Deployed homelab nodes therefore follow remote `main`
+unless `testing` is selected. See [IMPROVEMENTS.md](IMPROVEMENTS.md) for
+the remaining `testing` branch question.
 
 ## Local `kind` dev cluster (`qa-cluster`)
 

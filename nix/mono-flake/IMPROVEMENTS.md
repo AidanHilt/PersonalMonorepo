@@ -161,16 +161,18 @@ specification.
 
 ## Branch naming
 
-- **Standardize on `main`.** `modules/roles/nixos/server/gitops-updater.nix`
-  has comin's local branch `main` tracking the remote branch `master`,
-  while its local `testing` branch tracks
+- **Standardize on `main`.** Done for comin and the `update` fallback:
+  `modules/roles/nixos/server/gitops-updater.nix` has comin's local
+  `main` branch tracking remote `main`, and
+  `modules/roles/universal/_update.nix` defaults to `main` interactively
+  and non-interactively. Each deployed homelab node now follows remote
+  `main` on its next comin poll.
+  Remaining: the local `testing` branch tracks
   `globals.personalMonorepoBranch` — currently
-  `project-rockhard/backup-audit`, not `main`. `modules/roles/universal/_update.nix`
-  mixes the same two defaults (`main` for the interactive prompt,
-  `master` for the non-interactive fallback). Converge on `main`
-  everywhere, but evaluate the live GitOps impact first: what comin
-  tracks determines what every homelab node deploys, so the branch hosts
-  currently follow has to be confirmed before the defaults change.
+  `project-rockhard/backup-audit`, not `main` — so decide whether it stays
+  a deliberate non-`main` rollout channel or converges on `main` too.
+  Evaluate the live GitOps impact before changing it: what comin tracks
+  determines what every homelab node deploys.
 
 ## Dead code
 
@@ -189,6 +191,6 @@ specification.
   `globals.personalMonorepoBranch` hardcoded to `"main"`, and a
   `kernel70Nixpkgs` input. All four are stale — the inputs are on
   `project-rockhard/backup-audit`, and `kernel70Nixpkgs` no longer
-  exists.
+  exists. The README's comin section has since been corrected.
 
 

@@ -101,7 +101,7 @@ let
     if [ ! -z "$UPDATE__REMOTE_URL" ]; then
 
     if [ -z "$UPDATE__REMOTE_BRANCH" ]; then
-    UPDATE__REMOTE_BRANCH="master"
+    UPDATE__REMOTE_BRANCH="main"
     fi
 
     question_mark_pos=$(expr index "$UPDATE__REMOTE_URL" "?")
