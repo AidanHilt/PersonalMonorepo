@@ -30,6 +30,9 @@ esac
     printf 'ARG %s\n' "$arg"
   done
 } >>"$FAKE_UTM_LOG"
+if [[ -n "${FAKE_UTM_SCRIPT_LOG:-}" ]]; then
+  printf '%s\n' "$script" >>"$FAKE_UTM_SCRIPT_LOG"
+fi
 
 vm_field() {
   local line="$1" index="$2"
@@ -67,6 +70,12 @@ vm_index_by_id() {
   return 1
 }
 
+vm_set_status() {
+  local index="$1" status="$2"
+  VMS[$index]="$(printf '%s\t%s\t%s' "$(vm_field "${VMS[$index]}" 0)" "$(vm_field "${VMS[$index]}" 1)" "$status")"
+  write_vms
+}
+
 next_id() {
   local count=0
   if [[ -s "$FAKE_UTM_COUNTER_FILE" ]]; then
@@ -75,6 +84,17 @@ next_id() {
   count=$((count + 1))
   printf '%s\n' "$count" >"$FAKE_UTM_COUNTER_FILE"
   printf 'fixture-vm-%s' "$count"
+}
+
+pop_line() {
+  local file="$1" line
+  if [[ ! -s "$file" ]]; then
+    return 1
+  fi
+  line="$(head -n 1 "$file")"
+  tail -n +2 "$file" >"$file.next"
+  mv -f "$file.next" "$file"
+  printf '%s' "$line"
 }
 
 case "$action" in
@@ -111,19 +131,16 @@ create-template-vm)
   ;;
 install)
   ;;
-install-progress)
-  if [[ ! -s "$FAKE_UTM_SEQUENCE_FILE" ]]; then
-    printf 'fixture UTM: the install progress sequence is exhausted\n' >&2
+install-state)
+  if ! state="$(pop_line "$FAKE_UTM_SEQUENCE_FILE")"; then
+    printf 'fixture UTM: the install state sequence is exhausted\n' >&2
     exit 1
   fi
-  progress="$(head -n 1 "$FAKE_UTM_SEQUENCE_FILE")"
-  tail -n +2 "$FAKE_UTM_SEQUENCE_FILE" >"$FAKE_UTM_SEQUENCE_FILE.next"
-  mv -f "$FAKE_UTM_SEQUENCE_FILE.next" "$FAKE_UTM_SEQUENCE_FILE"
-  if [[ "$progress" == "fail" ]]; then
-    printf 'fixture UTM: the macOS install failed\n' >&2
+  if [[ "$state" == "fail" ]]; then
+    printf 'fixture UTM: UTM does not understand the query install command\n' >&2
     exit 1
   fi
-  printf '%s\n' "$progress"
+  printf '%s\t%s\n' "${state%%:*}" "${state#*:}"
   ;;
 duplicate)
   read_vms
@@ -136,12 +153,32 @@ duplicate)
   write_vms
   printf '%s\n' "$id"
   ;;
+start)
+  read_vms
+  index="$(vm_index_by_id "${argv[0]:-}")" || exit 1
+  if [[ "${FAKE_UTM_START_IGNORED:-}" != "1" ]]; then
+    vm_set_status "$index" started
+  fi
+  ;;
+query-ip)
+  if ! ip="$(pop_line "$FAKE_UTM_IP_SEQUENCE_FILE")"; then
+    printf 'fixture UTM: the IP sequence is exhausted\n' >&2
+    exit 1
+  fi
+  case "$ip" in
+  fail)
+    printf 'fixture UTM: the guest did not answer the IP query\n' >&2
+    exit 1
+    ;;
+  none) ;;
+  *) printf '%s\n' "${ip//,/$'\n'}" ;;
+  esac
+  ;;
 stop)
   read_vms
   index="$(vm_index_by_id "${argv[0]:-}")" || exit 1
   if [[ "${FAKE_UTM_STOP_IGNORED:-}" != "1" ]]; then
-    VMS[$index]="$(printf '%s\t%s\t%s' "$(vm_field "${VMS[$index]}" 0)" "$(vm_field "${VMS[$index]}" 1)" stopped)"
-    write_vms
+    vm_set_status "$index" stopped
   fi
   ;;
 delete)

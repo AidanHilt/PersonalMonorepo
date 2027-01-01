@@ -100,25 +100,42 @@ bootstrap test runs in, on Apple Silicon hosts only:
 utm-macos-test create-template --ipsw-path ~/Downloads/UniversalMac.ipsw
 utm-macos-test mark-prepared
 utm-macos-test create-vm        # the disposable test VM
+utm-macos-test start-vm         # boot it
+utm-macos-test vm-ip            # print the address UTM reports for it
 utm-macos-test recreate         # destroy + recreate it, one confirmation
 utm-macos-test destroy
 ```
 
 The template is built from an IPSW you already have on disk — nothing here
-downloads one — and installed through UTM's Apple virtualization backend. You
-then finish Setup Assistant by hand, create a clean local user named `test`,
-install nothing in the guest, shut it down, and run `mark-prepared`; that
-manual baseline is the whole point, so the steps are never automated. The
-guest's bootstrap is the test's job, not this script's.
+downloads one — and installed through UTM's Apple virtualization backend, which
+needs UTM 5 or newer for the creation and install commands; managing VMs the
+script already recorded keeps working on an older UTM. You then finish Setup
+Assistant by hand, create a clean local user named `test` with automatic login,
+enable Remote Login, authorize this repository's two admin public keys
+(`aidan@hyperion` and `aidan@big-boi-desktop`) for that user, install nothing in
+the guest, shut it down, and run `mark-prepared`; that manual baseline is the
+whole point, so the steps are never automated. Public keys only: no private key
+reaches the guest, and the guest gets no Nix, no Homebrew and no repository
+checkout, because the bootstrap is the test's job, not this script's.
+
+`start-vm` and `vm-ip` are the interface the bootstrap orchestration uses: the
+first boots the recorded test VM and waits for UTM to report it started, the
+second prints the IPv4 address UTM reports and nothing else, so a caller can
+capture it. `vm-ip` refuses a VM UTM does not report as started, and reports
+"no address yet" or "this UTM cannot be queried" rather than guessing an
+address or weakening SSH host verification.
 
 Each VM the script creates is recorded by UTM id and name in
 `${XDG_STATE_HOME:-$HOME/.local/state}/utm-macos-test/state`. `destroy` and
 `recreate` print their target and require an interactive confirmation, stop a
 running test VM and verify it stopped before deleting, and refuse on a
 missing, renamed or ambiguous target rather than deleting an unknown VM. The
-template is never a delete target. See
+template is never a delete target, and nothing is started or queried through a
+record whose id and name no longer match. See
 [the script's README](scripts/utm/utm-macos-test/README.md) for the UTM
-version and scripting caveats, this state's recovery story, and its harness.
+version and scripting caveats (including that the UTM 5 payloads are not yet
+acceptance-tested on a real UTM 5 host), this state's recovery story, and its
+harness.
 
 ## Completion notifications
 

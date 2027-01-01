@@ -1,7 +1,10 @@
 #!/bin/bash
 
-# UTM's AppleScript dictionary; see this script's README for the capability
-# caveats. Each snippet's first line is the action tag its harness dispatches on.
+# UTM's AppleScript dictionary, at the version (UTM 5 or newer) that carries
+# the IPSW installation commands. Each snippet's first line is the action tag
+# its harness dispatches on.
+#include printing-and-output
+
 #shellcheck disable=SC2329
 utm_automation_script() {
   case "$1" in
@@ -52,8 +55,9 @@ on run argv
   set memoryMiB to (item 3 of argv) as integer
   set cpuCount to (item 4 of argv) as integer
   set diskMiB to (item 5 of argv) as integer
+  set vmConfiguration to {name:vmName, os:macOS, memory:memoryMiB, cpu cores:cpuCount, macRecoveryIpsw:ipswPath, drives:{{guest size:diskMiB}}}
   tell application "UTM"
-    set vm to make new virtual machine with backend:apple with configuration {name:vmName, memory:memoryMiB, cpu cores:cpuCount, mac recovery ipsw file:(POSIX file ipswPath), drives:{{name:"Root", guest size:diskMiB}}}
+    set vm to (make new virtual machine with properties {backend:apple, configuration:vmConfiguration})
     return id of vm as text
   end tell
 end run
@@ -70,14 +74,15 @@ on run argv
 end run
 APPLESCRIPT
     ;;
-  install-progress)
+  install-state)
     cat <<'APPLESCRIPT'
--- utm-macos-test:install-progress
+-- utm-macos-test:install-state
 on run argv
   set targetId to item 1 of argv
   tell application "UTM"
-    return (install progress of (first virtual machine whose id is targetId)) as text
+    set installState to (query install (first virtual machine whose id is targetId))
   end tell
+  return ((installing of installState) as text) & tab & ((progress of installState) as text)
 end run
 APPLESCRIPT
     ;;
@@ -88,9 +93,36 @@ on run argv
   set sourceId to item 1 of argv
   set newName to item 2 of argv
   tell application "UTM"
-    set newVm to duplicate (first virtual machine whose id is sourceId) with properties {name:newName}
+    set newVm to (duplicate (first virtual machine whose id is sourceId) with properties {configuration:{name:newName}})
     return id of newVm as text
   end tell
+end run
+APPLESCRIPT
+    ;;
+  start)
+    cat <<'APPLESCRIPT'
+-- utm-macos-test:start
+on run argv
+  set targetId to item 1 of argv
+  tell application "UTM"
+    start (first virtual machine whose id is targetId)
+  end tell
+end run
+APPLESCRIPT
+    ;;
+  query-ip)
+    cat <<'APPLESCRIPT'
+-- utm-macos-test:query-ip
+on run argv
+  set targetId to item 1 of argv
+  tell application "UTM"
+    set addressList to (query ip (first virtual machine whose id is targetId))
+  end tell
+  set out to ""
+  repeat with address in addressList
+    set out to out & (address as text) & linefeed
+  end repeat
+  return out
 end run
 APPLESCRIPT
     ;;
