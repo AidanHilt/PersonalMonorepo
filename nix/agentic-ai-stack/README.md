@@ -208,10 +208,13 @@ provider: each turn goes to the primary model, and while that provider reports
 its usage window exhausted every request in the window — continuation and
 tool-follow-up turns included — goes to the fallback with no contact with the
 primary endpoint. The window opens on the retry that follows a usage-limit
-response and lasts as long as the provider states; the first user turn after it
-closes probes the primary exactly once, so there is at most one failed probe per
-window. A side without credentials stops being a candidate, so the router runs
-primary-only or fallback-only instead of failing.
+response — the provider's `ChatGPT usage limit ...` and `The usage limit has been
+reached` messages alike, never a generic rate-limit error — and lasts as long as
+the provider states. While the window is open a `fallback <model> until <time>`
+status entry names the fallback and when the window refills. The first user turn
+after the window closes probes the primary exactly once, so there is at most one
+failed probe per window. A side without credentials stops being a candidate, so
+the router runs primary-only or fallback-only instead of failing.
 
 ## Credentials / secrets
 
