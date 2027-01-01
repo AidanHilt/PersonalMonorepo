@@ -108,7 +108,7 @@ mkdir -p "$DEST_DIR"
 # Copy template files
 cp -r "$TEMPLATE_DIR"/configuration.nix.tmpl "$DEST_DIR"/configuration.nix
 mono-flake-template-machine-file-options "$TEMPLATE_DIR"/disko.nix.tmpl "$DEST_DIR"/disko.nix "$PERSONAL_MONOREPO_LOCATION"/nix/mono-flake/modules/shared-disko-configs DISKO_COMMON_CONFIG_OPTIONS
-mono-flake-template-machine-file-options "$TEMPLATE_DIR"/home.nix.tmpl "$DEST_DIR"/home.nix "$PERSONAL_MONOREPO_LOCATION"/nix/mono-flake/home-manager/shared-configs HOME_MANAGER_COMMON_CONFIG_OPTIONS
+mono-flake-template-machine-file-options "$TEMPLATE_DIR"/home.nix.tmpl "$DEST_DIR"/home.nix "$PERSONAL_MONOREPO_LOCATION"/nix/mono-flake/modules/home-manager/shared-configs HOME_MANAGER_COMMON_CONFIG_OPTIONS
 mono-flake-template-machine-file-options "$TEMPLATE_DIR"/values.nix.tmpl "$DEST_DIR"/values.nix "$PERSONAL_MONOREPO_LOCATION"/nix/mono-flake/modules/shared-values VALUES_FILE_COMMON_CONFIG_OPTIONS
 
 sed -i "" 's|../../../modules/shared-values/\(.*\)\.nix$|\1|' "$DEST_DIR"/values.nix

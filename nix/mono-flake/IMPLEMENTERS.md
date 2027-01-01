@@ -33,7 +33,7 @@ discovers and builds every host.
     directly.
   - `modules/shared-values` — shared `machine-config` fragments (see
     "Values / machine-config merge" below).
-- `home-manager/{modules,shared-configs,config-files}` — home-manager
+- `modules/home-manager/{modules,shared-configs,config-files}` — home-manager
   modules and shared config consumed by per-host `home.nix` files.
 - `lib-internal/` — internal Nix library code used by this flake (see
   below).
@@ -126,7 +126,7 @@ discovers and builds every host.
   `pf2monster-vscode-preview` and the pinned-marketplace
   `ricardofrantz.pdf-preview-next` viewer to its `programs.vscode`
   extensions, which otherwise come from the shared
-  `home-manager/modules/vscode.nix`. It is the sole consumer of that
+  `modules/home-manager/modules/vscode.nix`. It is the sole consumer of that
   overlay, which is why the overlay can sit in `baseOverlays` without forcing
   a build anywhere else.
 - `roles/nixos/server/llama-server.nix` is not part of any bundle: only
@@ -170,8 +170,8 @@ discovers and builds every host.
   machine-specific packages/Homebrew casks/etc. The casks every Mac gets
   live in `darwin-universal.nix`; the one hand-maintained piece there is
   Hammerspoon's accelerated arrow-key repeat, whose Lua config lives in
-  `home-manager/config-files/hammerspoon-init.lua` (installed by
-  `home-manager/modules/hammerspoon.nix`) and is tuned via the `TUNING`
+  `modules/home-manager/config-files/hammerspoon-init.lua` (installed by
+  `modules/home-manager/modules/hammerspoon.nix`) and is tuned via the `TUNING`
   table at the top of that file — see the README's "Accelerated
   arrow-key repeat" note for the one-time Accessibility grant.
 
@@ -417,7 +417,7 @@ directly with `nix build .#checks.<system>.<name>`:
   machine, not to this check (see [IMPROVEMENTS.md](IMPROVEMENTS.md)'s
   "Darwin install flow").
 - `lua-config` — `stylua --check` plus `luacheck --no-color` over
-  `home-manager/config-files`, which today holds only
+  `modules/home-manager/config-files`, which today holds only
   `hammerspoon-init.lua`. Nothing else in this flake (or `nix/scripts`) lints
   Lua, and because the file is flake-owned, `agent-validate` suppresses its
   legacy `luacheck` check entirely — this fixture is what replaces it.

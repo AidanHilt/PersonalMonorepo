@@ -73,9 +73,9 @@ tell you so.
 ## Darwin setup
 
 tl;dr:
-`curl https://raw.githubusercontent.com/AidanHilt/PersonalMonorepo/refs/heads/main/nix/mono-flake/darwin-install.sh -o /tmp/installer && zsh /tmp/installer`
+`curl https://raw.githubusercontent.com/AidanHilt/PersonalMonorepo/refs/heads/main/nix/mono-flake/darwin-install.sh -o /tmp/installer && bash /tmp/installer`
 
-This runs [`darwin-install.sh`](darwin-install.sh), a `zsh` script that
+This runs [`darwin-install.sh`](darwin-install.sh), a `bash` script that
 installs Nix (via the [official Nix
 installer](https://nixos.org/nix/), multi-user daemon mode) and Homebrew
 when they aren't already present, lists the hostnames under
@@ -85,7 +85,7 @@ the GitHub flake reference
 `github:AidanHilt/PersonalMonorepo/<branch>?dir=nix/mono-flake`, where
 `<branch>` is the script's first argument, defaulting to `main` (the same
 branch used to list hostnames). To install from another branch, pass it as
-that argument: `zsh /tmp/installer <branch>`. The argument selects the
+that argument: `bash /tmp/installer <branch>`. The argument selects the
 branch nix reads, not the branch the script was downloaded from — the URL
 above fetches the script from `main`, so change its `refs/heads/` path if
 you need a different revision of the script itself. Afterwards, open a new
@@ -106,8 +106,9 @@ list and more detail):
 
 Every managed Mac gets [Hammerspoon](https://www.hammerspoon.org/) as a
 Homebrew cask (from `modules/roles/darwin/darwin-universal.nix`) plus an
-`~/.hammerspoon/init.lua` (from `home-manager/modules/hammerspoon.nix`,
-config in `home-manager/config-files/hammerspoon-init.lua`). Holding
+`~/.hammerspoon/init.lua` (from
+`modules/home-manager/modules/hammerspoon.nix`, config in
+`modules/home-manager/config-files/hammerspoon-init.lua`). Holding
 **Left**/**Right** now *accelerates*: the caret sweeps faster the longer
 the key is held, instead of macOS's fixed repeat rate (which has no
 ramp-up setting). Plain, `Shift` (text selection) and `Option` (word
@@ -532,7 +533,8 @@ input to resolve. A local `update` overrides it from your checkout
 regardless (see "Day-to-day updates").
 
 Hyperion's `home.nix` also installs the statblock preview into VS Code, on
-top of the extensions `home-manager/modules/vscode.nix` gives every host:
+top of the extensions `modules/home-manager/modules/vscode.nix` gives every
+host:
 `pkgs.pf2monster-vscode-preview` from the same overlay, plus
 `RicardoFrantz.pdf-preview-next` from the pinned `nix-vscode-extensions`
 marketplace set — the viewer whose `pdf-preview-next.preview` editor id the

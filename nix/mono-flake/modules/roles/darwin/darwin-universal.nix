@@ -115,7 +115,7 @@
       "ghostty"
       "visual-studio-code"
       # Accelerated arrow-key repeat, configured by
-      # home-manager/modules/hammerspoon.nix. Hammerspoon 1.x is deprecated
+      # modules/home-manager/modules/hammerspoon.nix. Hammerspoon 1.x is deprecated
       # upstream and v2 is not stable yet -- take the current cask until it is.
       "hammerspoon"
     ];

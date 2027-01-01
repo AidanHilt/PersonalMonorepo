@@ -1,6 +1,7 @@
 -- luacheck configuration for this flake's Lua sources (currently just the
--- Hammerspoon config under home-manager/config-files). It is read by the
--- lua-config fixture in flake.nix, which runs luacheck from this directory.
+-- Hammerspoon config under modules/home-manager/config-files). It is read
+-- by the lua-config fixture in flake.nix, which runs luacheck from this
+-- directory.
 --
 -- Formatting is not luacheck's job: stylua owns it (the lua FORMAT profile in
 -- nix/scripts' agent-format), and stylua.toml alongside this file is what
@@ -15,6 +16,6 @@ max_line_length = 120
 -- every API entry point under the `hs` global. It is a real runtime global that
 -- luacheck cannot see, and it is only ever read (`hs.autoLaunch(...)`,
 -- `hs.eventtap.new(...)`, ...), never assigned.
-files["home-manager/config-files/hammerspoon-init.lua"] = {
+files["modules/home-manager/config-files/hammerspoon-init.lua"] = {
   read_globals = { "hs" },
 }

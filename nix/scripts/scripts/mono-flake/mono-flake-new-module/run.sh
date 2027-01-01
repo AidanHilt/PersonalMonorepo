@@ -107,7 +107,7 @@ elif [[ "$HOME_MANAGER" == true ]]; then
 
   TEMPLATE_FILE="./home-manager-module.nix.tmpl"
 
-  target_file="$PERSONAL_MONOREPO_LOCATION/nix/mono-flake/home-manager/modules/$module_name.nix"
+  target_file="$PERSONAL_MONOREPO_LOCATION/nix/mono-flake/modules/home-manager/modules/$module_name.nix"
 else
   # Interactive mode
   echo "Interactive module creation"

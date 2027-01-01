@@ -10,7 +10,7 @@
 
 {
   imports = [
-    ../../../home-manager/shared-configs/desktop-terminal.nix
+    ../../../modules/home-manager/shared-configs/desktop-terminal.nix
   ];
 
   home.stateVersion = "25.05";

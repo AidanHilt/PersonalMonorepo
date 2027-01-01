@@ -21,11 +21,6 @@ specification.
 
 ## Future refactor: library and package assembly
 
-- Shared Home Manager modules live in `home-manager/{modules,
-  shared-configs,config-files}` at the flake root, away from everything
-  else reusable. Relocate them under `modules/` so one directory holds
-  the shared module tree. Per-host `home.nix` files stay in
-  `machines/<system>/<name>/`, and no separate flake is created.
 - `lib-internal/` is a folder of hand-imported files (`default.nix` lists
   `builders`, `configs`, `discovery`, `packages`, `values`). Rename it
   (to `lib` or `internal-lib`), assemble its parts automatically rather
@@ -129,14 +124,6 @@ specification.
   the launchd agents from one per-remit definition, as a shared module or
   function. The shape is not decided here, and neither the wrapper names nor
   the remote/destination drift is resolved by this entry.
-
-## Darwin install flow (`darwin-install.sh`)
-
-- **Add real `zsh` checks.** The script's only automated coverage is the
-  `darwin-install-sh` fixture: `bash -n` plus `shellcheck --shell=bash`
-  with three codes excluded for the zsh-only constructs it uses. Neither
-  its zsh syntax nor its behaviour is verified anywhere. Add a proper zsh
-  syntax check and behavioural coverage.
 
 ## Inputs and pinning
 

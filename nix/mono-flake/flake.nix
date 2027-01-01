@@ -221,8 +221,8 @@
                 }
                 ''
                   cd ${./.}
-                  stylua --check home-manager/config-files/*.lua
-                  luacheck --no-color home-manager/config-files
+                  stylua --check modules/home-manager/config-files/*.lua
+                  luacheck --no-color modules/home-manager/config-files
                   touch $out
                 '';
 
