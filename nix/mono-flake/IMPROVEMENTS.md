@@ -44,18 +44,31 @@ specification.
 
 ## Secrets
 
-- **Post-quantum exposure.** Stored secrets are age files under
-  `secrets/`, and every recipient in `secrets/secrets.nix` is an
-  `ssh-ed25519` host or user key — classical elliptic-curve crypto only.
-  Assess what post-quantum protection would require for secrets at rest
-  and for the paths that deliver them (agenix at activation on both
-  NixOS and Darwin, rclone config, the rke2 kubeconfig flow). Nothing
-  here should claim such a migration exists, or is possible with current
-  tooling, until it has been built and tested.
-- That assessment should cover host key management and migration as well:
-  what rekeying an existing machine fleet onto a new recipient type
-  involves, what happens to `nixos-key-retrieval` in that world, and
-  whether host keys remain the right trust root.
+- **Post-quantum encryption — deferred, research only.** Not implemented:
+  stored secrets stay classical, with `ssh-ed25519` host and user keys as
+  every recipient in `secrets/secrets.nix`. What a later attempt should
+  start from:
+  - `age` itself supports hybrid post-quantum recipients in recent
+    releases (X25519 combined with ML-KEM), so the recipient type a
+    migration would target exists — see the release notes at
+    <https://github.com/FiloSottile/age/releases>.
+  - `agenix` runs the `age` from the pinned nixpkgs, so three things are
+    unverified against agenix's own sources rather than assumed: whether a
+    host's `age` is new enough, whether the `secrets.nix` manifest and
+    `agenix -e`/`agenix -r` accept the new recipient form, and what
+    provisioning a new identity on both NixOS and Darwin would take. Treat
+    agenix's post-quantum material as draft, not a supported path
+    (<https://github.com/ryantm/agenix>).
+  - Every recipient needs a new identity, and that is a rotation rather
+    than a rekey: existing `*.age` files stay decryptable to today's
+    classical keys, and repository history keeps that ciphertext whatever
+    happens next. Whether host keys remain the right trust root belongs to
+    the same decision, as does what `nixos-key-retrieval` becomes in it.
+  - Transport is separate. SSH and TLS sessions that carry these files are
+    classical until their own migration, so encrypting secrets at rest does
+    not close the gap by itself.
+  - Secret creation tooling (below) is still wanted regardless, and should
+    not be built twice — settle the recipient story first.
 - **Secret creation tooling.** Creating a brand-new secret *file* is
   fully manual: add an entry (name + `publicKeys`) to
   `secrets/secrets.nix`, then run `agenix -e <file>.age` from
@@ -118,15 +131,15 @@ specification.
 
 ## Inputs and pinning
 
-- **One source/revision for the monorepo inputs.** `personalMonorepo`,
-  `scripts` and `pf2tools-nix` are three inputs cut from the same
-  repository, all on branch `project-rockhard/backup-audit` and currently
-  locked to the same revision (`bbcd377`), but nothing keeps them in
-  step: each needs its own update, and `globals.personalMonorepoBranch`
-  in `flake.nix` is a fourth hardcoded copy of the branch name.
-  Investigate a single source/revision so they cannot drift, in the same
-  work as the local development overrides `_update.nix` already applies
-  with `--override-input` for `nix/scripts` and `nix/pf2tools-nix`.
+- **One source/revision for the monorepo inputs.** Resolved: `scripts` and
+  `pf2tools-nix` are relative path inputs into this repository
+  (`path:../scripts`, `path:../pf2tools-nix`), so whatever tree is evaluated
+  supplies all three flakes at one revision. The `personalMonorepo` input is
+  gone and `_update.nix` no longer overrides anything — see IMPLEMENTERS.md,
+  "Sibling inputs". The one hardcoded copy left is
+  `globals.personalMonorepoBranch` in `flake.nix`, which comin's `testing`
+  branch and the staging bootstrap manifests read; that is tracked in
+  "Branch naming" below.
 - `nix-cachyos-kernel` is pinned to a bare commit SHA rather than a
   branch or tag, making deliberate bumps harder to spot and to review.
 
@@ -145,15 +158,5 @@ specification.
   a deliberate non-`main` rollout channel or converges on `main` too.
   Evaluate the live GitOps impact before changing it: what comin tracks
   determines what every homelab node deploys.
-
-## Documentation drift
-
-- `IMPLEMENTERS.md` ("Overlays and pinned inputs") and `README.md` (the
-  comin section) still describe the old pins: `scripts` on
-  `project-lockstep/release-mgmt`, `personalMonorepo` on `main`,
-  `globals.personalMonorepoBranch` hardcoded to `"main"`, and a
-  `kernel70Nixpkgs` input. All four are stale — the inputs are on
-  `project-rockhard/backup-audit`, and `kernel70Nixpkgs` no longer
-  exists. The README's comin section has since been corrected.
 
 

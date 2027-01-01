@@ -101,6 +101,11 @@ list and more detail):
 - The rebuild resolves the GitHub flake reference, not a local checkout,
   so the branch has to be pushed to GitHub for an install to work, and
   uncommitted local edits are not picked up.
+- That includes the `nix/scripts` and `nix/pf2tools-nix` inputs, which are
+  relative paths into the fetched tree: an install gets whatever those two
+  directories hold at the selected branch's commit. Resolving them from a
+  fetched tree has not been exercised end to end since they became
+  relative, so a first install from a branch is the acceptance check.
 
 ### Accelerated arrow-key repeat (Hammerspoon)
 
@@ -162,11 +167,17 @@ on all hosts). Running `update` with no setup prompts you for a remote
 `nixos-rebuild switch` / `darwin-rebuild switch` accordingly; your
 answers are cached in `~/.atils/update-config.env` for next time.
 
-In local mode, sibling flakes from the same checkout are layered on top of
-whatever `flake.lock` pins, each checked independently: `nix/scripts`
-becomes `--override-input scripts` and `nix/pf2tools-nix` becomes
-`--override-input pf2tools-nix`. A checkout that has one of them but not
-the other still gets the one it has; a remote update overrides nothing.
+Both modes evaluate the same sibling inputs, because `nix/scripts` and
+`nix/pf2tools-nix` are relative-path inputs into the tree being built
+(see [IMPLEMENTERS.md](IMPLEMENTERS.md#sibling-inputs)) rather than separate
+pins. A local update therefore rebuilds with your checkout's `nix/scripts`
+and `nix/pf2tools-nix` as they stand on disk — uncommitted edits included,
+no `--override-input` flags — and a remote update uses the copies committed
+on the branch it fetches. Nothing is layered on top of `flake.lock`: it pins
+no revision for either. The trade-offs are that a checkout without those two
+directories cannot be evaluated at all, and that a Git-fetched evaluation
+sees only committed files, so a script or package that exists solely as an
+untracked file is available locally and missing remotely.
 
 Homelab nodes (anything importing
 `modules/shared-machine-configs/homelab-node.nix`) additionally run
@@ -193,11 +204,13 @@ The `kubernetes-admin` role
 `cluster-teardown` on `PATH` — but the code lives in the scripts flake so it
 can use that flake's shared libs and be checked by its shellcheck/flake
 checks, and can also be run straight from a `nix/scripts` dev shell. (That
-makes `inputs.scripts` a hard requirement: after changing either script,
-push the branch and bump the pin with `nix flake update scripts`. A pin that
-predates them still evaluates clean — `host-evaluation` reads each host's
-toplevel *name*, which never forces `environment.systemPackages` — and fails
-only on a real host build, with `attribute 'cluster-setup' missing`.) Both
+makes `inputs.scripts` a hard requirement, satisfied by the same tree: a
+local update installs them from your checkout as soon as the files exist,
+and a remote update once the branch it fetches carries them — there is no
+pin to bump. A tree whose `nix/scripts` predates them still evaluates clean
+— `host-evaluation` reads each host's toplevel *name*, which never forces
+`environment.systemPackages` — and fails only on a real host build, with
+`attribute 'cluster-setup' missing`.) Both
 take:
 
 - `--cluster-name <name>` — kind cluster name, default `qa-cluster`.
@@ -527,10 +540,10 @@ with the package, while commercially licensed Pathfinder fonts are not —
 install those yourself for pixel-accurate rendering.
 
 `pf2tools-nix` follows this flake's `nixpkgs`, so no second nixpkgs pin is
-pulled in. Its input tracks the `project-clackety-clack/ports` branch of
-this monorepo, so `nix/pf2tools-nix` has to exist there upstream for the
-input to resolve. A local `update` overrides it from your checkout
-regardless (see "Day-to-day updates").
+pulled in. Its input is the sibling directory `nix/pf2tools-nix` of whatever
+tree is being built (`path:../pf2tools-nix`), so that directory has to exist
+there — a local update uses your checkout's copy, a remote one the copy
+committed on the branch it fetches (see "Day-to-day updates").
 
 Hyperion's `home.nix` also installs the statblock preview into VS Code, on
 top of the extensions `modules/home-manager/modules/vscode.nix` gives every
@@ -538,9 +551,9 @@ host:
 `pkgs.pf2monster-vscode-preview` from the same overlay, plus
 `RicardoFrantz.pdf-preview-next` from the pinned `nix-vscode-extensions`
 marketplace set — the viewer whose `pdf-preview-next.preview` editor id the
-preview hands its PDF to. Remote `update` installs what `flake.lock` pins
-for both inputs; only a local `update` layers your `nix/pf2tools-nix`
-checkout on top.
+preview hands its PDF to. Both update modes install the `pf2tools-nix` copy
+from the tree they build: a local one your checkout, a remote one the
+branch's committed copy. `flake.lock` pins nothing for that input.
 
 ## Common tasks
 
@@ -581,9 +594,10 @@ Prefer these scripts (all under `nix/scripts/scripts/`, all require
   first failure. It lives at
   [`docker-reset`](../scripts/scripts/docker-reset) and is installed by
   `modules/roles/universal/development-machine.nix` from `inputs.scripts`, so
-  a host has the command only once `flake.lock` pins a revision of that input
-  containing it; a local `update` layers your own `nix/scripts` checkout on
-  top (see "Day-to-day updates") and provides it straight away.
+  a host has the command only when the `nix/scripts` of the tree being
+  rebuilt contains it: a local `update` provides it straight away from your
+  checkout, a remote one once the branch it fetches carries it (see
+  "Day-to-day updates").
 - **Commit your changes**: `kommit` (see the root
   [IMPLEMENTERS.md](../../IMPLEMENTERS.md) for repo-wide tooling).
 

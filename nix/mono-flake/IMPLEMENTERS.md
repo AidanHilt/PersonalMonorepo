@@ -128,12 +128,11 @@ reached as `monoLib.*` in `flake.nix`, host and home-manager modules as a
   `modules/roles/darwin/darwin-universal.nix`, and in turn imports
   `_update.nix` (installs the `update` command, see the README) and
   `_home-manager.nix` (wires up `home-manager.users.${machine-config.username}`
-  from `machines/<machineDir>/home.nix`). `_update.nix` only overrides sibling
-  monorepo flakes in its **local** mode: `nix/scripts` and `nix/pf2tools-nix`
-  are each checked for on disk and appended as `--override-input` pairs to a
-  bash array, so one may be present without the other and paths with spaces
-  survive. Remote mode passes no overrides. Nearly every host imports
-  `linux-universal.nix` or `darwin-universal.nix` (directly, or via a
+  from `machines/<machineDir>/home.nix`). `_update.nix` passes no flake
+  overrides in either mode: `nix/scripts` and `nix/pf2tools-nix` are relative
+  path inputs into the tree being rebuilt, so whichever tree the rebuild
+  names already carries them (see "Sibling inputs" below). Nearly every host
+  imports `linux-universal.nix` or `darwin-universal.nix` (directly, or via a
   `shared-machine-configs/*.nix` bundle), so this is where truly
   universal config belongs — see the comment at the top of the file.
 - NixOS homelab nodes import
@@ -311,27 +310,8 @@ already carries the grub2 patches' exact hashes (and the aiohttp override
 was confirmed unneeded by a trial build) — see
 [IMPROVEMENTS.md](IMPROVEMENTS.md).
 
-`flake.nix`'s `inputs.scripts` is pinned to the
-`project-lockstep/release-mgmt` branch of this repo (not `main`), and
-`inputs.personalMonorepo` to `main` — see IMPROVEMENTS.md for the
-resulting inconsistency with `globals.personalMonorepoBranch`.
-`kernel70Nixpkgs` and `nix-cachyos-kernel` are pinned to bare commit
-SHAs rather than branches/tags.
-
-`inputs.pf2tools-nix` is the third input cut from this monorepo
-(`dir=nix/pf2tools-nix`). It tracks the `project-clackety-clack/ports`
-branch, not the `project-lockstep/operator-release-test-18` branch that
-`scripts` and `personalMonorepo` pin, so `nix/pf2tools-nix` must exist on
-that branch upstream for the input to resolve; `nix flake update
-pf2tools-nix` refreshes its `flake.lock` entry to that branch's head. Its
-own `nixpkgs` input follows this flake's, so pinning it adds no second
-nixpkgs checkout — the packages build
-against the per-system `pkgsFor`, including `nixpkgs-darwin` on darwin. Its
-overlay is in `baseOverlays`, so every system's package set carries
-`pf2scribe`/`pf2monster`; only the `roles/universal/ttrpgs.nix` importer
-ever forces them, and only hyperion and big-boi-desktop import that role
-(`aarch64-darwin` and `x86_64-linux` are the only platforms the upstream
-build supports).
+`nix-cachyos-kernel` is pinned to a bare commit SHA rather than a branch or
+tag, which makes deliberate bumps harder to spot and to review.
 
 `overlays/nono.nix` builds `pkgs.nono` (the Landlock/Seatbelt sandbox used
 by `nix/agentic-ai-stack-nono`) from source via `rustPlatform.buildRustPackage`,
@@ -344,6 +324,44 @@ Its first version bump (to 0.81.0, done alongside the `pi` user work above)
 could not be completed in a sandboxed environment with no general network
 or build access; both hashes are still placeholders there and must be
 filled in by whoever next has the access to actually build it.
+
+### Sibling inputs
+
+`flake.nix`'s `scripts` and `pf2tools-nix` inputs are relative paths into
+this monorepo — `path:../scripts` and `path:../pf2tools-nix` — rather than
+git references with a revision of their own. Nix resolves a relative
+`path:` input against the directory of the flake that declares it, so both
+always mean the sibling directory beside `nix/mono-flake` in whichever tree
+is being evaluated: a local checkout, or the store copy of a tree fetched
+with `?dir=nix/mono-flake`. One revision of the repository therefore
+supplies all three flakes at once, and neither input is pinned — `flake.lock`
+records each as `{"type": "path", "path": "../scripts"}` with no revision
+or narHash, so there is nothing to bump and `nix flake update scripts` moves
+nothing. Relative `path:` inputs are a newer Nix feature: a Nix old enough
+to reject them fails evaluation outright instead of falling back to a pin.
+
+The lock graph around them is otherwise unchanged. `pf2tools-nix` keeps
+`inputs.nixpkgs.follows = "nixpkgs"`, so it builds against the per-system
+`pkgsFor` (including `nixpkgs-darwin` on darwin) and adds no second nixpkgs
+checkout; `scripts` keeps its own `nixpkgs` and `flake-utils` nodes, because
+its leaves are built by its own flake rather than by a host's package set.
+`pf2tools-nix`'s overlay is in `baseOverlays`, so every system's package set
+carries `pf2scribe`/`pf2monster`; only the `roles/universal/ttrpgs.nix`
+importer ever forces them, and only hyperion and big-boi-desktop import that
+role (`aarch64-darwin` and `x86_64-linux` are the only platforms the
+upstream build supports).
+
+Same-tree resolution has a cost: the sibling directory has to be there. A
+checkout holding `nix/mono-flake` but not `nix/scripts` or
+`nix/pf2tools-nix` no longer evaluates at all, and an evaluation that reads
+the repository through Git (every `github:` reference — remote `update`,
+`darwin-install.sh`, comin) sees only committed files, so a script that
+exists in a working tree as an untracked file is absent there, while a local
+evaluation copies the sibling directory from disk and builds the uncommitted
+version. Neither the remote resolution nor any host build has been exercised
+end to end since these inputs became relative paths; the lock, the
+`agent-validate` aggregate and every host's `drvPath` evaluate on Nix
+2.34.9, nothing more.
 
 ## Secrets
 
@@ -400,10 +418,11 @@ roughly this order of how often you'll need them:
 
 A command that moves out of a module into `nix/scripts` is installed as
 `inputs.scripts.packages.${pkgs.system}.<name>`, which makes it exist only when
-the `scripts` input's locked revision contains that script's directory. A host
-therefore gains the command after `nix flake update scripts` once it lands on
-that input's branch, while a local `update` sees a checkout straight away
-through its `--override-input scripts`.
+the `nix/scripts` of the tree being built contains that script's directory.
+That input is the same tree rather than a separate pin (see "Sibling
+inputs"), so the command arrives with the change itself: a local `update`
+builds your checkout's `nix/scripts` immediately, and a remote `update` once
+the branch it fetches carries it.
 
 Scaffolding templates live inside the `nix/scripts` leaf that uses them
 (`mono-flake-new-machine/blank-machine/`, `mono-flake-new-module/*.nix.tmpl`),
