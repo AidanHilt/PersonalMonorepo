@@ -44,10 +44,6 @@ discovers and builds every host.
   Consumers import it with `pkgs.callPackage ../../../packages/<name>.nix { }`
   rather than through an overlay — `roles/universal/personal-development.nix`
   installs it as `helmfmtPackage` alongside nixpkgs' `yamlfmt`.
-- `templates/` — scaffolding templates. These back the
-  `mono-flake-new-machine` / `mono-flake-copy-machine` /
-  `mono-flake-new-module` scripts (see "Making changes"); you shouldn't
-  normally need to copy them by hand.
 - `secrets/*.age` + `secrets/secrets.nix` — agenix-encrypted secrets (see
   "Secrets" below).
 
@@ -348,13 +344,20 @@ see `nix/scripts/IMPLEMENTERS.md`).
 Prefer the scripts under `nix/scripts/scripts/` over hand-editing, in
 roughly this order of how often you'll need them:
 
-- New host: `mono-flake-new-machine` (scaffolds from
-  `templates/blank-machine`).
+- New host: `mono-flake-new-machine` (scaffolds from its own
+  `blank-machine/` templates).
 - Clone an existing host: `mono-flake-copy-machine`.
 - New module: `mono-flake-new-module` (`--home-manager` for a
-  home-manager module; otherwise from `templates/module.nix`).
+  home-manager module; otherwise from `module.nix.tmpl`).
 - New host's SSH key / rekey: `nixos-key-retrieval`.
 - Bootstrap ISOs: `nixos-build-x86_64-iso` / `nixos-build-aarch64-iso`.
+
+Scaffolding templates live inside the `nix/scripts` leaf that uses them
+(`mono-flake-new-machine/blank-machine/`, `mono-flake-new-module/*.nix.tmpl`),
+not here: `nix/scripts`' `readDirScript` rewrites a leaf's `./` paths to that
+leaf's store path, so the built script reads its templates from its own
+package. They end in `.nix.tmpl` because they hold shell-substitution
+placeholders and are not standalone Nix.
 
 See the [README](README.md#common-tasks) for the full list with
 descriptions, and "Secrets" above for the one common manual step (new
@@ -392,10 +395,8 @@ directly with `nix build .#checks.<system>.<name>`:
   rather than a store path, so no host's toplevel output enters the build
   graph. In other words: every host is evaluated, no host is built.
 - `statix` — `statix check` over the complete mono-flake Nix source tree, not
-  just the files a change happens to touch, with `templates/` excluded
-  (`--ignore 'templates/*'`): those files are scaffolding containing
-  intentional `{{placeholder}}` syntax and are not standalone valid Nix, so
-  statix cannot parse them.
+  just the files a change happens to touch. The scaffolding templates are
+  `nix/scripts` files, not mono-flake ones, so nothing here is excluded.
 - `darwin-install-sh` — `bash -n` plus `shellcheck --shell=bash
   --severity=error --exclude=SC2296,SC2066,SC1087` on `darwin-install.sh`,
   which has no other automated coverage. Coverage is deliberately limited:

@@ -26,7 +26,7 @@ require_monorepo
 
 # Define paths
 MACHINES_DIR="$PERSONAL_MONOREPO_LOCATION/nix/mono-flake/machines"
-TEMPLATE_DIR="$PERSONAL_MONOREPO_LOCATION/nix/mono-flake/templates/blank-machine"
+TEMPLATE_DIR="./blank-machine"
 
 # Check if machines directory exists
 if [[ ! -d "$MACHINES_DIR" ]]; then
@@ -106,10 +106,10 @@ echo "Creating machine '$MACHINE_NAME' for system '$SYSTEM'..."
 mkdir -p "$DEST_DIR"
 
 # Copy template files
-cp -r "$TEMPLATE_DIR"/configuration.nix "$DEST_DIR"/configuration.nix
-mono-flake-template-machine-file-options "$PERSONAL_MONOREPO_LOCATION"/nix/mono-flake/templates/blank-machine/disko.nix "$DEST_DIR"/disko.nix "$PERSONAL_MONOREPO_LOCATION"/nix/mono-flake/modules/shared-disko-configs DISKO_COMMON_CONFIG_OPTIONS
-mono-flake-template-machine-file-options "$PERSONAL_MONOREPO_LOCATION"/nix/mono-flake/templates/blank-machine/home.nix "$DEST_DIR"/home.nix "$PERSONAL_MONOREPO_LOCATION"/nix/mono-flake/home-manager/shared-configs HOME_MANAGER_COMMON_CONFIG_OPTIONS
-mono-flake-template-machine-file-options "$PERSONAL_MONOREPO_LOCATION"/nix/mono-flake/templates/blank-machine/values.nix "$DEST_DIR"/values.nix "$PERSONAL_MONOREPO_LOCATION"/nix/mono-flake/modules/shared-values VALUES_FILE_COMMON_CONFIG_OPTIONS
+cp -r "$TEMPLATE_DIR"/configuration.nix.tmpl "$DEST_DIR"/configuration.nix
+mono-flake-template-machine-file-options "$TEMPLATE_DIR"/disko.nix.tmpl "$DEST_DIR"/disko.nix "$PERSONAL_MONOREPO_LOCATION"/nix/mono-flake/modules/shared-disko-configs DISKO_COMMON_CONFIG_OPTIONS
+mono-flake-template-machine-file-options "$TEMPLATE_DIR"/home.nix.tmpl "$DEST_DIR"/home.nix "$PERSONAL_MONOREPO_LOCATION"/nix/mono-flake/home-manager/shared-configs HOME_MANAGER_COMMON_CONFIG_OPTIONS
+mono-flake-template-machine-file-options "$TEMPLATE_DIR"/values.nix.tmpl "$DEST_DIR"/values.nix "$PERSONAL_MONOREPO_LOCATION"/nix/mono-flake/modules/shared-values VALUES_FILE_COMMON_CONFIG_OPTIONS
 
 sed -i "" 's|../../../modules/shared-values/\(.*\)\.nix$|\1|' "$DEST_DIR"/values.nix
 

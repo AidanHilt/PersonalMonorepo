@@ -73,7 +73,7 @@ args_parse "$@" || {
 require_monorepo
 
 MODULES_DIR="$PERSONAL_MONOREPO_LOCATION/nix/mono-flake/modules"
-TEMPLATE_FILE="$PERSONAL_MONOREPO_LOCATION/nix/mono-flake/templates/module.nix"
+TEMPLATE_FILE="./module.nix.tmpl"
 
 # Check if template file exists
 if [[ ! -f "$TEMPLATE_FILE" ]]; then
@@ -105,7 +105,7 @@ if [[ -n "$module_path" ]]; then
 elif [[ "$HOME_MANAGER" == true ]]; then
   get_module_name
 
-  TEMPLATE_FILE="$PERSONAL_MONOREPO_LOCATION/nix/mono-flake/templates/home-manager-module.nix"
+  TEMPLATE_FILE="./home-manager-module.nix.tmpl"
 
   target_file="$PERSONAL_MONOREPO_LOCATION/nix/mono-flake/home-manager/modules/$module_name.nix"
 else

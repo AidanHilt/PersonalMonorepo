@@ -544,15 +544,17 @@ Prefer these scripts (all under `nix/scripts/scripts/`, all require
 
 - **New machine**:
   [`mono-flake-new-machine`](../scripts/scripts/mono-flake/mono-flake-new-machine)
-  — scaffolds `machines/<system>/<name>/` from `templates/blank-machine`
+  — scaffolds `machines/<system>/<name>/` from
+  [`blank-machine/`](../scripts/scripts/mono-flake/mono-flake-new-machine/blank-machine),
+  the templates beside the script
   (`-s`/`--system`, `-m`/`--machine` to skip the interactive prompts).
 - **Copy an existing machine**:
   [`mono-flake-copy-machine`](../scripts/scripts/mono-flake/mono-flake-copy-machine)
   — `-s`/`--source`, `-d`/`--destination`, `-t`/`--target-system`.
 - **New module**:
   [`mono-flake-new-module`](../scripts/scripts/mono-flake/mono-flake-new-module)
-  — scaffolds a new module from `templates/module.nix` (or
-  `templates/home-manager-module.nix` with `--home-manager`) at
+  — scaffolds a new module from `module.nix.tmpl` (or
+  `home-manager-module.nix.tmpl` with `--home-manager`) beside the script, at
   `--module-path`, or interactively under `modules/`.
 - **Pull a remote machine's hardware config**:
   [`nixos-hardware-config-retrieval`](../scripts/scripts/nixos/nixos-hardware-config-retrieval).

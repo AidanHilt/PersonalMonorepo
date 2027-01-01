@@ -185,10 +185,7 @@
             '';
 
             # statix over the whole mono-flake Nix source tree, not just the
-            # files a given change happens to touch. `templates/` is excluded:
-            # those files are scaffolding with intentional `{{placeholder}}`
-            # syntax, so they are not standalone valid Nix and statix cannot
-            # parse them.
+            # files a given change happens to touch.
             statix =
               pkgs.runCommand "statix-check"
                 {
@@ -196,7 +193,7 @@
                 }
                 ''
                   cd ${./.}
-                  statix check --ignore 'templates/*' .
+                  statix check .
                   touch $out
                 '';
 
