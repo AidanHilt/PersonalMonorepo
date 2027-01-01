@@ -78,6 +78,7 @@
       "agent-command-suggest *": "allow",
       "agent-validate *": "allow",
       "agent-stage *": "allow",
+      "agent-slot-cleanup *": "allow",
       "echo *": "allow",
       "statix *": "allow",
       "nixfmt *": "allow",

@@ -144,13 +144,6 @@ specification.
   under `zsh`, and document that its first argument selects the branch
   installed (default `main`). Requested for separate dispatch.
 
-## Darwin guided setup
-
-- `modules/roles/darwin/_guided-setup.nix`'s `finish-setup` runs
-  `darwin-rebuild switch --flake ~/PersonalMonorepo/nix/mac-setup`, but
-  the flake lives at `nix/mono-flake` in this repo — `nix/mac-setup`
-  does not exist, so that step fails as written.
-
 ## Inputs and pinning
 
 - **One source/revision for the monorepo inputs.** `personalMonorepo`,
@@ -165,14 +158,6 @@ specification.
 - `nix-cachyos-kernel` is pinned to a bare commit SHA rather than a
   branch or tag, making deliberate bumps harder to spot and to review.
 
-## Lima insecure packages
-
-- `lib-internal/packages.nix`'s `config.permittedInsecurePackages` lists
-  the exact versions `lima-full-1.2.2` and
-  `lima-additional-guestagents-1.2.2`. These silently stop matching the
-  moment `nixos-lima` bumps lima's version, with no hint why until a
-  build fails. Remove the allowances and validate every host that pulls
-  in `nixos-lima`.
 
 ## Branch naming
 
@@ -205,21 +190,5 @@ specification.
   `kernel70Nixpkgs` input. All four are stale — the inputs are on
   `project-rockhard/backup-audit`, and `kernel70Nixpkgs` no longer
   exists.
-
-## Inventory scripts
-- Get an inventory on what scripts are provided by the mono flake, and
-  determine which are to be migrated to the scripts flake, and which
-  are to be updated to use that flake's output to build, to allow
-  more code reuse and consistency
-
-## Intentional, not a hardening gap
-
-- `modules/shared-machine-configs/bootstrap-image.nix` (the `iso-image-*`
-  hosts) sets `services.openssh.settings.PermitRootLogin = "yes"`,
-  `PermitEmptyPasswords = "yes"` and
-  `security.pam.services.login.allowNullPassword = true`. This is
-  deliberate for an unattended installer image reachable only with root
-  SSH keys, and is recorded as intent rather than backlog — the image
-  should simply never outlive the install.
 
 
