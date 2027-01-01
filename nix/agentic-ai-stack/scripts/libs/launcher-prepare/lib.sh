@@ -155,6 +155,8 @@ print_dry_run() {
   else
     echo "  voice:               off (no host-side launch helper is started; /voice reports an actionable warning)" >&2
   fi
+  echo "  sound alerts:        'sound_play system-ping' -- macOS starts the host-side sound-alert-helper as you (fixed /usr/bin/afplay system sound, one per-session socket granted connect) in both modes; Linux rings the terminal bell in an interactive session and reports unavailable otherwise; a shell session carries no alert helper, so system-ping reports unavailable there" >&2
+  echo "  sound config:        $FIXED_PI_HOME/agent/sound/sounds.json (created silent only when absent; an existing file is never rewritten)" >&2
   echo "  CA bundle:           $CA_BUNDLE (parent dir $CA_BUNDLE_DIR read-granted)" >&2
   echo "  helper log:          ${TMPDIR:-/tmp}/pi-sandbox-helper-$SESSION_NAME.XXXXXX (created by mktemp, mode 0600 -- this launch's approval/voice helper diagnostics; a helper's stdout, which carries the approval helper's bearer token, is discarded and never logged)" >&2
   echo "  extra packages:      ${EXTRA_PKGS:-<none>}" >&2

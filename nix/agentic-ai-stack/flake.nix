@@ -102,6 +102,9 @@
               export PI_STACK_VOICE_LAUNCH_HELPER_BIN=${
                 self.packages.${system}.voice-launch-helper
               }/bin/voice-launch-helper
+              export PI_STACK_SOUND_ALERT_HELPER_BIN=${
+                self.packages.${system}.sound-alert-helper
+              }/bin/sound-alert-helper
               export PI_STACK_CAT_BIN=${pkgs.coreutils}/bin/cat
               export PI_STACK_KEEPASS_RETRIEVE_SECRET_BIN=${
                 scripts.packages.${system}.keepass-retrieve-secret

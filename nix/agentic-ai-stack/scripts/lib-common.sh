@@ -33,5 +33,8 @@ _lib_common_dir="$_lib_common_dir/libs"
 # shellcheck source=libs/helm-repos/lib.sh
 # shellcheck disable=SC1091
 . "$_lib_common_dir/helm-repos/lib.sh"
+# shellcheck source=libs/launcher-sound/lib.sh
+# shellcheck disable=SC1091
+. "$_lib_common_dir/launcher-sound/lib.sh"
 
 unset _lib_common_dir

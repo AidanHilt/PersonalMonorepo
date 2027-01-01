@@ -7,9 +7,13 @@ set -uo pipefail
 WEBHOOK_URL="\${1:?supervisor.sh requires the approval webhook URL as its one argument -- started by wrapper.sh, see start-agent.sh}"
 
 TMP_PROFILE="\$(mktemp)"
+SOUND_ALERT_ARGS=()
+if [ -n "\${PI_SOUND_ALERT_SOCKET:-}" ]; then
+  SOUND_ALERT_ARGS=(--unix-socket "\$PI_SOUND_ALERT_SOCKET")
+fi
 "$GEN_PROFILE_SH" --base "$BASE_PROFILE" --out "\$TMP_PROFILE" \\
   --webhook-url "\$WEBHOOK_URL" --workdir "$WORKDIR" --state-dir "$STATE_DIR" \\
-  $GEN_ARGS_QUOTED
+  $GEN_ARGS_QUOTED "\${SOUND_ALERT_ARGS[@]}"
 cp "\$TMP_PROFILE" "$RUN_DIR/profile.json"
 rm -f "\$TMP_PROFILE"
 cp "$COMMON_PROFILE" "$COMMON_PROFILE_DST"
@@ -43,6 +47,11 @@ export PI_STACK_INSTANCE="$PI_STACK_INSTANCE"
 # shellcheck disable=SC1091
 source "$STACK_DIR/scripts/lib-common.sh"
 export APPROVAL_HELPER_BIN="$APPROVAL_HELPER_BIN"
+export JQ_BIN="$JQ_BIN"
+export HELPER_LOG="$HELPER_LOG"
+if [ "\$(uname -s)" = "Darwin" ]; then
+  start_sound_alert_helper
+fi
 start_approval_helper "$HELPER_INFO_FILE" "$HELPER_LOG"
 for _ in \$(seq 1 50); do
   [ -s "$HELPER_INFO_FILE" ] && break
@@ -71,6 +80,12 @@ while IFS= read -r shared_path; do
 done < <(share_read_paths "$RUN_DIR")
 
 kill "\$HELPER_PID" 2>/dev/null || true
+if [ -n "\${SOUND_HELPER_PID:-}" ]; then
+  kill "\$SOUND_HELPER_PID" 2>/dev/null || true
+fi
+if [ -n "\${SOUND_INFO_FILE:-}" ]; then
+  rm -f "\$SOUND_INFO_FILE"
+fi
 rm -rf "$HELPER_STATE_DIR"
 WRAPPER
 }

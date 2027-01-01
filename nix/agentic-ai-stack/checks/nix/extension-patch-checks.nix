@@ -89,6 +89,7 @@ in
         name: !(bundle ? ${name}) || !(builtins.isString bundle.${name})
       ) expectedExports;
       expectedExports = [
+        "piSoundNotifyCustomSystemAlert"
         "picrophoneAckTimer"
         "picrophoneAcknowledgments"
         "picrophoneFollowUpWindow"
@@ -102,6 +103,8 @@ in
       ];
 
       markers = [
+        "PI_SOUND_NOTIFY_CUSTOM_SYSTEM_ALERT=\""
+        "soundDir=\"$out/node_modules/@john95ac/pi-sound-notify-custom\""
         ".agent/validated.json"
         "PICROPHONE_ACK_TIMER=\""
         "PICROPHONE_ACKNOWLEDGMENTS=\""
@@ -128,11 +131,12 @@ in
     assert lib.assertMsg
       (
         discovered.extensions == [
+          "pi-sound-notify-custom"
           "pi-subagents-worktrees"
           "picrophone"
         ]
       )
-      "extensions/patches: the real tree's patch directories must stay pi-subagents-worktrees then picrophone (got ${builtins.toJSON discovered.extensions})";
+      "extensions/patches: the real tree's patch directories must stay pi-sound-notify-custom then pi-subagents-worktrees then picrophone (got ${builtins.toJSON discovered.extensions})";
     assert lib.assertMsg (lib.length discovered.install == lib.length markers)
       "extensions/patches: the phase must hold exactly ${toString (lib.length markers)} lines (got ${toString (lib.length discovered.install)}): ${builtins.toJSON discovered.install}";
     assert lib.assertMsg (mismatched == null)

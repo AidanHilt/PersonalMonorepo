@@ -48,8 +48,8 @@ Accepted limitations: not a defense against an attacker who already has local
 code execution on the host, and not designed to withstand an actively hostile
 agent deliberately seeking to escape or defeat its controls. No availability or
 performance guarantees. DNS remains a low-bandwidth exfiltration channel, and
-Nix fixed-output fetches are performed on the host side of the sandbox, so they
-bypass its network-approval path.
+Nix fixed-output fetches happen on the host side of the sandbox, so they bypass
+its network-approval path.
 
 ## Layout
 
@@ -64,10 +64,10 @@ scripts/             start-agent.sh, shell.sh, attach.sh, ps.sh, stop.sh,
                      update-pi-extensions.sh, lib-common.sh, libs/
 extensions/          pinned npm/git extensions and patches/
 extra-extensions.nix, extra-skills.nix    the two build-time bundles
-approval-helper/, helpers/voice-launch-helper/   host-side Go helpers
+approval-helper/, helpers/{voice-launch,sound-alert}-helper/   host-side Go helpers
 checks/              checks/nix (a module per subject), checks/javascript
                      (node --test programs), checks/fixtures (eval-time trees)
-tests/               the two harnesses that predate the checks/ layout
+tests/               bash and node harnesses a checks/nix module runs
 ```
 
 Every stack script is ASSEMBLED at build time: its text carries `#include
@@ -168,9 +168,8 @@ before its first launch, which sits inside the same `FIXED_PI_HOME` grant.
 `PI_CODING_AGENT_DIR`: `settings.json` and `models.json`, `AGENTS.md`,
 `agents/*`, `extensions/*/config.json` and `skills/`. Edit the SOURCE under
 `personas/<persona>/agent/`, never a deployed copy; a file identical for every
-persona belongs in `personas/shared/agent/`, which layers in first and is
-overwritten by the persona's copy of the same relative path. Config only, never
-a secret.
+persona belongs in `personas/shared/agent/`, which layers in first and is then
+overwritten by the persona's copy of the same relative path. Config, never a secret.
 
 ## The shared base and nono's inheritance contracts
 
@@ -230,13 +229,11 @@ The non-obvious nono contracts the split rests on, each pinned by a check:
   session's EXECUTE grant from the trusted directories on `PATH` plus
   `command_policies.executable_dirs`; read grants do not satisfy it.
 - **Brokered opens are the only way a URL leaves the sandbox.** Neither profile
-  allows LaunchServices and the launcher never passes
-  `--allow-launch-services`.
-- **Widening needs a relaunch.** There is no live-sandbox API, so the nono
-  denial skill and extension tell the agent to ask for
+  allows LaunchServices and the launcher never passes `--allow-launch-services`.
+- **Widening needs a relaunch.** There is no live-sandbox API, so the nono denial
+  skill and extension tell the agent to ask for
   `start-agent.sh --add <path> --name <same-session-name>` plus `pi --resume`,
-  and never to run `nono run --allow` or draft its own profile — the untrusted
-  `pi` user has no business applying its own sandbox policy.
+  and never to run `nono run --allow` or draft its own profile.
 
 ## Profile composition (`scripts/gen-profile.sh`)
 
@@ -301,13 +298,13 @@ pipe rather than granting either identity access into the other's trust domain.
 
 **Seeding is additive and idempotent.** Each launch re-syncs the persona's
 `extensions/` and `skills/` from the built bundles (`seed_bundle_as_pi`, which
-preserves and then restores the store's file modes, so the signed macOS app
-bundle keeps its exec bits and its signature), then layers
+preserves then restores the store's file modes, so the signed macOS app bundle
+keeps its exec bits and its signature), then layers
 `personas/shared/agent/` and then `personas/<persona>/agent/` over it
 (`layer_agent_config_trees`, both made owner-writable because a store source is
 read-only), plus `personas/shared/web-search.json`. Nothing deletes the agent
-dir or the web-search file, which is what makes `pi --resume` and Pi's own
-session history meaningful across every `--name` of a persona.
+dir or the web-search file, which is what makes `pi --resume` meaningful across
+every `--name` of a persona.
 
 **`--name` selects only transient bookkeeping** under
 `$SESSIONS_ROOT/<name>-<timestamp>/` (`/tmp/pi-sessions`, overridable via
@@ -340,22 +337,22 @@ allow-lists `PATH`, `HOME`, `USER`, `TERM`, `LANG`, `LC_*`, `TZ`, `PI_*`, the
 Secret NAMES are only known at launch, so they are allow-listed dynamically
 through `--allow-var`, and nothing is exported for them until the payload runs.
 `set_vars` is injected AFTER that filter, which is why the four `HELM_*` paths
-and the mediated `nix` sandbox's `HOME` (`/tmp/pi-nix-home`, a third home the
-launcher creates when `mediatedNix` is on) appear in no `allow_vars` list.
+and the mediated `nix` sandbox's `HOME` (`/tmp/pi-nix-home`, created when
+`mediatedNix` is on) appear in no `allow_vars` list.
 
 **CA trust.** No default store is reachable inside the sandbox, so the launcher
-resolves a host bundle (`$PI_STACK_CA_BUNDLE`, then `$NIX_SSL_CERT_FILE`/
-`$SSL_CERT_FILE`, then the system paths), grants its PARENT directory read-only,
-and exports the three CA variables to the payload.
+resolves a host bundle (`$PI_STACK_CA_BUNDLE`, then `$NIX_SSL_CERT_FILE` then the
+system paths), grants its PARENT directory read-only, and exports the three CA
+variables to the payload.
 
-**Detached mode** splits the lifecycle so the approval helper runs as the invoker
-(its tmux fallback needs a real terminal) while the session runs as `pi`: a
-pi-owned `supervisor.sh` takes the webhook URL, composes the profile, runs `nono
-run --detached` and polls `nono ps`; an invoker-owned `wrapper.sh` starts the
-helper, waits for its info file, runs the supervisor under `sudo -u pi`, then
-kills the helper and removes its scratch directory (which holds the bearer
-token); the launcher starts the wrapper under `setsid` and prints both log
-locations.
+**Detached mode** splits the lifecycle so both helpers run as the invoker (the
+approval one's tmux fallback needs a real terminal) while the session runs as
+`pi`: a pi-owned `supervisor.sh` takes the webhook URL, composes the profile,
+runs `nono run --detached` and polls `nono ps`; an invoker-owned `wrapper.sh`
+starts the helpers, waits for the approval helper's info file, runs the
+supervisor under `sudo -u pi`, then kills the helpers and removes the scratch
+directory holding the bearer token; the launcher starts the wrapper under
+`setsid` and prints both log locations.
 
 ## Approval helper (`approval-helper/`)
 
@@ -489,7 +486,8 @@ file in a patch directory**: it is accepted and ignored, deriving neither a shel
 variable nor a passthru export, which is how picrophone's
 `acknowledgments.yaml` ships beside its module.
 
-Current patches: `@gotgenes/pi-subagents-worktrees` and `picrophone`.
+Current patches: `@gotgenes/pi-subagents-worktrees`, `picrophone` and
+`pi-sound-notify-custom`.
 The subagents one force-adds `.agent/validated.json` right after `stageAll()`
 (tolerating its absence), because `git add -A` respects the repo's `.agent/`
 ignore and `agent-stage` reads that artifact back FROM the branch. The
@@ -501,6 +499,25 @@ asserted the same way. `picrophone`'s lockfile also carries a `{ version,
 optional: true }` placeholder for `picrophone-win32`, which npm never published
 and whose absence `npm ci` refuses; `update-pi-extensions.sh` re-adds it after
 every regeneration (see [extensions/README.md](extensions/README.md)).
+
+### Fixed alerts (`pi-sound-notify-custom`)
+
+`system-ping` is the one reserved `sound_play` value:
+`patches/pi-sound-notify-custom/` branches that tool into `system-alert.mjs`,
+leaving every other name, tool, command and event handler upstream. macOS goes
+through `sound-alert-helper` (stdlib-only Go, run as the invoker): fixed
+`/usr/bin/afplay`, a constant-time token over one bounded `{token}` request, the
+voice helper's two verified `pi` ACL entries, and a parent-liveness poll; it
+starts before the profile is composed, and the detached wrapper hands its socket
+to the pi-owned supervisor through the environment only. Linux rings the
+terminal bell on an interactive terminal and reports unavailable otherwise;
+`shell.sh` carries no helper. The silent
+`/var/lib/pi/.pi/agent/sound/sounds.json` is written only when absent, because
+the extension reads that fixed path for every persona.
+`tests/sound-alert-launcher.test.sh` drives the real launcher functions with
+stub binaries -- readiness, the early-death failure, the environment-only
+token and the detached supervisor's socket grant. Details:
+[extensions/README.md](extensions/README.md), plus README.md's "Sound alerts".
 
 ### Voice input (`picrophone`, macOS only)
 
@@ -539,33 +556,26 @@ socket rests on.
 **The one socket grant.** `pi` binds `tmpdir()/picrophone/stt-<pid>-<time>.sock`,
 and Seatbelt treats a pathname `bind(2)` as a NETWORK operation, so `/tmp` being
 read-write grants nothing there. The shared base therefore carries exactly one
-macOS-gated entry — `filesystem.unix_socket_dir_bind` on `/tmp/picrophone` — and
-the form matters: `_dir_bind` rather than `unix_socket` (the filename is
-generated at runtime) or `_subtree_bind` (sockets live directly in the
-directory, and the recursive variant would grant whatever an attacker created
-below it), `when: macos`, and in the shared base only, because both personas
-share one bundle and re-declaring a key would replace the base's entry. It adds
-no path reach beyond the `/tmp` write both profiles already have.
+macOS-gated entry — `filesystem.unix_socket_dir_bind` on `/tmp/picrophone`, not
+`unix_socket` (the filename is generated at runtime) or `_subtree_bind` (which
+would grant whatever an attacker created below it) — in the shared base only,
+because both personas share one bundle and re-declaring a key replaces the
+base's entry. It adds no reach beyond the `/tmp` write both profiles have.
 
 **Directory preparation.** Because `/tmp` is world-writable, the launcher creates
 `/tmp/picrophone` pi-owned mode `0700` before nono starts for every persona, and
 reports rather than repairs a foreign-owned one — `pi` then simply cannot bind,
-which fails closed, and removing it is a human decision. `0700` also excludes the
-one client that must connect, so a `--voice` launch adds exactly two ACL entries
-for the invoker — `search` on the directory and
-`write,file_inherit,only_inherit` for the sockets created in it, through `sudo -u
-pi /bin/chmod` — idempotently (every stale entry for that user is deleted, in
-descending index order, and the two re-added), refusing to touch a directory
+which fails closed. `0700` also excludes the one client that must connect, so a
+`--voice` launch adds exactly two ACL entries for the invoker — `search` on the
+directory and `write,file_inherit,only_inherit` for the sockets created in it,
+through `sudo -u pi /bin/chmod` — idempotently, refusing to touch a directory
 carrying a wider grant for any other principal. Those entries PERSIST: no
 shutdown path knows `PICROPHONE_SOCKET_DIR`, so another session's teardown can
 never break a concurrent voice session.
 
 **Still UNVERIFIED on hardware**: whether the sandbox can reach the helper's
 socket, and whether the bind grant is the operative fix for the original `listen
-EPERM` (`nono why --unix-socket <path> --socket-op bind` reports macOS socket
-binds as unrestricted under nono 0.82.0, so the entry may be intent-encoding
-plus implied filesystem access). Do not add TCC, LaunchServices or socket grants
-on speculation; README.md's "Voice input" section has the manual checklist.
+EPERM`. Do not add TCC, LaunchServices or socket grants on speculation.
 
 ## Permission model (Pi-level guardrail)
 
@@ -575,22 +585,22 @@ pattern-based allow/ask/deny rules for `edit`/`write`/`read`/`bash`. Rules are
 last-match-wins within a surface, which is why every exception sits AFTER the
 broad rule it overrides: the exactly-spelled `"git status": "allow"` follows
 `"git *": "deny"` and exists because a planning session must check the tree is
-clean before `agent-stage` (which refuses a dirty tree with a generic error);
-`git status --short` still falls through to the deny. Rules reach the sandbox
-only through launch-time seeding, so a change takes effect at the NEXT launch.
-The DM copy prunes the work copy's Nix/Helm bash allows, the `nixos-managing`
-skill allow and that `git status` exception (it dispatches nothing), and its
-`path_write` entries point at `/var/lib/pi/.pi/agent-dm/...` so a DM session can
-never be granted writes into the work agent tree. Keep any other rule change in
-sync unless the difference is itself persona-specific.
+clean before `agent-stage`; `git status --short` still falls through to the
+deny. Rules reach the sandbox only through launch-time seeding, so a change
+takes effect at the NEXT launch. The DM copy prunes the work copy's Nix/Helm
+bash allows, the `nixos-managing` skill allow and that `git status` exception
+(it dispatches nothing), and its `path_write` entries point at
+`/var/lib/pi/.pi/agent-dm/...` so a DM session can never be granted writes into
+the work agent tree. Keep any other rule change in sync unless the difference
+is itself persona-specific.
 
 ## Checks and `agent-validate`
 
 `agent-validate` preflights every affected flake for
 `checks.<system>.agent-validate` and builds exactly that aggregate (`nix build
 <local-flake-dir>#checks.<system>.agent-validate`); without the attribute it
-refuses to validate any path at or below this flake's root (exit 24) before
-running a single check. That ATTRIBUTE name is fixed by the contract.
+refuses to validate any path at or below this flake's root (exit 24). That
+ATTRIBUTE name is fixed by the contract.
 
 `flake.nix`'s `aggregateCheck` derivation is deliberately named
 `aggregate-check`, never `agent-validate`, so it is not confused with the
@@ -610,20 +620,18 @@ discovered check — so a failure anywhere in the flake fails the aggregate.
   the regular `.nix` files and sorts them, so merge order never depends on the
   filesystem. Adding a check means adding a file and nothing else.
 - **Duplicate names are fatal**, so a copied module cannot shadow a real check;
-  keep names globally unique. `aggregate-check` depends only on packages, apps and
-  the modules, no module reaches into the flake's lexical scope, and no check may
-  depend on `aggregate-check` — so fixtures stay in `checks/nix/` modules and
+  keep names globally unique. No module reaches into the flake's lexical scope
+  or depends on `aggregate-check`, so fixtures stay in `checks/nix/` modules and
   never in `packages`/`apps`.
 - A check that asserts something about a SCRIPT's text assembles it at eval time
   (`self.inputs.scripts.lib.assembleScript` with `customLibraryDir =
   ../../scripts/libs`, so `#include` directives resolve), which also keeps the
   check's own `PATH` in charge of any shim it needs.
 - JavaScript test programs live in `checks/javascript/` and are `cp`ed into the
-  build by the check; only the payload they test stays a committed `.mjs` under
+  build by the check; the payload they test stays a committed `.mjs` under
   `extensions/patches/<extension>/`, exported through the bundle's passthru.
-- `checks/fixtures/` holds fixture TREES a check imports at EVAL time, which no
-  derivation can create for it; `tests/` keeps the two harnesses that predate
-  this layout.
+- `checks/fixtures/` holds fixture TREES a check imports at EVAL time; `tests/`
+  keeps the standalone harnesses a module copies in and runs.
 
 Each module's own assertions are the authority on what its check pins; any
 fixture stays individually buildable for debugging.
@@ -705,8 +713,6 @@ then each variable double-quoted at use:
 ```bash
 read -r -d '' CTX <<'EOF'
 Document a discovered shell-ergonomics pattern for dispatch workflows.
-When agents invoke agent-plan-create with long --context/--steps prose,
-inline quoting breaks easily; newlines are fragile too.
 EOF
 
 agent-plan-create \
@@ -719,23 +725,19 @@ agent-plan-create \
 What each piece is doing:
 
 - **`<<'EOF'` (quoted delimiter)** makes the heredoc body fully literal: no
-  `$VAR` expansion, no command substitution, no backslash processing. Plan prose
-  routinely contains `$`, backticks and `$(...)`; an unquoted `<<EOF` would try
-  to expand those before `read` ever sees them.
+  `$VAR` expansion, no command substitution, no backslash processing, so plan
+  prose full of `$`, backticks and `$(...)` survives verbatim.
 - **`read -r -d '' VAR`** slurps the ENTIRE heredoc into the variable: `-d ''`
-  sets the delimiter to the empty string, i.e. read to EOF, so newlines are kept
-  verbatim. `-r` stops `read` interpreting backslashes.
-- **`"$VAR"` at use** keeps the embedded newlines as ONE argument. An unquoted
-  `$VAR` would word-split on the newlines and glob the result.
-- **`read -r -d '' VAR` exits 1 by design** once it hits EOF, so this idiom
-  needs `|| true` at the end of the call under `set -e`.
+  reads to EOF, keeping newlines, and `-r` stops backslash interpretation.
+- **`"$VAR"` at use** keeps the embedded newlines as ONE argument; unquoted, a
+  `$VAR` would word-split on them and glob the result.
+- **The call itself exits 1** once it hits EOF, so it needs `|| true` under
+  `set -e`.
 
-Per-argument heredoc blocks (rather than one giant block split apart) keep each
-plan section readable and independently copy-pasteable. Short, single-paragraph
-values (`--out-of-scope 'No code changes.'`) are fine inline; the heredoc
-discipline is for the multi-paragraph ones. The script itself is unchanged by
-all of this — this is purely how to invoke it from bash without the shell eating
-the plan.
+One heredoc block per argument keeps each plan section readable and separately
+copy-pasteable; a short single-paragraph value (`--out-of-scope 'No code
+changes.'`) is fine inline, and the script itself is unchanged — this is purely
+how to invoke it from bash without the shell eating the plan.
 
 ## Where the details live
 
