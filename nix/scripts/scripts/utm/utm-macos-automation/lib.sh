@@ -53,8 +53,8 @@ on run argv
   set memoryMiB to (item 2 of argv) as integer
   set cpuCount to (item 3 of argv) as integer
   set diskMiB to (item 4 of argv) as integer
-  set vmConfiguration to {name:vmName, os:macOS, memory:memoryMiB, cpu cores:cpuCount, drives:{{guest size:diskMiB}}}
   tell application "UTM"
+    set vmConfiguration to {name:vmName, os:macOS, memory:memoryMiB, cpu cores:cpuCount, drives:{{guest size:diskMiB}}}
     set vm to (make new virtual machine with properties {backend:apple, configuration:vmConfiguration})
     return id of vm as text
   end tell
@@ -104,8 +104,8 @@ on run argv
   set targetId to item 1 of argv
   set sharePath to item 2 of argv
   tell application "UTM"
-    set reg to (first registry entry whose id is targetId)
-    update registry reg with {(POSIX file sharePath)}
+    set vm to (first virtual machine whose id is targetId)
+    update registry vm with {(POSIX file sharePath)}
   end tell
 end run
 APPLESCRIPT
@@ -116,12 +116,12 @@ APPLESCRIPT
 on run argv
   set targetId to item 1 of argv
   tell application "UTM"
-    set reg to (first registry entry whose id is targetId)
-    set shareList to (shared directories of reg)
+    set vm to (first virtual machine whose id is targetId)
+    set shareList to registry of vm
   end tell
   set out to ""
-  repeat with sharedPath in shareList
-    set out to out & (sharedPath as text) & linefeed
+  repeat with shareEntry in shareList
+    set out to out & (POSIX path of (shareEntry as text)) & linefeed
   end repeat
   return out
 end run
@@ -133,7 +133,9 @@ APPLESCRIPT
 on run argv
   set targetId to item 1 of argv
   tell application "UTM"
-    show window (first virtual machine whose id is targetId)
+    set vm to (first virtual machine whose id is targetId)
+    if (status of vm as text) is not "started" then error "virtual machine " & targetId & " is not started, so it has no display to show" number 1731
+    activate
   end tell
 end run
 APPLESCRIPT
@@ -145,7 +147,8 @@ on run argv
   set targetId to item 1 of argv
   set typedText to item 2 of argv
   tell application "UTM"
-    input (first virtual machine whose id is targetId) keystroke typedText
+    set vm to (first virtual machine whose id is targetId)
+    input keystroke of vm text typedText
   end tell
 end run
 APPLESCRIPT
@@ -160,7 +163,8 @@ on run argv
     set end of codeList to (item codeIndex of argv) as integer
   end repeat
   tell application "UTM"
-    input (first virtual machine whose id is targetId) scan code codeList
+    set vm to (first virtual machine whose id is targetId)
+    input scan code of vm codes codeList
   end tell
 end run
 APPLESCRIPT

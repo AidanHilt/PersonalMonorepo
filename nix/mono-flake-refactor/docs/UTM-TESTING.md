@@ -22,8 +22,10 @@ The host these were written on runs macOS 26.6.2, which both host scripts
 refuse, and no UTM 5.0.9 is installed anywhere in this repository's reach. So:
 
 - the image-less `create-template` path, registry-backed directory sharing,
-  `show window`, `input … keystroke` and `input … scan code` are written
-  against UTM 5.0.9's documented dictionary and proven only against a mock;
+  `input … keystroke` and `input … scan code` are written against UTM 5.0.9's
+  documented dictionary and proven only against a mock. The dictionary has no
+  `show window` command, so the display is whatever UTM's own first-boot
+  `start` opened and the workflow only activates UTM before typing;
 - `utmctl start --provision-password-stdin --provision-auto-login
   --provision-ssh` is likewise unproven, and needs a macOS 27 **guest** image
   as well as a macOS 27 host;
@@ -57,9 +59,10 @@ state machine are consistent, not that UTM accepts them.
    must not be inside `$HOME`), writes the fixed guest bootstrap and this
    repository's two admin public keys (`aidan@hyperion`,
    `aidan@big-boi-desktop`) into it, and registers it as the clone's **only**
-   shared directory through UTM's registry entry. The readback must show
+   shared directory through the virtual machine's registry. The readback must
+   show
    exactly that one path or the run stops before the guest boots.
-5. `run` opens the VM's display window and types exactly
+5. `run` activates UTM for the VM's display window and types exactly
    `bash '<share>/bootstrap.sh'` into the guest's Terminal with UTM's input
    commands. The bootstrap installs the two public keys into the `test` user's
    `authorized_keys`, publishes the guest's **own** ssh-ed25519 host public key

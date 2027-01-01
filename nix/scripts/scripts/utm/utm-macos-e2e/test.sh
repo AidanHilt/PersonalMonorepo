@@ -8,6 +8,22 @@ set -uo pipefail
 
 readonly E2E_TIMEOUT="${PKG_coreutils}/bin/timeout"
 
+e2e_script_has() {
+  local needle="$1" label="$2"
+  if ! grep -q -F -- "$needle" "$E2E_SCRIPT_LOG"; then
+    e2e_fail "$label: expected UTM to be sent AppleScript containing '$needle'"
+  fi
+  return 0
+}
+
+e2e_script_lacks() {
+  local needle="$1" label="$2"
+  if grep -q -F -- "$needle" "$E2E_SCRIPT_LOG"; then
+    e2e_fail "$label: UTM must not be sent AppleScript containing '$needle'"
+  fi
+  return 0
+}
+
 VMS_TEMPLATE=$'tmpl-1\tutm-macos-template\tstopped'
 VMS_WITH_TEST=$'tmpl-1\tutm-macos-template\tstopped\ntest-1\tutm-macos-test\tstarted'
 STATE_BASELINE=$'state_version=2\ntemplate_name=utm-macos-template\ntemplate_id=tmpl-1\ntemplate_baseline=installed'
@@ -186,6 +202,18 @@ scenario_happy_path() {
   e2e_assert_state_has "test_provision=done" "run: the first boot is recorded as done"
   e2e_assert_output_contains "$out" "Trust model" "run: the trust assumption is stated"
   e2e_assert_output_lacks "$out" "GuestPass-77" "run: the password is absent from stdout"
+  e2e_assert_output_contains "$out" "is the clone's only shared directory" "run: the share readback is exact"
+  e2e_script_has 'set vm to (first virtual machine whose id is targetId)' "run: the share and input snippets address the VM by id"
+  e2e_script_has 'update registry vm with {(POSIX file sharePath)}' "run: the share is registered on the VM's registry"
+  e2e_script_has 'set shareList to registry of vm' "run: the registry is read back from the VM"
+  e2e_script_has 'set out to out & (POSIX path of (shareEntry as text)) & linefeed' "run: the registry entries are read back as one POSIX path per line"
+  e2e_script_has 'input keystroke of vm text typedText' "run: keystrokes go through the dictionary's own command"
+  e2e_script_has 'input scan code of vm codes codeList' "run: scan codes go through the dictionary's own command"
+  e2e_script_has 'activate' "run: UTM is activated for the guest display"
+  e2e_script_lacks 'registry entry' "run: no registry-entry object is addressed"
+  e2e_script_lacks 'shared directories of' "run: no nonexistent shared-directories property is read"
+  e2e_script_lacks 'show window' "run: the unsupported show window command is gone"
+  e2e_script_lacks 'input (first virtual machine' "run: the old input form is gone"
 
   share="$(e2e_share_dir)"
   if [[ -z "$share" ]]; then
@@ -260,6 +288,28 @@ scenario_share_and_key_failures() {
   e2e_assert_status "$status" 1 "early bootstrap failure"
   e2e_assert_output_contains "$out" "stopped at 'failed-installer-fetch'" "early bootstrap failure: the phase is reported"
   e2e_assert_no_action ssh "early bootstrap failure: nothing connects"
+}
+
+scenario_guest_input_and_share_readback() {
+  local out="$E2E_ROOT/readback.out" status
+  e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
+  status="$(e2e_run "$out" $'p\n' FAKE_UTM_SHARE_DROP=1 -- run --branch utm-test)"
+  e2e_assert_status "$status" 1 "registry readback without the share"
+  e2e_assert_output_contains "$out" "0 shared director(ies)" "registry readback without the share: the readback is reported"
+  e2e_assert_actions $'host-info\nutm-version\nlist-vms\nvm-status\nduplicate\nset-share\nquery-share' "registry readback without the share: nothing boots"
+  if [[ -s "$E2E_STDIN" ]]; then
+    e2e_fail "registry readback without the share: a password was read anyway"
+  fi
+
+  e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
+  status="$(e2e_run "$out" $'p\n' FAKE_UTM_NO_DISPLAY=1 -- run --branch utm-test)"
+  e2e_assert_status "$status" 1 "no guest display available"
+  e2e_assert_output_contains "$out" "UTM automation (show-window) failed" "no guest display available: the automation failure is reported"
+  e2e_assert_output_contains "$out" "no Apple display available" "no guest display available: UTM's own reason is reported"
+  e2e_assert_output_contains "$out" "could not be opened through UTM's input commands" "no guest display available: the run refuses to continue"
+  e2e_assert_no_action input-keystroke "no guest display available: nothing is typed"
+  e2e_assert_no_action input-scan-code "no guest display available: no scan code is sent"
+  e2e_assert_no_action ssh "no guest display available: nothing connects"
 }
 
 scenario_monitor_outcomes() {
@@ -423,6 +473,7 @@ scenario_timing_knobs
 scenario_ssh_key_selection
 scenario_happy_path
 scenario_share_and_key_failures
+scenario_guest_input_and_share_readback
 scenario_monitor_outcomes
 scenario_recreate_and_status
 scenario_cleanup

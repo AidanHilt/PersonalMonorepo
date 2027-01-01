@@ -139,23 +139,40 @@ and `utm-macos-monitor` the strictly verified SSH monitor. They follow UTM
 5.0.9's scripting dictionary:
 
 - `make new virtual machine with properties {backend:apple, configuration:...}`
-  where the configuration carries `name`, `os:macOS`, `memory`, `cpu cores` and
-  `drives:{{guest size:...}}` — and no restore-image property at all;
+  where the configuration record is built **inside** the `tell application
+  "UTM"` block and carries `name`, `os:macOS`, `memory`, `cpu cores` and
+  `drives:{{guest size:...}}` — and no restore-image property at all. The
+  record is built in that block because `os:macOS` and `guest size` are UTM's
+  own terms: built outside it, the snippet does not compile;
 - `install` and `query install`, the latter returning an `installing` /
   `progress` record;
 - `duplicate ... with properties {configuration:{name:...}}`;
-- `update registry ... with {(POSIX file ...)}` to set the registry entry's
-  shared directories, and `shared directories of reg` to read them back;
-- `show window`, `input ... keystroke <text>` and `input ... scan code
-  <codes>` for the guest's GUI;
+- `update registry <vm> with {(POSIX file <path>)}`, where the direct object is
+  the virtual machine itself — the dictionary has no registry-entry object —
+  and `registry of <vm>` to read the shares back as a list of file objects,
+  which `query-share` converts to POSIX paths and returns one per line;
+- `input keystroke of <vm> text <text>` and `input scan code of <vm> codes
+  <codes>` for the guest's GUI, reached after `activate`;
 - `start`, `query ip`, `stop`, `delete` and `status`.
+
+There is no `show window` command in that dictionary, so `show-window` verifies
+by id that the requested VM is `started` and then activates UTM, relying on the
+first boot's `start` to have opened its window. It never targets a window by
+name, never starts a VM on its own behalf, and cannot prove that a window is
+after all on screen. UTM reports input as unavailable when the guest has no
+Apple display, which surfaces as a failed automation call and stops the run
+instead of typing into nothing.
 
 **None of this has been acceptance-tested against a real UTM 5.0.9 host and a
 macOS 27 guest.** The host this was written for runs macOS 26.6.2, which the
 workflow refuses, and the fixture harness proves the payloads and the state
 machine rather than that UTM accepts them. Treat every host-side claim here as
-unverified on real hardware. To inspect what an installed UTM actually accepts,
-read its bundled dictionary:
+unverified on real hardware. Before trusting a run, compile every snippet
+`utm_automation_script` emits on that host, then run the workflow for real:
+only fragmentary candidate syntax had been compiled when these snippets were
+corrected, so neither the assembled snippets nor the live display behaviour
+have been proven. To inspect what an installed UTM actually accepts, read its
+bundled dictionary:
 
 ```sh
 grep -e 'query install' -e 'guest size' -e 'shared directories' \
@@ -213,7 +230,9 @@ nix build .#checks.aarch64-darwin.utm-macos-test-test
 The harness covers usage and argument validation, defaults and overrides,
 platform and UTM-version guards, the UTM 5.0.9 refusal, the removal of every
 IPSW option, the full create/install flow including the AppleScript selectors
-UTM is sent, an install that is still running at full progress, an install that
+UTM is sent and the configuration record being built inside the `tell
+application "UTM"` block, an install that is still running at full progress,
+an install that
 stops before completing, an install whose state cannot be read, the
 never-booted-baseline gate, cloning, first-boot provisioning (including that
 the password reaches `utmctl` on stdin only and is absent from stdout, argv and

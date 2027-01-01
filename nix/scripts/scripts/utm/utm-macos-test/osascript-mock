@@ -177,9 +177,23 @@ query-share)
     fi
   done <"$FAKE_UTM_SHARES_FILE"
   ;;
-show-window)
-  ;;
-input-keystroke | input-scan-code)
+show-window | input-keystroke | input-scan-code)
+  read_vms
+  index="$(vm_index_by_id "${argv[0]:-}")" || {
+    printf 'fixture UTM: no virtual machine with id %s\n' "${argv[0]:-}" >&2
+    exit 1
+  }
+  if [[ "$(vm_field "${VMS[$index]}" 2)" != "started" ]]; then
+    printf 'fixture UTM: virtual machine %s is not started, so it has no display\n' "${argv[0]:-}" >&2
+    exit 1
+  fi
+  if [[ "${FAKE_UTM_NO_DISPLAY:-}" == "1" ]]; then
+    printf 'fixture UTM: the guest has no Apple display available, so input is unavailable\n' >&2
+    exit 1
+  fi
+  if [[ "$action" == "show-window" ]]; then
+    exit 0
+  fi
   if [[ -n "${FAKE_UTM_GUEST_SCRIPT:-}" && -f "$FAKE_UTM_SHARES_FILE" ]]; then
     IFS=$'\t' read -r _share_vm share_path <"$FAKE_UTM_SHARES_FILE"
     if [[ -n "$share_path" && -d "$share_path" ]]; then

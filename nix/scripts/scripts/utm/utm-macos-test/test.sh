@@ -147,6 +147,10 @@ scenario_create_template() {
   assert_script_contains "backend:apple" "create-template: the Apple backend selector"
   assert_script_contains "os:macOS" "create-template: the macOS OS selector"
   assert_script_contains "configuration:vmConfiguration" "create-template: properties carry the configuration"
+  assert_script_contains '    set vmConfiguration to {name:vmName, os:macOS, memory:memoryMiB, cpu cores:cpuCount, drives:{{guest size:diskMiB}}}' "create-template: the configuration record is built inside the UTM tell block"
+  if grep -q -x -F -- '  set vmConfiguration to {name:vmName, os:macOS, memory:memoryMiB, cpu cores:cpuCount, drives:{{guest size:diskMiB}}}' "$SCRIPT_LOG"; then
+    fail "create-template: the configuration record is built outside the UTM tell block, where its os:macOS and guest size terms are not recognized"
+  fi
   assert_script_contains "drives:{{guest size:diskMiB}}" "create-template: the drive size"
   assert_script_contains "query install" "create-template: the install is queried"
   if grep -q "macRecoveryIpsw" "$SCRIPT_LOG"; then
