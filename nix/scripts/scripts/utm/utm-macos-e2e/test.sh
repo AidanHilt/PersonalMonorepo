@@ -51,6 +51,29 @@ scenario_gates() {
   e2e_assert_output_contains "$out" "needs macOS 27 or newer" "host one major behind: the error"
   e2e_assert_actions $'host-info' "host one major behind: nothing else ran"
 
+  e2e_fixture "$VMS_TEMPLATE" "$STATE_LEGACY" "$SSH_OK"
+  status="$(e2e_run "$out" "" FAKE_UTM_HOST_REPLY=$'arm64\r10\rmacOS\r27.3.1' -- run --branch utm-test)"
+  e2e_assert_status "$status" 1 "carriage-return host facts"
+  e2e_assert_output_contains "$out" "Host: macOS 27.3.1 on arm64, UTM 5.0.9" "carriage-return host facts: all four facts are read"
+  e2e_assert_output_contains "$out" "records 'template_prepared'" "carriage-return host facts: the run continues past the host preflight"
+
+  e2e_fixture "$VMS_TEMPLATE" "$STATE_LEGACY" "$SSH_OK"
+  status="$(e2e_run "$out" "" FAKE_UTM_HOST_REPLY=$'arm64\r\n8\r\nmacOS\r\n27.3.1' -- run --branch utm-test)"
+  e2e_assert_status "$status" 1 "CRLF host facts"
+  e2e_assert_output_contains "$out" "Host: macOS 27.3.1 on arm64, UTM 5.0.9" "CRLF host facts: all four facts are read"
+
+  e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
+  status="$(e2e_run "$out" "" FAKE_UTM_HOST_REPLY=$'x86_64\r10\rmacOS\r27.3.1' -- run --branch utm-test)"
+  e2e_assert_status "$status" 1 "carriage-return host facts on Intel"
+  e2e_assert_output_contains "$out" "needs Apple Silicon" "carriage-return host facts on Intel: the error"
+  e2e_assert_actions $'host-info' "carriage-return host facts on Intel: nothing else ran"
+
+  e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
+  status="$(e2e_run "$out" "" FAKE_UTM_HOST_REPLY=$'arm64\r10\rmacOS' -- run --branch utm-test)"
+  e2e_assert_status "$status" 1 "three host facts"
+  e2e_assert_output_contains "$out" "3 host facts where four are expected" "three host facts: the error"
+  e2e_assert_actions $'host-info' "three host facts: nothing else ran"
+
   e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
   status="$(e2e_run "$out" "" FAKE_UTM_UTM_VERSION=5.0.2 -- run --branch utm-test)"
   e2e_assert_status "$status" 1 "UTM too old"

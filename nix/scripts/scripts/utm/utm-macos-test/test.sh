@@ -74,6 +74,45 @@ scenario_host_guards() {
   assert_output_contains "$out" "does not support AppleScript automation" "UTM without automation: the error"
 }
 
+scenario_host_fact_separators() {
+  local out="$ROOT/facts.out" status
+  fixture "" "false:1"
+  status="$(run_script "$out" "" FAKE_UTM_HOST_REPLY=$'arm64\r10\rmacOS\r27.3.1' -- create-template)"
+  assert_status "$status" 0 "carriage-return host facts"
+  assert_output_contains "$out" "Host: macOS 27.3.1 on arm64, UTM 5.0.9" "carriage-return host facts: all four facts are read"
+  assert_arg "5" "carriage-return host facts: half of 10 physical cores"
+
+  fixture "" "false:1"
+  status="$(run_script "$out" "" FAKE_UTM_HOST_REPLY=$'arm64\r\n8\r\nmacOS\r\n27.3.1' -- create-template)"
+  assert_status "$status" 0 "CRLF host facts"
+  assert_output_contains "$out" "Host: macOS 27.3.1 on arm64, UTM 5.0.9" "CRLF host facts: all four facts are read"
+  assert_arg "4" "CRLF host facts: half of 8 physical cores"
+
+  fixture "" "false:1"
+  status="$(run_script "$out" "" FAKE_UTM_HOST_REPLY=$'x86_64\r10\rmacOS\r27.3.1' -- create-template)"
+  assert_status "$status" 1 "carriage-return host facts on Intel"
+  assert_output_contains "$out" "needs Apple Silicon" "carriage-return host facts on Intel: the error"
+  assert_no_action create-template-vm "carriage-return host facts on Intel: nothing created"
+
+  fixture "" "false:1"
+  status="$(run_script "$out" "" FAKE_UTM_HOST_REPLY=$'arm64\r10\rmacOS\r26.6.2' -- create-template)"
+  assert_status "$status" 1 "carriage-return host facts one major behind"
+  assert_output_contains "$out" "needs macOS 27 or newer" "carriage-return host facts one major behind: the error"
+  assert_no_action create-template-vm "carriage-return host facts one major behind: nothing created"
+
+  fixture "" "false:1"
+  status="$(run_script "$out" "" FAKE_UTM_HOST_REPLY=$'arm64\r10\rmacOS' -- create-template)"
+  assert_status "$status" 1 "three host facts"
+  assert_output_contains "$out" "3 host facts where four are expected" "three host facts: the error"
+  assert_no_action create-template-vm "three host facts: nothing created"
+
+  fixture "" "false:1"
+  status="$(run_script "$out" "" FAKE_UTM_HOST_REPLY=$'arm64\r10\rmacOS\r27.3.1\rextra' -- create-template)"
+  assert_status "$status" 1 "five host facts"
+  assert_output_contains "$out" "5 host facts where four are expected" "five host facts: the error"
+  assert_no_action create-template-vm "five host facts: nothing created"
+}
+
 scenario_capability() {
   local out="$ROOT/capability.out" status
   fixture "" "false:1"
@@ -376,6 +415,7 @@ STATE_BOTH_FAILED=$'state_version=2\ntemplate_name=utm-macos-template\ntemplate_
 scenario_usage
 scenario_argument_validation
 scenario_host_guards
+scenario_host_fact_separators
 scenario_capability
 scenario_create_template
 scenario_create_template_protection

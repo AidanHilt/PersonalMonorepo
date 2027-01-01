@@ -180,6 +180,13 @@ booting, or no address on the shared network). `vm-ip` polls and then reports
 that plainly. It never falls back to an address parsed out of DHCP leases or ARP
 tables, and nothing here weakens SSH host-key verification.
 
+`do shell script` joins the output of the commands it runs with carriage
+returns, so the four host facts come back as one CR-separated string rather
+than four lines; the fixture `osascript` writes LF, and `FAKE_UTM_HOST_REPLY`
+replays any other raw reply. `utm_host_facts` normalizes CR, CRLF and LF, and
+refuses a reply that is not exactly four facts rather than guessing where one
+ends.
+
 `UTM_MACOS_TEST_OSASCRIPT`, `UTM_MACOS_UTMCTL`, `UTM_MACOS_GUEST_USER` and
 `UTM_MACOS_TEST_STATE_DIR` exist so this script's harness can run without UTM
 and without touching live state; the `UTM_MACOS_TEST_*_POLL_SECONDS`,

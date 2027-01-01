@@ -224,19 +224,26 @@ APPLESCRIPT
 #shellcheck disable=SC2329
 utm_host_facts() {
   utm_automation host-info || return 1
+  # do shell script joins the output of the commands it runs with CR.
+  local reply="${UTM_REPLY//$'\r\n'/$'\n'}"
+  reply="${reply//$'\r'/$'\n'}"
   local line
   local -a lines=()
   while IFS= read -r line; do
     lines+=("$line")
-  done <<<"$UTM_REPLY"
+  done <<<"$reply"
+  if [[ "${#lines[@]}" -ne 4 ]]; then
+    print_error "UTM reported ${#lines[@]} host facts where four are expected (architecture, physical CPU count, product name, product version); nothing was changed"
+    return 1
+  fi
   #shellcheck disable=SC2034
-  UTM_HOST_ARCH="${lines[0]:-}"
+  UTM_HOST_ARCH="${lines[0]}"
   #shellcheck disable=SC2034
-  UTM_HOST_CPUS="${lines[1]:-}"
+  UTM_HOST_CPUS="${lines[1]}"
   #shellcheck disable=SC2034
-  UTM_HOST_PRODUCT="${lines[2]:-}"
+  UTM_HOST_PRODUCT="${lines[2]}"
   #shellcheck disable=SC2034
-  UTM_HOST_VERSION="${lines[3]:-}"
+  UTM_HOST_VERSION="${lines[3]}"
   return 0
 }
 

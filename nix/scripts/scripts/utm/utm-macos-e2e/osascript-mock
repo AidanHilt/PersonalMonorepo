@@ -101,7 +101,11 @@ pop_line() {
 
 case "$action" in
 host-info)
-  printf '%s\n' "$FAKE_UTM_ARCH" "$FAKE_UTM_CPUS" "$FAKE_UTM_PRODUCT" "$FAKE_UTM_OS_VERSION"
+  if [[ -n "${FAKE_UTM_HOST_REPLY:-}" ]]; then
+    printf '%s\n' "$FAKE_UTM_HOST_REPLY"
+  else
+    printf '%s\n' "$FAKE_UTM_ARCH" "$FAKE_UTM_CPUS" "$FAKE_UTM_PRODUCT" "$FAKE_UTM_OS_VERSION"
+  fi
   ;;
 utm-version)
   if [[ -z "${FAKE_UTM_UTM_VERSION:-}" ]]; then
