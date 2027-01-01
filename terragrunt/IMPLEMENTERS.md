@@ -46,16 +46,13 @@ mechanics and gotchas.
   resolves correctly when that directory sits exactly three levels below
   the repo root (`terragrunt/<cluster>/<module>/`).
 
-  If `PERSONAL_MONOREPO_LOCATION` is set in the shell and points at an
-  existing directory, the `nix build` command above instead adds
-  `--override-input personalMonorepo path:$PERSONAL_MONOREPO_LOCATION`
-  before the flake ref, so the build uses that local checkout of
-  `personalMonorepo` instead of its locked/pinned ref. When the env var is
-  unset, empty, or doesn't point at an existing directory, the command
-  falls back unchanged to the form shown above (non-fatal either way).
-  This is the same `PERSONAL_MONOREPO_LOCATION` override pattern used by
-  `nix/agentic-ai-stack/flake.nix` (overriding the `scripts` input) and
-  `nix/mono-flake/modules/roles/universal/_update.nix`.
+  There is no input override: `nix/terraform`'s `personalMonorepo` input is
+  `path:../..`, resolved against that flake's own root, so it is this
+  repository's tree and the `nix build` above reads helm values and the
+  `functions/` layout straight out of the checkout `terragrunt` runs in —
+  uncommitted edits included. Nothing in this directory passes or reads an
+  override path, so there is no environment variable to set and nothing to
+  keep in sync with what a `nix flake update` would otherwise pin.
 - **`result` symlink**: `nix build` creates a `result` symlink in the
   module directory; the `generate` block `cat`s it into the generated
   config and then removes it (`rm result`) in the same command, so it
@@ -153,13 +150,14 @@ mechanics and gotchas.
   [nix/scripts/IMPLEMENTERS.md](../nix/scripts/IMPLEMENTERS.md)'s "Terragrunt
   HCL" bullet). To fix drift by hand, run `terragrunt hcl fmt --file <path>`
   from the repo root and review the diff.
-- **`terragrunt hcl fmt --check` cannot be run whole-tree.** Without `--file`
-  it reports *every* file containing a heredoc as needing formatting, whatever
-  its layout — that is why `root.hcl` (whose `generate` block holds a
-  `<<-EOF` script) is permanently flagged and why the gate is per file. It is
-  a terragrunt formatting limitation, not repo debt: do not "fix" `root.hcl`
-  by re-indenting the heredoc, and do not switch the gate to a whole-tree
-  invocation.
+- **`terragrunt hcl fmt --check` is per file, not whole-tree.** Without
+  `--file` it reports *every* file containing a heredoc as needing
+  formatting, whatever its layout, so a whole-tree run can never be green and
+  would drown out real drift. That is why the gate is per file — it is a
+  terragrunt formatting limitation, not repo debt. `root.hcl` no longer holds
+  a heredoc (the `generate` block passes its script as a plain argument), so
+  it is checked like any other HCL file; don't switch the gate to a
+  whole-tree invocation.
 - **`terragrunt hcl validate` is not a parse check.** It evaluates configs —
   `get_env(...)`, `run_cmd(...)` (keepass secrets) and the `generate` block's
   `nix build` all execute — so it only passes in a fully configured
@@ -182,8 +180,7 @@ mechanics and gotchas.
 - **Changing what a module reads from Helm values**: that's a
   `nix/terraform` change, not a terragrunt one — see
   [nix/terraform/IMPLEMENTERS.md](../nix/terraform/IMPLEMENTERS.md)'s
-  "Making changes", including the `personalMonorepo` push + `nix flake
-  update` step.
+  "Making changes"; the edit is picked up from this checkout, no push needed.
 - **Changing inputs/secrets wiring for a module**: edit its
   `terragrunt.hcl` `inputs` block directly, following the existing
   `get_env`/`run_cmd`/`env.hcl`-merge patterns documented above.
@@ -204,18 +201,14 @@ mechanics and gotchas.
   [nix/terraform/IMPLEMENTERS.md](../nix/terraform/IMPLEMENTERS.md)'s
   Gotchas), *every* `terragrunt` command here — including `plan` — requires
   that builder to be reachable, not just `apply`.
-- **Helm values come from a pinned branch, not your working tree —
-  unless `PERSONAL_MONOREPO_LOCATION` is set.** Changes to
-  `kubernetes/helm-charts/**/values.yaml` or
-  `kubernetes/argocd/configuration-data/**` only take effect here once
-  they're pushed to the `personalMonorepo` input's pinned branch and `nix
-  flake update personalMonorepo` is run in `nix/terraform` — see
-  [nix/terraform/IMPLEMENTERS.md](../nix/terraform/IMPLEMENTERS.md) —
-  *or* once `PERSONAL_MONOREPO_LOCATION` is exported pointing at a local
-  checkout, in which case `root.hcl`'s `nix build` overrides the
-  `personalMonorepo` input to that checkout directly (see "How it works"
-  above), picking up uncommitted/unpushed local changes without a push or
-  `nix flake update`.
+- **Helm values come from this checkout, not from a pushed ref.** Changes
+  to `kubernetes/helm-charts/**/values.yaml`,
+  `kubernetes/argocd/configuration-data/**` or `functions/**` take effect on
+  the next `nix build` in `root.hcl`, with no commit, push or
+  `nix flake update` — the `personalMonorepo` input is `path:../..`, so it is
+  the tree `terragrunt` runs in, uncommitted edits included. A dirty
+  `kubernetes/` tree therefore changes what `plan` and `apply` produce: read
+  the plan, and don't apply from a checkout you haven't looked at.
 - **The config is regenerated on every parse, not cached.** Because
   `if_exists = "overwrite"`, every `terragrunt` invocation re-runs `nix
   build` and overwrites `generated-config.tf.json`, even for read-only

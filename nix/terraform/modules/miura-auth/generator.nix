@@ -5,15 +5,13 @@
 # and Vault secret follow, instead of being hand-copied into data.yaml.
 #
 # WHY the source is the `personalMonorepo` flake input and not a path relative
-# to this file: nix/terraform's flake root IS nix/terraform (terragrunt builds
-# `nix build ../../../nix/terraform/#...`), and that directory is evaluated from
-# its git-filtered store copy, so a `../../../../functions` literal here would
-# resolve inside the store and never reach the repository. `personalMonorepo` is
-# the whole-repository input every helm-linked module in this flake already
-# reads through lib/helm-value-loader.nix, and terragrunt points it at the local
-# working tree when PERSONAL_MONOREPO_LOCATION is set (terragrunt/root.hcl) --
-# otherwise entries follow the pin exactly like helm-linked values do (push,
-# then `nix flake update personalMonorepo`).
+# to this file: nix/terraform's flake root IS nix/terraform, and that directory
+# is evaluated from its git-filtered store copy, so a `../../../../functions`
+# literal here would resolve inside the store and never reach the repository.
+# `personalMonorepo` is the whole-repository input every helm-linked module in
+# this flake already reads through lib/helm-value-loader.nix, and flake.nix
+# declares it as `path:../..` -- resolved against the flake root, so it is this
+# repository's own working tree.
 #
 # The layout rules mirrored here are the operator's own
 # (kubernetes/operators/operators/miura/internal/funcrepo/), whose docs/funcrepo.md
@@ -186,7 +184,7 @@ in
 if !builtins.pathExists repoRoot then
   throw ''
     miura-auth: the funcrepo layout root (${toString repoRoot}) does not exist.
-    Audience entries are derived from <personalMonorepo>/functions, so the personalMonorepo flake input must point at a checkout of this repository that carries the functions/ layout: run `nix flake update personalMonorepo`, or point PERSONAL_MONOREPO_LOCATION at a local checkout (terragrunt/root.hcl does the rest). Refusing to evaluate an empty entry set: applying it would destroy every derived audience's Authentik application and Vault secret.
+    Audience entries are derived from <personalMonorepo>/functions, so the personalMonorepo flake input must point at a repository tree that carries the functions/ layout -- flake.nix declares it as path:../.. (this repository's own working tree), so check that functions/ exists in the checkout being built. Refusing to evaluate an empty entry set: applying it would destroy every derived audience's Authentik application and Vault secret.
   ''
 else if duplicatedAudiences != [ ] then
   throw ''

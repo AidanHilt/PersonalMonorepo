@@ -27,9 +27,9 @@ source of truth as its Kubernetes deployment.
 
 Concretely:
 
-- A flake input, `personalMonorepo`, is a non-flake GitHub checkout of this
-  same repository, pinned to a branch (`project-rockhard/pki` as of writing —
-  see `flake.nix`'s `inputs.personalMonorepo`).
+- A flake input, `personalMonorepo`, is a non-flake source tree: this
+  repository itself, declared as `path:../..` against this flake's root in
+  `flake.nix`'s `inputs.personalMonorepo`.
 - `lib/helm-value-loader.nix`'s `loadMergedValues "<chart>"` reads that
   chart's `values.yaml` from `kubernetes/helm-charts/k8s-resources/<chart>/`
   in that input as the base values (converted from YAML to JSON via `yq`,
@@ -43,10 +43,12 @@ Concretely:
   `original`: the unmerged base `values.yaml`, returned alongside the
   per-environment merged attrsets.
 
-Because `personalMonorepo` is a pinned GitHub ref and not this working tree,
-changes to `values.yaml`/`master-stack.yaml` must be **pushed** before they
-take effect here, and the pin bumped (see
-[IMPLEMENTERS.md](IMPLEMENTERS.md) for details).
+Because `personalMonorepo` is this repository's own tree, a `values.yaml` or
+`master-stack.yaml` edit takes effect on the next build with no push and no
+lock refresh — uncommitted edits included, so the generated Terraform
+follows whatever is checked out rather than a reviewed pin (see
+[IMPLEMENTERS.md](IMPLEMENTERS.md)). Nothing here compares the generated
+resource set against anything: read a `plan` before applying one.
 
 ## How an environment is selected
 
@@ -75,7 +77,7 @@ environment).
 | `vault` | Creates the Vault Kubernetes auth backend + config, then one Vault KV-v2 mount/policy/auth-role/secret per enabled `vault-config` entry, per environment. This is the sole owner of every Vault resource for those entries, the `seaweedfs` entry included: its mount, policy, auth role, and the KV secret at `seaweedfs/config` holding the SeaweedFS admin `access_key`/`secret_key` (the `seaweedfs` module's stacks then write their per-stack credentials into that mount instead of creating it). | `vault-config` (every entry that is enabled by its own `enabled: true` **or** by the `enabled: true` of the entry its `groupName` names) | Per-entry `tfVar`s declared in `data.*` (e.g. `access_key`, `secret_key`, `email`), plus `vault_url`, `vault_token`, `kubeconfig_*` (from the providers) | `standalone = true` — creates the `vault_auth_backend.kubernetes` resource itself. **Must be applied before every other module.** |
 | `vault-pki` | Per environment, per hostname in `istio-ingress-config` (every hostname, including bare IPs — no filtering), creates a root CA, an intermediate CA, and a `cert-manager` Vault role/policy/Kubernetes auth role. | `istio-ingress-config` (`hostnames` list per env) | None beyond the environment bools | `standalone = false` — reads the Kubernetes auth backend via `data.vault_auth_backend.kubernetes`, so it needs `vault` applied first. |
 | `authentik` | Per environment, per non-IP hostname, per `istio-ingress-config` entry with `auth.proxy.enabled: true`, creates an Authentik proxy provider, application, and outpost. | `istio-ingress-config` (every entry with `auth.proxy.enabled: true`) | `authentik_access_url`, `authentik_token`, `authentik_insecure`, `authentik_subdomain`, `secure` | `standalone = false`. Requires a running Authentik instance + API token. |
-| `miura-auth` | Per environment, per audience entry (layout-derived from `functions/**/miura.yaml`, plus the hand-listed `data.yaml` fixtures), creates the Authentik OAuth2 provider whose `client_id` **is** the audience, its scope mappings, its groups, a pre-created `service_account` user, the application, a mint-gate expression policy + policy binding on that application (which groups may mint for the audience), and a Vault KV-v2 secret at `miura-auth/<key>` with keys `client_id`, `client_secret`, `default_scopes` (the baseline `"openid profile"` a default mint requests, deliberately *excluding* that entry's `requiredScopes` — the negative JWT-test mints depend on a no-scope mint lacking the scope it is denied for). | **None** — not chart values. Reads the repository's `functions/` funcrepo layout through the `personalMonorepo` input (the same input helm-linked modules read, so the same push-then-`nix flake update` rule), plus `modules/miura-auth/data.yaml` for audiences with no layout manifest | `authentik_access_url`, `authentik_token`, `authentik_insecure`, `authentik_subdomain`, `secure`, `mint_gate_fail_closed` (default `false`: an audience with no effective mint groups gets no binding and mints exactly as before; `true` gives it a deny-all binding) | `standalone = false`. Requires a running Authentik instance + API token; `vault` applied first. Pins `goauthentik/authentik` at **2026.5.2** (first series with the writable `grant_types` argument, matching the 2026.5.0 server schema) and sets `grant_types = ["client_credentials"]` on every provider — authentik 2026.5 defaults API-created providers to an *empty* grant allowlist, which denies every grant. also sets `signing_key` to the authentik Self-signed Certificate — with signing_key unset, authentik 2026.5 signs mints with HS256 keyed on the client secret, which the served JWKS cannot verify (upstream issue 9250; diagnosed 2026-12-08). |
+| `miura-auth` | Per environment, per audience entry (layout-derived from `functions/**/miura.yaml`, plus the hand-listed `data.yaml` fixtures), creates the Authentik OAuth2 provider whose `client_id` **is** the audience, its scope mappings, its groups, a pre-created `service_account` user, the application, a mint-gate expression policy + policy binding on that application (which groups may mint for the audience), and a Vault KV-v2 secret at `miura-auth/<key>` with keys `client_id`, `client_secret`, `default_scopes` (the baseline `"openid profile"` a default mint requests, deliberately *excluding* that entry's `requiredScopes` — the negative JWT-test mints depend on a no-scope mint lacking the scope it is denied for). | **None** — not chart values. Reads the repository's `functions/` funcrepo layout through the `personalMonorepo` input (the same input helm-linked modules read, i.e. this checkout's working tree), plus `modules/miura-auth/data.yaml` for audiences with no layout manifest | `authentik_access_url`, `authentik_token`, `authentik_insecure`, `authentik_subdomain`, `secure`, `mint_gate_fail_closed` (default `false`: an audience with no effective mint groups gets no binding and mints exactly as before; `true` gives it a deny-all binding) | `standalone = false`. Requires a running Authentik instance + API token; `vault` applied first. Pins `goauthentik/authentik` at **2026.5.2** (first series with the writable `grant_types` argument, matching the 2026.5.0 server schema) and sets `grant_types = ["client_credentials"]` on every provider — authentik 2026.5 defaults API-created providers to an *empty* grant allowlist, which denies every grant. also sets `signing_key` to the authentik Self-signed Certificate — with signing_key unset, authentik 2026.5 signs mints with HS256 keyed on the client secret, which the served JWKS cannot verify (upstream issue 9250; diagnosed 2026-12-08). |
 | `seaweedfs` | Per environment: a bucket + IAM user + Vault secret for every `vault-config` entry that has `seaweedfsSecret.enabled: true` **and** is enabled in that environment (its own `enabled: true` **or** the `enabled: true` of the entry its `groupName` names — the same rule the `vault` module applies; currently `tandoor`). Emits no Vault resources of its own beyond those per-stack credential KV secrets: the `seaweedfs` mount, its policy and auth role, and the admin-credential secret all belong to the `vault` module's mirrored `seaweedfs` entry, and this module's stacks are generated with `existingMount = true` so they write into that mount rather than creating it. | `vault-config` (any entry's `seaweedfsSecret.enabled`, gated on that entry being enabled in the environment) | `access_key`, `secret_key` (admin creds, from the same KeePass item the `vault` module's inputs use), `seaweedfs_endpoint` (default `http://localhost:8333`), `kubeconfig_*` | `standalone = false`. Requires `vault` applied first, with `vault-config`'s `seaweedfs` entry `enabled: true` in that environment (that entry creates the mount these stacks write into), and a running SeaweedFS instance reachable at `seaweedfs_endpoint`. |
 
 The Google-Drive backup stack (`kubernetes/helm-charts/applications/rclone-bridge` and the Longhorn/CNPG/SeaweedFS
@@ -119,12 +121,10 @@ sources feed it, both plain YAML read at evaluation time (YAML→JSON via
    disabled entry emits nothing, and deleting an entry destroys its Authentik
    and Vault resources on the next apply.
 
-Because the layout half travels through the pinned `personalMonorepo` input,
-it follows the same rule as `values.yaml` changes: push, then
-`nix flake update personalMonorepo` (or set `PERSONAL_MONOREPO_LOCATION` to a
-local checkout — `terragrunt/root.hcl` then overrides the input with
-`--override-input personalMonorepo path:…`, so a local `terragrunt` run reads
-the working tree). An audience key declared in **both** sources is an
+Because the layout half travels through the `personalMonorepo` input, it
+follows the same rule as `values.yaml` changes: an edit under `functions/` is
+read from this checkout's working tree on the next evaluation, with no push
+and no lock refresh. An audience key declared in **both** sources is an
 evaluation error rather than a silent winner, and so is an empty derived set
 (or a missing `functions/` root): these entries own live Authentik providers,
 users and Vault secrets, so an empty set would destroy them on the next apply.
@@ -325,9 +325,9 @@ prowlarr:
    secret holding the SeaweedFS admin credentials — and the `seaweedfs`
    module's per-stack credential secrets are written into that mount
    (`existingMount = true`) rather than created with it.
-4. Push the change (helm-linked values are read from the pinned
-   `personalMonorepo` input, not your working tree — see
-   [IMPLEMENTERS.md](IMPLEMENTERS.md)) and update the flake input.
+4. Nothing else: helm-linked values are read from this checkout's own working
+   tree (the `personalMonorepo` input is `path:../..`), so the next build
+   sees the edit — see [IMPLEMENTERS.md](IMPLEMENTERS.md).
 
 No module code changes are needed — the `seaweedfs` module derives its
 service list entirely from `vault-config` at eval time.
