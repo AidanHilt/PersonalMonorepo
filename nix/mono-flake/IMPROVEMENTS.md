@@ -41,6 +41,29 @@ specification.
   package definitions under `modules/` automatically and expose them
   through an overlay under a dedicated `pkgs.mono` namespace.
 
+## Final refactor: size and comment compliance
+
+- **Last, after the refactors above.** Inventory every file in this flake
+  against the two rules that apply to it, then bring it into compliance
+  without changing behaviour.
+- Size: a file over 500 lines should be split out somehow; any
+  `IMPLEMENTERS.md` may run to 750. Splitting wins over trimming, so
+  explanatory content that no longer fits moves into the appropriate
+  `README.md`/`IMPLEMENTERS.md` rather than being deleted.
+- Comments: avoid wherever possible, cap them at roughly one percent of
+  the code produced, and keep any that survive as a terse present-tense
+  statement of domain fact — no change history, rationale, ticket
+  references or multi-line narrative blocks. A comment that carries
+  operational knowledge (a procedure, a hash that must be re-verified, a
+  slice marker another file depends on) becomes documentation instead of
+  being removed.
+- Classify before editing: hand-written documentation, generated files
+  (`cog.toml`'s sync section, the `agentic-ai-stack` lock files, the
+  `application-health`/`rke2-status` markers), machine-generated hardware
+  config under `machines/`, and pure data are judged by what actually
+  applies to them. Generated content is fixed at its generator, never
+  hand-edited.
+
 ## Secrets
 
 - **Post-quantum exposure.** Stored secrets are age files under
