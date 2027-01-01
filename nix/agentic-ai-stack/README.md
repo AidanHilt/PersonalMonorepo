@@ -189,7 +189,11 @@ session runs is replayed beyond a start-up scan, subagent children never watch
 the same file. The directory is validated rather than trusted — owned by the
 session's own uid, group `pi`, `rwx` for owner and group, nothing for others —
 and one that fails is corrected only when the session owns it and it is empty,
-otherwise refused and reported. The fix for a refusal is
+otherwise refused and reported. The group check needs the sandbox account to
+be a member of `pi` itself, which the mono-flake's `pi` user role declares
+explicitly: a primary gid does not grant it, since the live macOS account
+reports group `staff`. A host rebuild applies the membership and only a
+session started afterwards inherits it. The fix for a refusal is
 `sudo rm -rf /tmp/pi-agent-messages` and letting the next session create it;
 never `chown`/`chmod` one by hand.
 

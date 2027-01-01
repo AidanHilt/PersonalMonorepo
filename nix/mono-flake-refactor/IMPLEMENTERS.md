@@ -345,15 +345,23 @@ evaluation):
   tmpfiles). This whole file is **unverified** — it has not been built or
   run on an actual Darwin host.
 
-`machine-config.username` is made a member of the `pi` group via
-`users.groups.pi.members` (not per-user `extraGroups`), so adding a new
+`machine-config.username` and `pi` itself are members of the `pi` group
+via `users.groups.pi.members` (not per-user `extraGroups`), so adding a new
 host doesn't require repeating the membership by hand — this replaced a
 hand-rolled `users.groups.pi` + `extraGroups` pair that used to live
 directly in `machines/x86_64-linux/big-boi-desktop/configuration.nix` and
-`machines/aarch64-linux/devbox/configuration.nix`. `pi` is deliberately
-kept out of `nix.settings.trusted-users`, has no password/SSH keys/wheel
-membership, and is reached only via `sudo -u pi` from
-`machine-config.username`.
+`machines/aarch64-linux/devbox/configuration.nix`. `pi` is listed
+explicitly because a primary gid is not sufficient: the live macOS account
+reports primary group `staff` (gid 20) rather than the declared gid 10001,
+and the message inbox `/tmp/pi-agent-messages` is group `pi` with mode 0770,
+so a session running as `pi` can only write there when it holds actual
+`pi`-group membership. A rebuild grants it; an already-running session keeps
+the membership it started with, so a new session is needed to observe it.
+The `migrated-foundation` fixtures assert the evaluated membership of both
+platforms; they cannot prove live Darwin account activation.
+`pi` is deliberately kept out of `nix.settings.trusted-users`, has no
+password/SSH keys/wheel membership, and is reached only via `sudo -u pi`
+from `machine-config.username`.
 
 ### Overlays and pinned inputs
 

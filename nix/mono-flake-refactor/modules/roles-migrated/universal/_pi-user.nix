@@ -8,7 +8,10 @@
   users = {
     groups.pi = {
       gid = 10001;
-      members = [ username ];
+      members = [
+        username
+        "pi"
+      ];
     };
 
     users.pi = {

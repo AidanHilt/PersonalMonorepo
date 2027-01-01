@@ -12,7 +12,10 @@ in
 {
   users.groups.pi = {
     gid = 10001;
-    members = [ machine-config.username ];
+    members = [
+      machine-config.username
+      "pi"
+    ];
   };
 
   users.users.pi = {

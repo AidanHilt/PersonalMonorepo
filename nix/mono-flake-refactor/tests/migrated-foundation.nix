@@ -152,6 +152,20 @@ let
     ];
   };
 
+  nixosCopiedPiUser = mkNixos {
+    modules = [
+      (
+        { pkgs, pkgs-unstable, ... }:
+        import (root + "/modules/roles/universal/_pi-user.nix") {
+          inherit pkgs pkgs-unstable;
+          machine-config = {
+            username = "fixture-user";
+          };
+        }
+      )
+    ];
+  };
+
   darwinOptOut = mkDarwin {
     modules = [
       (universal "universal-base")
@@ -230,9 +244,11 @@ in
       ] nixosFoundation.config.nix.settings.experimental-features)
       (check "channels are disabled" false nixosFoundation.config.nix.channel.enable)
       (check "the sandbox user exists" 10001 nixosFoundation.config.users.users.pi.uid)
-      (check "the sandbox group lists the primary user" [
+      (check "the sandbox group lists the primary user and the sandbox user" [
         "fixture-user"
+        "pi"
       ] nixosFoundation.config.users.groups.pi.members)
+      (check "the sandbox group keeps its gid" 10001 nixosFoundation.config.users.groups.pi.gid)
       (check "the update command is a script package" "update"
         (builtins.head (import (universal "_update") { inherit pkgs; }).environment.systemPackages).name
       )
@@ -291,6 +307,15 @@ in
       (check "the GitHub token reaches nix's extra options" true (
         lib.hasInfix "/run/agenix/github-token" nixosFoundation.config.nix.extraOptions
       ))
+    ]
+    ++ case "copied-pi-user-role" [
+      (check "the copied universal role lists the primary user and the sandbox user" [
+        "fixture-user"
+        "pi"
+      ] nixosCopiedPiUser.config.users.groups.pi.members)
+      (check "the copied universal role keeps the sandbox gid" 10001
+        nixosCopiedPiUser.config.users.groups.pi.gid
+      )
     ]
     ++ case "nixos-role-independence" [
       (check "an enabled role does not enable the role it used to import" false
@@ -386,6 +411,11 @@ in
         lib.any (cask: cask.name == "firefox") darwinFoundation.config.homebrew.casks
       ))
       (check "the sandbox user exists on Darwin" 10001 darwinFoundation.config.users.users.pi.gid)
+      (check "the Darwin sandbox group lists the primary user and the sandbox user" [
+        "fixture-user"
+        "pi"
+      ] darwinFoundation.config.users.groups.pi.members)
+      (check "the Darwin sandbox group keeps its gid" 10001 darwinFoundation.config.users.groups.pi.gid)
       (check "the personal and work casks both merge in" true (
         lib.any (cask: cask.name == "discord") darwinFoundation.config.homebrew.casks
         && lib.any (cask: cask.name == "slack") darwinFoundation.config.homebrew.casks
@@ -460,6 +490,7 @@ in
     "universal-base"
     "linux-universal"
     "nixos-roles"
+    "copied-pi-user-role"
     "nixos-role-independence"
     "nixos-rclone"
     "shared-groups-participation"
