@@ -22,6 +22,15 @@ namespace — see "The internal library namespace" below.
 
 ## Directory layout
 
+- `flake.nix` — the flake entry point: `description`, the pinned `inputs`
+  attrset (which has to stay literal), and `outputs`, imported from
+  `flake/outputs.nix`.
+- `flake/outputs.nix` — `monoLib` assembly, `globals`, `systems`, the
+  overlay sets, `pkgsFor`/`extraPkgsFor`, `buildAllConfigs`, and the
+  `checks` wiring into `checks/`.
+- `checks/` — one file per per-system check, plus `snippets.nix` (see
+  "Checks" below).
+- `tests/` — the shared-group fixtures (see "Shared groups" above).
 - `machines/<system>/<name>/` — per-host configuration. A directory only
   becomes a host if it has a `configuration.nix` (that's the entire
   discovery rule — see "How it works").
@@ -71,7 +80,8 @@ namespace — see "The internal library namespace" below.
   by `_home-manager.nix`, to resolve `machines/<machineDir>/home.nix`, and
   by `roles/universal/kubernetes-admin.nix` as a config-free way to tell a
   NixOS host from a darwin one — see the `isNixOS` comment there),
-  and one `pkgs-<name>` entry per `flake.nix` `extraPkgsInputs` entry (see
+  and one `pkgs-<name>` entry per `flake/outputs.nix` `extraPkgsInputs`
+  entry (see
   "Overlays and pinned inputs" below) — e.g. `pkgs-unstable`, so any
   NixOS/darwin module can take it as an argument without re-declaring the
   input itself. `mkSystem` also sets `home-manager.extraSpecialArgs` to the
@@ -104,7 +114,7 @@ it.
 home-manager extends that same argument with `lib.hm`, so a flake-owned
 namespace is a separate special arg (`monoLib`) that leaves both
 untouched; `pkgs.lib` is likewise unmodified. Flake-level helpers are
-reached as `monoLib.*` in `flake.nix`, host and home-manager modules as a
+reached as `monoLib.*` in `flake/outputs.nix`, host and home-manager modules as a
 `monoLib` argument, and the per-host `home.nix` files are imported with
 `monoLib` passed explicitly alongside `inputs`/`globals`/`pkgs`.
 
@@ -175,7 +185,8 @@ reached as `monoLib.*` in `flake.nix`, host and home-manager modules as a
   section.
 - `roles/nixos/server/staging-rke2.nix` (the staging cluster's install knob —
   see the README's "Staging cluster" section) carries two things sliced back out
-  by `flake.nix` and run by fixtures below: the helper script's read-only
+  by `checks/snippets.nix` and run by the `staging-*` fixtures: the helper
+  script's read-only
   `status` classification, between `rke2-status: begin`/`end`, and ArgoCD's
   `resource.customizations.health.argoproj.io_Application`, as Lua inside the
   bootstrap `HelmChart` manifest string it writes. Under it a child
@@ -208,7 +219,7 @@ globals.personalMonorepoURL`. Two tracked branches:
 - `main` (comin's local branch name) tracks the remote branch named
   `"main"`.
 - `testing` tracks the remote branch named `globals.personalMonorepoBranch`
-  (hardcoded to `"project-rockhard/backup-audit"` in `flake.nix`), with
+  (hardcoded to `"project-rockhard/backup-audit"` in `flake/outputs.nix`), with
   `operation = "switch"`.
 
 `testing` is the only branch whose local and remote names differ — see
@@ -275,12 +286,13 @@ membership, and is reached only via `sudo -u pi` from
 
 `internal-lib/packages.nix`'s `genPkgsFor` applies, per system:
 `baseOverlays` (nur, agenix, nix-vscode-extensions, nix-cachyos-kernel,
-`overlays/nono.nix`) and any `platformOverlays.<system>` from `flake.nix`
+`overlays/nono.nix`) and any `platformOverlays.<system>` from
+`flake/outputs.nix`
 (currently just a `nodejs_22` override on `aarch64-darwin`). Both
 `genPkgsFor` and `genExtraPkgsFor` (below) share config (allowUnfree, nvidia
 licensing) via a common `mkPkgs` helper.
 
-`localOverlay` in `flake.nix` is the last entry of `baseOverlays` and is what
+`localOverlay` in `flake/outputs.nix` is the last entry of `baseOverlays` and is what
 makes `modules/packages/` self-service: for each system it maps every regular
 `.nix` file in that directory to `pkgs.local.<file basename>`, built with
 `final.callPackage` against the fully-composed package set. Adding a local
@@ -293,7 +305,7 @@ platforms something references it from. `local` is not a nixpkgs attribute, so
 the namespace shadows nothing — nixpkgs' own `mono`/`mono6` (.NET) stay as
 they are.
 
-`flake.nix`'s `extraPkgsInputs` is the single place new, unoverlaid package
+`flake/outputs.nix`'s `extraPkgsInputs` is the single place new, unoverlaid package
 sets get declared — currently just `unstable = inputs.nixpkgs-unstable`.
 `genExtraPkgsFor` builds each entry for every system (no overlays applied),
 returning `{ <system>.<name> = pkgs; }`; `builders.nix`'s `mkSystem` then
@@ -362,6 +374,91 @@ version. Neither the remote resolution nor any host build has been exercised
 end to end since these inputs became relative paths; the lock, the
 `agent-validate` aggregate and every host's `drvPath` evaluate on Nix
 2.34.9, nothing more.
+
+### Shared groups (`modules/shared-groups`)
+
+The foundation the parallel migration workstreams build on, frozen before role
+and host migration: see [SHARED-GROUPS-DESIGN.md](SHARED-GROUPS-DESIGN.md) for
+the contract it implements. Nothing outside `tests/` uses it yet — live hosts
+and roles keep their `machine-config` behaviour until their own migration.
+`import-tree` is a pinned `flake.lock` input but nothing imports through it
+yet; discovery in separate universal/NixOS/Darwin/Home Manager contexts is the
+migration's job, not this foundation's.
+
+- `registry.nix` — the registered groups. Each entry is a schema factory that
+takes the identity context (`{ hostname, userBase }`) and returns a module, so
+adding a group is one schema file plus one registry entry.
+- `schemas/identity.nix` — `hostname` (defaults to the machine directory
+  name), `username` (no default: required only where a role creates that user,
+  never on bootstrap images), `userBase` (`/Users` on Darwin, `/home`
+  elsewhere), `hashedPassword` (`null` when unspecified) and `workMachine`
+  (`false`).
+- `schemas/networking.nix` — `fixedIp` (`false`), `address`,
+  `mainNetworkInterface`, `prefixLength`, `defaultGateway`, `loadBalancerIp`
+  (`null` when unspecified) and `nameservers` (`[ ]`). No address or prefix
+  default is invented. `virtualRouterId` stays role-local (keepalived) and
+  cluster settings stay under `roles.rke`.
+- `system.nix` — the system-side module, imported once per host. Declares
+  `machine.<group>` for every registered group, the internal
+  `_sharedGroups.{values,participants}` options, and the
+  configured-with-no-enabled-participant assertions. Group defaults derive from
+  the `machineDir` specialArg (`<system>/<name>`): the last component is the
+  hostname default and a `darwin` system selects `/Users`. They are derived
+  without reading `config`, because an option type is forced while option
+  declarations are collected, before any config value exists.
+- `participant.nix` — system-role registration:
+  `(import …/participant.nix { role; groups; defaultEnable ? false; })` declares
+  `roles.<role>.enable` and one `roles.<role>.<group>` option per registered
+  group the role names. Import it once per role; a second import of the same
+  role registers its contributions twice and conflicts.
+- `home-manager.nix` — the Home Manager side, added to
+  `home-manager.sharedModules` once per host, and `hm-participant.nix` — the
+  same registration for a Home Manager role.
+- `default.nix` — the public surface: `{ groups, system, homeManager,
+  systemParticipant, homeManagerParticipant }`.
+
+Every path of a group — `machine.<group>` and each participating
+`roles.<role>.<group>` — is the same typed submodule, and every one of them is a
+read-back of the single merged value rather than an independent copy:
+`config.roles.fixedIp.networking == config.machine.networking`, and writing at
+any path contributes. Contributions are forwarded as *definitions*, so each path
+keeps its own strongest priority and every field keeps its own: field-level
+`mkForce`/`mkDefault` resolve across participants, and a whole-group `mkForce`
+at one path suppresses the other paths' group definitions, as Nix resolves
+priorities for any single option.
+
+Invariants:
+
+- A group is active once at least one registered participant is enabled,
+  including a Home Manager one. Schema defaults exist only while it is active.
+- A disabled participant's contributions never reach the group.
+- Configuring `machine.<group>` with no enabled participant is an assertion
+  failure, and a throw when the group is read.
+- Only registered groups are declared on either side; naming an unregistered
+  group fails the role's own registration assertion. One Home Manager user per
+  host; multi-user semantics are out of scope.
+- Role activation must never be derived from a group the role participates in,
+  and the primary username must never be derived from the Home Manager user
+  keyed by it. Those are the two reproduced cycles (SHARED-GROUPS-DESIGN.md,
+  "Evaluation boundaries and cycle rules"); the foundation forbids them by
+  contract, not by detection, so a violation surfaces as Nix infinite
+  recursion.
+
+Home Manager wiring is identical on both platforms (`osConfig` is not used):
+
+```nix
+home-manager.sharedModules = [
+  sharedGroups.homeManager
+  (sharedGroups.homeManagerParticipant { role = "firefox"; groups = [ "identity" ]; })
+];
+home-manager.extraSpecialArgs.sharedGroups = {
+  values = config.machine;
+};
+```
+
+`values` is a read-back source only, never a contribution. Nothing a Home
+Manager contribution depends on may force `config.machine.<group>` — in
+particular not the `home-manager.users` key — or the two evaluations recurse.
 
 ## Secrets
 
@@ -455,6 +552,12 @@ empty-marker `runCommand` whose `buildInputs` are every fixture below, so
 `nix build .#checks.<system>.agent-validate` builds — and thereby validates —
 all of them.
 
+`checks/default.nix` is `mkChecksForSystem`: it builds the per-system context
+(`pkgs`, `lib`, this flake's root path, `hostReport`, `monoLib`, `allConfigs`,
+the shared-group module, and the two `snippets.nix` extras) and hands it to one
+file per fixture. `checks/snippets.nix` slices the embedded `staging-rke2.nix`
+bodies back out for the two `staging-*` fixtures.
+
 Every fixture is also exposed under its own attribute, so one can be debugged
 directly with `nix build .#checks.<system>.<name>`:
 
@@ -519,7 +622,7 @@ directly with `nix build .#checks.<system>.<name>`:
   `Healthy` and keeps its own status. The body is Lua embedded in the
   bootstrap-manifest string in
   `modules/roles/nixos/server/staging-rke2.nix`, so nothing else in this flake
-  (or `nix/scripts`) would ever run it; `flake.nix`'s
+  (or `nix/scripts`) would ever run it; `checks/snippets.nix`'s
   `stagingApplicationHealthLua` slices it back out between the
   `application-health: begin`/`end` comment markers that file carries. The
   indentation of the manifest is left in place, since Lua ignores it — that is
@@ -530,13 +633,23 @@ directly with `nix build .#checks.<system>.<name>`:
   process, neither data directory present), `present` (server up, or on its way
   up or down), `incomplete` (everything else). The body is shell embedded in the
   helper script in `modules/roles/nixos/server/staging-rke2.nix`, where nothing
-  else in this flake (or `nix/scripts`) would ever run it; `flake.nix`'s
+  else in this flake (or `nix/scripts`) would ever run it; `checks/snippets.nix`'s
   `stagingRke2HelperStatus` slices it back out between the `rke2-status:
   begin`/`end` comment markers, and the fixture runs it against stub
   `systemctl`/`pgrep` binaries and fixture directories. It takes its service
   name, both data-directory paths and its `pgrep` as arguments for exactly that
   reason. The one case a Nix build has and the host's root run does not — a
   directory this user may not search — is skipped where the lock does not hold.
+- `shared-groups-system` and `shared-groups-integration` — evaluate the
+  shared-group foundation (`tests/`, see "Shared groups" above) and report the
+  case names each exercised. Every case
+  is an in-evaluation module-system assertion, so a failing case `throw`s with
+  the case name and the expected and actual values instead of surfacing as a
+  bare derivation failure; no host is built and nothing is deployed. Home
+  Manager cases run inside a real `nixosSystem` and a real `darwinSystem` with
+  option checking left on. A genuine indirect cycle between a role's activation
+  and its own group cannot be evaluated without aborting the whole evaluation,
+  so the cyclic designs are covered by their supported alternatives only.
 - `helmfmt` — `pkgs.local.helmfmt`. Only the hosts that install the
   `personal-development` role realize it, so this fixture is what actually
   fetches the pinned upstream release tarball, and therefore what verifies its
@@ -545,7 +658,8 @@ directly with `nix build .#checks.<system>.<name>`:
   bumped.
 
 These are explicit fixtures, not a discovery framework: adding a check means
-adding an attribute to `fixtureChecks` in `flake.nix`. Every fixture touches
+adding `checks/<name>.nix` and an attribute to `fixtureChecks` in
+`checks/default.nix`. Every fixture touches
 `$out` only on success, so a failing tool fails the check, and the aggregate
 stays lazy/acyclic because `fixtureChecks` never references `checks` or
 `aggregate-check`.
