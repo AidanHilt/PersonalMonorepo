@@ -24,6 +24,8 @@ permission:
     "awk *": allow
     "sed *": allow
     "yamllint *": allow
+    "go *": allow
+    "node *": allow
     "curl *": deny
     "wget *": deny
     "nix *": deny
