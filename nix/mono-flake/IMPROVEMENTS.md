@@ -62,6 +62,51 @@ specification.
   existing files is scripted (`nixos-key-retrieval`). Improve the tooling
   so creating a secret is one command.
 
+## Kubeconfig provisioning
+
+- **Replace `sync-kubeconfig` with an automated service.**
+  `modules/roles/universal/kubernetes-admin.nix` embeds a
+  `writeShellScriptBin "sync-kubeconfig"` that resolves
+  `${KUBECONFIG:-$HOME/.kube/config}`, creates the file's parent directory
+  if absent, copies the agenix-decrypted
+  `config.age.secrets.kubeconfig.path` over that file and `chmod 600`s it.
+  Nothing invokes it automatically, so a rotated kubeconfig reaches a
+  machine only when someone remembers to run it by hand. Deliver the
+  secret through a service instead.
+- Open questions to settle before implementing: what triggers the delivery
+  (system activation, a timer, an explicit command), and what a re-run does
+  to a kubeconfig the user has since edited; whether the service ships on
+  both NixOS and Darwin, since the module is a universal role; the
+  destination and permission model, given the current script overwrites
+  `$KUBECONFIG` wholesale and forces mode 600; whether existing contexts and
+  files are preserved rather than replaced; and how it coordinates with the
+  rest of the secret path — `update-kubeconfig` writes
+  `secrets/kubeconfig.age`, and the decrypted file is mode 400 owned by
+  `machine-config.username`. See also the post-quantum assessment above,
+  which covers this kubeconfig flow.
+
+## Rclone sync group
+
+- **Consolidate interactive commands and scheduled jobs.** The same rclone
+  invocations are spelled out in three places:
+  `modules/roles/universal/_rclone-constants.nix` builds the interactive
+  wrappers (`sync-atils-config`, `sync-wallpapers`, `sync-keepass`,
+  `sync-documents`, `sync-g-hub`, `sync-download-all`) with
+  `writeShellScriptBin`, and defines several of them twice — once in `let`,
+  once in the returned attribute set;
+  `modules/roles/nixos/rclone.nix` repeats them inline as systemd oneshot
+  services with 5- and 30-minute timers, running as root;
+  `modules/roles/darwin/rclone.nix` repeats them again as launchd agents
+  calling rclone directly. Per-remit settings (remote, local directory,
+  flag set) therefore live three times, and the copies have already drifted:
+  the NixOS unit syncs `drive:ATILS` to `$ATILS_CONFIG_DIRECTORY/contexts`
+  with `--exclude=` and `--resync` while the Darwin agent syncs `drive:Atils`
+  to `~/.atils` without them.
+- Consider deriving the interactive wrappers, the systemd timers/services and
+  the launchd agents from one per-remit definition, as a shared module or
+  function. The shape is not decided here, and neither the wrapper names nor
+  the remote/destination drift is resolved by this entry.
+
 ## Darwin install flow (`darwin-install.sh`)
 
 - **Add real `zsh` checks.** The script's only automated coverage is the
