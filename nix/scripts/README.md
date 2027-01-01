@@ -145,9 +145,12 @@ completion message per run into the Pi message inbox
 name is the message header, naming the run's exit status and its UTC completion
 time (`kommit-complete-exit-<status>-<YYYY-MM-DDTHH-MM-SSZ>`) so consecutive
 runs never share a name, and the contents say whether the run committed and
-what the post-commit push did. The inbox belongs to the extension, so a missing
-or unwritable one only produces a warning and never changes kommit's own exit
-status or output; `--silent` suppresses the message. See
+what the post-commit push did, plus a failure summary built only from fixed
+labels (the failing stage, its exit status when known, and the hook IDs
+`detect-secrets`/`sync-pi-extensions` when one of those rejected the commit).
+Full output stays on the terminal. The inbox belongs to the extension, so a
+missing or unwritable one only produces a warning and never changes kommit's
+own exit status or output; `--silent` suppresses the message. See
 [IMPLEMENTERS.md](IMPLEMENTERS.md) for what a message may and may not claim.
 
 ## Launching the pi agent sandbox

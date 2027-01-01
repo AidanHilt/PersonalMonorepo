@@ -31,10 +31,6 @@ const maxPublishAttempts = 50
 // and free of ':' so the header is a portable file name everywhere.
 const messageTimeLayout = "2006-01-02T15-04-05Z"
 
-// maxErrorSummaryLen bounds the one line of kommit's own error a message body
-// repeats, so a body stays bounded whatever git printed.
-const maxErrorSummaryLen = 200
-
 // pushOutcome records what happened to the post-commit push, so a completion
 // message never claims a push that did not happen.
 type pushOutcome int
@@ -63,9 +59,8 @@ func (p pushOutcome) String() string {
 }
 
 // runOutcome is what one kommit invocation did, which is what its completion
-// message reports. It is deliberately not derived from git state: a run that
-// returned an error confirms no commit, even when a split run had already
-// committed some of its packages.
+// message reports. An error only confirms that the failure ended the run: a
+// split run may already have committed some of its packages.
 type runOutcome struct {
 	err       error
 	committed bool
@@ -93,34 +88,19 @@ func completionMessage(outcome runOutcome, at time.Time) (header, body string) {
 		b.WriteString("kommit finished successfully.\n")
 		b.WriteString("Commit: created\n")
 	} else {
-		b.WriteString("kommit finished with an error, so no commit was made by this run.\n")
-		b.WriteString("Commit: not confirmed\n")
-		if summary := errorSummary(outcome.err); summary != "" {
-			fmt.Fprintf(&b, "Error: %s\n", summary)
+		b.WriteString("kommit finished with an error.\n")
+		b.WriteString("Commit: not confirmed (a split run may already have committed some packages)\n")
+		if outcome.err != nil {
+			report := summarizeFailure(outcome.err)
+			fmt.Fprintf(&b, "Failure: %s\n", report)
+			if len(report.hooks) > 0 {
+				fmt.Fprintf(&b, "Hooks: %s\n", strings.Join(report.hooks, ", "))
+			}
 		}
 	}
 	fmt.Fprintf(&b, "Push: %s\n", outcome.push)
 	b.WriteString("Read kommit's own output where it ran for the full detail.\n")
 	return header, b.String()
-}
-
-// errorSummary is the first non-empty line of err, length-capped, so a message
-// body carries a bounded summary rather than a whole git transcript.
-func errorSummary(err error) string {
-	if err == nil {
-		return ""
-	}
-	for _, line := range strings.Split(err.Error(), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		if runes := []rune(line); len(runes) > maxErrorSummaryLen {
-			return string(runes[:maxErrorSummaryLen]) + "..."
-		}
-		return line
-	}
-	return ""
 }
 
 // notify publishes the run's one completion message unless the run opted out

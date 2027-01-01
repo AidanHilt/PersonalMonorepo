@@ -1033,10 +1033,11 @@ it:
 - **The message reports what the run did, not what it meant to do.** `run`
   returns a `runOutcome` whose `committed` field is set only when `runCommit`
   returned nil, so "nothing to commit", an aborted edit and a commit a hook
-  rejected all publish `Commit: not confirmed` and never claim a commit. A
-  commit followed by a failed push publishes success plus `Push: failed`,
-  because `maybePush` only ever warns; its `pushOutcome` return value exists for
-  this message alone.
+  rejected all publish `Commit: not confirmed`. That line is deliberately not
+  "no commit was made": `runSplit` commits package by package, so a failure in a
+  later package leaves earlier commits in place. A commit followed by a failed
+  push publishes success plus `Push: failed`, because `maybePush` only ever
+  warns; its `pushOutcome` return value exists for this message alone.
 - **Publication is atomic, never replaces a message, and never creates the
   inbox.** The body is written in full to a hidden `.message.*` file inside the
   inbox itself, chmod'ed `0644`, then `os.Link`ed onto a unique non-hidden name
@@ -1050,8 +1051,28 @@ it:
   inbox is only ever a warning naming it, exactly as in `agent-command-run`:
   kommit never creates the inbox and never changes its mode.
 - **Body content stays bounded and non-sensitive.** It states the outcome, the
-  commit verdict, the push verdict, and the first line of kommit's own error
-  capped at `maxErrorSummaryLen` runes; it never repeats git output verbatim.
+  commit verdict, the push verdict and a failure summary built only from fixed
+  labels: nothing git, a hook or a path printed is ever repeated, because a
+  message is delivered to an unauthenticated inbox. `failure.go`'s
+  `summarizeFailure` is the only route from the run's error to the body. It
+  reports the failing stage from `gitStageLabels` (the git subcommands kommit
+  itself runs; anything else degrades to `git`, and a non-git error to
+  `kommit`), the numeric exit status when the failing command had one (`0`
+  means unknown, and the status is then omitted), and the hook IDs that reported
+  a failure. `gitCommandError` keeps the whole combined output and its `Error()`
+  still prints it, so the terminal keeps the full detail together with the
+  preserved commit message path `commitFailureError` appends.
+- **Only two hook IDs can be named, and only from their own failure lines.** A
+  commit a pre-commit hook rejected prints `- hook id: <id>`; `recognizedHooks`
+  keeps just `detect-secrets` and `sync-pi-extensions` (`reportedHooks`, the two
+  IDs `.pre-commit-config.yaml` defines), deduplicated and bounded by
+  `maxReportedHooks`, and emits `Hooks: ...` only when it matched one. Nothing
+  else in the output is read, so a hook name, a line that only resembles one, a
+  control sequence or a secret value cannot reach a message, and a missing match
+  is never read as success: the stage label and status still report the failure.
+  A failed retry reports the retry's own error, because `commitWithMessage`
+  wraps the retry's failure and `errors.As` finds the outermost
+  `gitCommandError`.
 - **The exit status is the run's own.** `exitCode` reads the `runOutcome` that
   `main` exits on, and `notify` cannot influence it. The inbox side labels every
   message unauthenticated, so a message is a hint to act on, never
@@ -1062,7 +1083,8 @@ it:
   the completion time and `main` passes `time.Now()`; a test therefore points
   them at a `t.TempDir()` and a fixed instant without widening the public
   surface or depending on the clock. The tests are native Go tests in
-  `notification_test.go`, with `main_test.go` covering flag parsing through
+  `notification_test.go` and `failure_test.go` (the message body and the safe
+  failure summary), with `main_test.go` covering flag parsing through
   `newFlagSet` (the flag set `main` parses, bound to a `cliOptions` and a
   writer), which the Go
   package's own build runs (`go test ./...`) as part of
