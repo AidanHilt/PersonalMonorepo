@@ -33,17 +33,16 @@ discovers and builds every host.
     directly.
   - `modules/shared-values` — shared `machine-config` fragments (see
     "Values / machine-config merge" below).
+  - `modules/packages/` — tools this flake packages itself as plain
+    `callPackage`-able derivations, for tools nixpkgs doesn't (or doesn't yet)
+    carry. Every regular `.nix` file here is exposed automatically as
+    `pkgs.local.<file basename>` (see "Overlays and pinned inputs" below).
+    Currently just `helmfmt.nix`, a pinned `stdenv.mkDerivation` over
+    upstream's prebuilt release tarballs (per-system asset/checksum map).
 - `modules/home-manager/{modules,shared-configs,config-files}` — home-manager
   modules and shared config consumed by per-host `home.nix` files.
 - `lib-internal/` — internal Nix library code used by this flake (see
   below).
-- `packages/` — tools this flake packages itself, as plain
-  `callPackage`-able derivations, for tools nixpkgs doesn't (or doesn't yet)
-  carry. Currently just `helmfmt.nix`, a pinned `stdenv.mkDerivation` over
-  upstream's prebuilt release tarballs (per-system asset/checksum map).
-  Consumers import it with `pkgs.callPackage ../../../packages/<name>.nix { }`
-  rather than through an overlay — `roles/universal/personal-development.nix`
-  installs it as `helmfmtPackage` alongside nixpkgs' `yamlfmt`.
 - `secrets/*.age` + `secrets/secrets.nix` — agenix-encrypted secrets (see
   "Secrets" below).
 
@@ -257,6 +256,19 @@ membership, and is reached only via `sudo -u pi` from
 `genPkgsFor` and `genExtraPkgsFor` (below) share config (allowUnfree, nvidia
 licensing) via a common `mkPkgs` helper.
 
+`localOverlay` in `flake.nix` is the last entry of `baseOverlays` and is what
+makes `modules/packages/` self-service: for each system it maps every regular
+`.nix` file in that directory to `pkgs.local.<file basename>`, built with
+`final.callPackage` against the fully-composed package set. Adding a local
+package is therefore dropping in a file — nothing else needs editing, and it
+is consumed as `pkgs.local.<name>` (`roles/universal/personal-development.nix`
+installs `pkgs.local.helmfmt` that way). Discovery is a `builtins.readDir`
+filter for regular files with a `.nix` suffix, so the attribute names are
+deterministic, and the values stay lazy, so a package is only evaluated on the
+platforms something references it from. `local` is not a nixpkgs attribute, so
+the namespace shadows nothing — nixpkgs' own `mono`/`mono6` (.NET) stay as
+they are.
+
 `flake.nix`'s `extraPkgsInputs` is the single place new, unoverlaid package
 sets get declared — currently just `unstable = inputs.nixpkgs-unstable`.
 `genExtraPkgsFor` builds each entry for every system (no overlays applied),
@@ -458,11 +470,12 @@ directly with `nix build .#checks.<system>.<name>`:
   name, both data-directory paths and its `pgrep` as arguments for exactly that
   reason. The one case a Nix build has and the host's root run does not — a
   directory this user may not search — is skipped where the lock does not hold.
-- `helmfmt` — `pkgs.callPackage ./packages/helmfmt.nix { }`. `helmfmt` is
-  consumed via `callPackage` rather than an overlay (see "Directory layout"
-  above), so nothing else in this flake realizes it; this fixture is what
-  actually fetches the pinned upstream release tarball, and therefore what
-  verifies its per-system hash.
+- `helmfmt` — `pkgs.local.helmfmt`. Only the hosts that install the
+  `personal-development` role realize it, so this fixture is what actually
+  fetches the pinned upstream release tarball, and therefore what verifies its
+  per-system hash. Those checksums are upstream's own published release
+  checksums, re-fetched whenever `version` in `modules/packages/helmfmt.nix` is
+  bumped.
 
 These are explicit fixtures, not a discovery framework: adding a check means
 adding an attribute to `fixtureChecks` in `flake.nix`. Every fixture touches

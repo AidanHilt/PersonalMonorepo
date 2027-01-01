@@ -30,11 +30,6 @@ specification.
   need verifying before the namespace is introduced.
 - Remove `lib-internal/discovery.nix`'s dead `getAllHosts` (see "Dead
   code" below) as part of that rename rather than carrying it across.
-- `packages/` holds `callPackage`-able derivations (currently only
-  `helmfmt.nix`), consumed through relative
-  `pkgs.callPackage ../../../packages/<name>.nix` paths. Discover local
-  package definitions under `modules/` automatically and expose them
-  through an overlay under a dedicated `pkgs.mono` namespace.
 
 ## Final refactor: size and comment compliance
 

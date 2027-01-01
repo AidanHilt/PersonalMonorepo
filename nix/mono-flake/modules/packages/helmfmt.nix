@@ -1,8 +1,3 @@
-# helmfmt is not packaged in nixpkgs, and upstream publishes prebuilt
-# release binaries (GoReleaser) alongside each tag. Pin those per-system
-# instead of building from source, so this derivation needs no `vendorHash`
-# and never has to reach the network at evaluation time. The hashes below are
-# upstream's own release checksums; re-fetch them when bumping `version`.
 {
   lib,
   stdenv,
@@ -12,11 +7,6 @@
 let
   version = "0.7.0";
 
-  # The per-asset `sha256` values below are upstream's own checksums, copied
-  # verbatim (lowercase hex) from the GitHub release metadata for v0.7.0.
-  # They are converted to SRI here instead of storing the base64 form, so
-  # re-pinning a version is a straight copy of what upstream publishes and
-  # there is no hand-transcribed base64 to get wrong.
   toSRI =
     sha256:
     builtins.convertHash {
@@ -56,8 +46,6 @@ stdenv.mkDerivation {
     hash = toSRI source.sha256;
   };
 
-  # The release tarballs ship the binary at the archive root, next to LICENSE
-  # and README.md, with no `configure`/`make` step to run.
   dontBuild = true;
   sourceRoot = ".";
 

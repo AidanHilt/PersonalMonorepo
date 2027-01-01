@@ -103,12 +103,26 @@
         unstable = inputs.nixpkgs-unstable;
       };
 
+      localPackageFiles = lib.filterAttrs (name: type: type == "regular" && lib.hasSuffix ".nix" name) (
+        builtins.readDir ./modules/packages
+      );
+
+      localOverlay = final: _super: {
+        local = lib.mapAttrs' (
+          name: _:
+          lib.nameValuePair (lib.removeSuffix ".nix" name) (
+            final.callPackage (./modules/packages + "/${name}") { }
+          )
+        ) localPackageFiles;
+      };
+
       baseOverlays = [
         inputs.nur.overlays.default
         inputs.agenix.overlays.default
         inputs.nix-vscode-extensions.overlays.default
         inputs.nix-cachyos-kernel.overlays.default
         inputs.pf2tools-nix.overlays.default
+        localOverlay
       ];
 
       platformOverlays = {
@@ -492,12 +506,7 @@
                   touch $out
                 '';
 
-            # helmfmt is not in nixpkgs and is consumed via `callPackage`
-            # rather than an overlay (see packages/helmfmt.nix), so nothing
-            # else in this flake would realize it. Its per-system release
-            # tarball hashes are only checked when the package is actually
-            # fetched, which is what this fixture does.
-            helmfmt = pkgs.callPackage ./packages/helmfmt.nix { };
+            helmfmt = pkgs.local.helmfmt;
           };
 
           # An empty-output marker derivation: the real work happens in
