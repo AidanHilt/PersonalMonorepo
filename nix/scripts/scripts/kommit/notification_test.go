@@ -234,15 +234,20 @@ func TestNotifyGivesEachRunItsOwnHeader(t *testing.T) {
 	}
 }
 
-func TestNotifyIsSuppressedByNoNotify(t *testing.T) {
+func TestNotifyIsSuppressedBySilent(t *testing.T) {
 	dir := t.TempDir()
 
-	if err := notify(dir, cliOptions{noNotify: true}, runOutcome{committed: true, push: pushSucceeded}, completedAt); err != nil {
-		t.Fatalf("notify with --no-notify returned an error: %v", err)
+	for _, outcome := range []runOutcome{
+		{committed: true, push: pushSucceeded},
+		{err: errors.New("nothing to commit; no changes found")},
+	} {
+		if err := notify(dir, cliOptions{silent: true}, outcome, completedAt); err != nil {
+			t.Errorf("notify with --silent returned an error: %v", err)
+		}
 	}
 
 	if messages := readInbox(t, dir); len(messages) != 0 {
-		t.Errorf("--no-notify still published %v", messages)
+		t.Errorf("--silent still published %v", messages)
 	}
 }
 

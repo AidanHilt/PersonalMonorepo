@@ -124,14 +124,14 @@ func errorSummary(err error) string {
 }
 
 // notify publishes the run's one completion message unless the run opted out
-// with --no-notify. It is best-effort by design: a failure warns, naming the
+// with --silent. It is best-effort by design: a failure warns, naming the
 // inbox, and never touches what kommit already did or the status it exits with.
 // inboxDir and at are parameters rather than lookups so a test can point them at
-// a throwaway directory and a fixed completion time; --no-notify stays the only
+// a throwaway directory and a fixed completion time; --silent stays the only
 // user-facing override.
 func notify(inboxDir string, opts cliOptions, outcome runOutcome, at time.Time) error {
-	if opts.noNotify {
-		debugf("completion notification suppressed by --no-notify")
+	if opts.silent {
+		debugf("completion notification suppressed by --silent")
 		return nil
 	}
 	header, body := completionMessage(outcome, at)

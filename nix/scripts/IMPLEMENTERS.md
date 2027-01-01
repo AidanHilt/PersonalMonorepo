@@ -1018,8 +1018,8 @@ it:
 
 - **One message per actual invocation, on both outcomes.** `main` publishes
   after the run returns, so `--help` and every flag-parsing exit publish nothing
-  (they leave through `flag.Parse()` ahead of that point), while a failed or
-  aborted commit publishes a failure message. `--no-notify` is the only
+  (they leave through the flag parse in `main` ahead of that point), while a failed or
+  aborted commit publishes a failure message. `--silent` is the only
   user-facing override and suppresses publication entirely.
 - **The header names the exit status and the completion time.**
   `completionMessage` builds `kommit-complete-exit-<status>-<timestamp>`, where
@@ -1062,7 +1062,9 @@ it:
   the completion time and `main` passes `time.Now()`; a test therefore points
   them at a `t.TempDir()` and a fixed instant without widening the public
   surface or depending on the clock. The tests are native Go tests in
-  `notification_test.go`, which the Go
+  `notification_test.go`, with `main_test.go` covering flag parsing through
+  `newFlagSet` (the flag set `main` parses, bound to a `cliOptions` and a
+  writer), which the Go
   package's own build runs (`go test ./...`) as part of
   `checks.<system>.kommit`; the `-test` harness mechanism below stays for a
   leaf's non-Go checks and is not involved here.
