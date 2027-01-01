@@ -1,0 +1,55 @@
+# Simulates the guest's side of one input event: publishing, or refusing to
+# publish, its ssh-ed25519 host public key through the per-run shared
+# directory. FAKE_UTM_GUEST_MODE selects the behaviour.
+set -o pipefail
+
+share="${1:-}"
+mode="${FAKE_UTM_GUEST_MODE:-write}"
+key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIImw5CsGmsR1WTunv5bvNcozmoUSgJf76RMvy6SZtA2R aidan@hyperion"
+
+if [[ -z "$share" || ! -d "$share" ]]; then
+  printf 'fixture guest: no shared directory\n' >&2
+  exit 1
+fi
+
+case "$mode" in
+write)
+  if [[ -f "$share/guest-host-key.out" ]]; then
+    exit 0
+  fi
+  {
+    cat "$share/run-marker" || exit 1
+    printf '%s\n' "$key"
+  } >"$share/guest-host-key.tmp" || exit 1
+  mv -f "$share/guest-host-key.tmp" "$share/guest-host-key.out" || exit 1
+  ;;
+stale)
+  printf 'run_id=some-other-run\nclone=stale-clone\n%s\n' "$key" >"$share/guest-host-key.out"
+  ;;
+badkey)
+  {
+    cat "$share/run-marker" || exit 1
+    printf 'ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ fixture\n'
+  } >"$share/guest-host-key.out"
+  ;;
+partial)
+  {
+    cat "$share/run-marker" || exit 1
+    printf '%s\n' "$key"
+  } >"$share/guest-host-key.tmp"
+  ;;
+failed-phase)
+  printf 'failed-installer-fetch\n' >"$share/bootstrap.phase"
+  ;;
+symlink)
+  if [[ -e "$share/guest-host-key.out" || -L "$share/guest-host-key.out" ]]; then
+    exit 0
+  fi
+  ln -s /etc/hosts "$share/guest-host-key.out"
+  ;;
+none) ;;
+*)
+  printf 'fixture guest: unknown mode %s\n' "$mode" >&2
+  exit 1
+  ;;
+esac

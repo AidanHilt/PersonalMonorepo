@@ -2,93 +2,105 @@
 
 `machines/aarch64-darwin/utm-macos-test` exists so the personal-Mac
 configuration can be exercised on a disposable guest instead of a second
-physical machine. This document covers the **guest-side** workflow: what must
-be prepared by hand in the template, how a run is started, what the interactive
-finish step does, and what its completion marker does and does not mean.
+physical machine. This document covers what has to be true in the guest, what
+a run does in order, what the interactive finish step and its completion marker
+mean, and what is still unverified.
 
-Creating, starting and destroying the VM is host-side orchestration and is not
-part of this flake — from the agent sandbox it goes through the host command
-handoff (`agent-command-suggest` / `agent-command-run`), never a direct SSH call.
+Two halves meet here. The **host** half is the `nix/scripts` flake's
+`utm-macos-test` (create, clone, provision, destroy) and `utm-macos-e2e`
+(register the per-run share, type the bootstrap, monitor over SSH); it needs
+macOS 27 or newer and UTM 5.0.9 or newer and has never been run against either.
+The **guest** half is this flake: `darwin-install.sh` and the test-only
+`utm-test-finish` wrapper it `exec`s.
 
-## Template preparation (manual, once)
+From the agent sandbox, host-side commands go through the host command handoff
+(`agent-command-suggest` / `agent-command-run`), never a direct SSH call.
 
-The template has no Nix, no Homebrew and no repository checkout, and Nix cannot
-grant access before it runs, so these are template settings, not configuration:
+## Unverified on real hardware
 
-1. A user named `test` (the host's `machine-config.username`) with a password.
-2. Auto-login for `test`, so the desktop session exists without anyone typing
-   the password — the bootstrap expects to run in a logged-in GUI Terminal.
-3. **Remote Login** enabled in Sharing. nix-darwin in this flake installs no
-   replacement SSH server: it only drops `sshd_config.d` fragments (host keys,
-   authorized keys) and leaves `/etc/ssh/sshd_config` alone, so the server
-   Remote Login starts stays the template's own and the bootstrap neither
-   replaces nor weakens it. `checks.utm-test-host` asserts both halves of that.
-4. The Hyperion and Big Boy Desktop public keys in
-   `~test/.ssh/authorized_keys`, so the guest is reachable over SSH before and
-   during the bootstrap. After activation, `modules/roles/universal/universal-base.nix`
-   installs the same key set for the configured user, which
-   `checks.utm-test-host` also asserts.
+The host these were written on runs macOS 26.6.2, which both host scripts
+refuse, and no UTM 5.0.9 is installed anywhere in this repository's reach. So:
 
-No private key, token or password belongs in the guest, in the run directory, or
-in this repository.
+- the image-less `create-template` path, registry-backed directory sharing,
+  `show window`, `input … keystroke` and `input … scan code` are written
+  against UTM 5.0.9's documented dictionary and proven only against a mock;
+- `utmctl start --provision-password-stdin --provision-auto-login
+  --provision-ssh` is likewise unproven, and needs a macOS 27 **guest** image
+  as well as a macOS 27 host;
+- whether the guest's GUI Terminal is reachable at all after provisioning (the
+  display window has to be open for input to be delivered) is a real-hardware
+  question.
 
-## Starting a run
+Nothing in this workflow claims real GUI reliability. Real host and guest
+acceptance is a human task; a passing mocked suite means the payloads and the
+state machine are consistent, not that UTM accepts them.
 
-In a Terminal window inside the logged-in guest, fetch the installer from the
-branch under test and run it in UTM test-run mode:
+## What the run does, in order
 
-```sh
-RUN_ID="utm-$(date -u +%Y%m%dT%H%M%SZ)"
-curl -fsSL "https://raw.githubusercontent.com/AidanHilt/PersonalMonorepo/<branch>/nix/mono-flake-refactor/darwin-install.sh" |
-  DARWIN_INSTALL_UTM_RUN_ID="$RUN_ID" bash -s -- <branch> nix/mono-flake-refactor
-```
-
-With a checkout already on the guest, `bash nix/mono-flake-refactor/darwin-install.sh`
-works the same way as long as `DARWIN_INSTALL_UTM_RUN_ID` is exported.
-
-Test-run mode is opt-in and only active when all three are given:
-
-- `DARWIN_INSTALL_UTM_RUN_ID` — a 1-64 character identifier of `[A-Za-z0-9._-]`
-  that names this run. Reuse of an id from an earlier run is exactly what the
-  wrapper's stale-marker clearing handles; a fresh id per run keeps the
-  monitorable state separate.
-- The branch positional (default `main`).
-- `nix/mono-flake-refactor` as the flake directory — a UTM run against any
-  other flake directory is refused, so the workflow cannot be triggered against
-  a normal install by accident.
-
-Without `DARWIN_INSTALL_UTM_RUN_ID` the installer behaves exactly as before: it
-selects a host from the GitHub listing, switches to it, and prints the
-"open a new terminal and run `finish-setup`" reminder.
-
-With it, the installer additionally, **after** a successful
-`darwin-rebuild switch`:
-
-1. Re-checks `/Users/test/PersonalMonorepo` (the same path
-   `PERSONAL_MONOREPO_LOCATION` points at). A missing path is cloned at the
-   selected branch (`--depth 1`); an existing checkout already on that branch is
-   reused untouched; anything else — a directory that is not a Git checkout, or
-   one on a different branch — aborts the run with an explicit error rather than
-   modifying unrelated data.
-2. `exec`s `/run/current-system/sw/bin/utm-test-finish <run-id>` in the same
-   Terminal, so the interactive finish step starts in the session the bootstrap
-   ran in, with the freshly activated profile on `PATH`.
-
-A dry run (`DARWIN_INSTALL_DRY_RUN=1`) prints the planned checkout state
-(`absent`, `reuse` or `conflict:…`) and the wrapper invocation instead of
-performing them, and still rejects an invalid run id, a non-refactor flake
-directory and a conflicting checkout.
+1. `utm-macos-test create-template` has UTM create the Apple-backend VM with no
+   restore image argument — UTM selects and caches the latest compatible Apple
+   image itself — install macOS into it, and waits for `query install` to
+   report completion. The template is recorded as the baseline only when the
+   install finished and UTM reports it `stopped`: a macOS install that has
+   never booted.
+2. `utm-macos-test create-vm` clones that baseline into `utm-macos-test`, and
+   the state records the clone as `pending`.
+3. `utm-macos-e2e run` verifies the SSH key it may offer, then does the clone's
+   single first boot through `utmctl start --provision-username test
+   --provision-password-stdin --provision-auto-login --provision-ssh`. The
+   password is read once with no echo, passed on stdin only, and never stored,
+   logged or passed in argv. Provisioning is what creates the `test` user (the
+   host's `machine-config.username`), enables auto-login and turns Remote Login
+   on, so no part of the guest baseline is prepared by hand and a failed
+   provisioning is never retried — the clone is destroyed instead.
+4. `run` creates a private per-run shared directory (`0700`, under a root that
+   must not be inside `$HOME`), writes the fixed guest bootstrap and this
+   repository's two admin public keys (`aidan@hyperion`,
+   `aidan@big-boi-desktop`) into it, and registers it as the clone's **only**
+   shared directory through UTM's registry entry. The readback must show
+   exactly that one path or the run stops before the guest boots.
+5. `run` opens the VM's display window and types exactly
+   `bash '<share>/bootstrap.sh'` into the guest's Terminal with UTM's input
+   commands. The bootstrap installs the two public keys into the `test` user's
+   `authorized_keys`, publishes the guest's **own** ssh-ed25519 host public key
+   back through the share (atomic `tmp` plus rename, carrying this run's id and
+   clone id as a marker), fetches `darwin-install.sh` for the branch under test,
+   and runs it with `DARWIN_INSTALL_UTM_RUN_ID` set. It never carries a private
+   key, a password or a token.
+6. `run` reads that host key from the share, refuses anything stale, malformed,
+   symlinked or not ssh-ed25519, writes a per-run `known_hosts` with that one
+   key against the exact IPv4 address UTM reported, and monitors over SSH with
+   `StrictHostKeyChecking=yes`, `GlobalKnownHostsFile=/dev/null`,
+   `UpdateHostKeys=no`, `BatchMode=yes` and no password or keyboard-interactive
+   authentication. There is no `ssh-keyscan`, no fingerprint prompt and no
+   fallback to an address or a key from anywhere else.
+7. Every failure — a missing share, a share association that cannot be
+   verified, a guest that never starts the bootstrap, an unpublished or
+   unusable host key, a bootstrap phase that starts with `failed-`, a finish
+   phase of `setup-failed`, SSH that never answers, or the deadline — is
+   reported as a failure. Monitoring is bounded by a wall-clock deadline that
+   also covers time spent inside `ssh`, so a run always ends.
 
 ## The interactive finish step
 
-`finish-setup` runs interactively in that Terminal; every prompt is answered by
-hand. The wrapper passes `--no-reboot`, so the VM stays up for inspection
-instead of rebooting at the end; all other prompts behave as on a real machine.
+After `darwin-rebuild switch` succeeds, the installer checks out
+`/Users/test/PersonalMonorepo` at the branch under test (a missing path is
+cloned `--depth 1`, a matching checkout is reused untouched, anything else
+aborts the run) and `exec`s
+`/run/current-system/sw/bin/utm-test-finish <run-id>` in the same Terminal, so
+`finish-setup` runs interactively in the session the bootstrap started in. Every
+prompt there is answered by hand, in the VM window. The wrapper passes
+`--no-reboot`, so the guest stays up for inspection instead of rebooting.
 
 The test host deliberately omits the agenix secrets and the rclone sync (see the
 host's `modules/test-configs/utm-macos-test.nix`), so **decline** both when
 asked. Nothing on this host consumes them; accepting only forces the
 rekey-and-rebuild detour that exists for machines carrying real secrets.
+
+A dry run (`DARWIN_INSTALL_DRY_RUN=1`) prints the planned checkout state
+(`absent`, `reuse` or `conflict:…`) and the wrapper invocation instead of
+performing them, and still rejects an invalid run id, a non-refactor flake
+directory and a conflicting checkout.
 
 ## Completion marker
 
@@ -96,22 +108,40 @@ The wrapper writes only into `/Users/test/utm-test-runs/<run-id>/`:
 
 - `phase` — `setup-running`, then `setup-succeeded` or `setup-failed exit=<rc>`.
 - `finish-setup.log` — everything `finish-setup` printed.
-- `finish-setup.ok` — the success marker, written atomically (`tmp` file plus
-  rename in the same directory) **after** `finish-setup` returns 0, and
+- `finish-setup.ok` — `run=<run-id>` and `completed=finish-setup`, written
+  atomically (`tmp` file plus rename) **after** `finish-setup` returns 0, and
   removed at the start of a run with the same id.
 
 So `finish-setup.ok` means "the interactive finish command ran to completion in
-this run". It does **not** mean the manual GUI settings were verified, and it is
-never written on a bootstrap failure, a checkout conflict, an interrupted or
-failed `finish-setup`, or a reboot. Neither the marker nor the log carries a
-secret: the log is `finish-setup`'s own output, which includes the public host
-key upload URL in the agenix branch and no key material.
+this run". The monitor reads it as success only when it also carries this run's
+id and the guest's phases read `installer-succeeded` and `setup-succeeded`: a
+marker never overrides a failed or unfinished phase, and a marker naming
+another run is refused rather than believed. It does **not** mean the manual GUI
+settings were verified, and it is never written on a bootstrap failure, a
+checkout conflict, an interrupted or failed `finish-setup`, or a reboot. Neither
+the marker nor the log carries a secret: the log is `finish-setup`'s own output,
+which includes the public host key upload URL in the agenix branch and no key
+material.
 
-Monitoring from the host is plain SSH:
+The same three paths are readable by hand from the host over an SSH connection
+that pins the guest key the share published:
 
 ```sh
-ssh test@<vm> 'cat utm-test-runs/<run-id>/phase; tail -n 20 utm-test-runs/<run-id>/finish-setup.log'
+ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile=<per-run known_hosts> \
+  test@<vm> 'cat utm-test-runs/<run-id>/phase; tail -n 20 utm-test-runs/<run-id>/finish-setup.log'
 ```
+
+## Cleanup
+
+`utm-macos-e2e run` removes its own per-run directories after a success; a
+failure or `--keep-share` keeps them for diagnosis, and `utm-macos-e2e cleanup
+--share-dir <path>` removes them later. Cleanup only ever removes the
+`utm-macos-e2e.XXXXXX` share (which must carry its two-line run marker) and the
+`ssh.XXXXXX` known_hosts directory (which must carry its single pinned entry)
+directly under the workflow's own root, after checking ownership, private mode
+and name shape, and it refuses — with nothing removed — anything else,
+including a directory the user happens to own. Removing something already gone
+is a no-op.
 
 ## What the checks cover
 
@@ -130,5 +160,8 @@ installed wrapper — then runs, without network or VM:
   stale marker from an earlier run removed), an invalid run id, and a missing
   checkout.
 
-`finish-setup`'s own `--no-reboot` behaviour, and the unchanged default reboot
-prompt, are covered by the `nix/scripts` flake's `finish-setup-test` harness.
+Everything host-side is covered by the `nix/scripts` flake instead:
+`utm-macos-test-test` and `utm-macos-e2e-test`, both mocked, both part of that
+flake's `agent-validate` aggregate. `finish-setup`'s own `--no-reboot`
+behaviour, and the unchanged default reboot prompt, are covered by the
+`nix/scripts` flake's `finish-setup-test` harness.

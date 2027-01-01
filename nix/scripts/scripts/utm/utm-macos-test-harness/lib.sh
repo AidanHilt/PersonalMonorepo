@@ -4,15 +4,17 @@
 failures="${failures:-0}"
 ROOT="${ROOT:-}"
 STUB="${STUB:-}"
+UTMCTL_STUB="${UTMCTL_STUB:-}"
 LOG="${LOG:-}"
 SCRIPT_LOG="${SCRIPT_LOG:-}"
 VMS_FILE="${VMS_FILE:-}"
 COUNTER="${COUNTER:-}"
 SEQUENCE="${SEQUENCE:-}"
 IP_SEQUENCE="${IP_SEQUENCE:-}"
+SHARES_FILE="${SHARES_FILE:-}"
+STDIN_FILE="${STDIN_FILE:-}"
 STATE_DIR="${STATE_DIR:-}"
 STATE_FILE="${STATE_FILE:-}"
-IPSW="${IPSW:-}"
 SCRIPT="${SCRIPT:-}"
 SCRIPT_UNDER_TEST="${SCRIPT_UNDER_TEST:-}"
 SCRIPT_SOURCE_DIR="${SCRIPT_SOURCE_DIR:-}"
@@ -38,6 +40,16 @@ assert_output_contains() {
   local file="$1" needle="$2" label="$3"
   if ! grep -q -F -- "$needle" "$file"; then
     fail "$label: expected '$needle' in the output; it was:"
+    cat -- "$file" >&2
+  fi
+  return 0
+}
+
+#shellcheck disable=SC2329
+assert_output_lacks() {
+  local file="$1" needle="$2" label="$3"
+  if grep -q -F -- "$needle" "$file"; then
+    fail "$label: '$needle' must not appear in the output; it was:"
     cat -- "$file" >&2
   fi
   return 0
@@ -125,6 +137,16 @@ assert_vm_ids() {
 }
 
 #shellcheck disable=SC2329
+assert_file_is() {
+  local file="$1" expected="$2" label="$3" actual
+  actual="$(cat -- "$file" 2>/dev/null)"
+  if [[ "$actual" != "$expected" ]]; then
+    fail "$label: expected $file to hold '$expected', got '$actual'"
+  fi
+  return 0
+}
+
+#shellcheck disable=SC2329
 harness_cleanup() {
   rm -rf -- "$ROOT"
 }
@@ -138,27 +160,35 @@ harness_init() {
   SCRIPT="${SCRIPT_UNDER_TEST}/bin/utm-macos-test"
   ROOT="$(mktemp -d)"
   STUB="$ROOT/osascript"
+  UTMCTL_STUB="$ROOT/utmctl"
   LOG="$ROOT/calls.log"
   SCRIPT_LOG="$ROOT/scripts.log"
   VMS_FILE="$ROOT/vms"
   COUNTER="$ROOT/counter"
   SEQUENCE="$ROOT/sequence"
   IP_SEQUENCE="$ROOT/ip-sequence"
+  SHARES_FILE="$ROOT/shares"
+  STDIN_FILE="$ROOT/utmctl-stdin"
   STATE_DIR="$ROOT/state"
   STATE_FILE="$STATE_DIR/state"
-  IPSW="$ROOT/UniversalMac.ipsw"
   trap harness_cleanup EXIT
-  printf 'fixture ipsw\n' >"$IPSW"
   mkdir -p "$STATE_DIR"
   {
     printf '#!%s\n' "$BASH"
     cat -- "$SCRIPT_SOURCE_DIR/osascript-mock"
   } >"$STUB"
   chmod 0755 "$STUB"
+  {
+    printf '#!%s\n' "$BASH"
+    cat -- "$SCRIPT_SOURCE_DIR/utmctl-mock"
+  } >"$UTMCTL_STUB"
+  chmod 0755 "$UTMCTL_STUB"
   export UTM_MACOS_TEST_OSASCRIPT="$STUB"
+  export UTM_MACOS_UTMCTL="$UTMCTL_STUB"
   export UTM_MACOS_TEST_STATE_DIR="$STATE_DIR"
   export UTM_MACOS_TEST_INSTALL_POLL_SECONDS=0
   export UTM_MACOS_TEST_INSTALL_POLL_ATTEMPTS=3
+  export UTM_MACOS_TEST_INSTALL_QUIET_CHECKS=2
   export UTM_MACOS_TEST_STOP_POLL_SECONDS=0
   export UTM_MACOS_TEST_STOP_POLL_ATTEMPTS=2
   export UTM_MACOS_TEST_START_POLL_SECONDS=0
@@ -171,11 +201,13 @@ harness_init() {
   export FAKE_UTM_COUNTER_FILE="$COUNTER"
   export FAKE_UTM_SEQUENCE_FILE="$SEQUENCE"
   export FAKE_UTM_IP_SEQUENCE_FILE="$IP_SEQUENCE"
+  export FAKE_UTM_SHARES_FILE="$SHARES_FILE"
+  export FAKE_UTMCTL_STDIN_FILE="$STDIN_FILE"
   export FAKE_UTM_ARCH="arm64"
   export FAKE_UTM_CPUS="8"
   export FAKE_UTM_PRODUCT="macOS"
-  export FAKE_UTM_OS_VERSION="14.5"
-  export FAKE_UTM_UTM_VERSION="5.0.2"
+  export FAKE_UTM_OS_VERSION="27.0"
+  export FAKE_UTM_UTM_VERSION="5.0.9"
 }
 
 #shellcheck disable=SC2329
@@ -187,6 +219,8 @@ fixture() {
   : >"$VMS_FILE"
   : >"$SEQUENCE"
   : >"$IP_SEQUENCE"
+  : >"$SHARES_FILE"
+  : >"$STDIN_FILE"
   rm -f "$STATE_FILE"
   mkdir -p "$STATE_DIR"
   if [[ -n "$vms" ]]; then printf '%s\n' "$vms" >"$VMS_FILE"; fi
@@ -210,6 +244,28 @@ run_script() {
   : >"$LOG"
   : >"$SCRIPT_LOG"
   if printf '%s' "$input" | env ${overrides[@]+"${overrides[@]}"} "$SCRIPT" "$@" >"$out" 2>"$out.stderr"; then
+    status=0
+  else
+    status=$?
+  fi
+  printf '%s\n' "$status"
+}
+
+#shellcheck disable=SC2329
+run_script_traced() {
+  local out="$1" input="$2" status=0
+  shift 2
+  local -a overrides=()
+  while [[ "$#" -gt 0 && "$1" != "--" ]]; do
+    overrides+=("$1")
+    shift
+  done
+  if [[ "$#" -gt 0 ]]; then
+    shift
+  fi
+  : >"$LOG"
+  : >"$SCRIPT_LOG"
+  if printf '%s' "$input" | env ${overrides[@]+"${overrides[@]}"} "$BASH" -x "$SCRIPT" "$@" >"$out" 2>"$out.stderr"; then
     status=0
   else
     status=$?

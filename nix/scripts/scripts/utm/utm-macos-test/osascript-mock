@@ -46,6 +46,7 @@ read_vms() {
   VMS=()
   if [[ -f "$FAKE_UTM_VMS_FILE" ]]; then
     while IFS= read -r line; do
+      [[ -z "$line" ]] && continue
       VMS+=("$line")
     done <"$FAKE_UTM_VMS_FILE"
   fi
@@ -152,6 +153,35 @@ duplicate)
   VMS+=("$(printf '%s\t%s\t%s' "$id" "${argv[1]}" stopped)")
   write_vms
   printf '%s\n' "$id"
+  ;;
+set-share)
+  read_vms
+  vm_index_by_id "${argv[0]:-}" >/dev/null || {
+    printf 'fixture UTM: no virtual machine with id %s\n' "${argv[0]:-}" >&2
+    exit 1
+  }
+  : >"$FAKE_UTM_SHARES_FILE"
+  printf '%s\t%s\n' "${argv[0]}" "${argv[1]}" >"$FAKE_UTM_SHARES_FILE"
+  ;;
+query-share)
+  if [[ ! -f "$FAKE_UTM_SHARES_FILE" ]]; then
+    exit 0
+  fi
+  while IFS=$'\t' read -r share_vm share_path; do
+    if [[ "$share_vm" == "${argv[0]:-}" ]]; then
+      printf '%s\n' "$share_path"
+    fi
+  done <"$FAKE_UTM_SHARES_FILE"
+  ;;
+show-window)
+  ;;
+input-keystroke | input-scan-code)
+  if [[ -n "${FAKE_UTM_GUEST_SCRIPT:-}" && -f "$FAKE_UTM_SHARES_FILE" ]]; then
+    IFS=$'\t' read -r _share_vm share_path <"$FAKE_UTM_SHARES_FILE"
+    if [[ -n "$share_path" && -d "$share_path" ]]; then
+      bash "$FAKE_UTM_GUEST_SCRIPT" "$share_path" "${argv[0]:-}"
+    fi
+  fi
   ;;
 start)
   read_vms

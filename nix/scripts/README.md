@@ -94,36 +94,65 @@ it is not a supported runtime knob.
 ## A throwaway macOS test VM
 
 `utm-macos-test` (group `utm`) manages the disposable macOS VM that the Darwin
-bootstrap test runs in, on Apple Silicon hosts only:
+bootstrap test runs in, and `utm-macos-e2e` drives one whole run against it,
+on Apple Silicon hosts only. Both need macOS 27 or newer on the host and
+**UTM 5.0.9** or newer, and neither has been acceptance-tested on that pair
+(the host these were written on runs macOS 26.6.2, which they refuse):
 
 ```sh
-utm-macos-test create-template --ipsw-path ~/Downloads/UniversalMac.ipsw
-utm-macos-test mark-prepared
+utm-macos-test create-template  # UTM installs macOS; there is no IPSW
 utm-macos-test create-vm        # the disposable test VM
-utm-macos-test start-vm         # boot it
+utm-macos-test provision-vm     # its single first boot, through utmctl
+utm-macos-test start-vm         # boot an already provisioned VM
 utm-macos-test vm-ip            # print the address UTM reports for it
 utm-macos-test recreate         # destroy + recreate it, one confirmation
 utm-macos-test destroy
+
+utm-macos-e2e run --branch utm-test   # provision, type the bootstrap, monitor
+utm-macos-e2e status --run-id <id>    # the tail of one run's host log
+utm-macos-e2e cleanup --share-dir <dir>
 ```
 
-The template is built from an IPSW you already have on disk — nothing here
-downloads one — and installed through UTM's Apple virtualization backend, which
-needs UTM 5 or newer for the creation and install commands; managing VMs the
-script already recorded keeps working on an older UTM. You then finish Setup
-Assistant by hand, create a clean local user named `test` with automatic login,
-enable Remote Login, authorize this repository's two admin public keys
-(`aidan@hyperion` and `aidan@big-boi-desktop`) for that user, install nothing in
-the guest, shut it down, and run `mark-prepared`; that manual baseline is the
-whole point, so the steps are never automated. Public keys only: no private key
-reaches the guest, and the guest gets no Nix, no Homebrew and no repository
-checkout, because the bootstrap is the test's job, not this script's.
+Nothing here downloads or selects a restore image: `create-template` lets UTM
+pick and cache the latest compatible Apple image itself, and the resulting
+template is recorded as the baseline **only** when the install finished and UTM
+reports the VM stopped, so a baseline is a macOS install that has never booted.
+`provision-vm` is the clone's single first boot: `utmctl` creates the user
+`test` with auto-login, turns Remote Login on, and takes the password on stdin
+only, read once with no echo and never stored or logged. A failure is recorded
+and never retried; the clone is destroyed instead.
 
-`start-vm` and `vm-ip` are the interface the bootstrap orchestration uses: the
-first boots the recorded test VM and waits for UTM to report it started, the
-second prints the IPv4 address UTM reports and nothing else, so a caller can
-capture it. `vm-ip` refuses a VM UTM does not report as started, and reports
-"no address yet" or "this UTM cannot be queried" rather than guessing an
-address or weakening SSH host verification.
+`run` then registers a private per-run shared directory with the clone as its
+only shared directory, writes the fixed guest bootstrap and the repository's
+two admin public keys into it, types a single `bash '<share>/bootstrap.sh'` into
+the guest's GUI Terminal through UTM's input commands, and waits for the guest
+to publish its own ssh-ed25519 host public key back through that share. SSH
+trusts exactly that key: `StrictHostKeyChecking=yes` against a per-run
+`known_hosts` holding one pinned address, with no `ssh-keyscan`, no fingerprint
+prompt and no fallback — and no private key or password ever placed in the
+shared directory. No password, private key or host fact is printed, so the
+output is safe to keep in a host-command `.out`. The monitor speaks its stages
+with `say`, using Daniel when that voice is installed.
+
+Monitoring is bounded by a real wall clock: `--monitor-timeout-seconds` (default
+14400) is a deadline that also covers time spent inside `ssh`, each connection
+is capped at the remaining budget, and every poll interval must be a positive
+whole number of seconds. A run therefore always ends in success, a reported
+guest failure, or a timeout — never in an endless wait. Success requires the
+guest's `finish-setup.ok` to carry this run's own marker **and** the guest's
+phases to read `installer-succeeded` and `setup-succeeded`; a success marker
+never overrides a failed or unfinished phase, and a stale or foreign marker is
+refused rather than read as success.
+
+Cleanup only ever removes the per-run directories this workflow creates
+directly under its own root (a `utm-macos-e2e.XXXXXX` share carrying its
+run marker, or an `ssh.XXXXXX` known_hosts directory carrying its pinned
+entry), after checking ownership, private mode, name shape and containment,
+and only after renaming the directory to a private name so a replacement
+between the checks and the delete cannot be picked up. Anything else — an
+unrelated directory the user owns, a symlink, a foreign root, a malformed
+marker — is refused with nothing removed, and a second `cleanup` of something
+already gone is a no-op.
 
 Each VM the script creates is recorded by UTM id and name in
 `${XDG_STATE_HOME:-$HOME/.local/state}/utm-macos-test/state`. `destroy` and
@@ -131,11 +160,13 @@ Each VM the script creates is recorded by UTM id and name in
 running test VM and verify it stopped before deleting, and refuse on a
 missing, renamed or ambiguous target rather than deleting an unknown VM. The
 template is never a delete target, and nothing is started or queried through a
-record whose id and name no longer match. See
-[the script's README](scripts/utm/utm-macos-test/README.md) for the UTM
-version and scripting caveats (including that the UTM 5 payloads are not yet
-acceptance-tested on a real UTM 5 host), this state's recovery story, and its
-harness.
+record whose id and name no longer match. A state file in the older
+`template_prepared` format fails closed everywhere rather than being reused.
+
+See [the script's README](scripts/utm/utm-macos-test/README.md) for the manual
+boundaries, the UTM scripting caveats (including that none of these payloads
+have been acceptance-tested on a real UTM 5.0.9 host), the trust assumptions
+and both harnesses. Real host and guest acceptance remains a human task.
 
 ## Completion notifications
 

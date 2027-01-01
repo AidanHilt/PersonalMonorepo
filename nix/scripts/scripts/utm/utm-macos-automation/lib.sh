@@ -1,8 +1,7 @@
 #!/bin/bash
-
-# UTM's AppleScript dictionary, at the version (UTM 5 or newer) that carries
-# the IPSW installation commands. Each snippet's first line is the action tag
-# its harness dispatches on.
+# UTM's AppleScript dictionary, at the version (UTM 5.0.9 or newer) that carries
+# image-less installation, registry-backed directory sharing and guest input.
+# Each snippet's first line is the action tag its harness dispatches on.
 #include printing-and-output
 
 #shellcheck disable=SC2329
@@ -51,11 +50,10 @@ APPLESCRIPT
 -- utm-macos-test:create-template-vm
 on run argv
   set vmName to item 1 of argv
-  set ipswPath to item 2 of argv
-  set memoryMiB to (item 3 of argv) as integer
-  set cpuCount to (item 4 of argv) as integer
-  set diskMiB to (item 5 of argv) as integer
-  set vmConfiguration to {name:vmName, os:macOS, memory:memoryMiB, cpu cores:cpuCount, macRecoveryIpsw:ipswPath, drives:{{guest size:diskMiB}}}
+  set memoryMiB to (item 2 of argv) as integer
+  set cpuCount to (item 3 of argv) as integer
+  set diskMiB to (item 4 of argv) as integer
+  set vmConfiguration to {name:vmName, os:macOS, memory:memoryMiB, cpu cores:cpuCount, drives:{{guest size:diskMiB}}}
   tell application "UTM"
     set vm to (make new virtual machine with properties {backend:apple, configuration:vmConfiguration})
     return id of vm as text
@@ -95,6 +93,74 @@ on run argv
   tell application "UTM"
     set newVm to (duplicate (first virtual machine whose id is sourceId) with properties {configuration:{name:newName}})
     return id of newVm as text
+  end tell
+end run
+APPLESCRIPT
+    ;;
+  set-share)
+    cat <<'APPLESCRIPT'
+-- utm-macos-test:set-share
+on run argv
+  set targetId to item 1 of argv
+  set sharePath to item 2 of argv
+  tell application "UTM"
+    set reg to (first registry entry whose id is targetId)
+    update registry reg with {(POSIX file sharePath)}
+  end tell
+end run
+APPLESCRIPT
+    ;;
+  query-share)
+    cat <<'APPLESCRIPT'
+-- utm-macos-test:query-share
+on run argv
+  set targetId to item 1 of argv
+  tell application "UTM"
+    set reg to (first registry entry whose id is targetId)
+    set shareList to (shared directories of reg)
+  end tell
+  set out to ""
+  repeat with sharedPath in shareList
+    set out to out & (sharedPath as text) & linefeed
+  end repeat
+  return out
+end run
+APPLESCRIPT
+    ;;
+  show-window)
+    cat <<'APPLESCRIPT'
+-- utm-macos-test:show-window
+on run argv
+  set targetId to item 1 of argv
+  tell application "UTM"
+    show window (first virtual machine whose id is targetId)
+  end tell
+end run
+APPLESCRIPT
+    ;;
+  input-keystroke)
+    cat <<'APPLESCRIPT'
+-- utm-macos-test:input-keystroke
+on run argv
+  set targetId to item 1 of argv
+  set typedText to item 2 of argv
+  tell application "UTM"
+    input (first virtual machine whose id is targetId) keystroke typedText
+  end tell
+end run
+APPLESCRIPT
+    ;;
+  input-scan-code)
+    cat <<'APPLESCRIPT'
+-- utm-macos-test:input-scan-code
+on run argv
+  set targetId to item 1 of argv
+  set codeList to {}
+  repeat with codeIndex from 2 to (count of argv)
+    set end of codeList to (item codeIndex of argv) as integer
+  end repeat
+  tell application "UTM"
+    input (first virtual machine whose id is targetId) scan code codeList
   end tell
 end run
 APPLESCRIPT

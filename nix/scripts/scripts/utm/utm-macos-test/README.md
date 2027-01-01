@@ -1,37 +1,37 @@
 # utm-macos-test
 
 Manages the throwaway macOS VM that this repository's Darwin bootstrap test
-runs in: one reusable, manually prepared template plus one disposable clone of
-it, both created through UTM's Apple virtualization backend on an Apple Silicon
-host.
+runs in: one reusable, never-booted template plus one disposable clone of it,
+both created through UTM's Apple virtualization backend on an Apple Silicon
+host. `utm-macos-e2e` (beside this leaf) drives one whole run against that
+clone; this leaf manages the VMs only.
 
 ```sh
-utm-macos-test create-template --ipsw-path ~/Downloads/UniversalMac.ipsw
-utm-macos-test mark-prepared
-utm-macos-test create-vm          # the disposable test VM
-utm-macos-test start-vm           # boot it
-utm-macos-test vm-ip              # print the address UTM reports for it
-utm-macos-test recreate           # destroy + recreate it, one confirmation
+utm-macos-test create-template   # UTM installs macOS; no IPSW to supply
+utm-macos-test create-vm         # the disposable test VM
+utm-macos-test provision-vm      # its single first boot (utmctl)
+utm-macos-test start-vm          # boot an already provisioned VM
+utm-macos-test vm-ip             # print the address UTM reports for it
+utm-macos-test recreate          # destroy + recreate it, one confirmation
 utm-macos-test destroy
 ```
 
 ## Prerequisites
 
-- macOS 12 or newer on Apple Silicon (UTM's Apple backend cannot run a macOS
-  guest anywhere else).
-- **UTM 5 or newer** installed and scriptable. `create-template`, `create-vm`
-  and `recreate` need the scripting commands UTM 5 adds for installing macOS
-  from an IPSW, and refuse to run on an older UTM with that message instead of
-  attempting a partial creation. Managing VMs this script already recorded
-  (`start-vm`, `vm-ip`, `destroy`) still works on an older UTM.
-- A macOS IPSW **already on disk**. This utility never downloads one, and only
-  accepts a local, readable regular file.
+- macOS **27 or newer** on Apple Silicon. UTM's image-less install, first-boot
+  provisioning and guest input are all gated on that host version.
+- **UTM 5.0.9 or newer** installed and scriptable. `create-template`,
+  `create-vm`, `provision-vm` and `recreate` need the scripting commands for
+  installing macOS without an IPSW, for registry-backed directory sharing and
+  for typing into the guest, and refuse to run on an older UTM with that
+  message instead of attempting a partial run. Managing VMs this script already
+  recorded (`start-vm`, `vm-ip`, `destroy`) still works on an older UTM.
+- **No IPSW.** `create-template` has UTM select and cache the latest
+  compatible Apple restore image itself, so there is no path to pass one and
+  `--ipsw-path` is refused as an unknown option.
 - Permission for the terminal you run it from to control UTM when macOS asks
   ("System Settings → Privacy & Security → Automation"). A refused or blocked
   automation permission surfaces as a failed automation call, not as a hang.
-- The template's own baseline is created by hand (see below). Nothing here
-  installs Nix or Homebrew, checks out this repository, or provisions a
-  credential, and no password or private key is ever stored.
 
 ## Commands
 
@@ -41,66 +41,66 @@ Defaults: template name `utm-macos-template`, test VM name `utm-macos-test`,
 `--cpu-cores` override them; the resource overrides apply to
 `create-template`, because a clone inherits its template's configuration.
 
-- **`create-template`** creates the template VM from `--ipsw-path`, records its
-  UTM id, starts the macOS install, and waits for UTM to report the install
-  finished. Progress comes from UTM's `query install` record: while it says the
-  install is still running the wait continues even at 100%, and an install that
-  stops before completing is reported rather than accepted. A failed or
-  unreadable install state, or an install still running after the last check,
-  leaves the template recorded so you can inspect it in UTM. An existing
-  template is never overwritten.
-- **`mark-prepared`** is the explicit gate between "macOS installed" and "this
-  template is a clean baseline". It requires the recorded template to still
-  exist under its recorded name and to be shut down. It records your assertion;
-  it cannot verify what the guest contains, so do the preparation below first.
-- **`create-vm`** clones the prepared template into the test VM and records the
-  clone's id. It refuses an unprepared template, a running template, and a test
-  VM that is already recorded. `recreate` is the way to start over.
-- **`start-vm`** boots the recorded test VM (or resumes it) and waits for UTM to
-  report it `started`. It touches nothing else: an id/name mismatch, a missing
-  test VM, or a test VM id equal to the template id is refused.
+- **`create-template`** has UTM create the Apple-backend VM with no restore
+  image argument, records its UTM id, starts the install, and waits for UTM to
+  report it finished. Progress comes from UTM's `query install` record: while
+  it says the install is running the wait continues even at 100%, and an
+  install that stops before completing is reported rather than accepted.
+  Progress may sit at `0` for a long time while UTM downloads the image, which
+  the wait says plainly once it has repeated. The template is recorded as the
+  baseline **only** if the install finished and UTM reports the VM `stopped`,
+  so the recorded baseline is a stopped VM that macOS has never booted. A
+  failed or unreadable install state, a still-running install, or a template
+  that is not stopped leaves no baseline recorded, and an existing template is
+  never overwritten.
+- **`create-vm`** clones the recorded baseline into the test VM and records the
+  clone's id as `pending`. It refuses a template without a recorded baseline, a
+  running template, and a test VM that is already recorded. `recreate` is the
+  way to start over.
+- **`provision-vm`** performs the clone's single first boot through `utmctl
+  start --provision-username test --provision-password-stdin
+  --provision-auto-login --provision-ssh`. The password is read once from the
+  terminal with no echo, handed to `utmctl` on stdin only, cleared immediately
+  afterwards, and never written, logged or passed in argv; xtrace is off around
+  the call even when the script itself is traced. Auto-login and Remote Login
+  are what let the run reach the guest's GUI session and SSH without a hand at
+  the machine. The state records `running` before the call and `done` after it,
+  and a failure is recorded so the clone is never provisioned twice: a
+  partially provisioned clone is deleted (`destroy`/`recreate`) instead.
+- **`start-vm`** boots an already provisioned test VM and waits for UTM to
+  report it `started`. It refuses a `pending` clone, an id/name mismatch, a
+  missing test VM, or a test VM id equal to the template id.
 - **`vm-ip`** prints the IPv4 address UTM reports for the recorded test VM **and
   nothing else**, so a caller can capture it directly. IPv6 addresses are
   ignored. It refuses to query a VM UTM does not report as `started`, and
   reports either "no address yet" or "this UTM cannot be queried" — never a
-  guessed address, and never by weakening SSH host verification. This pair is
-  the stable interface for the orchestration that boots a test clone and starts
-  a GUI bootstrap test in it over SSH.
+  guessed address, and never by weakening SSH host verification. This is the
+  interface the orchestration in `utm-macos-e2e` uses.
 - **`destroy`** deletes the disposable test VM only.
 - **`recreate`** validates the template, then deletes the test VM (stopping it
-  first if needed) and clones a fresh one, under a single confirmation.
-
-## Preparing the clean baseline
-
-After `create-template` finishes:
-
-1. Start the template in UTM and complete Setup Assistant by hand.
-2. Create a clean local user named `test`, with automatic login enabled.
-3. Enable Remote Login (System Settings → General → Sharing → Remote Login) so
-   the bootstrap test can reach the guest over SSH.
-4. Authorize this repository's two admin public keys for that user — the
-   `aidan@hyperion` and `aidan@big-boi-desktop` entries that
-   `nix/mono-flake/modules/roles/universal/universal-base.nix` already trusts —
-   in the test user's `~/.ssh/authorized_keys`. Public keys only: this utility
-   stores no private key, and the guest must not hold one.
-5. Install nothing in the guest: no Nix, no Homebrew, no repository checkout,
-   no secrets. The bootstrap test is supposed to fetch the configuration and
-   install Nix itself.
-6. Shut the VM down (`stopped`, not `paused`).
-7. `utm-macos-test mark-prepared`.
+  first if needed) and clones a fresh one, under a single confirmation. The
+  replacement arrives `pending`, i.e. needing its own `provision-vm`.
 
 ## State and ownership
 
 Every script-created VM is recorded in
 `${XDG_STATE_HOME:-$HOME/.local/state}/utm-macos-test/state`, mode `0600`, as
-`key=value` lines holding both the UTM id and the name of the template and of
-the test VM. Destructive and lifecycle commands resolve their target from that
-file only, then require the id to still exist in UTM **and** to still carry the
-recorded name. A missing id, a renamed VM, two VMs sharing a name, or a name
-that this state does not own is refused with an actionable message; nothing is
-deleted, cloned over, started, or guessed at. The template is never a target:
-the recorded template id is checked against the test VM id before anything is
-removed, started, or queried.
+`key=value` lines holding `state_version=2`, both the UTM id and the name of
+the template and of the test VM, the template's baseline flag and the clone's
+provisioning state. Destructive and lifecycle commands resolve their target
+from that file only, then require the id to still exist in UTM **and** to still
+carry the recorded name. A missing id, a renamed VM, two VMs sharing a name, or
+a name that this state does not own is refused with an actionable message;
+nothing is deleted, cloned over, started, or guessed at. The template is never
+a target: the recorded template id is checked against the test VM id before
+anything is removed, started, or queried.
+
+The file is read strictly. An unrecognised key, a missing `state_version`, a
+version this script does not know, or the old workflow's `template_prepared`
+line all make every command fail closed with an explanation: the old workflow
+installed macOS from a hand-picked IPSW, booted the template by hand and then
+asserted it was clean, so that template is not a pristine baseline and is never
+reused. Delete the state file (and the VMs it names in UTM) and start again.
 
 If you delete a VM in UTM yourself, remove that entry (or the whole state file)
 by hand; the utility deliberately has no "forget" mode, because the alternative
@@ -116,41 +116,63 @@ but the follow-up listing still shows is reported as a failure with the state
 left intact. `recreate` checks that the installed UTM can create a VM before it
 deletes anything.
 
+## What the guest does after the first boot
+
+`provision-vm` only boots the clone. Everything after that is `utm-macos-e2e`:
+it registers a private per-run shared directory with the clone, types a fixed
+bootstrap into the guest's GUI Terminal through UTM's input commands, and
+monitors the run over SSH that trusts only the guest's own host public key read
+back through that share. The guest side of the install is
+`nix/mono-flake-refactor/darwin-install.sh` plus the `utm-test-finish` wrapper,
+whose `finish-setup.ok` marker is the run's only success evidence; see
+[`docs/UTM-TESTING.md`](../../../mono-flake-refactor/docs/UTM-TESTING.md).
+
 ## UTM capability caveats
 
-The AppleScript snippets live in three libs under `scripts/utm/`:
+The AppleScript snippets live in six libs under `scripts/utm/`:
 `utm-macos-automation` holds one snippet per automation action,
-`utm-macos-test-support` the state, platform and ownership helpers, and
-`utm-macos-lifecycle` starting a guest and reading back its IP address. They
-follow UTM 5's scripting dictionary:
+`utm-macos-test-support` the state, platform and ownership helpers,
+`utm-macos-lifecycle` starting a guest and reading back its IP address,
+`utm-macos-guest` the first-boot provisioning and the keystrokes that run the
+bootstrap in the guest's GUI, `utm-macos-share` the per-run shared directory,
+and `utm-macos-monitor` the strictly verified SSH monitor. They follow UTM
+5.0.9's scripting dictionary:
 
 - `make new virtual machine with properties {backend:apple, configuration:...}`
-  where the configuration carries `name`, `os:macOS`, `memory`, `cpu cores`,
-  `macRecoveryIpsw` and `drives:{{guest size:...}}`;
+  where the configuration carries `name`, `os:macOS`, `memory`, `cpu cores` and
+  `drives:{{guest size:...}}` — and no restore-image property at all;
 - `install` and `query install`, the latter returning an `installing` /
   `progress` record;
 - `duplicate ... with properties {configuration:{name:...}}`;
+- `update registry ... with {(POSIX file ...)}` to set the registry entry's
+  shared directories, and `shared directories of reg` to read them back;
+- `show window`, `input ... keystroke <text>` and `input ... scan code
+  <codes>` for the guest's GUI;
 - `start`, `query ip`, `stop`, `delete` and `status`.
 
-The installed UTM on the machine this was written for is 4.7.5, whose bundled
-dictionary has none of the install commands and no `macRecoveryIpsw` property.
-That is why the create path is gated on UTM 5 and why the snippets are written
-against UTM 5's documented dictionary only — **they have not been
-acceptance-tested against a real UTM 5 host yet**, and the fixture harness
-proves the payloads and the state machine, not that UTM accepts them. To inspect
-what the installed UTM actually accepts, read its bundled dictionary directly;
-no Xcode or `sdef` GUI tool is needed:
+**None of this has been acceptance-tested against a real UTM 5.0.9 host and a
+macOS 27 guest.** The host this was written for runs macOS 26.6.2, which the
+workflow refuses, and the fixture harness proves the payloads and the state
+machine rather than that UTM accepts them. Treat every host-side claim here as
+unverified on real hardware. To inspect what an installed UTM actually accepts,
+read its bundled dictionary:
 
 ```sh
-grep -e macRecoveryIpsw -e 'query install' -e 'guest size' \
+grep -e 'query install' -e 'guest size' -e 'shared directories' \
   /Applications/UTM.app/Contents/Resources/UTM.sdef
 ```
 
+`utmctl` first-boot provisioning needs a macOS 27 or newer **guest** image as
+well as a macOS 27 host: UTM's own provisioning support is what creates the
+`test` user with auto-login and turns Remote Login on. A clone of a template
+installed by an older UTM has no such support, and `provision-vm` reports the
+failure rather than retrying.
+
 Two further notes for real hosts: cloning goes through `duplicate`, so the
-clone is byte-identical to the prepared template and a fresh boot runs first-boot
-setup for the VM rather than for macOS; and `stop` is UTM's own stop, which for
-a booted macOS guest can take a while, which is why a stop is polled to
-`stopped` before the delete is attempted.
+clone is byte-identical to the never-booted template and its first boot is
+macOS's own first boot; and `stop` is UTM's own stop, which for a booted macOS
+guest can take a while, which is why a stop is polled to `stopped` before the
+delete is attempted.
 
 `query ip` is UTM's own guest query: it returns whatever addresses the guest
 reports, and on the Apple backend a guest can answer with nothing at all (still
@@ -158,10 +180,13 @@ booting, or no address on the shared network). `vm-ip` polls and then reports
 that plainly. It never falls back to an address parsed out of DHCP leases or ARP
 tables, and nothing here weakens SSH host-key verification.
 
-`UTM_MACOS_TEST_OSASCRIPT` and `UTM_MACOS_TEST_STATE_DIR` exist so this
-script's harness can run without UTM and without touching live state; the
-`UTM_MACOS_TEST_*_POLL_SECONDS`/`_POLL_ATTEMPTS` overrides exist for the same
-reason. None of them are supported runtime knobs.
+`UTM_MACOS_TEST_OSASCRIPT`, `UTM_MACOS_UTMCTL`, `UTM_MACOS_GUEST_USER` and
+`UTM_MACOS_TEST_STATE_DIR` exist so this script's harness can run without UTM
+and without touching live state; the `UTM_MACOS_TEST_*_POLL_SECONDS`,
+`_POLL_ATTEMPTS` and `_INSTALL_QUIET_CHECKS` overrides exist for the same
+reason. None of them are supported runtime knobs, and every one of them is
+validated as a whole number of seconds (or a positive count) rather than
+trusted.
 
 ## Tests
 
@@ -170,23 +195,26 @@ reason. None of them are supported runtime knobs.
 environment, replays the install state and the guest IP addresses from scripted
 sequences, records the AppleScript text it is handed, and records every call so
 the harness can assert both the arguments and the order of the automation
-steps. It never contacts UTM. The scaffolding it shares lives in the
-`utm-macos-test-harness` lib, which `test.sh` includes.
+steps. `utmctl-mock` stands in for the first boot, recording argv and draining
+the password from stdin. Neither ever contacts UTM. The scaffolding it shares
+lives in the `utm-macos-test-harness` lib, which `test.sh` includes.
 
 ```sh
 nix build .#checks.aarch64-darwin.utm-macos-test-test
 ```
 
 The harness covers usage and argument validation, defaults and overrides,
-platform and UTM-version guards, the UTM 5 creation refusal, IPSW validation,
-the full create/install flow including the AppleScript selectors UTM is sent,
-an install that is still running at full progress, an install that stops before
-completing, an install whose state cannot be read, the `mark-prepared` gate,
-cloning, name collision and stale/renamed state protection, template safety,
+platform and UTM-version guards, the UTM 5.0.9 refusal, the removal of every
+IPSW option, the full create/install flow including the AppleScript selectors
+UTM is sent, an install that is still running at full progress, an install that
+stops before completing, an install whose state cannot be read, the
+never-booted-baseline gate, cloning, first-boot provisioning (including that
+the password reaches `utmctl` on stdin only and is absent from stdout, argv and
+an xtrace), a provisioning that must never be retried, `start-vm` and `vm-ip`
+(including an address that only appears on a later poll, an IPv6-only answer,
+and a UTM that cannot be queried), legacy and unknown state failing closed,
+name collision and stale/renamed state protection, template safety,
 confirmation refusal and end of input, stop-then-delete ordering, a stop that
-never completes, a delete UTM claims but does not perform, `start-vm` and
-`vm-ip` (including an address that only appears on a later poll, an IPv6-only
-answer, and a UTM that cannot be queried), `recreate` ordering, shell argument
-quoting, and persisted state. It is part of the scripts flake's
-`agent-validate` aggregate, so it also runs on Linux hosts, where nothing
-macOS-specific is reachable because every host fact comes from the mock.
+never completes, a delete UTM claims but does not perform, `recreate` ordering,
+shell argument quoting, and persisted state. It is part of the scripts flake's
+`agent-validate` aggregate.

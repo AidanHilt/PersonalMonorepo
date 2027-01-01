@@ -1,4 +1,5 @@
 #!/bin/bash
+set +x
 
 set -euo pipefail
 
@@ -7,12 +8,13 @@ set -euo pipefail
 #include utm-macos-automation
 #include utm-macos-test-support
 #include utm-macos-lifecycle
+#include utm-macos-guest
 
 readonly DEFAULT_TEMPLATE_NAME="utm-macos-template"
 readonly DEFAULT_TEST_NAME="utm-macos-test"
 readonly DEFAULT_MEMORY_MIB="8192"
 readonly DEFAULT_DISK_MIB="65536"
-readonly MINIMUM_MACOS_MAJOR="12"
+readonly AUTOMATED_MINIMUM_MACOS_MAJOR="27"
 
 # UTM_MACOS_TEST_OSASCRIPT and UTM_MACOS_TEST_STATE_DIR exist for this script's
 # own test harness; neither is a supported runtime knob. The poll intervals are
@@ -22,6 +24,7 @@ readonly STATE_DIR="${UTM_MACOS_TEST_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/s
 readonly STATE_FILE="${STATE_DIR}/state"
 readonly INSTALL_POLL_SECONDS="${UTM_MACOS_TEST_INSTALL_POLL_SECONDS:-5}"
 readonly INSTALL_POLL_ATTEMPTS="${UTM_MACOS_TEST_INSTALL_POLL_ATTEMPTS:-1440}"
+readonly INSTALL_QUIET_CHECKS="${UTM_MACOS_TEST_INSTALL_QUIET_CHECKS:-6}"
 readonly STOP_POLL_SECONDS="${UTM_MACOS_TEST_STOP_POLL_SECONDS:-2}"
 readonly STOP_POLL_ATTEMPTS="${UTM_MACOS_TEST_STOP_POLL_ATTEMPTS:-30}"
 readonly START_POLL_SECONDS="${UTM_MACOS_TEST_START_POLL_SECONDS:-2}"
@@ -30,23 +33,20 @@ readonly IP_POLL_SECONDS="${UTM_MACOS_TEST_IP_POLL_SECONDS:-5}"
 readonly IP_POLL_ATTEMPTS="${UTM_MACOS_TEST_IP_POLL_ATTEMPTS:-60}"
 
 COMMAND=""
-IPSW_PATH=""
 TEMPLATE_NAME="$DEFAULT_TEMPLATE_NAME"
 TEST_NAME="$DEFAULT_TEST_NAME"
 MEMORY_MIB="$DEFAULT_MEMORY_MIB"
 DISK_MIB="$DEFAULT_DISK_MIB"
 CPU_CORES=""
 
-args_description "Manage the throwaway macOS test VM this repository's Darwin bootstrap test runs in. 'create-template' builds and installs a reusable template from an IPSW you already have on disk (no download); you then finish macOS Setup Assistant inside the VM, create a clean local user named test, and run 'mark-prepared'. 'create-vm' clones that prepared template into the disposable test VM, 'start-vm' boots it, 'vm-ip' prints the IPv4 address UTM reports for it, and 'destroy'/'recreate' remove it. Creation and install need UTM 5 or newer. DESTRUCTIVE commands print their target and require interactive confirmation, and only ever touch VMs this state file records by id. Never downloads an IPSW, never installs Nix or Homebrew in the guest, and never stores a password or private key."
-args_example "$(basename "$0") create-template --ipsw-path \"\$HOME/Downloads/UniversalMac.ipsw\""
-args_example "$(basename "$0") mark-prepared"
+args_description "Manage the throwaway macOS test VM this repository's Darwin bootstrap test runs in. 'create-template' has UTM create an Apple-backend macOS VM and install the latest compatible Apple image into it, with no IPSW to supply; the resulting template is a never-booted baseline. 'create-vm' clones that baseline into the disposable test VM, 'provision-vm' starts the clone once with utmctl first-boot provisioning (auto-login and Remote Login for user 'test'), 'start-vm' boots an already provisioned VM, 'vm-ip' prints the IPv4 address UTM reports for it, and 'destroy'/'recreate' remove it. Creation, cloning and provisioning need macOS 27 or newer on the host and UTM 5.0.9 or newer. DESTRUCTIVE commands print their target and require interactive confirmation, and only ever touch VMs this state file records by id. Never stores a password or private key."
+args_example "$(basename "$0") create-template"
 args_example "$(basename "$0") create-vm"
-args_example "$(basename "$0") start-vm"
+args_example "$(basename "$0") provision-vm"
 args_example "$(basename "$0") vm-ip"
 args_example "$(basename "$0") recreate"
-args_positional "COMMAND" COMMAND "One of: create-template, mark-prepared, create-vm, start-vm, vm-ip, destroy, recreate" required
+args_positional "COMMAND" COMMAND "One of: create-template, create-vm, provision-vm, start-vm, vm-ip, destroy, recreate" required
 
-args_value "" "--ipsw-path" IPSW_PATH "PATH" "macOS IPSW to install the template from (create-template)"
 args_value "" "--template-name" TEMPLATE_NAME "NAME" "Template VM name (default $DEFAULT_TEMPLATE_NAME)"
 args_value "" "--vm-name" TEST_NAME "NAME" "Test VM name (default $DEFAULT_TEST_NAME)"
 args_value "" "--memory-mib" MEMORY_MIB "MIB" "Template memory in MiB (default $DEFAULT_MEMORY_MIB)"
@@ -65,6 +65,7 @@ fail() {
 
 load_state() {
   utm_state_load "$STATE_FILE"
+  utm_state_reject_legacy || exit 1
 }
 
 save_state() {
@@ -83,6 +84,7 @@ delete_managed_test_vm() {
   fi
   ST_TEST_ID=""
   ST_TEST_NAME=""
+  ST_TEST_PROVISION=""
   save_state
   print_status "Deleted test VM $name ($id)"
   return 0
@@ -102,26 +104,18 @@ clone_from_template() {
   fi
   ST_TEST_NAME="$TEST_NAME"
   ST_TEST_ID="$id"
+  ST_TEST_PROVISION="pending"
   save_state
   print_status "Created test VM $TEST_NAME ($id) from template $template_name"
 }
 
+require_automated_host() {
+  utm_require_platform "$AUTOMATED_MINIMUM_MACOS_MAJOR" || exit 1
+  utm_require_utm_version 5 0 9 "$1" || exit 1
+}
+
 cmd_create_template() {
-  utm_require_platform "$MINIMUM_MACOS_MAJOR" || exit 1
-  if [[ -z "$IPSW_PATH" ]]; then
-    print_error "--ipsw-path is required: point it at a macOS IPSW you already have on disk"
-    exit 2
-  fi
-  case "$IPSW_PATH" in
-  /*) ;;
-  *) IPSW_PATH="$PWD/$IPSW_PATH" ;;
-  esac
-  if [[ ! -f "$IPSW_PATH" ]]; then
-    fail "IPSW '$IPSW_PATH' is not a regular file; nothing was created"
-  fi
-  if [[ ! -r "$IPSW_PATH" ]]; then
-    fail "IPSW '$IPSW_PATH' is not readable; nothing was created"
-  fi
+  require_automated_host "creating and installing the macOS template without an IPSW"
   utm_require_positive_integer "$MEMORY_MIB" "--memory-mib" || exit 2
   utm_require_positive_integer "$DISK_MIB" "--disk-mib" || exit 2
   if [[ -z "$CPU_CORES" ]]; then
@@ -132,7 +126,6 @@ cmd_create_template() {
   else
     utm_require_positive_integer "$CPU_CORES" "--cpu-cores" || exit 2
   fi
-  utm_require_utm5_creation "creating and installing the macOS template" || exit 1
   load_state
   if [[ -n "$ST_TEMPLATE_ID" ]]; then
     fail "This state already records template $ST_TEMPLATE_NAME ($ST_TEMPLATE_ID); the template is never overwritten. Delete $STATE_FILE if that VM is gone"
@@ -144,58 +137,44 @@ cmd_create_template() {
   0) fail "A UTM virtual machine named '$TEMPLATE_NAME' already exists ($existing) but is not recorded in $STATE_FILE; refusing to touch it" ;;
   2) fail "More than one UTM virtual machine is named '$TEMPLATE_NAME'; refusing to guess which one to replace" ;;
   esac
-  print_status "Creating template VM '$TEMPLATE_NAME' from $IPSW_PATH ($MEMORY_MIB MiB RAM, $CPU_CORES cores, $DISK_MIB MiB disk)"
-  if ! utm_automation create-template-vm "$TEMPLATE_NAME" "$IPSW_PATH" "$MEMORY_MIB" "$CPU_CORES" "$DISK_MIB"; then
+  print_status "Creating template VM '$TEMPLATE_NAME' with no IPSW ($MEMORY_MIB MiB RAM, $CPU_CORES cores, $DISK_MIB MiB disk)"
+  if ! utm_automation create-template-vm "$TEMPLATE_NAME" "$MEMORY_MIB" "$CPU_CORES" "$DISK_MIB"; then
     fail "The template VM was not created; nothing to clean up"
   fi
-  local id
+  local id status
   id="$(utm_trim "$UTM_REPLY")"
   if [[ -z "$id" ]]; then
     fail "UTM did not report the id of the new template; refusing to record it as managed"
   fi
   ST_TEMPLATE_NAME="$TEMPLATE_NAME"
   ST_TEMPLATE_ID="$id"
-  ST_TEMPLATE_PREPARED="false"
   save_state
   print_status "Created template VM $TEMPLATE_NAME ($id); recorded in $STATE_FILE"
   if ! utm_automation install "$id"; then
     fail "The template $TEMPLATE_NAME ($id) exists but its install did not start; delete it in UTM and remove $STATE_FILE before trying again"
   fi
-  print_status "Installing macOS into $TEMPLATE_NAME ($id); this takes a while and UTM shows the progress"
+  print_status "Installing macOS into $TEMPLATE_NAME ($id). UTM downloads the latest compatible Apple image itself, so progress can sit at 0 until that download finishes; this takes a while"
   local install_rc=0
-  utm_install_wait "$id" "template" "$INSTALL_POLL_SECONDS" "$INSTALL_POLL_ATTEMPTS" || install_rc=$?
+  utm_install_wait "$id" "template" "$INSTALL_POLL_SECONDS" "$INSTALL_POLL_ATTEMPTS" "$INSTALL_QUIET_CHECKS" || install_rc=$?
   case "$install_rc" in
   0) ;;
-  3) fail "The macOS install in $TEMPLATE_NAME ($id) had not finished after $INSTALL_POLL_ATTEMPTS install-state checks; let it finish in UTM, then run '$(basename "$0") mark-prepared'" ;;
+  3) fail "The macOS install in $TEMPLATE_NAME ($id) had not finished after $INSTALL_POLL_ATTEMPTS install-state checks; let it finish in UTM, then run '$(basename "$0") create-template' again only after deleting that VM and $STATE_FILE" ;;
   *) fail "The template $TEMPLATE_NAME ($id) exists but macOS was not installed into it; inspect it in UTM, delete it there, and remove $STATE_FILE before trying again" ;;
   esac
-  print_status "macOS is installed in $TEMPLATE_NAME ($id); the template is NOT prepared yet"
-  print_warning "Next: start $TEMPLATE_NAME in UTM and finish Setup Assistant, create the local user 'test' with automatic login, enable Remote Login, and authorize this repository's two admin public keys for that user. Store no private keys in the guest, and install nothing: no Nix, no Homebrew, no repository checkout, no secrets. Then shut the VM down and run '$(basename "$0") mark-prepared'"
-}
-
-cmd_mark_prepared() {
-  load_state
-  if [[ -z "$ST_TEMPLATE_ID" ]]; then
-    fail "No template is recorded in $STATE_FILE; run '$(basename "$0") create-template' first"
+  status="$(utm_vm_status "$id")" || fail "Could not read the status of template $TEMPLATE_NAME ($id) after the install"
+  if [[ "$status" != "stopped" ]]; then
+    fail "Template $TEMPLATE_NAME ($id) is '$status' after the install, but a baseline is only ever recorded for a stopped, never-booted template; shut it down in UTM and delete it with $STATE_FILE before trying again"
   fi
-  utm_vm_list_load || exit 1
-  utm_verify_managed_vm "$ST_TEMPLATE_ID" "$ST_TEMPLATE_NAME" "template" || exit 1
-  utm_require_stopped "$ST_TEMPLATE_ID" "template" || exit 1
-  ST_TEMPLATE_PREPARED="true"
+  ST_TEMPLATE_BASELINE="installed"
   save_state
-  print_status "Template $ST_TEMPLATE_NAME ($ST_TEMPLATE_ID) is marked prepared; 'create-vm' clones it now"
+  print_status "macOS is installed in $TEMPLATE_NAME ($id) and the stopped, never-booted template is recorded as the baseline"
+  print_status "Nothing boots this template. 'create-vm' clones it, and 'provision-vm' performs the clone's single first boot"
 }
 
 cmd_create_vm() {
   load_state
-  if [[ -z "$ST_TEMPLATE_ID" ]]; then
-    fail "No template is recorded in $STATE_FILE; run '$(basename "$0") create-template' first"
-  fi
-  if [[ "$ST_TEMPLATE_PREPARED" != "true" ]]; then
-    fail "Template $ST_TEMPLATE_NAME ($ST_TEMPLATE_ID) is not marked prepared; finish the clean baseline in UTM and run '$(basename "$0") mark-prepared' first"
-  fi
-  utm_require_platform "$MINIMUM_MACOS_MAJOR" || exit 1
-  utm_require_utm5_creation "cloning the prepared template" || exit 1
+  utm_state_require_baseline || exit 1
+  require_automated_host "cloning the installed template"
   utm_vm_list_load || exit 1
   utm_verify_managed_vm "$ST_TEMPLATE_ID" "$ST_TEMPLATE_NAME" "template" || exit 1
   if [[ -n "$ST_TEST_ID" ]]; then
@@ -212,6 +191,39 @@ cmd_create_vm() {
   clone_from_template
 }
 
+cmd_provision_vm() {
+  load_state
+  if [[ -z "$ST_TEST_ID" ]]; then
+    fail "No test VM is recorded in $STATE_FILE; run '$(basename "$0") create-vm' first"
+  fi
+  require_automated_host "provisioning a clone on its first boot"
+  utm_vm_list_load || exit 1
+  utm_verify_managed_vm "$ST_TEST_ID" "$ST_TEST_NAME" "test VM" || exit 1
+  if [[ "$ST_TEST_ID" == "$ST_TEMPLATE_ID" ]]; then
+    fail "The recorded test VM id matches the recorded template id ($ST_TEMPLATE_ID); refusing to provision the template"
+  fi
+  case "$ST_TEST_PROVISION" in
+  done)
+    fail "Test VM $ST_TEST_NAME ($ST_TEST_ID) is already provisioned; first-boot provisioning is never attempted twice"
+    ;;
+  running | failed)
+    fail "Test VM $ST_TEST_NAME ($ST_TEST_ID) records provisioning state '$ST_TEST_PROVISION' from an earlier attempt; a partially provisioned clone is never retried. Delete it with '$(basename "$0") destroy' or start over with '$(basename "$0") recreate'"
+    ;;
+  esac
+  if ! utm_require_stopped "$ST_TEST_ID" "test VM"; then
+    fail "Test VM $ST_TEST_NAME ($ST_TEST_ID) was already booted without provisioning, so it is no longer a fresh clone; recreate it instead of provisioning it now"
+  fi
+  ST_TEST_PROVISION="running"
+  save_state
+  if ! utm_guest_provision "$ST_TEST_ID"; then
+    ST_TEST_PROVISION="failed"
+    save_state
+    exit 1
+  fi
+  ST_TEST_PROVISION="done"
+  save_state
+}
+
 cmd_start_vm() {
   load_state
   if [[ -z "$ST_TEST_ID" ]]; then
@@ -221,6 +233,9 @@ cmd_start_vm() {
   utm_verify_managed_vm "$ST_TEST_ID" "$ST_TEST_NAME" "test VM" || exit 1
   if [[ "$ST_TEST_ID" == "$ST_TEMPLATE_ID" ]]; then
     fail "The recorded test VM id matches the recorded template id ($ST_TEMPLATE_ID); refusing to start the template"
+  fi
+  if [[ "$ST_TEST_PROVISION" == "pending" ]]; then
+    fail "Test VM $ST_TEST_NAME ($ST_TEST_ID) has never been provisioned; run '$(basename "$0") provision-vm' instead, which performs the clone's one first boot"
   fi
   utm_vm_start "$ST_TEST_ID" "test VM" "$START_POLL_SECONDS" "$START_POLL_ATTEMPTS" || exit 1
 }
@@ -238,7 +253,7 @@ cmd_vm_ip() {
   local status
   status="$(utm_vm_status "$ST_TEST_ID")" || exit 1
   if [[ "$status" != "started" ]]; then
-    fail "Test VM $ST_TEST_NAME ($ST_TEST_ID) is '$status'; start it with '$(basename "$0") start-vm' before asking UTM for its address"
+    fail "Test VM $ST_TEST_NAME ($ST_TEST_ID) is '$status'; start it with '$(basename "$0") provision-vm' or '$(basename "$0") start-vm' before asking UTM for its address"
   fi
   local address="" ip_rc=0
   if address="$(utm_vm_wait_ipv4 "$ST_TEST_ID" "test VM" "$IP_POLL_SECONDS" "$IP_POLL_ATTEMPTS")"; then
@@ -275,14 +290,8 @@ cmd_destroy() {
 
 cmd_recreate() {
   load_state
-  if [[ -z "$ST_TEMPLATE_ID" ]]; then
-    fail "No template is recorded in $STATE_FILE; run '$(basename "$0") create-template' first"
-  fi
-  if [[ "$ST_TEMPLATE_PREPARED" != "true" ]]; then
-    fail "Template $ST_TEMPLATE_NAME ($ST_TEMPLATE_ID) is not marked prepared; nothing was deleted"
-  fi
-  utm_require_platform "$MINIMUM_MACOS_MAJOR" || exit 1
-  utm_require_utm5_creation "recreating the test VM" || exit 1
+  utm_state_require_baseline || exit 1
+  require_automated_host "recreating the test VM"
   utm_vm_list_load || exit 1
   utm_verify_managed_vm "$ST_TEMPLATE_ID" "$ST_TEMPLATE_NAME" "template" || exit 1
   utm_require_stopped "$ST_TEMPLATE_ID" "template" || exit 1
@@ -292,7 +301,7 @@ cmd_recreate() {
   else
     print_status "Target: no test VM is recorded, so clone template $ST_TEMPLATE_NAME ($ST_TEMPLATE_ID) to '$TEST_NAME'"
   fi
-  print_warning "Everything inside the test VM is lost; the template is not touched"
+  print_warning "Everything inside the test VM is lost, and a fresh clone needs '$(basename "$0") provision-vm' before it boots; the template is not touched"
   utm_confirm "Recreate test VM '$TEST_NAME' from template '$ST_TEMPLATE_NAME'?" || exit 1
   if [[ -n "$ST_TEST_ID" ]]; then
     delete_managed_test_vm || exit 1
@@ -304,11 +313,11 @@ case "$COMMAND" in
 create-template)
   cmd_create_template
   ;;
-mark-prepared)
-  cmd_mark_prepared
-  ;;
 create-vm)
   cmd_create_vm
+  ;;
+provision-vm)
+  cmd_provision_vm
   ;;
 start-vm)
   cmd_start_vm

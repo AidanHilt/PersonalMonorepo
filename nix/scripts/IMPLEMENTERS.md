@@ -1356,3 +1356,45 @@ scheduler and the summary. The user-facing contract is
   flake path both given and defaulted (absolute and relative). It never calls
   Nix, Git or the network, and as with every `test.sh`, a harness untracked at
   dispatch time is not built by that dispatch.
+
+## The UTM macOS test VM (`utm-macos-*`)
+
+Six libs and two runnable leaves under `scripts/utm/`, plus one harness lib per
+leaf. The user-facing contract is [README.md](README.md#a-throwaway-macos-test-vm)
+and the leaf README beside `utm-macos-test/run.sh`; what matters when changing
+them:
+
+- **Every lib is `#include`d, never sourced, and nothing in a lib exits.**
+  `utm-macos-automation` is one AppleScript snippet per action (tagged in its
+  first line, which the fixture `osascript` dispatches on), `utm-macos-test-support`
+  the state file, host facts and ownership checks, `utm-macos-lifecycle` start
+  and IPv4 readback, `utm-macos-guest` first-boot provisioning plus the
+  keystrokes that run the bootstrap, `utm-macos-share` the per-run shared
+  directory, and `utm-macos-monitor` the SSH monitor.
+- **The monitor's bounds are wall-clock, and a change must keep them so.**
+  `utm_monitor_wait` sets `MONITOR_DEADLINE` from `SECONDS`, re-checks it round
+  every probe, shortens each sleep to the remaining budget, and hands `ssh` a
+  `ConnectTimeout`/`ServerAliveInterval` derived from that same remainder, so
+  time spent inside a hung connection counts against the deadline. A zero or
+  fractional poll interval or timeout is refused, not clamped: the previous
+  shape, which advanced a counter by the poll interval, could not terminate
+  when the interval was zero.
+- **Success needs two independent pieces of evidence.** The guest command
+  prints `bootstrap=`, `finish=` and `ok=` where `ok=yes` means
+  `finish-setup.ok` carries this run's `run=<id>` and `completed=finish-setup`,
+  `ok=invalid` means it does not. `ok=yes` is only a success when the phases
+  also read `installer-succeeded` and `setup-succeeded`; a marker never
+  overrides a failed phase. `utm-test-finish` (in the mono flake) is what
+  writes that marker, so the two must change together.
+- **Cleanup takes the authorized root as an argument and proves ownership.**
+  `utm_share_cleanup <root> <dir>` accepts only `utm-macos-e2e.XXXXXX` (with a
+  two-line run marker) or `ssh.XXXXXX` (with its single pinned known_hosts)
+  directly under that root, after lstat-style checks for symlinks, ownership
+  and mode `0700`, then renames before deleting. Negative cases are the point:
+  unrelated owned directories, foreign roots, symlinks and malformed markers
+  must be refused with nothing removed.
+- **The harnesses are checks in the aggregate, so they must terminate and pass
+  without a host.** Both drive the built leaf against mocks in
+  `SCRIPT_SOURCE_DIR`; `utm-macos-e2e-harness` additionally caps every
+  `e2e_run` with the coreutils `${PKG_coreutils}/bin/timeout` placeholder, so a
+  script that stops returning fails its scenario instead of hanging the build.

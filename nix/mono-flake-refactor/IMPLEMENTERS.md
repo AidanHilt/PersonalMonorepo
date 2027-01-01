@@ -257,6 +257,16 @@ that same pair. Branch and flake directory are rejected if they contain
 anything outside `A-Za-z0-9._/-`. The script assumes `/usr/bin/jq` exists in
 the VM and does not install it.
 
+The `nix/scripts` flake drives this host: `utm-macos-test` creates the
+image-less template, clones it and performs the clone's single first boot
+through `utmctl` (auto-login and Remote Login for `test`), and
+`utm-macos-e2e run` writes a fixed bootstrap into a private per-run shared
+directory, types it into the guest's Terminal through UTM's input commands, and
+monitors the run over SSH pinned to the guest host key the share publishes.
+Nothing in the guest baseline is prepared by hand, and no IPSW is selected or
+supplied. Neither script has been acceptance-tested against macOS 27 and UTM
+5.0.9.
+
 Setting `DARWIN_INSTALL_UTM_RUN_ID` opts the installer into UTM test-run mode,
 which is refused for any flake directory other than `nix/mono-flake-refactor`:
 after a successful rebuild it clones or reuses `/Users/test/PersonalMonorepo` at
@@ -266,10 +276,11 @@ printing the "run finish-setup" reminder. The wrapper runs
 `finish-setup --no-reboot` and records `phase`, `finish-setup.log` and an
 atomic `finish-setup.ok` marker under `/Users/test/utm-test-runs/<run-id>` once
 that command exits successfully, which is the whole meaning of the marker. The
-guest-side workflow — template preparation, public keys, Remote Login, the
-interactive boundaries and the monitoring paths — is
-[docs/UTM-TESTING.md](docs/UTM-TESTING.md); `finish-setup`'s `--no-reboot` flag
-is documented in that `nix/scripts` leaf's own README.
+workflow around it — host-side creation, provisioning, the per-run share, the
+public keys, Remote Login, SSH trust, the interactive boundaries, the
+monitoring paths and cleanup — is [docs/UTM-TESTING.md](docs/UTM-TESTING.md);
+`finish-setup`'s `--no-reboot` flag is documented in that `nix/scripts` leaf's
+own README.
 
 ### comin (GitOps auto-update)
 

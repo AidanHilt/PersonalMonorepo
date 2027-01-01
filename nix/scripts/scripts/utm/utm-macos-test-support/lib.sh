@@ -4,11 +4,15 @@
 #include utm-macos-automation
 #include printing-and-output
 
+STATE_VERSION="2"
+
 ST_TEMPLATE_NAME="${ST_TEMPLATE_NAME:-}"
 ST_TEMPLATE_ID="${ST_TEMPLATE_ID:-}"
-ST_TEMPLATE_PREPARED="${ST_TEMPLATE_PREPARED:-}"
+ST_TEMPLATE_BASELINE="${ST_TEMPLATE_BASELINE:-}"
 ST_TEST_NAME="${ST_TEST_NAME:-}"
 ST_TEST_ID="${ST_TEST_ID:-}"
+ST_TEST_PROVISION="${ST_TEST_PROVISION:-}"
+ST_STATE_LEGACY="${ST_STATE_LEGACY:-}"
 UTM_VM_LIST="${UTM_VM_LIST:-}"
 UTM_VERSION="${UTM_VERSION:-}"
 UTM_REPLY="${UTM_REPLY:-}"
@@ -76,7 +80,7 @@ utm_require_platform() {
     ;;
   esac
   if [[ "$major" -lt "$min_macos_major" ]]; then
-    print_error "UTM's Apple backend needs macOS $min_macos_major or newer; this host runs '$UTM_HOST_VERSION'"
+    print_error "This workflow needs macOS $min_macos_major or newer on the host; this host runs '$UTM_HOST_VERSION'"
     return 1
   fi
   if ! utm_automation utm-version; then
@@ -89,16 +93,42 @@ utm_require_platform() {
 }
 
 #shellcheck disable=SC2329
-utm_require_utm5_creation() {
-  local feature="$1" major="${UTM_VERSION%%.*}"
-  case "$major" in
-  '' | *[!0-9]*)
-    print_error "Could not read the installed UTM's version ('${UTM_VERSION:-unknown}'), so $feature cannot be attempted; $feature needs UTM 5 or newer"
+utm_version_at_least() {
+  local want_major="$1" want_minor="$2" want_patch="$3"
+  local major minor patch
+  local -a parts=()
+  case "$UTM_VERSION" in
+  '' | *[!0-9.]*)
     return 1
     ;;
   esac
-  if [[ "$major" -lt 5 ]]; then
-    print_error "$feature needs UTM 5 or newer, which adds the scripting commands that create and install a macOS guest from an IPSW; the installed UTM is $UTM_VERSION. Upgrade UTM and inspect its dictionary with 'sdef /Applications/UTM.app/Contents/Resources/UTM.sdef'"
+  IFS='.' read -r -a parts <<<"${UTM_VERSION%%[!0-9.]*}"
+  major="${parts[0]:-0}"
+  minor="${parts[1]:-0}"
+  patch="${parts[2]:-0}"
+  if [[ "$major" -ne "$want_major" ]]; then
+    if [[ "$major" -lt "$want_major" ]]; then
+      return 1
+    fi
+    return 0
+  fi
+  if [[ "$minor" -ne "$want_minor" ]]; then
+    if [[ "$minor" -lt "$want_minor" ]]; then
+      return 1
+    fi
+    return 0
+  fi
+  if [[ "$patch" -lt "$want_patch" ]]; then
+    return 1
+  fi
+  return 0
+}
+
+#shellcheck disable=SC2329
+utm_require_utm_version() {
+  local want_major="$1" want_minor="$2" want_patch="$3" feature="$4"
+  if ! utm_version_at_least "$want_major" "$want_minor" "$want_patch"; then
+    print_error "$feature needs UTM ${want_major}.${want_minor}.${want_patch} or newer; the installed UTM is '${UTM_VERSION:-unknown}'. Upgrade UTM and inspect its dictionary with 'sdef /Applications/UTM.app/Contents/Resources/UTM.sdef'"
     return 1
   fi
   return 0
@@ -106,17 +136,40 @@ utm_require_utm5_creation() {
 
 #shellcheck disable=SC2329
 utm_state_load() {
-  local file="$1" key value
+  local file="$1" key value saw_version="" raw=""
+  ST_TEMPLATE_NAME=""
+  ST_TEMPLATE_ID=""
+  ST_TEMPLATE_BASELINE=""
+  ST_TEST_NAME=""
+  ST_TEST_ID=""
+  ST_TEST_PROVISION=""
+  ST_STATE_LEGACY=""
   [[ -f "$file" ]] || return 0
+  raw="$(cat -- "$file")"
+  if [[ -n "$raw" && "$raw" != *$'\n'* ]]; then
+    raw="$raw"$'\n'
+  fi
   while IFS='=' read -r key value; do
     case "$key" in
+    state_version) saw_version="$value" ;;
     template_name) ST_TEMPLATE_NAME="$value" ;;
     template_id) ST_TEMPLATE_ID="$value" ;;
-    template_prepared) ST_TEMPLATE_PREPARED="$value" ;;
+    template_baseline) ST_TEMPLATE_BASELINE="$value" ;;
+    template_prepared) ST_STATE_LEGACY="template_prepared" ;;
     test_name) ST_TEST_NAME="$value" ;;
     test_id) ST_TEST_ID="$value" ;;
+    test_provision) ST_TEST_PROVISION="$value" ;;
+    '') ;;
+    *) ST_STATE_LEGACY="${ST_STATE_LEGACY:-$key}" ;;
     esac
-  done <"$file"
+  done <<<"$raw"
+  if [[ -n "$raw" ]]; then
+    if [[ -z "$saw_version" && -z "$ST_STATE_LEGACY" ]]; then
+      ST_STATE_LEGACY="no_state_version"
+    elif [[ -n "$saw_version" && "$saw_version" != "$STATE_VERSION" ]]; then
+      ST_STATE_LEGACY="state_version=$saw_version"
+    fi
+  fi
   return 0
 }
 
@@ -126,14 +179,15 @@ utm_state_save() {
   mkdir -p "$dir"
   tmp="$(mktemp "$file.XXXXXX")"
   {
+    printf 'state_version=%s\n' "$STATE_VERSION"
     if [[ -n "$ST_TEMPLATE_NAME" ]]; then
       printf 'template_name=%s\n' "$ST_TEMPLATE_NAME"
     fi
     if [[ -n "$ST_TEMPLATE_ID" ]]; then
       printf 'template_id=%s\n' "$ST_TEMPLATE_ID"
     fi
-    if [[ -n "$ST_TEMPLATE_PREPARED" ]]; then
-      printf 'template_prepared=%s\n' "$ST_TEMPLATE_PREPARED"
+    if [[ -n "$ST_TEMPLATE_BASELINE" ]]; then
+      printf 'template_baseline=%s\n' "$ST_TEMPLATE_BASELINE"
     fi
     if [[ -n "$ST_TEST_NAME" ]]; then
       printf 'test_name=%s\n' "$ST_TEST_NAME"
@@ -141,9 +195,32 @@ utm_state_save() {
     if [[ -n "$ST_TEST_ID" ]]; then
       printf 'test_id=%s\n' "$ST_TEST_ID"
     fi
+    if [[ -n "$ST_TEST_PROVISION" ]]; then
+      printf 'test_provision=%s\n' "$ST_TEST_PROVISION"
+    fi
   } >"$tmp"
   chmod 0600 "$tmp"
   mv -f "$tmp" "$file"
+}
+
+#shellcheck disable=SC2329
+utm_state_reject_legacy() {
+  [[ -z "$ST_STATE_LEGACY" ]] && return 0
+  print_error "${STATE_FILE:-the state file} records '$ST_STATE_LEGACY', which this version cannot read. The old workflow installed macOS from a hand-picked IPSW, booted the template by hand and flagged it prepared; that template is not a pristine baseline and is never reused. Delete ${STATE_FILE:-the state file} (and the VMs it names in UTM) and run 'create-template' again"
+  return 1
+}
+
+#shellcheck disable=SC2329
+utm_state_require_baseline() {
+  if [[ -z "$ST_TEMPLATE_ID" ]]; then
+    print_error "No template is recorded in ${STATE_FILE:-the state file}; run 'create-template' first"
+    return 1
+  fi
+  if [[ "$ST_TEMPLATE_BASELINE" != "installed" ]]; then
+    print_error "Template $ST_TEMPLATE_NAME ($ST_TEMPLATE_ID) is not recorded as an installed, never-booted baseline; nothing was changed"
+    return 1
+  fi
+  return 0
 }
 
 #shellcheck disable=SC2329
@@ -274,8 +351,9 @@ utm_install_progress_complete() {
 # 0 finished, 1 unreadable state, 2 stopped early, 3 still running.
 #shellcheck disable=SC2329
 utm_install_wait() {
-  local id="$1" label="$2" seconds="$3" attempts="$4"
+  local id="$1" label="$2" seconds="$3" attempts="$4" quiet_after="$5"
   local attempt=0 state installing="" progress="" saw_installing="false"
+  local last_progress="" reported_zero="false"
   while [[ "$attempt" -lt "$attempts" ]]; do
     if ! utm_automation install-state "$id"; then
       return 1
@@ -289,6 +367,13 @@ utm_install_wait() {
     progress="${state#*$'\t'}"
     if [[ "$installing" == "true" ]]; then
       saw_installing="true"
+      if [[ "$progress" != "$last_progress" ]]; then
+        print_status "$label $(utm_describe_vm "$id") install progress: $progress"
+        last_progress="$progress"
+      elif [[ "$reported_zero" == "false" && "$attempt" -ge "$quiet_after" ]]; then
+        reported_zero="true"
+        print_status "UTM still reports install progress $progress; it may be downloading the latest compatible Apple image, and progress can sit at 0 until that download finishes"
+      fi
       sleep "$seconds"
       attempt=$((attempt + 1))
       continue
