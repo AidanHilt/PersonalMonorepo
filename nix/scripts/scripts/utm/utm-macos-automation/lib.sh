@@ -218,17 +218,17 @@ on run argv
   tell application "UTM"
     set cfg to configuration of (first virtual machine whose id is targetId)
     set nets to (network interfaces of cfg)
+    set out to ""
+    repeat with nic in nets
+      set nicMode to (mode of nic as text)
+      set nicHost to ""
+      try
+        set nicHost to (host interface of nic as text)
+      end try
+      set out to out & nicMode & tab & nicHost & linefeed
+    end repeat
+    return out
   end tell
-  set out to ""
-  repeat with nic in nets
-    set nicMode to (mode of nic as text)
-    set nicHost to ""
-    try
-      set nicHost to (host interface of nic as text)
-    end try
-    set out to out & nicMode & tab & nicHost & linefeed
-  end repeat
-  return out
 end run
 APPLESCRIPT
     ;;

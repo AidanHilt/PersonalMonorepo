@@ -14,6 +14,8 @@ scenario_bridge_configuration() {
   e2e_assert_no_action route "an explicitly configured interface: the host's default route is not consulted"
   e2e_assert_action_records set-bridge $'ACTION set-bridge\nARG fixture-vm-1\nARG en7' "an explicitly configured interface: only the fresh clone is bridged, to en7"
   e2e_assert_output_contains "$out" "is bridged to en7" "an explicitly configured interface: the readback verified it"
+  e2e_script_has 'set host interface of nic to ifaceName' "an explicitly configured interface: the clone's interface is bridged by the name it was given"
+  e2e_script_utm_terms_inside_tell 'of nic|of cfg|of vm|with cfg' "an explicitly configured interface: the network configuration is only read and changed inside the UTM tell block"
 
   e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
   status="$(e2e_run "$out" $'p\n' -- run --branch utm-test)"

@@ -29,6 +29,24 @@ e2e_script_lacks() {
   return 0
 }
 
+# UTM's own dictionary terms -- a network interface's mode, its host interface,
+# the configuration record -- resolve only inside the tell block that tells
+# AppleScript whose dictionary to compile against, so a script that names them
+# outside it does not compile at all.
+e2e_script_utm_terms_inside_tell() {
+  local pattern="$1" label="$2" offenders
+  offenders="$(awk -v pattern="$pattern" '
+    /^[[:space:]]*tell application "UTM"$/ { inTell = 1; next }
+    /^[[:space:]]*end tell$/ { inTell = 0; next }
+    !inTell && $0 ~ pattern { print }
+  ' "$E2E_SCRIPT_LOG")"
+  if [[ -n "$offenders" ]]; then
+    e2e_fail "$label: UTM's dictionary terms are used outside the UTM tell block:
+$offenders"
+  fi
+  return 0
+}
+
 VMS_TEMPLATE=$'tmpl-1\tutm-macos-template\tstopped'
 VMS_WITH_TEST=$'tmpl-1\tutm-macos-template\tstopped\ntest-1\tutm-macos-test\tstarted'
 STATE_BASELINE=$'state_version=2\ntemplate_name=utm-macos-template\ntemplate_id=tmpl-1\ntemplate_baseline=installed'
