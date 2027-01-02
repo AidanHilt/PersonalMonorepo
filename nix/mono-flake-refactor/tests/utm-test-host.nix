@@ -35,6 +35,8 @@ let
     (package.pname or null) == "utm-test-finish" || (package.name or null) == "utm-test-finish";
 
   managedEtc = builtins.attrNames hostConfig.environment.etc;
+
+  caskNames = map (cask: cask.name or cask) hostConfig.homebrew.casks;
 in
 {
   problems =
@@ -58,6 +60,14 @@ in
     )
     ++ check "Home Manager state version" "25.05" homeManagerUser.home.stateVersion
     ++ check "zsh is configured" true homeManagerUser.programs.zsh.enable
+    ++ check "the test host omits the disabled dupeguru cask" false (lib.elem "dupeguru" caskNames)
+    ++ check "the test host keeps the casks declared around it" true (
+      lib.all (name: lib.elem name caskNames) [
+        "crystalfetch"
+        "remanager"
+        "utm"
+      ]
+    )
     ++ check "firefox is configured" true homeManagerUser.programs.firefox.enable
     ++ check "vim is configured" true homeManagerUser.programs.vim.enable
     ++ check "vscode is configured" true homeManagerUser.programs.vscode.enable
@@ -93,6 +103,7 @@ in
     "home-manager"
     "system-packages"
     "ssh-access"
+    "casks"
     "finish-wrapper"
   ];
 }

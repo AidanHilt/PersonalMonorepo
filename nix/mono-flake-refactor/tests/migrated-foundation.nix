@@ -35,6 +35,8 @@ let
     homeModuleProbe
     ;
 
+  caskNames = config: map (cask: cask.name or cask) config.homebrew.casks;
+
   nixosDefaults = mkNixos {
     modules = nixosSharedRoles ++ [
       { machine.identity.username = "fixture-user"; }
@@ -174,6 +176,32 @@ let
         machine.identity.username = "fixture-user";
         roles.darwinUniversal.enable = false;
       }
+    ];
+  };
+
+  darwinLegacyPersonal = mkDarwin {
+    modules = [
+      (
+        {
+          inputs,
+          globals,
+          lib,
+          pkgs,
+          ...
+        }:
+        import (root + "/modules/roles/darwin/personal.nix") {
+          inherit
+            inputs
+            globals
+            lib
+            pkgs
+            ;
+          machine-config = {
+            userBase = "/Users";
+            username = "fixture-user";
+          };
+        }
+      )
     ];
   };
 in
@@ -416,6 +444,9 @@ in
         "pi"
       ] darwinFoundation.config.users.groups.pi.members)
       (check "the Darwin sandbox group keeps its gid" 10001 darwinFoundation.config.users.groups.pi.gid)
+      (check "the personal flavor omits the disabled dupeguru cask" false (
+        lib.elem "dupeguru" (caskNames darwinFoundation.config)
+      ))
       (check "the personal and work casks both merge in" true (
         lib.any (cask: cask.name == "discord") darwinFoundation.config.homebrew.casks
         && lib.any (cask: cask.name == "slack") darwinFoundation.config.homebrew.casks
@@ -474,6 +505,18 @@ in
         lib.elem "fixture-user" darwinOptOut.config.users.knownUsers
       ))
     ]
+    ++ case "darwin-legacy-personal-casks" [
+      (check "the legacy personal flavor omits the disabled dupeguru cask" false (
+        lib.elem "dupeguru" (caskNames darwinLegacyPersonal.config)
+      ))
+      (check "the legacy personal flavor keeps the casks declared around it" true (
+        lib.all (name: lib.elem name (caskNames darwinLegacyPersonal.config)) [
+          "crystalfetch"
+          "remanager"
+          "utm"
+        ]
+      ))
+    ]
     ++ (import ./migrated-foundation-optout.nix {
       inherit
         lib
@@ -497,6 +540,7 @@ in
     "home-manager-wiring"
     "darwin-foundation"
     "darwin-platform-opt-out"
+    "darwin-legacy-personal-casks"
     "bootstrap-image"
   ];
 }
