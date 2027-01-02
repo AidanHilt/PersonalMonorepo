@@ -124,15 +124,24 @@ and never retried; the clone is destroyed instead.
 
 `run` then registers a private per-run shared directory with the clone as its
 only shared directory, writes the fixed guest bootstrap and the repository's
-two admin public keys into it, types a single `bash '<share>/bootstrap.sh'` into
-the guest's GUI Terminal through UTM's input commands, and waits for the guest
-to publish its own ssh-ed25519 host public key back through that share. SSH
-trusts exactly that key: `StrictHostKeyChecking=yes` against a per-run
-`known_hosts` holding one pinned address, with no `ssh-keyscan`, no fingerprint
-prompt and no fallback — and no private key or password ever placed in the
-shared directory. No password, private key or host fact is printed, so the
-output is safe to keep in a host-command `.out`. The monitor speaks its stages
-with `say`, using Daniel when that voice is installed.
+two admin public keys into it, and — once UTM reports the guest's address —
+opens a bare TCP connection to port 22 there, which is what asks a
+socket-activated `sshd` to create its host key. That scan sends no data,
+authenticates nothing, and no address, banner or key is trusted from it. A
+socket that never accepts is reported after a bounded number of attempts and
+the run stops before anything is typed. It then waits 60 seconds once, a fixed
+delay that says nothing about whether the guest's desktop is ready, types a
+single `bash '<share>/bootstrap.sh'` into the guest's GUI Terminal through
+UTM's input commands, and waits for the guest to publish its own ssh-ed25519
+host public key back through that share. The guest side of that wait is bounded
+too: the bootstrap polls its own `/etc/ssh/ssh_host_ed25519_key.pub` for a
+minute before it reports `failed-no-host-key`. SSH trusts exactly that key:
+`StrictHostKeyChecking=yes` against a per-run `known_hosts` holding one pinned
+address, with no `ssh-keyscan`, no fingerprint prompt and no fallback — and no
+private key or password ever placed in the shared directory. No password,
+private key or host fact is printed, so the output is safe to keep in a
+host-command `.out`. The monitor speaks its stages with `say`, using Daniel
+when that voice is installed.
 
 Monitoring is bounded by a real wall clock: `--monitor-timeout-seconds` (default
 14400) is a deadline that also covers time spent inside `ssh`, each connection

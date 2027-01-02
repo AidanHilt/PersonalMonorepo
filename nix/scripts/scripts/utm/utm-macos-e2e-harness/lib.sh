@@ -19,6 +19,8 @@ E2E_SSH_LAST="${E2E_SSH_LAST:-}"
 E2E_STATE_DIR="${E2E_STATE_DIR:-}"
 E2E_STATE_FILE="${E2E_STATE_FILE:-}"
 E2E_SHARE_ROOT="${E2E_SHARE_ROOT:-}"
+E2E_PROBE_COUNTER="${E2E_PROBE_COUNTER:-}"
+E2E_GUEST_COUNTER="${E2E_GUEST_COUNTER:-}"
 E2E_TIMEOUT="${E2E_TIMEOUT:-}"
 E2E_RUN_LIMIT_SECONDS="${E2E_RUN_LIMIT_SECONDS:-60}"
 E2E_RUN_CWD="${E2E_RUN_CWD:-}"
@@ -306,6 +308,8 @@ e2e_init() {
   E2E_STATE_DIR="$E2E_ROOT/state"
   E2E_STATE_FILE="$E2E_STATE_DIR/state"
   E2E_SHARE_ROOT="$E2E_ROOT/share-root"
+  E2E_PROBE_COUNTER="$E2E_ROOT/probe-counter"
+  E2E_GUEST_COUNTER="$E2E_ROOT/guest-counter"
   trap e2e_cleanup EXIT
   mkdir -p "$E2E_STATE_DIR" "$E2E_SHARE_ROOT"
   chmod 700 "$E2E_SHARE_ROOT"
@@ -313,15 +317,21 @@ e2e_init() {
   e2e_stub utmctl "$SCRIPT_SOURCE_DIR/utmctl-mock"
   e2e_stub ssh "$SCRIPT_SOURCE_DIR/ssh-mock"
   e2e_stub say "$SCRIPT_SOURCE_DIR/say-mock"
+  e2e_stub probe "$SCRIPT_SOURCE_DIR/probe-mock"
   cp -- "$SCRIPT_SOURCE_DIR/guest-mock" "$E2E_ROOT/guest-mock"
   export UTM_MACOS_E2E_OSASCRIPT="$E2E_ROOT/osascript"
   export UTM_MACOS_UTMCTL="$E2E_ROOT/utmctl"
   export UTM_MACOS_E2E_SSH="$E2E_ROOT/ssh"
   export UTM_MACOS_E2E_SAY="$E2E_ROOT/say"
+  export UTM_MACOS_E2E_PROBE="$E2E_ROOT/probe"
   export UTM_MACOS_E2E_STATE_DIR="$E2E_STATE_DIR"
   export UTM_MACOS_E2E_SHARE_ROOT="$E2E_SHARE_ROOT"
   export UTM_MACOS_E2E_GUEST_SHARE_ROOT="/Volumes/My Shared Files"
   export UTM_MACOS_E2E_SETTLE_SECONDS=0
+  export UTM_MACOS_E2E_GUI_SETTLE_SECONDS=0
+  export UTM_MACOS_E2E_PROBE_POLL_SECONDS=0
+  export UTM_MACOS_E2E_PROBE_POLL_ATTEMPTS=2
+  export UTM_MACOS_E2E_PROBE_CONNECT_SECONDS=1
   export UTM_MACOS_E2E_KEY_POLL_SECONDS=0
   export UTM_MACOS_E2E_KEY_POLL_ATTEMPTS=2
   export UTM_MACOS_E2E_IP_POLL_SECONDS=0
@@ -340,6 +350,8 @@ e2e_init() {
   export FAKE_SAY_LOG="$E2E_SAY_LOG"
   export FAKE_SSH_SEQUENCE_FILE="$E2E_SSH_SEQ"
   export FAKE_SSH_LAST_FILE="$E2E_SSH_LAST"
+  export FAKE_UTM_PROBE_COUNTER_FILE="$E2E_PROBE_COUNTER"
+  export FAKE_UTM_GUEST_COUNTER_FILE="$E2E_GUEST_COUNTER"
   export FAKE_UTM_GUEST_SCRIPT="$E2E_ROOT/guest-mock"
   export FAKE_UTM_ARCH="arm64"
   export FAKE_UTM_CPUS="8"
@@ -360,6 +372,8 @@ e2e_fixture() {
   : >"$E2E_STDIN"
   : >"$E2E_SAY_LOG"
   : >"$E2E_SSH_SEQ"
+  : >"$E2E_PROBE_COUNTER"
+  : >"$E2E_GUEST_COUNTER"
   rm -f "$E2E_SSH_LAST" "$E2E_STATE_FILE"
   rm -rf "${E2E_SHARE_ROOT:?}"/*
   if [[ -n "$vms" ]]; then printf '%s\n' "$vms" >"$E2E_VMS"; fi

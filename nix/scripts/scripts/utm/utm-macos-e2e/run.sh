@@ -21,6 +21,10 @@ readonly STATE_DIR="${UTM_MACOS_E2E_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/st
 readonly STATE_FILE="${STATE_DIR}/state"
 readonly RUN_LOG_DIR="${STATE_DIR}/runs"
 readonly PROVISION_SETTLE_SECONDS="${UTM_MACOS_E2E_SETTLE_SECONDS:-3}"
+readonly GUI_SETTLE_SECONDS="${UTM_MACOS_E2E_GUI_SETTLE_SECONDS:-60}"
+readonly PROBE_POLL_SECONDS="${UTM_MACOS_E2E_PROBE_POLL_SECONDS:-5}"
+readonly PROBE_POLL_ATTEMPTS="${UTM_MACOS_E2E_PROBE_POLL_ATTEMPTS:-12}"
+readonly PROBE_CONNECT_SECONDS="${UTM_MACOS_E2E_PROBE_CONNECT_SECONDS:-3}"
 readonly KEY_POLL_SECONDS="${UTM_MACOS_E2E_KEY_POLL_SECONDS:-5}"
 readonly KEY_POLL_ATTEMPTS="${UTM_MACOS_E2E_KEY_POLL_ATTEMPTS:-120}"
 readonly IP_POLL_SECONDS="${UTM_MACOS_E2E_IP_POLL_SECONDS:-5}"
@@ -42,11 +46,12 @@ GUEST_IP=""
 GUEST_KEY=""
 RUN_LOG=""
 MONITOR_SSH="${UTM_MACOS_E2E_SSH:-/usr/bin/ssh}"
+PROBE_TOOL="${UTM_MACOS_E2E_PROBE:-/usr/bin/nc}"
 MONITOR_SAY="${UTM_MACOS_E2E_SAY:-/usr/bin/say}"
 MONITOR_POLL_SECONDS="${UTM_MACOS_E2E_MONITOR_POLL_SECONDS:-15}"
 MONITOR_TIMEOUT_SECONDS="${UTM_MACOS_E2E_MONITOR_TIMEOUT_SECONDS:-14400}"
 
-args_description "Run one end-to-end disposable macOS test of this repository's Darwin bootstrap. 'run' clones the never-booted UTM template, registers a fresh private per-run shared directory with that clone, provisions the clone's first boot with utmctl (auto-login and Remote Login for user 'test'), types a fixed bootstrap into the guest's GUI Terminal, and then monitors the run over SSH that trusts only the guest's own host key, read from the per-run share. 'status' prints the tail of a run's host log. 'cleanup' removes a finished run's shared directory. Needs macOS 27 or newer on the host and UTM 5.0.9 or newer. The guest prompts stay interactive; nothing here answers them for you, and no password or private key is ever stored, logged or shared."
+args_description "Run one end-to-end disposable macOS test of this repository's Darwin bootstrap. 'run' clones the never-booted UTM template, registers a fresh private per-run shared directory with that clone, provisions the clone's first boot with utmctl (auto-login and Remote Login for user 'test'), asks the guest's sshd for its host key with a bare TCP connection to port 22, waits 60 seconds once, types a fixed bootstrap into the guest's GUI Terminal, and then monitors the run over SSH that trusts only the guest's own host key, read from the per-run share. 'status' prints the tail of a run's host log. 'cleanup' removes a finished run's shared directory. Needs macOS 27 or newer on the host and UTM 5.0.9 or newer. The guest prompts stay interactive; nothing here answers them for you, and no password or private key is ever stored, logged or shared."
 args_example "$(basename "$0") run --branch utm-test"
 args_example "$(basename "$0") status --run-id utm-20250101T000000Z"
 args_example "$(basename "$0") cleanup --share-dir /var/folders/xy/T/utm-macos-e2e.abc123"
@@ -151,6 +156,31 @@ ensure_fresh_clone() {
   return 0
 }
 
+# Waits, boundedly, for the guest to accept a TCP connection on port 22. A
+# socket-activated sshd only creates its host key when something connects, and
+# this scan is that connection; nothing is authenticated, read or trusted.
+wait_for_guest_ssh_socket() {
+  local attempt=0 rc=0
+  while [[ "$attempt" -lt "$PROBE_POLL_ATTEMPTS" ]]; do
+    rc=0
+    utm_vm_tcp_probe "$PROBE_TOOL" "$GUEST_IP" 22 "$PROBE_CONNECT_SECONDS" || rc=$?
+    case "$rc" in
+    0)
+      utm_monitor_log "The guest at $GUEST_IP accepted a TCP connection on port 22 after $((attempt + 1)) attempt(s); that bare scan is what asks a socket-activated sshd for a host key, and nothing was authenticated or trusted from it"
+      return 0
+      ;;
+    2) return 1 ;;
+    esac
+    if [[ "$attempt" -eq 0 ]]; then
+      utm_monitor_log "Waiting for the guest at $GUEST_IP to accept a TCP connection on port 22, so its sshd creates the host key this run verifies"
+    fi
+    sleep "$PROBE_POLL_SECONDS"
+    attempt=$((attempt + 1))
+  done
+  utm_monitor_log_error "The guest at $GUEST_IP never accepted a TCP connection on port 22 in $PROBE_POLL_ATTEMPTS attempt(s), so its sshd has no host key to verify and SSH could only fail; no guest keystroke was typed, and host-key verification is never weakened to work around it"
+  return 1
+}
+
 wait_for_guest_key() {
   local file="$SHARE_DIR/guest-host-key.out" tmp="$SHARE_DIR/$SHARE_GUEST_KEY_TMP" attempt=0 rc=0
   local phase="" saw_phase="false" saw_activity="false"
@@ -207,6 +237,12 @@ cmd_run() {
   fi
   valid_identifier "$RUN_ID" || fail "Invalid run id '$RUN_ID': use 1-64 characters of A-Za-z0-9._-"
   require_seconds "$PROVISION_SETTLE_SECONDS" "The provision settle time"
+  require_seconds "$GUI_SETTLE_SECONDS" "The pre-GUI settle time"
+  require_seconds "$PROBE_POLL_SECONDS" "The TCP probe poll interval"
+  require_positive_seconds "$PROBE_CONNECT_SECONDS" "The TCP probe connect timeout"
+  if ! utm_require_positive_integer "$PROBE_POLL_ATTEMPTS" "The TCP probe attempt count"; then
+    exit 1
+  fi
   require_seconds "$KEY_POLL_SECONDS" "The host-key poll interval"
   require_seconds "$IP_POLL_SECONDS" "The address poll interval"
   require_seconds "$STOP_POLL_SECONDS" "The stop poll interval"
@@ -253,6 +289,11 @@ cmd_run() {
     exit 1
   }
   utm_monitor_log "UTM reports the guest endpoint $GUEST_IP"
+  wait_for_guest_ssh_socket || exit 1
+  utm_monitor_log "Waiting $GUI_SETTLE_SECONDS seconds once before the first guest keystroke: the guest's desktop cannot be detected from here, so this fixed delay is not evidence that it is ready"
+  if [[ "$GUI_SETTLE_SECONDS" -gt 0 ]]; then
+    sleep "$GUI_SETTLE_SECONDS"
+  fi
   local command_to_type=""
   command_to_type="$(cat "$SHARE_DIR/bootstrap-command")" || fail "The shared directory carries no bootstrap command"
   utm_guest_open_terminal "$ST_TEST_ID" "$PROVISION_SETTLE_SECONDS" || fail "The guest Terminal could not be opened through UTM's input commands"

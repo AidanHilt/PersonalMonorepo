@@ -152,10 +152,28 @@ deletes anything.
 ## What the guest does after the first boot
 
 `provision-vm` only boots the clone. Everything after that is `utm-macos-e2e`:
-it registers a private per-run shared directory with the clone, types a fixed
-bootstrap into the guest's GUI Terminal through UTM's input commands, and
-monitors the run over SSH that trusts only the guest's own host public key read
-back through that share.
+it registers a private per-run shared directory with the clone, waits for UTM
+to report the clone's address, opens a bare TCP connection to port 22 on that
+address, waits 60 seconds once, types a fixed bootstrap into the guest's GUI
+Terminal through UTM's input commands, and monitors the run over SSH that
+trusts only the guest's own host public key read back through that share.
+
+The TCP connection is not SSH and is not a readiness test. A socket-activated
+`sshd` only creates its host key when something connects, so that one scan —
+no data sent, nothing authenticated, no banner read — is what asks for the key;
+no address, banner or key is trusted from it. A port that never accepts is
+reported after a bounded number of attempts and the run stops before typing
+anything, because SSH could only fail from there. The 60-second wait that
+follows is a fixed delay, logged as one: the guest's desktop cannot be detected
+from the host, so it is not evidence that the desktop, or anything else in the
+guest, is ready. The shorter settle between the individual GUI actions
+(3 seconds) is a separate setting and is unchanged.
+
+The guest's own side of that handshake is bounded too: the bootstrap polls
+`/etc/ssh/ssh_host_ed25519_key.pub` for a minute before it writes
+`failed-no-host-key`, so a key that appears a moment after the keystrokes is
+still published through the share, while a missing or unreadable key still
+fails the run explicitly.
 
 The share is created and registered by its **physical** path: repeated and
 trailing separators and `.` and `..` components are collapsed and symlinked

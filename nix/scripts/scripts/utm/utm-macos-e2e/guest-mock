@@ -1,6 +1,8 @@
 # Simulates the guest's side of one input event: publishing, or refusing to
 # publish, its ssh-ed25519 host public key through the per-run shared
-# directory. FAKE_UTM_GUEST_MODE selects the behaviour.
+# directory. FAKE_UTM_GUEST_MODE selects the behaviour; 'delayed' publishes only
+# from FAKE_UTM_GUEST_DELAY_EVENTS input events onward, counted in
+# FAKE_UTM_GUEST_COUNTER_FILE.
 set -o pipefail
 
 share="${1:-}"
@@ -12,8 +14,7 @@ if [[ -z "$share" || ! -d "$share" ]]; then
   exit 1
 fi
 
-case "$mode" in
-write)
+publish() {
   if [[ -f "$share/guest-host-key.out" ]]; then
     exit 0
   fi
@@ -22,6 +23,30 @@ write)
     printf '%s\n' "$key"
   } >"$share/guest-host-key.tmp" || exit 1
   mv -f "$share/guest-host-key.tmp" "$share/guest-host-key.out" || exit 1
+}
+
+count=0
+count_event() {
+  if [[ -n "${FAKE_UTM_GUEST_COUNTER_FILE:-}" && -s "${FAKE_UTM_GUEST_COUNTER_FILE}" ]]; then
+    read -r count <"${FAKE_UTM_GUEST_COUNTER_FILE}"
+  fi
+  count=$((count + 1))
+  if [[ -n "${FAKE_UTM_GUEST_COUNTER_FILE:-}" ]]; then
+    printf '%s\n' "$count" >"${FAKE_UTM_GUEST_COUNTER_FILE}"
+  fi
+  return 0
+}
+
+case "$mode" in
+write)
+  publish
+  ;;
+delayed)
+  count_event
+  if [[ "$count" -lt "${FAKE_UTM_GUEST_DELAY_EVENTS:-3}" ]]; then
+    exit 0
+  fi
+  publish
   ;;
 stale)
   printf 'run_id=some-other-run\nclone=stale-clone\n%s\n' "$key" >"$share/guest-host-key.out"

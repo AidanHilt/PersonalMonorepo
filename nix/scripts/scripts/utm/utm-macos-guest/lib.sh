@@ -117,11 +117,18 @@ while IFS= read -r key; do
 done <"$share/authorized-keys.pub"
 say_log "authorized_keys: added $added key(s); existing entries untouched"
 host_key="/etc/ssh/ssh_host_ed25519_key.pub"
-if [ ! -f "$host_key" ] || [ ! -r "$host_key" ]; then
-  phase failed-no-host-key
-  say_log "no readable $host_key; Remote Login did not create an Ed25519 host key"
-  exit 1
-fi
+host_key_checks=60
+host_key_check_seconds=1
+host_key_check=0
+while [ ! -f "$host_key" ] || [ ! -r "$host_key" ]; do
+  if [ "$host_key_check" -ge "$host_key_checks" ]; then
+    phase failed-no-host-key
+    say_log "no readable $host_key after $host_key_checks checks over $host_key_check_seconds second(s) each; Remote Login did not create an Ed25519 host key"
+    exit 1
+  fi
+  host_key_check=$((host_key_check + 1))
+  sleep "$host_key_check_seconds"
+done
 host_line="$(head -n 1 "$host_key")"
 case "$host_line" in
 ssh-ed25519\ AAAA*) ;;

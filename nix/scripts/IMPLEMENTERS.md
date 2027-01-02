@@ -1359,18 +1359,40 @@ scheduler and the summary. The user-facing contract is
 
 ## The UTM macOS test VM (`utm-macos-*`)
 
-Six libs and two runnable leaves under `scripts/utm/`, plus one harness lib per
-leaf. The user-facing contract is [README.md](README.md#a-throwaway-macos-test-vm)
+Ten libs and two runnable leaves under `scripts/utm/`: the implementation libs,
+plus the harness libs the two leaves' `test.sh` include (the end-to-end leaf
+keeps extra scenarios in `utm-macos-e2e-share-cases` and
+`utm-macos-e2e-readiness-cases`). The user-facing contract is
+[README.md](README.md#a-throwaway-macos-test-vm)
 and the leaf README beside `utm-macos-test/run.sh`; what matters when changing
 them:
 
 - **Every lib is `#include`d, never sourced, and nothing in a lib exits.**
   `utm-macos-automation` is one AppleScript snippet per action (tagged in its
   first line, which the fixture `osascript` dispatches on), `utm-macos-test-support`
-  the state file, host facts and ownership checks, `utm-macos-lifecycle` start
-  and IPv4 readback, `utm-macos-guest` first-boot provisioning plus the
-  keystrokes that run the bootstrap, `utm-macos-share` the per-run shared
-  directory, and `utm-macos-monitor` the SSH monitor.
+  the state file, host facts and ownership checks, `utm-macos-lifecycle` start,
+  IPv4 readback and the bare TCP probe of the guest's sshd socket,
+  `utm-macos-guest` first-boot provisioning plus the keystrokes that run the
+  bootstrap, `utm-macos-share` the per-run shared directory, and
+  `utm-macos-monitor` the SSH monitor.
+- **The guest's host key is asked for, not assumed, and never taken from the
+  network.** A socket-activated `sshd` creates its host key only when something
+  connects, so the run opens a bare TCP connection to port 22 on the address UTM
+  reported (`utm_vm_tcp_probe`: scan mode, a bounded connect timeout, a bounded
+  number of attempts) before it types anything. That scan carries no data and
+  authenticates nothing, and the probe tool is an absolute path with
+  `UTM_MACOS_E2E_PROBE` overriding it only so the harness can run without a
+  network. Trust stays where it was: the key is read from the private per-run
+  share and pinned with `StrictHostKeyChecking=yes`. The guest bootstrap polls
+  `/etc/ssh/ssh_host_ed25519_key.pub` for a bounded minute before it reports
+  `failed-no-host-key`, and missing or unreadable must still end in that phase.
+- **The wait before the guest's GUI is one fixed delay, not a readiness test.**
+  `UTM_MACOS_E2E_GUI_SETTLE_SECONDS` (default 60) is slept once, after the probe
+  and before the first keystroke, and the log line says it is not evidence that
+  the desktop is ready; the per-action settle
+  (`UTM_MACOS_E2E_SETTLE_SECONDS`, default 3) is a separate setting and stays in
+  force between the GUI actions. Both are whole seconds and validated, and
+  neither may grow into a readiness claim without an actual detector.
 - **The monitor's bounds are wall-clock, and a change must keep them so.**
   `utm_monitor_wait` sets `MONITOR_DEADLINE` from `SECONDS`, re-checks it round
   every probe, shortens each sleep to the remaining budget, and hands `ssh` a

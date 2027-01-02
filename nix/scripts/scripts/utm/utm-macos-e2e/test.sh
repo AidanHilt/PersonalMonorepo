@@ -1,11 +1,13 @@
 #!/bin/bash
-# Harness for utm-macos-e2e: the fixture osascript, utmctl, ssh and say below
-# are the only external tools it talks to, and the only source of host facts.
+# Harness for utm-macos-e2e: the fixture osascript, utmctl, ssh, say and probe
+# below are the only external tools it talks to, and the only source of host
+# facts.
 
 set -uo pipefail
 
 #include utm-macos-e2e-harness
 #include utm-macos-e2e-share-cases
+#include utm-macos-e2e-readiness-cases
 
 readonly E2E_TIMEOUT="${PKG_coreutils}/bin/timeout"
 
@@ -193,7 +195,7 @@ scenario_happy_path() {
   e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
   status="$(e2e_run "$out" $'GuestPass-77\n' -- run --branch utm-test --run-id run-1 --keep-share)"
   e2e_assert_status "$status" 0 "run"
-  e2e_assert_actions $'host-info\nutm-version\nlist-vms\nvm-status\nduplicate\nlist-vms\nvm-status\nset-share\nquery-share\nutmctl-start\nvm-status\nquery-ip\nshow-window\ninput-command-space\ninput-keystroke\ninput-scan-code\ninput-keystroke\ninput-scan-code\nssh\nssh\nssh' "run: the whole sequence in order"
+  e2e_assert_actions $'host-info\nutm-version\nlist-vms\nvm-status\nduplicate\nlist-vms\nvm-status\nset-share\nquery-share\nutmctl-start\nvm-status\nquery-ip\ntcp-probe\nshow-window\ninput-command-space\ninput-keystroke\ninput-scan-code\ninput-keystroke\ninput-scan-code\nssh\nssh\nssh' "run: the whole sequence in order"
   e2e_assert_arg "fixture-vm-1" "run: the clone id is the only id driven"
   e2e_assert_no_arg "--ipsw-path" "run: no restore image is ever selected"
   e2e_assert_arg "--provision-password-stdin" "run: the password arrives on stdin"
@@ -213,6 +215,7 @@ scenario_happy_path() {
   e2e_script_has 'input scan code of vm codes codeList' "run: scan codes go through the dictionary's own command"
   e2e_assert_action_records input-command-space $'ACTION input-command-space\nARG fixture-vm-1' "run: Command-space is one dedicated action on the clone and nothing else"
   e2e_assert_action_records input-scan-code $'ACTION input-scan-code\nARG fixture-vm-1\nARG 28\nARG 156\n\nACTION input-scan-code\nARG fixture-vm-1\nARG 28\nARG 156' "run: both Returns are pressed and released in one call each"
+  e2e_assert_action_records tcp-probe $'ACTION tcp-probe\nARG -z\nARG -w\nARG 1\nARG 192.168.64.2\nARG 22' "run: the guest endpoint is probed once over bare TCP on port 22"
   e2e_assert_no_arg "91" "run: no raw Left Command scan code is sent"
   e2e_assert_no_arg "57" "run: no raw Space scan code is sent"
   e2e_script_has 'activate' "run: UTM is activated for the guest display"
@@ -244,6 +247,16 @@ scenario_happy_path() {
   fi
   if grep -q -F "BEGIN OPENSSH $pk_mid $pk_last" "$share/bootstrap.sh"; then
     e2e_fail "run: the guest bootstrap carries private key material"
+  fi
+  if ! grep -q -F "host_key_checks=" "$share/bootstrap.sh" || ! grep -q -F 'while [ ! -f ' "$share/bootstrap.sh"; then
+    e2e_fail "run: the guest bootstrap does not wait boundedly for the guest's host key"
+  else
+    local wait_line phase_line
+    wait_line="$(grep -n -F "host_key_checks=" "$share/bootstrap.sh" | cut -d: -f1)"
+    phase_line="$(grep -n -F "phase failed-no-host-key" "$share/bootstrap.sh" | cut -d: -f1)"
+    if [[ -z "$wait_line" || -z "$phase_line" || "$wait_line" -ge "$phase_line" ]]; then
+      e2e_fail "run: the guest bootstrap reports a missing host key before waiting for one"
+    fi
   fi
   e2e_assert_arg "StrictHostKeyChecking=yes" "run: SSH host keys are strictly checked"
   e2e_assert_no_arg "StrictHostKeyChecking=no" "run: SSH host checking is never disabled"
@@ -352,7 +365,7 @@ scenario_recreate_and_status() {
   e2e_fixture "$VMS_WITH_TEST" "$STATE_WITH_TEST" "$SSH_OK"
   status="$(e2e_run "$out" $'y\np\n' -- run --branch utm-test --run-id run-2)"
   e2e_assert_status "$status" 0 "recreate accepted"
-  e2e_assert_actions $'host-info\nutm-version\nlist-vms\nvm-status\nstop\nvm-status\ndelete\nlist-vms\nlist-vms\nvm-status\nduplicate\nlist-vms\nvm-status\nset-share\nquery-share\nutmctl-start\nvm-status\nquery-ip\nshow-window\ninput-command-space\ninput-keystroke\ninput-scan-code\ninput-keystroke\ninput-scan-code\nssh\nssh\nssh' "recreate accepted: one fresh clone is provisioned"
+  e2e_assert_actions $'host-info\nutm-version\nlist-vms\nvm-status\nstop\nvm-status\ndelete\nlist-vms\nlist-vms\nvm-status\nduplicate\nlist-vms\nvm-status\nset-share\nquery-share\nutmctl-start\nvm-status\nquery-ip\ntcp-probe\nshow-window\ninput-command-space\ninput-keystroke\ninput-scan-code\ninput-keystroke\ninput-scan-code\nssh\nssh\nssh' "recreate accepted: one fresh clone is provisioned"
 
   e2e_fixture "" "$STATE_BASELINE" "$SSH_OK"
   mkdir -p "$E2E_STATE_DIR/runs"
@@ -470,6 +483,7 @@ scenario_guest_input_and_share_readback
 scenario_command_space_refused
 scenario_share_readback_identity
 scenario_share_root_restrictions
+scenario_probe_and_gui_wait
 scenario_monitor_outcomes
 scenario_recreate_and_status
 scenario_clone_identification
