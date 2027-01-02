@@ -27,7 +27,17 @@ It **never** touches per-cluster pins under
 
 After rewriting flake inputs, it runs `nix flake update <inputs>` in every
 affected flake directory, updating only the PersonalMonorepo input(s) in
-that directory's `flake.lock` so unrelated inputs don't drift.
+that directory's `flake.lock` so unrelated inputs don't drift. Only a flake
+whose own `flake.nix` carried a rewritten ref is visited, so a flake that
+consumes the monorepo through a relative path input needs no lock step.
+
+The generic GitHub-URL rewrite is kept for the consumers that still name
+the monorepo that way: the `nix/agentic-ai-stack` and `nix/terraform` flake
+inputs, and the strings in `nix/mono-flake`'s own modules and update
+helper. The `personalMonorepoBranch` global in `nix/mono-flake/flake.nix`
+is separate from those inputs -- comin's gitops updater and the staging
+manifests read it -- so it keeps being rewritten however the mono-flake
+pins the monorepo.
 
 ## Usage
 

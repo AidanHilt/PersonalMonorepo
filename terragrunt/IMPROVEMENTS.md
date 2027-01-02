@@ -112,12 +112,13 @@ different architecture, or placed at a different depth than
 `terragrunt/<cluster>/<module>/`, isn't supported without editing
 `root.hcl` itself.
 
-## `nix/terraform`'s `personalMonorepo` pin
+## Generated Terraform follows the working tree, so a plan has no pin to compare against
 
-Out of scope to change here, but worth tracking: `nix/terraform`'s
-`personalMonorepo` flake input is pinned to a branch named for this
-terragrunt work (`project-rockhard/pki`) — see
-[nix/terraform/IMPLEMENTERS.md](../nix/terraform/IMPLEMENTERS.md)'s
-Gotchas and [nix/terraform/IMPROVEMENTS.md](../nix/terraform/IMPROVEMENTS.md).
-That pin is expected to need to change once the terragrunt-side work
-referenced by the branch name lands.
+`nix/terraform`'s `personalMonorepo` input is `path:../..`, so the config
+`root.hcl` regenerates on every invocation reflects whatever the checkout
+contains, uncommitted edits included — see
+[nix/terraform/IMPROVEMENTS.md](../nix/terraform/IMPROVEMENTS.md). Nothing
+here compares the generated resource set with a previous run, so a reviewed
+`plan` is the only record of what an `apply` will change; a module whose
+generated output changes silently (a chart value edit, a `functions/`
+manifest edit) only shows up there.

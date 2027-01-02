@@ -169,6 +169,41 @@ directory's `default.nix` installs it beside `acknowledgments.mjs` in the
 bundle, and the extension reads an optional per-persona copy from
 `PI_CODING_AGENT_DIR` over it.
 
+## `pi-sound-notify-custom` (fixed `system-ping` alert)
+
+`@john95ac/pi-sound-notify-custom` (1.0.2) is a sound extension: it registers
+`sound_play`/`sound_list`/`sound_config`/`sound_album_select`, five `/sound-*`
+commands and a handler for all 29 pi events, and plays `.wav` files from
+`os.homedir()/.pi/agent/sound`. Its `postinstall` (`scripts/setup-sounds.js`)
+would copy a populated `sounds.json` and the `Basic` album into that directory
+on a hand-managed `npm install`; the Nix build ignores install scripts, so here
+it does nothing, and the launcher's silent default (written only when the file
+is absent) is what a fresh host gets.
+
+`patches/pi-sound-notify-custom/` adds ONE branch to `sound_play`: when `file`
+is exactly `system-ping`, the tool returns
+`systemAlertToolResult(await playSystemAlert({ env: process.env }))` from
+`system-alert.mjs` (written beside `index.ts`) instead of resolving a path
+under the sound directory. Everything else — the required `file` string in the
+schema, every other filename, the other tools, the commands and the event
+handlers — is untouched.
+
+`system-alert.mjs` is the client for the host-side `sound-alert-helper`: on
+macOS it sends one `{token}` line to `PI_SOUND_ALERT_SOCKET`, bounded by a 10s
+timeout and a 512-byte reply limit, and never spawns anything itself (a
+sandboxed `afplay` would be silent as `pi`, so there is no fallback path); on
+Linux it writes a single BEL only when the caller has an interactive terminal;
+everywhere else, and without the helper's environment, it reports unavailable.
+The `sound-alert-module` check runs its tests and pins both the patched bundle
+text and the absence of a sandboxed player, `sound-alert-launcher` pins the
+launcher side: the helper started before the profile is generated, the one
+`--unix-socket` grant, the environment-only token, the teardown, and the
+detached wrapper starting the helper as the invoker, and `sound-alert-behavior`
+runs `tests/sound-alert-launcher.test.sh`, which drives those functions with
+stub binaries (readiness including a helper slow to announce itself, the
+early-death failure, the token staying off argv, and the generated supervisor's
+socket grant).
+
 ## Platform-gated extensions
 
 `../extra-extensions.nix` keeps ONE dependency set (one `package-lock.json`,

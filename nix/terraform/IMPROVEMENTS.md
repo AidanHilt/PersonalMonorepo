@@ -82,13 +82,16 @@ A filesystem or Nix-built provider mirror (via `.tofurc`/
 `TF_CLI_CONFIG_FILE`) would remove both the warning and the ToS question;
 that stays a future option rather than something scheduled here.
 
-## `personalMonorepo` pin
+## `personalMonorepo` reads the local tree, so nothing is pinned
 
-`flake.nix`'s `personalMonorepo` input is pinned to
-`github:aidanhilt/PersonalMonorepo/project-rockhard/pki` (`flake = false`).
-This branch name references in-flight terragrunt work; expect the pin to
-need to change (to a different branch, or off a branch entirely) once that
-work lands.
+`flake.nix`'s `personalMonorepo` input is `path:../..` (`flake = false`), so
+helm values and the `functions/` layout come from whatever the checkout
+contains, uncommitted edits included. That is deliberate — it makes a
+Terragrunt run follow the working tree — but it means the generated resource
+set is only as reproducible as the checkout it was generated from, and a
+reviewed diff of generated Terraform is the only record of what an apply will
+do. A `nix build` of a module package is also the only check that exists:
+nothing in CI compares the generated output against a previous run.
 
 ## `libFunctions` flat merge
 

@@ -10,7 +10,7 @@
 
 {
   imports = [
-    # ../../../home-manager/shared-configs/server.nix
+    # ../../../modules/home-manager/shared-configs/server.nix
   ];
 
   home.stateVersion = "24.11";

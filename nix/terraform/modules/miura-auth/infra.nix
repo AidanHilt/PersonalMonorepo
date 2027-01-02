@@ -27,10 +27,9 @@ let
   #   functions/jwt-hello's jwt-hello-fixture) gets its Authentik application
   #   and Vault secret with no hand edit here. That generator reads the
   #   `personalMonorepo` flake INPUT, exactly like every helm-linked module in
-  #   this flake reads its values -- so a layout change follows the pin (push,
-  #   then `nix flake update personalMonorepo`), and a local `terragrunt` run
-  #   reads the working tree through PERSONAL_MONOREPO_LOCATION
-  #   (terragrunt/root.hcl).
+  #   this flake reads its values -- that input is the repository tree this
+  #   flake lives in (flake.nix: path:../..), so a layout change is picked up
+  #   from the working tree on the next terragrunt invocation.
   # - data.yaml, which is now only the home of audiences with no layout
   #   manifest: the test matrix's http-jwt-fixture and http-jwt-wrong, minted
   #   through directly by bruno-matrix. Editing it still takes effect on the

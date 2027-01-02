@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -9,13 +10,49 @@ import (
 	"strings"
 )
 
+// gitCommandError is a failed git invocation. Its message repeats the whole
+// combined output so the invoking user keeps the full detail on the terminal,
+// while status and output let a completion message report a fixed stage label
+// and allowlisted hook IDs only.
+type gitCommandError struct {
+	args   []string
+	status int
+	output string
+	err    error
+}
+
+func (e *gitCommandError) Error() string {
+	return fmt.Sprintf("git %s: %v\n%s", strings.Join(e.args, " "), e.err, e.output)
+}
+
+func (e *gitCommandError) Unwrap() error { return e.err }
+
+// stageLabel is the fixed label a completion message reports for this failure.
+func (e *gitCommandError) stageLabel() failureStage {
+	if len(e.args) > 0 {
+		if label, ok := gitStageLabels[e.args[0]]; ok {
+			return failureStage(label)
+		}
+	}
+	return stageGit
+}
+
 func runGit(args ...string) (string, error) {
 	cmd := exec.Command("git", args...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return "", fmt.Errorf("git %s: %w\n%s", strings.Join(args, " "), err, out)
+		return "", &gitCommandError{args: args, status: exitStatus(err), output: string(out), err: err}
 	}
 	return strings.TrimRight(string(out), "\n"), nil
+}
+
+// exitStatus is the numeric status err carries, or 0 when it carries none.
+func exitStatus(err error) int {
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitCode()
+	}
+	return 0
 }
 
 func repoRoot() (string, error) {

@@ -8,7 +8,6 @@
 }:
 
 let
-  # TODO(scripts-lib): migrate to scripts.lib.mkScript (nix/scripts flake) so shared libs/#include can be used
   update = pkgs.writeShellScriptBin "update" ''
     #!/bin/bash
     # Helper functions
@@ -102,7 +101,7 @@ let
     if [ ! -z "$UPDATE__REMOTE_URL" ]; then
 
     if [ -z "$UPDATE__REMOTE_BRANCH" ]; then
-    UPDATE__REMOTE_BRANCH="master"
+    UPDATE__REMOTE_BRANCH="main"
     fi
 
     question_mark_pos=$(expr index "$UPDATE__REMOTE_URL" "?")
@@ -133,20 +132,8 @@ let
     fi
     fi
 
-    # Each local sibling flake is overridden independently, so a checkout that
-    # carries one of them but not the other still gets the one it has.
-    rebuild_overrides=()
-    if [[ -d "$UPDATE__FLAKE_LOCATION" ]] && [[ -n "$PERSONAL_MONOREPO_LOCATION" ]]; then
-      if [[ -d "$PERSONAL_MONOREPO_LOCATION/nix/scripts" ]]; then
-        rebuild_overrides+=("--override-input" "scripts" "path:$PERSONAL_MONOREPO_LOCATION/nix/scripts")
-      fi
-      if [[ -d "$PERSONAL_MONOREPO_LOCATION/nix/pf2tools-nix" ]]; then
-        rebuild_overrides+=("--override-input" "pf2tools-nix" "path:$PERSONAL_MONOREPO_LOCATION/nix/pf2tools-nix")
-      fi
-    fi
-
-    echo "Rebuilding system with flake: $UPDATE__FLAKE_LOCATION#$UPDATE__MACHINE_NAME ''${rebuild_overrides[*]}"
-    sudo "$rebuildExecutable" switch "''${rebuild_overrides[@]}" --flake "$UPDATE__FLAKE_LOCATION#$UPDATE__MACHINE_NAME"
+    echo "Rebuilding system with flake: $UPDATE__FLAKE_LOCATION#$UPDATE__MACHINE_NAME"
+    sudo "$rebuildExecutable" switch --flake "$UPDATE__FLAKE_LOCATION#$UPDATE__MACHINE_NAME"
 
     if [ -z "$UPDATE__NO_SAVE" ]; then
     # List of variables to check and save

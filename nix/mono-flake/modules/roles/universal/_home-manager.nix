@@ -2,6 +2,7 @@
   inputs,
   globals,
   pkgs,
+  monoLib,
   machine-config,
   machineDir,
   ...
@@ -17,6 +18,7 @@
         inputs
         globals
         pkgs
+        monoLib
         machine-config
         ;
     };
@@ -25,6 +27,7 @@
         inputs
         globals
         pkgs
+        monoLib
         machine-config
         ;
       inherit (pkgs) system;

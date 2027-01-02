@@ -73,49 +73,47 @@ tell you so.
 ## Darwin setup
 
 tl;dr:
-`curl https://raw.githubusercontent.com/AidanHilt/PersonalMonorepo/refs/heads/staging-cluster-k8s-work/nix/mono-flake/darwin-install.sh -o /tmp/installer && /tmp/installer`
+`curl https://raw.githubusercontent.com/AidanHilt/PersonalMonorepo/refs/heads/main/nix/mono-flake/darwin-install.sh -o /tmp/installer && bash /tmp/installer`
 
-This runs [`darwin-install.sh`](darwin-install.sh), which installs Nix
-(via the [Determinate Nix
-installer](https://install.determinate.systems/)) and Homebrew, lists the
-hostnames under `machines/aarch64-darwin` on GitHub, and runs
-`darwin-rebuild switch` against this flake. Afterwards, open a new
-terminal and run `finish-setup` (installed by
-`modules/roles/darwin/_guided-setup.nix`) to set up your Firefox profile,
-agenix secrets, and an rclone sync of a couple of personal directories.
+This runs [`darwin-install.sh`](darwin-install.sh), a `bash` script that
+installs Nix (via the [official Nix
+installer](https://nixos.org/nix/), multi-user daemon mode) and Homebrew
+when they aren't already present, lists the hostnames under
+`machines/aarch64-darwin` on GitHub, and runs `darwin-rebuild switch` for
+the host you select. Selection and rebuild both come from the same place:
+the GitHub flake reference
+`github:AidanHilt/PersonalMonorepo/<branch>?dir=nix/mono-flake`, where
+`<branch>` is the script's first argument, defaulting to `main` (the same
+branch used to list hostnames). To install from another branch, pass it as
+that argument: `bash /tmp/installer <branch>`. The argument selects the
+branch nix reads, not the branch the script was downloaded from — the URL
+above fetches the script from `main`, so change its `refs/heads/` path if
+you need a different revision of the script itself. Afterwards, open a new
+terminal and run `finish-setup` to set up your Firefox profile, agenix
+secrets, and an rclone sync of a couple of personal directories. The script
+lives in `nix/scripts` (`scripts/finish-setup`), and
+`modules/roles/darwin/_guided-setup.nix` installs it from the `scripts`
+flake input.
 
 **Known issues** (see [IMPROVEMENTS.md](IMPROVEMENTS.md) for the full
 list and more detail):
 
-- The hostname selection prompt is cosmetic only — `darwin-install.sh`
-  always installs the *first* hostname returned by the GitHub API
-  (`${hostnames[@]:0:1}`) regardless of what you select.
-- The flake reference it rebuilds from is hardcoded to the
-  `staging-cluster-k8s-work` branch, not `main`/`master`.
-  `darwin-install.sh`'s own `branch` variable (used only for listing
-  hostnames) defaults to `master`, despite a comment next to it saying
-  "Default branch is main".
-- It has no shebang and uses `zsh`-only array syntax
-  (`"${(f)$(...)}"`), so it must be run with `zsh` even though nothing
-  marks that requirement.
-- It unconditionally installs Determinate Nix. The previous version of
-  this README said "do NOT install determinate nix, it breaks...
-  something" — that note was never reconciled with what the script
-  actually does; treat the note as unverified and the script's current
-  behavior (installing Determinate Nix) as what will actually happen if
-  you run it.
-
-Given the above, treat the tl;dr command as "this is what currently
-ships", not as a recommendation — read `darwin-install.sh` before running
-it on a new machine, and expect to need to edit the hostname/branch by
-hand.
+- The rebuild resolves the GitHub flake reference, not a local checkout,
+  so the branch has to be pushed to GitHub for an install to work, and
+  uncommitted local edits are not picked up.
+- That includes the `nix/scripts` and `nix/pf2tools-nix` inputs, which are
+  relative paths into the fetched tree: an install gets whatever those two
+  directories hold at the selected branch's commit. Resolving them from a
+  fetched tree has not been exercised end to end since they became
+  relative, so a first install from a branch is the acceptance check.
 
 ### Accelerated arrow-key repeat (Hammerspoon)
 
 Every managed Mac gets [Hammerspoon](https://www.hammerspoon.org/) as a
 Homebrew cask (from `modules/roles/darwin/darwin-universal.nix`) plus an
-`~/.hammerspoon/init.lua` (from `home-manager/modules/hammerspoon.nix`,
-config in `home-manager/config-files/hammerspoon-init.lua`). Holding
+`~/.hammerspoon/init.lua` (from
+`modules/home-manager/modules/hammerspoon.nix`, config in
+`modules/home-manager/config-files/hammerspoon-init.lua`). Holding
 **Left**/**Right** now *accelerates*: the caret sweeps faster the longer
 the key is held, instead of macOS's fixed repeat rate (which has no
 ramp-up setting). Plain, `Shift` (text selection) and `Option` (word
@@ -169,22 +167,29 @@ on all hosts). Running `update` with no setup prompts you for a remote
 `nixos-rebuild switch` / `darwin-rebuild switch` accordingly; your
 answers are cached in `~/.atils/update-config.env` for next time.
 
-In local mode, sibling flakes from the same checkout are layered on top of
-whatever `flake.lock` pins, each checked independently: `nix/scripts`
-becomes `--override-input scripts` and `nix/pf2tools-nix` becomes
-`--override-input pf2tools-nix`. A checkout that has one of them but not
-the other still gets the one it has; a remote update overrides nothing.
+Both modes evaluate the same sibling inputs, because `nix/scripts` and
+`nix/pf2tools-nix` are relative-path inputs into the tree being built
+(see [IMPLEMENTERS.md](IMPLEMENTERS.md#sibling-inputs)) rather than separate
+pins. A local update therefore rebuilds with your checkout's `nix/scripts`
+and `nix/pf2tools-nix` as they stand on disk — uncommitted edits included,
+no `--override-input` flags — and a remote update uses the copies committed
+on the branch it fetches. Nothing is layered on top of `flake.lock`: it pins
+no revision for either. The trade-offs are that a checkout without those two
+directories cannot be evaluated at all, and that a Git-fetched evaluation
+sees only committed files, so a script or package that exists solely as an
+untracked file is available locally and missing remotely.
 
 Homelab nodes (anything importing
 `modules/shared-machine-configs/homelab-node.nix`) additionally run
 [comin](https://github.com/nlewo/comin)
 (`modules/roles/nixos/server/gitops-updater.nix`), which polls this
 repo's `nix/mono-flake` subdirectory and auto-switches: its `main` branch
-tracks the `master` branch of this repo, and its `testing` branch tracks
-whatever `globals.personalMonorepoBranch` is currently set to (`main`,
-hardcoded in `flake.nix`) with a `switch` operation. See
-[IMPROVEMENTS.md](IMPROVEMENTS.md) for the branch-naming inconsistency
-this creates.
+tracks the `main` branch of this repo, and its `testing` branch tracks
+whatever `globals.personalMonorepoBranch` is currently set to
+(`project-rockhard/backup-audit`, hardcoded in `flake.nix`) with a
+`switch` operation. Deployed homelab nodes therefore follow remote `main`
+unless `testing` is selected. See [IMPROVEMENTS.md](IMPROVEMENTS.md) for
+the remaining `testing` branch question.
 
 ## Local `kind` dev cluster (`qa-cluster`)
 
@@ -199,11 +204,13 @@ The `kubernetes-admin` role
 `cluster-teardown` on `PATH` — but the code lives in the scripts flake so it
 can use that flake's shared libs and be checked by its shellcheck/flake
 checks, and can also be run straight from a `nix/scripts` dev shell. (That
-makes `inputs.scripts` a hard requirement: after changing either script,
-push the branch and bump the pin with `nix flake update scripts`. A pin that
-predates them still evaluates clean — `host-evaluation` reads each host's
-toplevel *name*, which never forces `environment.systemPackages` — and fails
-only on a real host build, with `attribute 'cluster-setup' missing`.) Both
+makes `inputs.scripts` a hard requirement, satisfied by the same tree: a
+local update installs them from your checkout as soon as the files exist,
+and a remote update once the branch it fetches carries them — there is no
+pin to bump. A tree whose `nix/scripts` predates them still evaluates clean
+— `host-evaluation` reads each host's toplevel *name*, which never forces
+`environment.systemPackages` — and fails only on a real host build, with
+`attribute 'cluster-setup' missing`.) Both
 take:
 
 - `--cluster-name <name>` — kind cluster name, default `qa-cluster`.
@@ -533,19 +540,20 @@ with the package, while commercially licensed Pathfinder fonts are not —
 install those yourself for pixel-accurate rendering.
 
 `pf2tools-nix` follows this flake's `nixpkgs`, so no second nixpkgs pin is
-pulled in. Its input tracks the `project-clackety-clack/ports` branch of
-this monorepo, so `nix/pf2tools-nix` has to exist there upstream for the
-input to resolve. A local `update` overrides it from your checkout
-regardless (see "Day-to-day updates").
+pulled in. Its input is the sibling directory `nix/pf2tools-nix` of whatever
+tree is being built (`path:../pf2tools-nix`), so that directory has to exist
+there — a local update uses your checkout's copy, a remote one the copy
+committed on the branch it fetches (see "Day-to-day updates").
 
 Hyperion's `home.nix` also installs the statblock preview into VS Code, on
-top of the extensions `home-manager/modules/vscode.nix` gives every host:
+top of the extensions `modules/home-manager/modules/vscode.nix` gives every
+host:
 `pkgs.pf2monster-vscode-preview` from the same overlay, plus
 `RicardoFrantz.pdf-preview-next` from the pinned `nix-vscode-extensions`
 marketplace set — the viewer whose `pdf-preview-next.preview` editor id the
-preview hands its PDF to. Remote `update` installs what `flake.lock` pins
-for both inputs; only a local `update` layers your `nix/pf2tools-nix`
-checkout on top.
+preview hands its PDF to. Both update modes install the `pf2tools-nix` copy
+from the tree they build: a local one your checkout, a remote one the
+branch's committed copy. `flake.lock` pins nothing for that input.
 
 ## Common tasks
 
@@ -554,15 +562,17 @@ Prefer these scripts (all under `nix/scripts/scripts/`, all require
 
 - **New machine**:
   [`mono-flake-new-machine`](../scripts/scripts/mono-flake/mono-flake-new-machine)
-  — scaffolds `machines/<system>/<name>/` from `templates/blank-machine`
+  — scaffolds `machines/<system>/<name>/` from
+  [`blank-machine/`](../scripts/scripts/mono-flake/mono-flake-new-machine/blank-machine),
+  the templates beside the script
   (`-s`/`--system`, `-m`/`--machine` to skip the interactive prompts).
 - **Copy an existing machine**:
   [`mono-flake-copy-machine`](../scripts/scripts/mono-flake/mono-flake-copy-machine)
   — `-s`/`--source`, `-d`/`--destination`, `-t`/`--target-system`.
 - **New module**:
   [`mono-flake-new-module`](../scripts/scripts/mono-flake/mono-flake-new-module)
-  — scaffolds a new module from `templates/module.nix` (or
-  `templates/home-manager-module.nix` with `--home-manager`) at
+  — scaffolds a new module from `module.nix.tmpl` (or
+  `home-manager-module.nix.tmpl` with `--home-manager`) beside the script, at
   `--module-path`, or interactively under `modules/`.
 - **Pull a remote machine's hardware config**:
   [`nixos-hardware-config-retrieval`](../scripts/scripts/nixos/nixos-hardware-config-retrieval).
@@ -579,6 +589,15 @@ Prefer these scripts (all under `nix/scripts/scripts/`, all require
 - **Generate a hashed password** (for a machine's `values.nix` /
   `modules/shared-values/*.nix`):
   [`system-tasks-generate-hashed-password`](../scripts/scripts/system-tasks/system-tasks-generate-hashed-password).
+- **Reclaim Docker disk space**: `docker-reset` — prunes stopped
+  containers, then unused images, then the build cache, stopping at the
+  first failure. It lives at
+  [`docker-reset`](../scripts/scripts/docker-reset) and is installed by
+  `modules/roles/universal/development-machine.nix` from `inputs.scripts`, so
+  a host has the command only when the `nix/scripts` of the tree being
+  rebuilt contains it: a local `update` provides it straight away from your
+  checkout, a remote one once the branch it fetches carries it (see
+  "Day-to-day updates").
 - **Commit your changes**: `kommit` (see the root
   [IMPLEMENTERS.md](../../IMPLEMENTERS.md) for repo-wide tooling).
 

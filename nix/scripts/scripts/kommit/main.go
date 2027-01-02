@@ -2,8 +2,10 @@ package main
 
 import (
 	_ "embed"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
@@ -29,7 +31,7 @@ func (s *stringSliceFlag) Set(v string) error {
 // cliOptions bundles the parsed command-line flags. It's threaded through
 // run()/runPresetCommit instead of growing a long positional-argument
 // list as new flags (--non-interactive, --description, --body, --breaking,
-// --preset-value, --no-push, --no-notify) were added.
+// --preset-value, --no-push, --silent) were added.
 type cliOptions struct {
 	presetName     string
 	typeFlag       string
@@ -43,26 +45,40 @@ type cliOptions struct {
 	breaking       bool
 	presetValues   stringSliceFlag
 	noPush         bool
-	noNotify       bool
+	silent         bool
+}
+
+// newFlagSet binds opts to kommit's command-line flags, reporting flag errors
+// and help through output, so a test can parse arguments without running a
+// commit.
+func newFlagSet(opts *cliOptions, output io.Writer) *flag.FlagSet {
+	fs := flag.NewFlagSet("kommit", flag.ContinueOnError)
+	fs.SetOutput(output)
+	fs.StringVar(&opts.presetName, "preset", "", "use a named preset from presets.json")
+	fs.StringVar(&opts.typeFlag, "type", "", "commit type, skips the type prompt/TUI")
+	fs.StringVar(&opts.scopeFlag, "scope", "", "commit scope, skips the scope prompt/TUI")
+	fs.StringVar(&opts.presetsFile, "presets-file", "", "override the baked-in presets.json")
+	fs.StringVar(&opts.rulesFile, "rules-file", "", "override the baked-in inference-rules.json")
+	fs.Var(&opts.addFiles, "add-file", "stage this path instead of everything (repeatable)")
+	fs.BoolVar(&opts.nonInteractive, "non-interactive", false, "never prompt or open a TUI/editor; requires --type (or inference) and --description, errors otherwise")
+	fs.StringVar(&opts.description, "description", "", "commit description; required in --non-interactive mode when not otherwise resolvable")
+	fs.StringVar(&opts.body, "body", "", "commit body text (optional; editor is never opened in --non-interactive mode)")
+	fs.BoolVar(&opts.breaking, "breaking", false, "mark the commit as a breaking change")
+	fs.Var(&opts.presetValues, "preset-value", "supply a preset placeholder as name=value (repeatable); required for all placeholders in --non-interactive mode")
+	fs.BoolVar(&opts.noPush, "no-push", false, "skip pushing after commit")
+	fs.BoolVar(&opts.silent, "silent", false, "do not publish a completion message to the Pi message inbox")
+	fs.Usage = func() { showHelp(output, fs) }
+	return fs
 }
 
 func main() {
 	var opts cliOptions
-	flag.StringVar(&opts.presetName, "preset", "", "use a named preset from presets.json")
-	flag.StringVar(&opts.typeFlag, "type", "", "commit type, skips the type prompt/TUI")
-	flag.StringVar(&opts.scopeFlag, "scope", "", "commit scope, skips the scope prompt/TUI")
-	flag.StringVar(&opts.presetsFile, "presets-file", "", "override the baked-in presets.json")
-	flag.StringVar(&opts.rulesFile, "rules-file", "", "override the baked-in inference-rules.json")
-	flag.Var(&opts.addFiles, "add-file", "stage this path instead of everything (repeatable)")
-	flag.BoolVar(&opts.nonInteractive, "non-interactive", false, "never prompt or open a TUI/editor; requires --type (or inference) and --description, errors otherwise")
-	flag.StringVar(&opts.description, "description", "", "commit description; required in --non-interactive mode when not otherwise resolvable")
-	flag.StringVar(&opts.body, "body", "", "commit body text (optional; editor is never opened in --non-interactive mode)")
-	flag.BoolVar(&opts.breaking, "breaking", false, "mark the commit as a breaking change")
-	flag.Var(&opts.presetValues, "preset-value", "supply a preset placeholder as name=value (repeatable); required for all placeholders in --non-interactive mode")
-	flag.BoolVar(&opts.noPush, "no-push", false, "skip pushing after commit")
-	flag.BoolVar(&opts.noNotify, "no-notify", false, "do not publish a completion message to the Pi message inbox")
-	flag.Usage = showHelp
-	flag.Parse()
+	if err := newFlagSet(&opts, os.Stderr).Parse(os.Args[1:]); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
+		os.Exit(2)
+	}
 
 	if envNoPush() {
 		opts.noPush = true
@@ -74,8 +90,8 @@ func main() {
 	}
 
 	// One completion message per actual invocation, published after the run so
-	// it can report what really happened. --help and flag-parsing exits return
-	// from flag.Parse() before this point, so neither publishes anything, and
+	// it can report what really happened. --help and flag-parsing exits leave
+	// main before this point, so neither publishes anything, and
 	// notify warns about its own failures: the exit status below stays the
 	// run's own.
 	notify(messageInboxDir, opts, outcome, time.Now())
@@ -405,34 +421,34 @@ func maybePush(opts cliOptions) pushOutcome {
 	return pushSucceeded
 }
 
-func showHelp() {
-	fmt.Fprintln(os.Stderr, "Usage: kommit [OPTIONS]")
-	fmt.Fprintln(os.Stderr, "")
-	fmt.Fprintln(os.Stderr, "Interactive wrapper around cocogitto for building conventional commits.")
-	fmt.Fprintln(os.Stderr, "By default stages everything in the working tree (including dotfiles)")
-	fmt.Fprintln(os.Stderr, "before walking you through type/scope/description prompts (TUI pickers")
-	fmt.Fprintln(os.Stderr, "when stdin/stdout are a terminal), splitting into one commit per")
-	fmt.Fprintln(os.Stderr, "cog.toml package if needed. Use --add-file to stage specific paths")
-	fmt.Fprintln(os.Stderr, "instead.")
-	fmt.Fprintln(os.Stderr, "")
-	fmt.Fprintln(os.Stderr, "Use --non-interactive for fully scripted commits: type must come from")
-	fmt.Fprintln(os.Stderr, "--type or rule inference, description from --description, breaking from")
-	fmt.Fprintln(os.Stderr, "--breaking, and body (optional) from --body; no editor is ever opened.")
-	fmt.Fprintln(os.Stderr, "With --preset in --non-interactive mode, every preset placeholder must")
-	fmt.Fprintln(os.Stderr, "be supplied via a repeatable --preset-value name=value flag.")
-	fmt.Fprintln(os.Stderr, "")
-	fmt.Fprintln(os.Stderr, "After a successful commit (or set of split commits), kommit pushes the")
-	fmt.Fprintln(os.Stderr, "current branch by default, skipping with a warning if no upstream is")
-	fmt.Fprintln(os.Stderr, "configured and warning (without failing) if the push itself fails. Use")
-	fmt.Fprintln(os.Stderr, "--no-push or set KOMMIT_NO_PUSH (to anything other than empty/0/false)")
-	fmt.Fprintln(os.Stderr, "to skip pushing.")
-	fmt.Fprintln(os.Stderr, "")
-	fmt.Fprintln(os.Stderr, "When a run finishes, kommit publishes one completion message into the Pi")
-	fmt.Fprintln(os.Stderr, "message inbox (/tmp/pi-agent-messages) saying whether it committed and what the")
-	fmt.Fprintln(os.Stderr, "push did; a warning is all a missing or unwritable inbox causes, and kommit's")
-	fmt.Fprintln(os.Stderr, "own exit status is never affected. --help and flag errors publish nothing.")
-	fmt.Fprintln(os.Stderr, "Use --no-notify to suppress the message.")
-	fmt.Fprintln(os.Stderr, "")
-	fmt.Fprintln(os.Stderr, "OPTIONS:")
-	flag.PrintDefaults()
+func showHelp(w io.Writer, fs *flag.FlagSet) {
+	fmt.Fprintln(w, "Usage: kommit [OPTIONS]")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "Interactive wrapper around cocogitto for building conventional commits.")
+	fmt.Fprintln(w, "By default stages everything in the working tree (including dotfiles)")
+	fmt.Fprintln(w, "before walking you through type/scope/description prompts (TUI pickers")
+	fmt.Fprintln(w, "when stdin/stdout are a terminal), splitting into one commit per")
+	fmt.Fprintln(w, "cog.toml package if needed. Use --add-file to stage specific paths")
+	fmt.Fprintln(w, "instead.")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "Use --non-interactive for fully scripted commits: type must come from")
+	fmt.Fprintln(w, "--type or rule inference, description from --description, breaking from")
+	fmt.Fprintln(w, "--breaking, and body (optional) from --body; no editor is ever opened.")
+	fmt.Fprintln(w, "With --preset in --non-interactive mode, every preset placeholder must")
+	fmt.Fprintln(w, "be supplied via a repeatable --preset-value name=value flag.")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "After a successful commit (or set of split commits), kommit pushes the")
+	fmt.Fprintln(w, "current branch by default, skipping with a warning if no upstream is")
+	fmt.Fprintln(w, "configured and warning (without failing) if the push itself fails. Use")
+	fmt.Fprintln(w, "--no-push or set KOMMIT_NO_PUSH (to anything other than empty/0/false)")
+	fmt.Fprintln(w, "to skip pushing.")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "When a run finishes, kommit publishes one completion message into the Pi")
+	fmt.Fprintln(w, "message inbox (/tmp/pi-agent-messages) saying whether it committed and what the")
+	fmt.Fprintln(w, "push did; a warning is all a missing or unwritable inbox causes, and kommit's")
+	fmt.Fprintln(w, "own exit status is never affected. --help and flag errors publish nothing.")
+	fmt.Fprintln(w, "Use --silent to suppress the message.")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "OPTIONS:")
+	fs.PrintDefaults()
 }

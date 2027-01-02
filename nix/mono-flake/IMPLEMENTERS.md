@@ -15,8 +15,10 @@ It computes `systems` as the subset of `inputs.systems` (the
 [nix-systems](https://github.com/nix-systems/default) list) that have a
 `machines/<system>/` directory, builds a `pkgsFor.<system>` package set
 per system (with overlays — see "Overlays and pinned inputs" below), and
-hands everything to `lib-internal/configs.nix`'s `buildAllConfigs`, which
-discovers and builds every host.
+hands everything to `internal-lib/configs.nix`'s `buildAllConfigs`, which
+discovers and builds every host. The flake's own helpers and every
+system/home-manager module read that code through the single `monoLib`
+namespace — see "The internal library namespace" below.
 
 ## Directory layout
 
@@ -33,21 +35,16 @@ discovers and builds every host.
     directly.
   - `modules/shared-values` — shared `machine-config` fragments (see
     "Values / machine-config merge" below).
-- `home-manager/{modules,shared-configs,config-files}` — home-manager
+  - `modules/packages/` — tools this flake packages itself as plain
+    `callPackage`-able derivations, for tools nixpkgs doesn't (or doesn't yet)
+    carry. Every regular `.nix` file here is exposed automatically as
+    `pkgs.local.<file basename>` (see "Overlays and pinned inputs" below).
+    Currently just `helmfmt.nix`, a pinned `stdenv.mkDerivation` over
+    upstream's prebuilt release tarballs (per-system asset/checksum map).
+- `modules/home-manager/{modules,shared-configs,config-files}` — home-manager
   modules and shared config consumed by per-host `home.nix` files.
-- `lib-internal/` — internal Nix library code used by this flake (see
-  below).
-- `packages/` — tools this flake packages itself, as plain
-  `callPackage`-able derivations, for tools nixpkgs doesn't (or doesn't yet)
-  carry. Currently just `helmfmt.nix`, a pinned `stdenv.mkDerivation` over
-  upstream's prebuilt release tarballs (per-system asset/checksum map).
-  Consumers import it with `pkgs.callPackage ../../../packages/<name>.nix { }`
-  rather than through an overlay — `roles/universal/personal-development.nix`
-  installs it as `helmfmtPackage` alongside nixpkgs' `yamlfmt`.
-- `templates/` — scaffolding templates. These back the
-  `mono-flake-new-machine` / `mono-flake-copy-machine` /
-  `mono-flake-new-module` scripts (see "Making changes"); you shouldn't
-  normally need to copy them by hand.
+- `internal-lib/` — internal Nix library code used by this flake, assembled
+  into one `monoLib` namespace (see below).
 - `secrets/*.age` + `secrets/secrets.nix` — agenix-encrypted secrets (see
   "Secrets" below).
 
@@ -55,25 +52,22 @@ discovers and builds every host.
 
 ### Discovery and `mkSystem`
 
-- `lib-internal/discovery.nix`'s `getConfigsForSystem system machinesDir`
+- `internal-lib/discovery.nix`'s `getConfigsForSystem system machinesDir`
   lists every subdirectory of `machines/<system>` that contains a
   `configuration.nix`; that's the full host list for that system. This is
   the function `configs.nix` actually uses.
-  `discovery.getAllHosts` is dead/broken code — it calls
-  `builtins.discovery.getConfigsForSystem`, which doesn't exist as a Nix
-  builtin, and nothing in the flake calls `getAllHosts`. See
-  [IMPROVEMENTS.md](IMPROVEMENTS.md).
-- `lib-internal/configs.nix`'s `buildAllConfigs` runs discovery per
-  system, then `lib-internal/builders.nix`'s `mkSystemsForArch` /
+- `internal-lib/configs.nix`'s `buildAllConfigs` runs discovery per
+  system, then `internal-lib/builders.nix`'s `mkSystemsForArch` /
   `mkSystem` build each host.
 - `mkSystem` picks `darwin.lib.darwinSystem` for `aarch64-darwin`,
   otherwise `nixpkgs.lib.nixosSystem`. Every host always gets
   `home-manager`, `agenix` and `comin`'s module, plus
   `nixpkgs.pkgs = pkgsFor.<system>`; NixOS hosts (anything not
-  `aarch64-darwin`) additionally get the `wsl`, `disko` and `nixos-lima`
+  `aarch64-darwin`) additionally get the `disko` and `nixos-lima`
   modules, whether or not the host actually uses them.
 - `specialArgs` passed to every host module: `machine-config` (see
-  below), `inputs`, `globals`, `machineDir = "<system>/<name>"` (used
+  below), `inputs`, `globals`, `monoLib` (see "The internal library
+  namespace" below), `machineDir = "<system>/<name>"` (used
   by `_home-manager.nix`, to resolve `machines/<machineDir>/home.nix`, and
   by `roles/universal/kubernetes-admin.nix` as a config-free way to tell a
   NixOS host from a darwin one — see the `isNixOS` comment there),
@@ -81,16 +75,42 @@ discovers and builds every host.
   "Overlays and pinned inputs" below) — e.g. `pkgs-unstable`, so any
   NixOS/darwin module can take it as an argument without re-declaring the
   input itself. `mkSystem` also sets `home-manager.extraSpecialArgs` to the
-  same `pkgs-<name>` attrs inline, since home-manager modules read their
-  special args from `home-manager.extraSpecialArgs`, not from the host's own
-  `specialArgs` above — this is a second place `extraSpecialArgs` gets
-  assembled, alongside `_home-manager.nix`; both merge harmlessly as plain
-  attrsets, which is why it's kept inline in `builders.nix` rather than
-  threaded through the other one.
+  same `pkgs-<name>` attrs plus `monoLib` inline, since home-manager modules
+  read their special args from `home-manager.extraSpecialArgs`, not from the
+  host's own `specialArgs` above — this is a second place
+  `extraSpecialArgs` gets assembled, alongside `_home-manager.nix` and the
+  two bootstrap ISO `configuration.nix` files; all of them merge harmlessly
+  as plain attrsets, which is why it's kept inline in `builders.nix` rather
+  than threaded through the others.
+
+### The internal library namespace
+
+`internal-lib/default.nix` is the whole assembly step: it reads its own
+directory, takes every regular `*.nix` file except `default.nix` itself,
+and exposes each one as `monoLib.<basename>`. Today that is `builders`,
+`configs`, `discovery`, `packages` and `values`. Adding a part is dropping
+in a file — `default.nix` needs no edit.
+
+Each part is imported with `{ nixpkgs, darwin, inputs, monoLib }`, so a
+part reads its siblings as `monoLib.<part>.<function>` instead of importing
+them itself, and there is exactly one copy of the library in the
+configuration. Discovery only reads file names (`builtins.readDir` plus an
+attribute-set constructor), so it never forces a part's import: listing
+`monoLib`'s names costs nothing, and a part is imported on first access to
+it.
+
+`monoLib` deliberately does not extend `nixpkgs.lib` or home-manager's own
+`lib`. Nixpkgs reserves `specialArgs.lib` for its standard library and
+home-manager extends that same argument with `lib.hm`, so a flake-owned
+namespace is a separate special arg (`monoLib`) that leaves both
+untouched; `pkgs.lib` is likewise unmodified. Flake-level helpers are
+reached as `monoLib.*` in `flake.nix`, host and home-manager modules as a
+`monoLib` argument, and the per-host `home.nix` files are imported with
+`monoLib` passed explicitly alongside `inputs`/`globals`/`pkgs`.
 
 ### Values / `machine-config` merge
 
-`lib-internal/values.nix`'s `getMachineConfig name system` builds the
+`internal-lib/values.nix`'s `getMachineConfig name system` builds the
 `machine-config` attrset every module receives, by merging, in order
 (host wins via `lib.recursiveUpdate`):
 
@@ -108,12 +128,11 @@ discovers and builds every host.
   `modules/roles/darwin/darwin-universal.nix`, and in turn imports
   `_update.nix` (installs the `update` command, see the README) and
   `_home-manager.nix` (wires up `home-manager.users.${machine-config.username}`
-  from `machines/<machineDir>/home.nix`). `_update.nix` only overrides sibling
-  monorepo flakes in its **local** mode: `nix/scripts` and `nix/pf2tools-nix`
-  are each checked for on disk and appended as `--override-input` pairs to a
-  bash array, so one may be present without the other and paths with spaces
-  survive. Remote mode passes no overrides. Nearly every host imports
-  `linux-universal.nix` or `darwin-universal.nix` (directly, or via a
+  from `machines/<machineDir>/home.nix`). `_update.nix` passes no flake
+  overrides in either mode: `nix/scripts` and `nix/pf2tools-nix` are relative
+  path inputs into the tree being rebuilt, so whichever tree the rebuild
+  names already carries them (see "Sibling inputs" below). Nearly every host
+  imports `linux-universal.nix` or `darwin-universal.nix` (directly, or via a
   `shared-machine-configs/*.nix` bundle), so this is where truly
   universal config belongs — see the comment at the top of the file.
 - NixOS homelab nodes import
@@ -130,7 +149,7 @@ discovers and builds every host.
   `pf2monster-vscode-preview` and the pinned-marketplace
   `ricardofrantz.pdf-preview-next` viewer to its `programs.vscode`
   extensions, which otherwise come from the shared
-  `home-manager/modules/vscode.nix`. It is the sole consumer of that
+  `modules/home-manager/modules/vscode.nix`. It is the sole consumer of that
   overlay, which is why the overlay can sit in `baseOverlays` without forcing
   a build anywhere else.
 - `roles/nixos/server/llama-server.nix` is not part of any bundle: only
@@ -174,10 +193,21 @@ discovers and builds every host.
   machine-specific packages/Homebrew casks/etc. The casks every Mac gets
   live in `darwin-universal.nix`; the one hand-maintained piece there is
   Hammerspoon's accelerated arrow-key repeat, whose Lua config lives in
-  `home-manager/config-files/hammerspoon-init.lua` (installed by
-  `home-manager/modules/hammerspoon.nix`) and is tuned via the `TUNING`
+  `modules/home-manager/config-files/hammerspoon-init.lua` (installed by
+  `modules/home-manager/modules/hammerspoon.nix`) and is tuned via the `TUNING`
   table at the top of that file — see the README's "Accelerated
   arrow-key repeat" note for the one-time Accessibility grant.
+
+### Homebrew activation on Darwin
+
+`roles/darwin/darwin-universal.nix` sets `homebrew.onActivation.autoUpdate =
+true` next to `upgrade = true`, so activation refreshes Homebrew's own metadata
+before `brew bundle` upgrades the packages the host declares. `upgrade = true`
+alone is not enough: nix-darwin defaults `autoUpdate` to false, so an upgrade
+run against whatever metadata Homebrew last fetched can treat a cask with
+stale formula data as already current and skip it. The cost is that every
+activation reaches the network and mutates Homebrew's package state, so a
+rebuild is not a purely local, reproducible operation.
 
 ### comin (GitOps auto-update)
 
@@ -187,12 +217,13 @@ discovers and builds every host.
 globals.personalMonorepoURL`. Two tracked branches:
 
 - `main` (comin's local branch name) tracks the remote branch named
-  `"master"`.
+  `"main"`.
 - `testing` tracks the remote branch named `globals.personalMonorepoBranch`
-  (hardcoded to `"main"` in `flake.nix`), with `operation = "switch"`.
+  (hardcoded to `"project-rockhard/backup-audit"` in `flake.nix`), with
+  `operation = "switch"`.
 
-This naming is confusing by design of the current code, not a typo in
-this doc — see [IMPROVEMENTS.md](IMPROVEMENTS.md).
+`testing` is the only branch whose local and remote names differ — see
+[IMPROVEMENTS.md](IMPROVEMENTS.md).
 
 ### `PERSONAL_MONOREPO_LOCATION`
 
@@ -201,7 +232,10 @@ Set by `modules/roles/universal/_personal-monorepo-constants.nix`
 `modules/roles/universal/development-machine.nix`) and directly by
 `modules/roles/darwin/personal.nix`. The scripts referenced throughout
 this doc require it (via the `nix/scripts` `env-checks` lib's
-`require_monorepo`).
+`require_monorepo`). `finish-setup` — a `nix/scripts` leaf
+(`scripts/finish-setup`) that `modules/roles/darwin/_guided-setup.nix`
+installs from the `scripts` input — uses it for its `git pull` and its
+`darwin-rebuild switch --flake <location>/nix/mono-flake`.
 
 ### The `pi` user
 
@@ -238,26 +272,43 @@ evaluation):
   tmpfiles). This whole file is **unverified** — it has not been built or
   run on an actual Darwin host.
 
-`machine-config.username` is made a member of the `pi` group via
-`users.groups.pi.members` (not per-user `extraGroups`), so adding a new
+`machine-config.username` and `pi` itself are members of the `pi` group
+via `users.groups.pi.members` (not per-user `extraGroups`), so adding a new
 host doesn't require repeating the membership by hand — this replaced a
 hand-rolled `users.groups.pi` + `extraGroups` pair that used to live
 directly in `machines/x86_64-linux/big-boi-desktop/configuration.nix` and
-`machines/aarch64-linux/devbox/configuration.nix`. `pi` is deliberately
-kept out of `nix.settings.trusted-users`, has no password/SSH keys/wheel
-membership, and is reached only via `sudo -u pi` from
-`machine-config.username`.
+`machines/aarch64-linux/devbox/configuration.nix`. `pi` is listed
+explicitly because a primary gid is not sufficient: the live macOS account
+reports primary group `staff` (gid 20) rather than the declared gid 10001,
+and the message inbox `/tmp/pi-agent-messages` is group `pi` with mode 0770,
+so a session running as `pi` can only write there when it holds actual
+`pi`-group membership. A rebuild grants it; an already-running session keeps
+the membership it started with, so a new session is needed to observe it.
+`pi` is deliberately kept out of `nix.settings.trusted-users`, has no
+password/SSH keys/wheel membership, and is reached only via `sudo -u pi`
+from `machine-config.username`.
 
 ### Overlays and pinned inputs
 
-`lib-internal/packages.nix`'s `genPkgsFor` applies, per system:
+`internal-lib/packages.nix`'s `genPkgsFor` applies, per system:
 `baseOverlays` (nur, agenix, nix-vscode-extensions, nix-cachyos-kernel,
 `overlays/nono.nix`) and any `platformOverlays.<system>` from `flake.nix`
 (currently just a `nodejs_22` override on `aarch64-darwin`). Both
 `genPkgsFor` and `genExtraPkgsFor` (below) share config (allowUnfree, nvidia
-licensing, `permittedInsecurePackages`) via a common `mkPkgs` helper;
-`config.permittedInsecurePackages` hardcodes two exact `lima`
-package-version strings.
+licensing) via a common `mkPkgs` helper.
+
+`localOverlay` in `flake.nix` is the last entry of `baseOverlays` and is what
+makes `modules/packages/` self-service: for each system it maps every regular
+`.nix` file in that directory to `pkgs.local.<file basename>`, built with
+`final.callPackage` against the fully-composed package set. Adding a local
+package is therefore dropping in a file — nothing else needs editing, and it
+is consumed as `pkgs.local.<name>` (`roles/universal/personal-development.nix`
+installs `pkgs.local.helmfmt` that way). Discovery is a `builtins.readDir`
+filter for regular files with a `.nix` suffix, so the attribute names are
+deterministic, and the values stay lazy, so a package is only evaluated on the
+platforms something references it from. `local` is not a nixpkgs attribute, so
+the namespace shadows nothing — nixpkgs' own `mono`/`mono6` (.NET) stay as
+they are.
 
 `flake.nix`'s `extraPkgsInputs` is the single place new, unoverlaid package
 sets get declared — currently just `unstable = inputs.nixpkgs-unstable`.
@@ -268,7 +319,7 @@ threads each one into `specialArgs` (and `home-manager.extraSpecialArgs`) as
 package set (e.g. a second nixpkgs checkout, or a different flake entirely)
 is just another `extraPkgsInputs` entry; no other file needs to change.
 
-`lib-internal/packages.nix` previously also applied a fixed `patches`
+`internal-lib/packages.nix` previously also applied a fixed `patches`
 overlay that re-hashed two `grub2` patches and disabled `aiohttp`'s test
 suite (`doCheck = false`). Both were temporary pins against a specific
 nixpkgs revision; they were removed once `nixpkgs` moved to a revision that
@@ -276,27 +327,8 @@ already carries the grub2 patches' exact hashes (and the aiohttp override
 was confirmed unneeded by a trial build) — see
 [IMPROVEMENTS.md](IMPROVEMENTS.md).
 
-`flake.nix`'s `inputs.scripts` is pinned to the
-`project-lockstep/release-mgmt` branch of this repo (not `main`), and
-`inputs.personalMonorepo` to `main` — see IMPROVEMENTS.md for the
-resulting inconsistency with `globals.personalMonorepoBranch`.
-`kernel70Nixpkgs` and `nix-cachyos-kernel` are pinned to bare commit
-SHAs rather than branches/tags.
-
-`inputs.pf2tools-nix` is the third input cut from this monorepo
-(`dir=nix/pf2tools-nix`). It tracks the `project-clackety-clack/ports`
-branch, not the `project-lockstep/operator-release-test-18` branch that
-`scripts` and `personalMonorepo` pin, so `nix/pf2tools-nix` must exist on
-that branch upstream for the input to resolve; `nix flake update
-pf2tools-nix` refreshes its `flake.lock` entry to that branch's head. Its
-own `nixpkgs` input follows this flake's, so pinning it adds no second
-nixpkgs checkout — the packages build
-against the per-system `pkgsFor`, including `nixpkgs-darwin` on darwin. Its
-overlay is in `baseOverlays`, so every system's package set carries
-`pf2scribe`/`pf2monster`; only the `roles/universal/ttrpgs.nix` importer
-ever forces them, and only hyperion and big-boi-desktop import that role
-(`aarch64-darwin` and `x86_64-linux` are the only platforms the upstream
-build supports).
+`nix-cachyos-kernel` is pinned to a bare commit SHA rather than a branch or
+tag, which makes deliberate bumps harder to spot and to review.
 
 `overlays/nono.nix` builds `pkgs.nono` (the Landlock/Seatbelt sandbox used
 by `nix/agentic-ai-stack-nono`) from source via `rustPlatform.buildRustPackage`,
@@ -309,6 +341,44 @@ Its first version bump (to 0.81.0, done alongside the `pi` user work above)
 could not be completed in a sandboxed environment with no general network
 or build access; both hashes are still placeholders there and must be
 filled in by whoever next has the access to actually build it.
+
+### Sibling inputs
+
+`flake.nix`'s `scripts` and `pf2tools-nix` inputs are relative paths into
+this monorepo — `path:../scripts` and `path:../pf2tools-nix` — rather than
+git references with a revision of their own. Nix resolves a relative
+`path:` input against the directory of the flake that declares it, so both
+always mean the sibling directory beside `nix/mono-flake` in whichever tree
+is being evaluated: a local checkout, or the store copy of a tree fetched
+with `?dir=nix/mono-flake`. One revision of the repository therefore
+supplies all three flakes at once, and neither input is pinned — `flake.lock`
+records each as `{"type": "path", "path": "../scripts"}` with no revision
+or narHash, so there is nothing to bump and `nix flake update scripts` moves
+nothing. Relative `path:` inputs are a newer Nix feature: a Nix old enough
+to reject them fails evaluation outright instead of falling back to a pin.
+
+The lock graph around them is otherwise unchanged. `pf2tools-nix` keeps
+`inputs.nixpkgs.follows = "nixpkgs"`, so it builds against the per-system
+`pkgsFor` (including `nixpkgs-darwin` on darwin) and adds no second nixpkgs
+checkout; `scripts` keeps its own `nixpkgs` and `flake-utils` nodes, because
+its leaves are built by its own flake rather than by a host's package set.
+`pf2tools-nix`'s overlay is in `baseOverlays`, so every system's package set
+carries `pf2scribe`/`pf2monster`; only the `roles/universal/ttrpgs.nix`
+importer ever forces them, and only hyperion and big-boi-desktop import that
+role (`aarch64-darwin` and `x86_64-linux` are the only platforms the
+upstream build supports).
+
+Same-tree resolution has a cost: the sibling directory has to be there. A
+checkout holding `nix/mono-flake` but not `nix/scripts` or
+`nix/pf2tools-nix` no longer evaluates at all, and an evaluation that reads
+the repository through Git (every `github:` reference — remote `update`,
+`darwin-install.sh`, comin) sees only committed files, so a script that
+exists in a working tree as an untracked file is absent there, while a local
+evaluation copies the sibling directory from disk and builds the uncommitted
+version. Neither the remote resolution nor any host build has been exercised
+end to end since these inputs became relative paths; the lock, the
+`agent-validate` aggregate and every host's `drvPath` evaluate on Nix
+2.34.9, nothing more.
 
 ## Secrets
 
@@ -339,6 +409,13 @@ see `nix/scripts/IMPLEMENTERS.md`).
   before): there is no script for this. Add an entry (name +
   `publicKeys`) to `secrets/secrets.nix` by hand, then run
   `agenix -e <file>.age` from `nix/mono-flake/secrets/`.
+- **Removed recipients keep access until a rekey.** Dropping a recipient
+  from `secrets/secrets.nix` only changes which keys future encryptions
+  use: every existing `*.age` file stays encrypted to the recipients it
+  already had, and repository history keeps the older ciphertext. The
+  former WSL recipients are in exactly that state after WSL support was
+  removed; revoking them requires a human-authorized `agenix -r` rekey
+  (see IMPROVEMENTS.md, "Secrets").
 - Don't confuse this with `app-creator-add-secret` (`nix/scripts`) —
   that script adds a secret to the Kubernetes `vault-config` Helm chart,
   which is unrelated to agenix/`secrets.nix`.
@@ -348,19 +425,34 @@ see `nix/scripts/IMPLEMENTERS.md`).
 Prefer the scripts under `nix/scripts/scripts/` over hand-editing, in
 roughly this order of how often you'll need them:
 
-- New host: `mono-flake-new-machine` (scaffolds from
-  `templates/blank-machine`).
+- New host: `mono-flake-new-machine` (scaffolds from its own
+  `blank-machine/` templates).
 - Clone an existing host: `mono-flake-copy-machine`.
 - New module: `mono-flake-new-module` (`--home-manager` for a
-  home-manager module; otherwise from `templates/module.nix`).
+  home-manager module; otherwise from `module.nix.tmpl`).
 - New host's SSH key / rekey: `nixos-key-retrieval`.
 - Bootstrap ISOs: `nixos-build-x86_64-iso` / `nixos-build-aarch64-iso`.
+
+A command that moves out of a module into `nix/scripts` is installed as
+`inputs.scripts.packages.${pkgs.system}.<name>`, which makes it exist only when
+the `nix/scripts` of the tree being built contains that script's directory.
+That input is the same tree rather than a separate pin (see "Sibling
+inputs"), so the command arrives with the change itself: a local `update`
+builds your checkout's `nix/scripts` immediately, and a remote `update` once
+the branch it fetches carries it.
+
+Scaffolding templates live inside the `nix/scripts` leaf that uses them
+(`mono-flake-new-machine/blank-machine/`, `mono-flake-new-module/*.nix.tmpl`),
+not here: `nix/scripts`' `readDirScript` rewrites a leaf's `./` paths to that
+leaf's store path, so the built script reads its templates from its own
+package. They end in `.nix.tmpl` because they hold shell-substitution
+placeholders and are not standalone Nix.
 
 See the [README](README.md#common-tasks) for the full list with
 descriptions, and "Secrets" above for the one common manual step (new
 secret *file*). Everything else not covered by a script (editing a
 `modules/roles/*` file, wiring a new `shared-machine-configs/*.nix`
-bundle, adjusting `lib-internal/`) is a normal hand-edit — there's no
+bundle, adjusting `internal-lib/`) is a normal hand-edit — there's no
 generated/derived state in this flake beyond what's described above.
 
 ## Checks
@@ -391,22 +483,37 @@ directly with `nix build .#checks.<system>.<name>`:
   every package reference), and a derivation's `name` is a plain string
   rather than a store path, so no host's toplevel output enters the build
   graph. In other words: every host is evaluated, no host is built.
+- `library-namespace` — evaluates the assembled `monoLib` (see "The internal
+  library namespace" above) and asserts, for every host, that both its
+  system modules and each of its home-manager users received `monoLib` with
+  the full discovered part set, that both still see `lib`'s core nixpkgs
+  helpers with no flake-injected `mono` attribute, and that home-manager
+  users still see their own `lib.hm`. It re-evaluates each host through the
+  module system's own `extendModules` with a probe module and a
+  `home-manager.sharedModules` entry, so the probe reads the real
+  `specialArgs` and `home-manager.extraSpecialArgs` wiring rather than a
+  re-declared copy of it; that costs an evaluation per host, never a build,
+  and needs no live host. The part names are asserted against a literal list,
+  so a part that stops being discovered, a stray file that becomes one, or a
+  resurrected dead helper fails here. On mismatch the check `throw`s with the
+  offending host and attribute, so the failure names itself instead of being a
+  bare derivation failure. Otherwise it writes a JSON report (`$out`) of the
+  discovered parts and the host names.
 - `statix` — `statix check` over the complete mono-flake Nix source tree, not
-  just the files a change happens to touch, with `templates/` excluded
-  (`--ignore 'templates/*'`): those files are scaffolding containing
-  intentional `{{placeholder}}` syntax and are not standalone valid Nix, so
-  statix cannot parse them.
+  just the files a change happens to touch. The scaffolding templates are
+  `nix/scripts` files, not mono-flake ones, so nothing here is excluded.
 - `darwin-install-sh` — `bash -n` plus `shellcheck --shell=bash
-  --severity=error --exclude=SC2296,SC2066,SC1087` on `darwin-install.sh`,
-  which has no other automated coverage. Coverage is deliberately limited:
-  the script is `zsh`, shellcheck has no zsh dialect, and the three excluded
-  codes are artifacts of the zsh-only syntax it actually uses (`${(f)...}`
-  splitting, `"$array[@]"` loops, `${array[@]:0:1}`). Only error-severity
-  findings gate, and warning/style-level bash advice is not enforced —
-  enforcing it would mean rewriting the script for bash (see
-  [IMPROVEMENTS.md](IMPROVEMENTS.md)'s "Darwin install flow").
+  --severity=error` on `darwin-install.sh`, which has no other automated
+  coverage. Coverage is deliberately limited: the script is `bash` and stays
+  within what the Bash 3.2 that ships with macOS supports, so no zsh-specific
+  codes are excluded any more. Only error-severity findings gate, and
+  warning/style-level advice is not enforced. No behavioural test drives the
+  script — hostname discovery hits the GitHub API and the flow ends in a
+  `darwin-rebuild` switch, so exercising it end to end belongs to a real
+  machine, not to this check (see [IMPROVEMENTS.md](IMPROVEMENTS.md)'s
+  "Darwin install flow").
 - `lua-config` — `stylua --check` plus `luacheck --no-color` over
-  `home-manager/config-files`, which today holds only
+  `modules/home-manager/config-files`, which today holds only
   `hammerspoon-init.lua`. Nothing else in this flake (or `nix/scripts`) lints
   Lua, and because the file is flake-owned, `agent-validate` suppresses its
   legacy `luacheck` check entirely — this fixture is what replaces it.
@@ -447,11 +554,12 @@ directly with `nix build .#checks.<system>.<name>`:
   name, both data-directory paths and its `pgrep` as arguments for exactly that
   reason. The one case a Nix build has and the host's root run does not — a
   directory this user may not search — is skipped where the lock does not hold.
-- `helmfmt` — `pkgs.callPackage ./packages/helmfmt.nix { }`. `helmfmt` is
-  consumed via `callPackage` rather than an overlay (see "Directory layout"
-  above), so nothing else in this flake realizes it; this fixture is what
-  actually fetches the pinned upstream release tarball, and therefore what
-  verifies its per-system hash.
+- `helmfmt` — `pkgs.local.helmfmt`. Only the hosts that install the
+  `personal-development` role realize it, so this fixture is what actually
+  fetches the pinned upstream release tarball, and therefore what verifies its
+  per-system hash. Those checksums are upstream's own published release
+  checksums, re-fetched whenever `version` in `modules/packages/helmfmt.nix` is
+  bumped.
 
 These are explicit fixtures, not a discovery framework: adding a check means
 adding an attribute to `fixtureChecks` in `flake.nix`. Every fixture touches
@@ -461,9 +569,10 @@ stays lazy/acyclic because `fixtureChecks` never references `checks` or
 
 ## Gotchas
 
-- `discovery.getAllHosts` is broken (see "How it works") — don't build
-  on it; use `getConfigsForSystem` (what `configs.nix` actually calls)
-  if you need the host list for a system.
+- `internal-lib/default.nix` takes every regular `*.nix` file in its own
+  directory as a library part, named after the file — a scratch file or a
+  backup copy left there becomes `monoLib.<name>` and fails the
+  `library-namespace` check.
 - `modules/shared-machine-configs/bootstrap-image.nix` (the ISO image
   config) permits root SSH login with an empty password — intentional
   for an unattended installer image, but don't reuse the module for

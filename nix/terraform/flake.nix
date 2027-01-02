@@ -9,8 +9,10 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
+    # This flake's own repository tree: helm values and functions/ are read
+    # from it, so there is nothing to push or pin.
     personalMonorepo = {
-      url = "github:aidanhilt/PersonalMonorepo/project-rockhard/backup-audit";
+      url = "path:../..";
       flake = false;
     };
   };

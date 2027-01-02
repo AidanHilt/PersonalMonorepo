@@ -18,8 +18,9 @@ scheduled.
 directly under `lib/` is imported and its returned attrset merged into a
 single `libFunctions` attrset (via `//`), which is passed to every module
 alongside `lib`, `inputs`, and `pkgs`. Modules read Helm chart values
-(base + per-cluster overrides) from a pinned GitHub checkout of this same
-repo via `lib/helm-value-loader.nix`, and emit Terraform resources gated by
+(base + per-cluster overrides) from this repository's own tree through
+`lib/helm-value-loader.nix` (the non-flake `personalMonorepo` input,
+`path:../..`), and emit Terraform resources gated by
 a per-environment boolean variable, so a single build output can be
 selectively applied per cluster with `-var <env>=true`.
 
@@ -102,13 +103,12 @@ selectively applied per cluster with `-var <env>=true`.
   (`functions/**/miura.yaml`, one entry per declared
   `triggers.http.auth.jwt.audiences` item) read through the SAME
   `personalMonorepo` flake input every helm-linked module reads — so a layout
-  change follows that pin (push, then `nix flake update personalMonorepo`, or
-  `PERSONAL_MONOREPO_LOCATION` for a local checkout, which
-  `terragrunt/root.hcl` turns into `--override-input personalMonorepo path:…`).
+  change is read from the working tree on the next evaluation, like any other
+  helm-linked value.
   `modules/miura-auth/data.yaml` is hand-maintained and now only holds
   audiences with no layout manifest (the `http-jwt-fixture` and
   `http-jwt-wrong` test fixtures); it is inside this flake's own source, so it
-  still takes effect with no push and is filtered at evaluation time on
+  takes effect with no push and is filtered at evaluation time on
   `enabled: true`. A key declared in both sources, a missing `functions/` root
   and an empty derived set are all evaluation errors by design (an empty set
   would destroy live Authentik/Vault objects on the next apply). The
@@ -150,20 +150,20 @@ selectively applied per cluster with `-var <env>=true`.
   suffix — there's no opt-in. Check its name doesn't collide with another
   `lib/` file's top-level keys (see "Gotchas").
 - **Changing what a module reads from Helm values**: update the relevant
-  chart's `values.yaml`/`master-stack.yaml` in this repo, **push the
-  change**, then run `nix flake update personalMonorepo` here so the pinned
-  input picks it up (see "Gotchas" — nothing here reads your working tree).
+  chart's `values.yaml`/`master-stack.yaml` in this repo; the next build
+  reads it from this checkout's own tree (see "Gotchas" — the input is
+  `path:../..`, so there is nothing to push and no lock to refresh).
   `miura-auth` has one foot on each side of that rule:
   - Its **layout-derived audiences** come from
     `modules/miura-auth/generator.nix`, which reads `functions/**/miura.yaml`
-    through the same `personalMonorepo` input — so a manifest change follows
-    the same push-then-`nix flake update` rule as chart values. Declaring an
+    through the same `personalMonorepo` input — so a manifest change is also
+    read from the working tree. Declaring an
     audience (`triggers.http.auth.jwt.audiences`) is all it takes; the entry
     key is the audience string, the directory name is only where the manifest
     lives. `mintGroups` (optional) is read from the same block and falls back
     to `requiredGroups`; see README's "The mint gate".
   - Its **hand-listed audiences** live in `modules/miura-auth/data.yaml`, which
-    is still edit-in-place with no push and no `nix flake update`, but is now
+    is edit-in-place with no push either, but is
     reserved for audiences with no layout manifest (the test fixtures). A key
     present in both sources is an evaluation error.
 
@@ -176,10 +176,12 @@ selectively applied per cluster with `-var <env>=true`.
   `requiredScopes` — the negative JWT-test mints (`bruno-matrix`'s
   `authTokenNoScope`) depend on a no-scope mint lacking the scope it is
   denied for, so don't append `requiredScopes` back in.
-- **New files**: `git add` them. Nix flakes only see files tracked (or at
-  least staged) by git; an untracked new `lib/*.nix`, `modules/*/infra.nix`,
+- **New files**: `git add` them. The flake's own source is a git-filtered
+  store copy, so an untracked new `lib/*.nix`, `modules/*/infra.nix`,
   `modules/miura-auth/generator.nix` or `modules/miura-auth/data.yaml`
-  silently won't be picked up.
+  silently won't be picked up. Files read through `personalMonorepo`
+  (`kubernetes/**`, `functions/**`) come from the checkout's tree instead of
+  git's index, so for those `git add` is not what makes a file visible.
 - **Formatting/linting**: `nixfmt` (formatting) still runs in
   `agent-validate`'s FORMAT phase, and `statix` (lint) now runs as a flake
   check -- it is one of the fixtures in the `checks.<system>.agent-validate`
@@ -244,15 +246,17 @@ exercises the Darwin tier.
 
 ## Gotchas
 
-- **`personalMonorepo` is a pinned GitHub ref, not your working tree.**
-  `flake.nix`'s `inputs.personalMonorepo` points at
-  `github:aidanhilt/PersonalMonorepo/project-rockhard/pki` with `flake =
-  false`. Any change to `kubernetes/helm-charts/**/values.yaml` or
-  `kubernetes/argocd/configuration-data/**` must be committed and pushed to
-  that branch, then picked up here with `nix flake update personalMonorepo`
-  (which updates `flake.lock`), before it affects what these modules
-  generate. Expect that branch pin to change once the terragrunt work
-  referenced in the branch name lands.
+- **`personalMonorepo` is this repository's own tree, not a pinned ref.**
+  `flake.nix`'s `inputs.personalMonorepo` is `path:../..` with `flake =
+  false`, resolved against this flake's root, so it is the working tree of the
+  checkout the build runs in — the same shape `nix/mono-flake` uses for
+  `path:../scripts`. A `kubernetes/helm-charts/**/values.yaml`,
+  `kubernetes/argocd/configuration-data/**` or `functions/**` edit therefore
+  reaches the next evaluation with no commit, push, `nix flake update` or
+  `--override-input`, which also means a build reflects whatever is checked
+  out, uncommitted edits included. Files the flake itself owns
+  (`lib/`, `modules/`) are still read from a git-filtered source copy, so
+  those do need to be tracked/staged.
 - **New files must be `git add`ed.** Flake evaluation only sees files known
   to git (tracked or staged); a brand-new `lib/*.nix` or
   `modules/<name>/infra.nix` that's only on disk won't be picked up by

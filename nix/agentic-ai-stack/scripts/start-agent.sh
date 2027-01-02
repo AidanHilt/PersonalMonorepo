@@ -16,6 +16,7 @@ set -euo pipefail
 #include launcher-args
 #include launcher-prepare
 #include launcher-voice
+#include launcher-sound
 #include launcher-detached
 
 GEN_PROFILE_SH="$STACK_DIR/scripts/gen-profile.sh"
@@ -245,6 +246,7 @@ if [ "$MEDIATED_NIX_ENABLED" = "1" ]; then
   SEED_DIRS+=("$NIX_COMMAND_HOME")
 fi
 sudo -u pi mkdir -p "${SEED_DIRS[@]}"
+seed_default_sound_config
 if [ "$(uname -s)" = "Darwin" ]; then
   if ! prepare_picrophone_socket_dir "$PICROPHONE_SOCKET_DIR" "$VOICE_FLAG"; then
     exit 1
@@ -307,11 +309,14 @@ if [ "${#ALLOW_VAR_ARGS[@]}" -gt 0 ]; then
 fi
 
 VOICE_GEN_ARGS=()
+SOUND_GEN_ARGS=()
 if [ "$DETACHED_FLAG" != "1" ]; then
   INFO_FILE="$(mktemp -u)"
   HELPER_PID=""
   VOICE_HELPER_PID=""
   VOICE_INFO_FILE=""
+  SOUND_HELPER_PID=""
+  SOUND_INFO_FILE=""
   # shellcheck disable=SC2329 # invoked indirectly via `trap ... EXIT` below
   stop_helper() {
     if [ -n "$HELPER_PID" ] && kill -0 "$HELPER_PID" 2>/dev/null; then
@@ -320,9 +325,15 @@ if [ "$DETACHED_FLAG" != "1" ]; then
     if [ -n "$VOICE_HELPER_PID" ] && kill -0 "$VOICE_HELPER_PID" 2>/dev/null; then
       kill "$VOICE_HELPER_PID" 2>/dev/null || true
     fi
+    if [ -n "$SOUND_HELPER_PID" ] && kill -0 "$SOUND_HELPER_PID" 2>/dev/null; then
+      kill "$SOUND_HELPER_PID" 2>/dev/null || true
+    fi
     rm -f "$INFO_FILE"
     if [ -n "$VOICE_INFO_FILE" ]; then
       rm -f "$VOICE_INFO_FILE"
+    fi
+    if [ -n "$SOUND_INFO_FILE" ]; then
+      rm -f "$SOUND_INFO_FILE"
     fi
     local shared_path
     while IFS= read -r shared_path; do
@@ -335,6 +346,12 @@ if [ "$DETACHED_FLAG" != "1" ]; then
   if [ "$VOICE_FLAG" = "1" ]; then
     # --- Voice: the host-side launch helper (macOS, --voice only) ---------
     start_voice_helper
+  fi
+
+  if [ "$(uname -s)" = "Darwin" ]; then
+    # --- Sound: the host-side fixed alert helper (always on macOS) --------
+    start_sound_alert_helper
+    SOUND_GEN_ARGS=(--unix-socket "$PI_SOUND_ALERT_SOCKET")
   fi
 
   echo "==> Approval helper diagnostics: $HELPER_LOG (mode 0600; its stdout -- the startup JSON, bearer token included -- is discarded, never logged)." >&2
@@ -357,7 +374,7 @@ if [ "$DETACHED_FLAG" != "1" ]; then
   TMP_PROFILE="$(mktemp)"
   "$GEN_PROFILE_SH" --base "$BASE_PROFILE" --out "$TMP_PROFILE" \
     --webhook-url "$WEBHOOK_URL" --workdir "$WORKDIR" --state-dir "$STATE_DIR" \
-    "${EXTRA_GEN_ARGS[@]}" "${READ_ROOT_ARGS[@]}" "${EXEC_DIR_ARGS[@]}" "${VOICE_GEN_ARGS[@]}"
+    "${EXTRA_GEN_ARGS[@]}" "${READ_ROOT_ARGS[@]}" "${EXEC_DIR_ARGS[@]}" "${VOICE_GEN_ARGS[@]}" "${SOUND_GEN_ARGS[@]}"
   write_as_pi "$RUN_DIR/profile.json" "$TMP_PROFILE"
   rm -f "$TMP_PROFILE"
   write_as_pi "$COMMON_PROFILE_DST" "$COMMON_PROFILE"

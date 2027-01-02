@@ -1018,8 +1018,8 @@ it:
 
 - **One message per actual invocation, on both outcomes.** `main` publishes
   after the run returns, so `--help` and every flag-parsing exit publish nothing
-  (they leave through `flag.Parse()` ahead of that point), while a failed or
-  aborted commit publishes a failure message. `--no-notify` is the only
+  (they leave through the flag parse in `main` ahead of that point), while a failed or
+  aborted commit publishes a failure message. `--silent` is the only
   user-facing override and suppresses publication entirely.
 - **The header names the exit status and the completion time.**
   `completionMessage` builds `kommit-complete-exit-<status>-<timestamp>`, where
@@ -1033,10 +1033,11 @@ it:
 - **The message reports what the run did, not what it meant to do.** `run`
   returns a `runOutcome` whose `committed` field is set only when `runCommit`
   returned nil, so "nothing to commit", an aborted edit and a commit a hook
-  rejected all publish `Commit: not confirmed` and never claim a commit. A
-  commit followed by a failed push publishes success plus `Push: failed`,
-  because `maybePush` only ever warns; its `pushOutcome` return value exists for
-  this message alone.
+  rejected all publish `Commit: not confirmed`. That line is deliberately not
+  "no commit was made": `runSplit` commits package by package, so a failure in a
+  later package leaves earlier commits in place. A commit followed by a failed
+  push publishes success plus `Push: failed`, because `maybePush` only ever
+  warns; its `pushOutcome` return value exists for this message alone.
 - **Publication is atomic, never replaces a message, and never creates the
   inbox.** The body is written in full to a hidden `.message.*` file inside the
   inbox itself, chmod'ed `0644`, then `os.Link`ed onto a unique non-hidden name
@@ -1050,8 +1051,28 @@ it:
   inbox is only ever a warning naming it, exactly as in `agent-command-run`:
   kommit never creates the inbox and never changes its mode.
 - **Body content stays bounded and non-sensitive.** It states the outcome, the
-  commit verdict, the push verdict, and the first line of kommit's own error
-  capped at `maxErrorSummaryLen` runes; it never repeats git output verbatim.
+  commit verdict, the push verdict and a failure summary built only from fixed
+  labels: nothing git, a hook or a path printed is ever repeated, because a
+  message is delivered to an unauthenticated inbox. `failure.go`'s
+  `summarizeFailure` is the only route from the run's error to the body. It
+  reports the failing stage from `gitStageLabels` (the git subcommands kommit
+  itself runs; anything else degrades to `git`, and a non-git error to
+  `kommit`), the numeric exit status when the failing command had one (`0`
+  means unknown, and the status is then omitted), and the hook IDs that reported
+  a failure. `gitCommandError` keeps the whole combined output and its `Error()`
+  still prints it, so the terminal keeps the full detail together with the
+  preserved commit message path `commitFailureError` appends.
+- **Only two hook IDs can be named, and only from their own failure lines.** A
+  commit a pre-commit hook rejected prints `- hook id: <id>`; `recognizedHooks`
+  keeps just `detect-secrets` and `sync-pi-extensions` (`reportedHooks`, the two
+  IDs `.pre-commit-config.yaml` defines), deduplicated and bounded by
+  `maxReportedHooks`, and emits `Hooks: ...` only when it matched one. Nothing
+  else in the output is read, so a hook name, a line that only resembles one, a
+  control sequence or a secret value cannot reach a message, and a missing match
+  is never read as success: the stage label and status still report the failure.
+  A failed retry reports the retry's own error, because `commitWithMessage`
+  wraps the retry's failure and `errors.As` finds the outermost
+  `gitCommandError`.
 - **The exit status is the run's own.** `exitCode` reads the `runOutcome` that
   `main` exits on, and `notify` cannot influence it. The inbox side labels every
   message unauthenticated, so a message is a hint to act on, never
@@ -1062,7 +1083,10 @@ it:
   the completion time and `main` passes `time.Now()`; a test therefore points
   them at a `t.TempDir()` and a fixed instant without widening the public
   surface or depending on the clock. The tests are native Go tests in
-  `notification_test.go`, which the Go
+  `notification_test.go` and `failure_test.go` (the message body and the safe
+  failure summary), with `main_test.go` covering flag parsing through
+  `newFlagSet` (the flag set `main` parses, bound to a `cliOptions` and a
+  writer), which the Go
   package's own build runs (`go test ./...`) as part of
   `checks.<system>.kommit`; the `-test` harness mechanism below stays for a
   leaf's non-Go checks and is not involved here.
@@ -1131,7 +1155,10 @@ it:
   release/versioning meaning.
 - `x86_64-darwin` is excluded from the flake's systems; scripts should
   still be written to work on both Linux and macOS (the other darwin
-  variant).
+  variant). A script that only works on macOS (`finish-setup`,
+  `linux-builder-clean`) is still built and shellchecked for every system,
+  so it can be installed from `inputs.scripts.packages.${pkgs.system}` on
+  `aarch64-darwin` hosts only.
 - Scripts that only work in a specific environment (e.g. the agent
   sandbox, NixOS hosts) should document that constraint in their own
   `README.md`.
@@ -1218,3 +1245,228 @@ Five properties of the gate matter when changing it:
 csireconcile}`, and the ledger shape from
   `nix/custom-images/images/pvc-restore-audit/internal/ledger`. A field that
   changes there changes what the gate asserts.
+
+## Clearing a namespace (`kubernetes-clear-namespace`)
+
+`scripts/kubernetes/kubernetes-clear-namespace` does the same job as the
+standalone `clear-namespace` heredoc `nix/mono-flake`'s
+`modules/roles/universal/kubernetes-admin.nix` carries (that definition is
+removed in the accompanying mono-flake change): delete every deletable
+namespaced resource type in one namespace with `kubectl delete --all`, leaving
+the namespace object itself in place. Three properties are new and are what a
+change to it must preserve:
+
+- **The context is confirmed, then pinned.** `kubectl config current-context` is
+  read once, the context and namespace are printed, and an interactive `y`/`yes`
+  is required before anything is deleted. Every later call carries
+  `--context <that context>`, so a context switch after the prompt cannot
+  redirect the deletions. An absent or empty context, end of input, and a
+  refusal all exit non-zero before any API call past the context lookup.
+- **Discovery is the whole work list, and a failed one is fatal.** The types come
+  from `kubectl api-resources --verbs=delete --namespaced=true -o name`, sorted;
+  if that call fails the run stops rather than deleting nothing quietly or
+  guessing types. A single failed deletion is collected, the remaining types are
+  still attempted, and the run then exits non-zero naming them.
+- **`KUBERNETES_CLEAR_NAMESPACE_KUBECTL` redirects every call at a stub** — the
+  same test-only override `staging-cluster-teardown` and `backup-stack-tests`
+  use, and what lets `test.sh` cover help, the missing argument, refusal and end
+  of input, absent and empty context, an unreadable namespace, a failed
+  discovery, the successful delete order with the context pinned on every call,
+  and one failing resource type without touching a cluster. The harness is
+  untracked while the dispatch that adds it runs, so the dispatch's own check
+  builds `run.sh` only; the harness is covered from the next run after staging.
+
+`kubectl` is a `${EXE_kubectl}` runtime-dependency placeholder; `sort` is the
+ambient coreutils the rest of this flake already relies on. The command is not
+installed by any host yet: wiring it in means deleting the mono-flake's own
+definition, installing `inputs.scripts.packages.${pkgs.system}.kubernetes-clear-namespace`
+from the same `environment.systemPackages`, and bumping the `scripts` input to a
+revision containing this package — a stale pin evaluates clean (`host-evaluation`
+never forces `environment.systemPackages`) and fails only on a real host build.
+
+## Validating a mono flake (`mono-flake-validate`)
+
+`scripts/mono-flake/mono-flake-validate` builds every host toplevel and every
+check derivation a mono flake exports. Its Nix-facing half — discovery reads,
+configuration parsing and builder matching — is the
+`mono-flake-validate-capability` lib beside it (`#include`d, so the split has no
+runtime meaning); the script keeps the CLI, the target table, the build
+scheduler and the summary. The user-facing contract is
+[README.md](README.md#validating-a-mono-flake); what matters when changing it:
+
+- **Discovery is `nix eval` per level, and never a guess.** Host identities come
+  from `.#nixosConfigurations` and `.#darwinConfigurations` (`--apply
+  builtins.attrNames`), check identities from `.#checks` and then
+  `.#checks.<system>`; each target's requirements come from a separate
+  `--apply 'd: { system = d.system; features = d.requiredSystemFeatures or null; }'`
+  on that target's own derivation. A failed evaluation is a `discovery error`
+  category of its own: it names the last line of Nix's stderr, it does not stop
+  the other targets, and it makes the run exit non-zero.
+- **Attribute names are quoted, never interpolated raw.** A name matching
+  `[A-Za-z_][A-Za-z0-9_-]*` goes into the attribute path bare; everything else
+  becomes a Nix double-quoted attribute name with `\` and `"` escaped, so a host
+  called `odd host` or a check called `check.with.dots` is not read as a nested
+  attribute path. The flake is always resolved to an absolute path
+  (`cd` plus `pwd`, logical so a fixture path stays byte-identical), so no
+  installable argument can ever be read as an option.
+- **Capability is the target's system plus its features, on both sides.** Local
+  systems are `system` plus `extra-platforms`, local features
+  `system-features`. One remote builder is one `builders` entry — `uri systems
+  key max-jobs speed supported-features mandatory-features public-host-key`,
+  systems and features comma-separated — and matches when it lists the target's
+  system, provides every required feature, and `mandatory` requires nothing the
+  target does not declare. `@file` entries are read; `@` alone means
+  `/etc/nix/machines`.
+- **Undeterminable means fatal, never "unsupported".** A `nix config show`
+  (falling back to `nix show-config`) failure, an unreadable `@file`, a
+  `builders` entry with no parsable systems list, or a line with more than
+  eight fields (which cannot be one machine, so the value's machine boundaries
+  are ambiguous) all abort before discovery with a `cannot determine builder
+  capability` message and nothing built. Two outcomes stay apart on purpose: no
+  builder provides a target (skip, success) versus the configuration cannot be
+  read (error).
+- **Unknown features warn and build.** If Nix does not expose
+  `requiredSystemFeatures`, that target is matched by system only, one warning
+  names how many targets were affected, and a wrong guess surfaces as a build
+  failure rather than as a skip.
+- **Builds are self-scheduled and never re-configured.** Every buildable target
+  gets its own `nix build --no-link`, at most `--max-parallel` at a time
+  (default: `nproc`, then `sysctl -n hw.ncpu`, then 4), one subshell per target
+  writing a status file. Nix's own builder, substituter and `max-jobs` settings
+  are untouched. Interrupts kill the started builds, remove the log directory
+  and exit 130.
+- **The flake-level phase cannot build.** `nix flake check --no-build
+  --all-systems <flake>` evaluates every declared system's checks and builds
+  none of them — which is what keeps a foreign-system check from becoming a
+  failure in the phase that is supposed to skip it. Its failure is reported as
+  a `flake check:` line and makes the run non-zero.
+- **`MONO_FLAKE_VALIDATE_NIX` is a harness knob, not a runtime option.** It
+  replaces the `nix` runtime dependency so
+  `scripts/mono-flake/mono-flake-validate/test.sh` can run a fixture `nix` that
+  answers `config show`, `eval`, `build` and `flake check` from a `mktemp -d`
+  table, counts its own concurrency with an `mkdir` lock, and can fail a named
+  target. That fixture, the fixture tables it answers from and the harness's
+  assertion helpers are the `mono-flake-validate-harness` lib beside it
+  (`#include`d by the harness only, so no harness file outgrows a readable
+  length). The harness covers local, `extra-platforms` and builder matches,
+  feature shortfalls on both sides, an absent `requiredSystemFeatures`, unknown
+  configuration, unreadable and ambiguous `builders`, discovery errors, build
+  failures, a failed flake-level check, skip-only success, attribute quoting,
+  `--max-parallel` 1 and 2, `--log-dir` retention, temporary cleanup, and the
+  flake path both given and defaulted (absolute and relative). It never calls
+  Nix, Git or the network, and as with every `test.sh`, a harness untracked at
+  dispatch time is not built by that dispatch.
+
+## The UTM macOS test VM (`utm-macos-*`)
+
+Eleven libs and two runnable leaves under `scripts/utm/`: the implementation
+libs, plus the harness libs the two leaves' `test.sh` include (the end-to-end
+leaf keeps extra scenarios in `utm-macos-e2e-share-cases`,
+`utm-macos-e2e-readiness-cases`, `utm-macos-e2e-bridge-cases` and
+`utm-macos-e2e-endpoint-cases`). The user-facing contract is
+[README.md](README.md#a-throwaway-macos-test-vm)
+and the leaf README beside `utm-macos-test/run.sh`; what matters when changing
+them:
+
+- **Every lib is `#include`d, never sourced, and nothing in a lib exits.**
+  `utm-macos-automation` is one AppleScript snippet per action (tagged in its
+  first line, which the fixture `osascript` dispatches on), `utm-macos-test-support`
+  the state file, host facts and ownership checks, `utm-macos-lifecycle` the
+  bridged-network configuration of a stopped clone, start and IPv4 readback,
+  `utm-macos-guest` first-boot provisioning plus the keystrokes that run the
+  bootstrap, `utm-macos-share` the per-run shared directory, `utm-macos-endpoint`
+  the records the guest publishes into it, and `utm-macos-monitor` the SSH
+  monitor.
+- **A function whose stdout is captured must print its diagnostics to stderr.**
+  `print_error`, `print_status` and `print_warning` all write to stdout, so a
+  lib function called as `value="$(f ...)"` loses everything it reports unless
+  it appends `>&2` — exactly as `utm_bridge_*`, `utm_vm_wait_ipv4` and
+  `utm_endpoint_read_*` do. A refusal that silently disappears is worse than a
+  wrong exit status, because the run log then blames the caller.
+- **Only the fresh clone is bridged, and only before its first boot.**
+  `utm_bridge_select_interface` takes `--bridge-interface` /
+  `UTM_MACOS_E2E_BRIDGE_INTERFACE` when given, otherwise reads the interface
+  carrying the host's default route (`route -n get default`, with
+  `UTM_MACOS_E2E_ROUTE` pointing the harness at a fixture), and refuses
+  anything that is not a plausible non-loopback interface name before a clone
+  exists. `utm_bridge_configure_clone` then requires the clone to be stopped,
+  requires exactly one network interface by UTM's own readback, sets bridged
+  mode plus the host interface, writes the configuration back, and requires the
+  readback to agree. The template, the host's DNS and the host's own network
+  configuration are never touched.
+- **The guest's host key is asked for by the guest itself, and never taken from
+  the network.** UTM has been observed to keep reporting a stale shared-network
+  address for a clone that is really on the bridged network, so UTM's address
+  view is not used on this path at all. The fixed bootstrap opens one bare TCP
+  connection to `127.0.0.1:22` (`/dev/tcp`, bounded, no data) which is what asks
+  a socket-activated `sshd` to create its host key; it then waits boundedly for
+  both `/etc/ssh/ssh_host_ed25519_key.pub` and a usable IPv4 address on the
+  guest's own default-route interface, and publishes them as one record through
+  the share by temporary file and rename. That record carries the share's
+  two-line run marker, so a stale or foreign one is refused, and the reader
+  rejects missing, malformed, loopback, link-local, unspecified and reserved
+  addresses outright. Trust stays where it was: the key comes from the private
+  per-run share and is pinned with `StrictHostKeyChecking=yes`. Missing or
+  unreadable must still end in `failed-sshd-trigger`, `failed-no-host-key` or
+  `failed-no-guest-address`, never in a partial record.
+- **The wait before the guest's GUI is one fixed delay, not a readiness test.**
+  `UTM_MACOS_E2E_GUI_SETTLE_SECONDS` (default 60) is slept once, after
+  provisioning and before the first keystroke, and the log line says it is not
+  evidence that the desktop is ready; the per-action settle
+  (`UTM_MACOS_E2E_SETTLE_SECONDS`, default 3) is a separate setting and stays in
+  force between the GUI actions. Both are whole seconds and validated, and
+  neither may grow into a readiness claim without an actual detector.
+- **The Full Disk Access step is manual and gates the bootstrap.** A fresh
+  clone's Terminal is denied the paths the installer and Home Manager
+  activation write to until a human grants it Full Disk Access in the guest, so
+  `utm_guest_open_full_disk_access` types the fixed
+  `open 'x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles'`
+  into the guest Terminal and `run.sh` speaks and prints
+  `UTM_GUEST_FULL_DISK_ACCESS_MESSAGE` — exactly five words — then requires
+  `utm_confirm` to answer `UTM_GUEST_FULL_DISK_ACCESS_PROMPT`, whose default is
+  no. A refusal, an empty answer or an end of input exits before the bootstrap
+  is typed and before anything connects; `utm_guest_open_terminal` then brings
+  Terminal back, so the bootstrap is typed into a terminal rather than the
+  settings app it replaced. Nothing here grants, pre-authorizes or bypasses the
+  privacy setting, and UTM accepting a keystroke is never read as evidence that
+  the pane opened or that access was granted. `utm-macos-e2e-readiness-cases`
+  covers the typed order, the speech and `--no-say`, and each refusal.
+- **The monitor's bounds are wall-clock, and a change must keep them so.**
+  `utm_monitor_wait` sets `MONITOR_DEADLINE` from `SECONDS`, re-checks it round
+  every probe, shortens each sleep to the remaining budget, and hands `ssh` a
+  `ConnectTimeout`/`ServerAliveInterval` derived from that same remainder, so
+  time spent inside a hung connection counts against the deadline. A zero or
+  fractional poll interval or timeout is refused, not clamped: the previous
+  shape, which advanced a counter by the poll interval, could not terminate
+  when the interval was zero.
+- **The monitored command's exit status means "it ran", nothing else.**
+  `utm_monitor_probe_command` prints the guest's phases and then the tails of
+  the two logs; each tail tolerates a missing file (`2>/dev/null || true`).
+  Without that, a run whose guest had already reported `failed-installer-fetch`
+  looked like a transport failure until `finish-setup.log` existed, and the
+  monitor waited for hours on a dead run. A connection that really fails still
+  comes back as ssh's own nonzero status, which is the only signal the monitor
+  reads as an error. `utm-macos-e2e-endpoint-cases` replays the generated command
+  under a real shell to keep this true.
+- **Success needs two independent pieces of evidence.** The guest command
+  prints `bootstrap=`, `finish=` and `ok=` where `ok=yes` means
+  `finish-setup.ok` carries this run's `run=<id>` and `completed=finish-setup`,
+  `ok=invalid` means it does not. `ok=yes` is only a success when the phases
+  also read `installer-succeeded` and `setup-succeeded`; a marker never
+  overrides a failed phase. `utm-test-finish` (in the mono flake) is what
+  writes that marker, so the two must change together. A run that ends with
+  `monitor_rc=1` speaks exactly `Install failed`: the guest phases and logs it
+  printed are the diagnosis, so that announcement carries none of its own.
+  The success and timeout announcements keep their own wording.
+- **Cleanup takes the authorized root as an argument and proves ownership.**
+  `utm_share_cleanup <root> <dir>` accepts only `utm-macos-e2e.XXXXXX` (with a
+  two-line run marker) or `ssh.XXXXXX` (with its single pinned known_hosts)
+  directly under that root, after lstat-style checks for symlinks, ownership
+  and mode `0700`, then renames before deleting. Negative cases are the point:
+  unrelated owned directories, foreign roots, symlinks and malformed markers
+  must be refused with nothing removed.
+- **The harnesses are checks in the aggregate, so they must terminate and pass
+  without a host.** Both drive the built leaf against mocks in
+  `SCRIPT_SOURCE_DIR`; `utm-macos-e2e-harness` additionally caps every
+  `e2e_run` with the coreutils `${PKG_coreutils}/bin/timeout` placeholder, so a
+  script that stops returning fails its scenario instead of hanging the build.

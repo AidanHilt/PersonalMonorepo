@@ -57,6 +57,161 @@ that only works in a specific environment (e.g. the agent sandbox, a
 NixOS host) documents that constraint in its own `README.md` — check
 there before relying on a script outside the obvious context.
 
+## Clearing a Kubernetes namespace
+
+`kubernetes-clear-namespace` (group `kubernetes`) deletes every deletable
+resource in one namespace:
+
+```sh
+kubernetes-clear-namespace my-namespace
+```
+
+It is DESTRUCTIVE and irreversible: the namespace's workloads, Services,
+PersistentVolumeClaims and the data behind them, Secrets and ConfigMaps are all
+deleted, and nothing puts them back. The namespace object itself is kept, so the
+name stays reserved for the next GitOps sync.
+
+The run always targets the kubectl context that is current when it starts. It
+prints that context and the namespace, requires an interactive `y`/`yes`
+confirmation, and then pins the confirmed context on every API call, so a
+context switch during the run cannot redirect the deletions at another cluster.
+It fails closed — nothing deleted — on an absent or empty context, end of input
+or a refusal, a namespace the cluster will not answer for, or a failed resource
+discovery. A deletion that fails is reported per resource type and the remaining
+types are still attempted; the run then exits non-zero.
+
+Hosts reach it through this flake only (`nix run .#kubernetes-clear-namespace`)
+until two things land in `nix/mono-flake`: the standalone `clear-namespace` that
+its `modules/roles/universal/kubernetes-admin.nix` carries is removed in favour
+of installing this package, and the flake's `scripts` input is bumped to a
+revision that contains it. That pin bump is required — a pin predating this
+package still evaluates cleanly and fails only when a host is built.
+
+`KUBERNETES_CLEAR_NAMESPACE_KUBECTL` points every call at a different kubectl
+binary. It exists so the script's own test harness can run without a cluster;
+it is not a supported runtime knob.
+
+## A throwaway macOS test VM
+
+`utm-macos-test` (group `utm`) manages the disposable macOS VM that the Darwin
+bootstrap test runs in, and `utm-macos-e2e` drives one whole run against it,
+on Apple Silicon hosts only. Both need macOS 27 or newer on the host and
+**UTM 5.0.9** or newer, and neither has been acceptance-tested on that pair
+(the host these were written on runs macOS 26.6.2, which they refuse):
+
+```sh
+utm-macos-test create-template  # UTM installs macOS; there is no IPSW
+utm-macos-test create-vm        # the disposable test VM
+utm-macos-test provision-vm     # its single first boot, through utmctl
+utm-macos-test start-vm         # boot an already provisioned VM
+utm-macos-test vm-ip            # print the address UTM reports for it
+utm-macos-test recreate         # destroy + recreate it, one confirmation
+utm-macos-test destroy
+
+utm-macos-e2e run --branch utm-test   # bridge, provision, type, monitor
+utm-macos-e2e status --run-id <id>    # the tail of one run's host log
+utm-macos-e2e cleanup --share-dir <dir>
+```
+
+Nothing here downloads or selects a restore image: `create-template` lets UTM
+pick and cache the latest compatible Apple image itself, and the resulting
+template is recorded as the baseline **only** when the install finished and UTM
+reports the VM stopped, so a baseline is a macOS install that has never booted.
+`provision-vm` is the clone's single first boot: `utmctl` creates the user
+`test` with auto-login, turns Remote Login on, and takes the password on stdin
+only, read once with no echo and never stored or logged. A failure is recorded
+and never retried; the clone is destroyed instead.
+
+`run` picks the host interface a clone is bridged to — `--bridge-interface`,
+otherwise whatever carries the host's own default route — and refuses before
+touching anything if that cannot be read or is loopback. It then clones the
+template and, while the clone is still stopped, sets its one network interface
+to bridged mode on that interface and requires UTM's own readback to show
+bridged mode on that interface; a configuration this workflow does not
+understand, or a readback that disagrees, stops the run before the guest ever
+boots. Only the clone is changed: the template, this host's DNS and this host's
+network configuration are never touched, there is no restore image and no
+host-side network setup.
+
+Before that first boot `run` registers a private per-run shared directory with
+the clone as its only shared directory and writes the fixed guest bootstrap and
+the repository's two admin public keys into it. It then waits 60 seconds once, a
+fixed delay that says nothing about whether the guest's desktop is ready, opens
+the guest's Terminal and asks it to open System Settings at Full Disk Access,
+and then types a single `bash '<share>/bootstrap.sh'` into the guest's GUI
+Terminal through UTM's input commands once you confirm the manual step below.
+Full Disk Access is the one thing a run cannot supply for itself: a fresh
+clone's Terminal is denied `~/Library/Application Support/Firefox` and the other
+paths the installer and Home Manager activation write to (`Operation not
+permitted`), so on every fresh clone the run asks the guest to open that pane
+with `open 'x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles'`,
+speaks and prints exactly `Enable Terminal Full Disk Access`, and waits for a
+confirmation on the *host* terminal. Turn Terminal on in that list, quit
+Terminal, reopen it, and answer the prompt `Enabled and reopened?` — the default
+is no. A refusal, an empty answer or an end of input aborts the run before the
+bootstrap is typed and before anything connects over SSH, and the run never
+grants, pre-authorizes or bypasses the privacy setting itself; UTM accepting
+those keystrokes is not evidence that the pane opened or that access was
+granted.
+
+That bootstrap installs the keys into the guest user's `authorized_keys`, opens
+one bare TCP connection to its **own** loopback `sshd` — which is what asks a
+socket-activated `sshd` to create a host key, and which sends and trusts
+nothing — waits boundedly for that key and for the IPv4 address the guest's own
+default route gives it, and publishes both as one record through the share by
+temporary file and rename. It reports `failed-sshd-trigger`, `failed-no-host-key`
+or `failed-no-guest-address` rather than publishing a partial record. UTM's own
+address view of a bridged clone is deliberately not used: it has been observed
+to keep reporting a stale shared-network address for a clone that is in fact on
+the bridged network. SSH trusts exactly the key in that record: pinning the
+address it published, `StrictHostKeyChecking=yes` against a per-run
+`known_hosts` holding that one entry, with no `ssh-keyscan`, no ARP lookup, no
+fingerprint prompt and no fallback — and no private key or password ever placed
+in the shared directory. A record that is stale, malformed, loopback,
+link-local or otherwise unusable is refused rather than pinned. No password,
+private key or host fact is printed, so the output is safe to keep in a
+host-command `.out`. The monitor speaks its stages with `say`, using Daniel
+when that voice is installed; a run that ends in a guest failure is announced
+with exactly `Install failed`, and the diagnosis stays in the run log.
+
+Monitoring is bounded by a real wall clock: `--monitor-timeout-seconds` (default
+14400) is a deadline that also covers time spent inside `ssh`, each connection
+is capped at the remaining budget, and every poll interval must be a positive
+whole number of seconds. A run therefore always ends in success, a reported
+guest failure, or a timeout — never in an endless wait. Each poll sends one
+remote command that prints the guest's phases and then whatever logs exist;
+an optional log that does not exist yet never turns a readable phase into a
+transport failure, so a guest that has already reported `failed-installer-fetch`
+is reported at once instead of being waited on, while a connection that really
+fails is still an error. Success requires the guest's `finish-setup.ok` to carry
+this run's own marker **and** the guest's phases to read `installer-succeeded`
+and `setup-succeeded`; a success marker never overrides a failed or unfinished
+phase, and a stale or foreign marker is refused rather than read as success.
+
+Cleanup only ever removes the per-run directories this workflow creates
+directly under its own root (a `utm-macos-e2e.XXXXXX` share carrying its
+run marker, or an `ssh.XXXXXX` known_hosts directory carrying its pinned
+entry), after checking ownership, private mode, name shape and containment,
+and only after renaming the directory to a private name so a replacement
+between the checks and the delete cannot be picked up. Anything else — an
+unrelated directory the user owns, a symlink, a foreign root, a malformed
+marker — is refused with nothing removed, and a second `cleanup` of something
+already gone is a no-op.
+
+Each VM the script creates is recorded by UTM id and name in
+`${XDG_STATE_HOME:-$HOME/.local/state}/utm-macos-test/state`. `destroy` and
+`recreate` print their target and require an interactive confirmation, stop a
+running test VM and verify it stopped before deleting, and refuse on a
+missing, renamed or ambiguous target rather than deleting an unknown VM. The
+template is never a delete target, and nothing is started or queried through a
+record whose id and name no longer match. A state file in the older
+`template_prepared` format fails closed everywhere rather than being reused.
+
+See [the script's README](scripts/utm/utm-macos-test/README.md) for the manual
+boundaries, the UTM scripting caveats (including that none of these payloads
+have been acceptance-tested on a real UTM 5.0.9 host), the trust assumptions
+and both harnesses. Real host and guest acceptance remains a human task.
+
 ## Completion notifications
 
 `kommit` (`scripts/kommit`, the conventional-commit wrapper) publishes one
@@ -65,9 +220,12 @@ completion message per run into the Pi message inbox
 name is the message header, naming the run's exit status and its UTC completion
 time (`kommit-complete-exit-<status>-<YYYY-MM-DDTHH-MM-SSZ>`) so consecutive
 runs never share a name, and the contents say whether the run committed and
-what the post-commit push did. The inbox belongs to the extension, so a missing
-or unwritable one only produces a warning and never changes kommit's own exit
-status or output; `--no-notify` suppresses the message. See
+what the post-commit push did, plus a failure summary built only from fixed
+labels (the failing stage, its exit status when known, and the hook IDs
+`detect-secrets`/`sync-pi-extensions` when one of those rejected the commit).
+Full output stays on the terminal. The inbox belongs to the extension, so a
+missing or unwritable one only produces a warning and never changes kommit's
+own exit status or output; `--silent` suppresses the message. See
 [IMPLEMENTERS.md](IMPLEMENTERS.md) for what a message may and may not claim.
 
 ## Launching the pi agent sandbox
@@ -170,6 +328,64 @@ and no nono state, and its live-session check covers every persona rather than
 just work, because `nono ps` does not report a persona. `--dry-run` never
 escalates, so it reports the file-level decision without evaluating the
 live-session check.
+
+## Validating a mono flake
+
+`mono-flake-validate` (group `mono-flake`) builds every host toplevel and
+every check derivation a mono flake exports, so a flake-wide refactor can be
+verified on a machine that is not the one it targets:
+
+```sh
+mono-flake-validate                                    # $PERSONAL_MONOREPO_LOCATION/nix/mono-flake-refactor
+mono-flake-validate ~/src/PersonalMonorepo/nix/mono-flake
+mono-flake-validate -n 2 --log-dir ./validate-logs
+```
+
+The flake path is the one argument; without it the tool requires
+`PERSONAL_MONOREPO_LOCATION` and validates `nix/mono-flake-refactor` in that
+checkout, and it refuses to run when it has neither. Targets are
+`nixosConfigurations.<host>.config.system.build.toplevel`,
+`darwinConfigurations.<host>.config.system.build.toplevel` and every
+`checks.<system>.<name>`. Each is discovered with `nix eval` and built with
+its own `nix build --no-link` (no `result` symlink is ever created), in
+separate concurrent jobs: the CPU count by default, `-n`/`--max-parallel`
+to change it. One target failing does not stop the rest; the run ends with a
+per-target summary and per-category counts.
+
+A target is skipped only when no local or configured remote builder can
+provide the system and required features it asks for. The local side comes
+from `system`, `extra-platforms` and `system-features` in the caller's Nix
+configuration, the remote side from `builders` (including an `@file`
+reference, and each builder's system list, supported features and mandatory
+features). Skips alone are a successful run: `built: 0, skipped: 3` exits 0.
+The exit status is non-zero for a failed build, a discovery error, or a
+failed flake-level evaluation — never for a skip.
+
+Before any target is built the tool runs `nix flake check --no-build
+--all-systems`, which is its flake-level validation: the whole flake is
+evaluated for every system it declares, and nothing is built there. That is
+the deliberate difference from plain `nix flake check --all-systems`, which
+would also try to build the checks of systems this host cannot build and
+report them as failures; the per-target builds below replace it.
+
+Limits worth knowing before trusting a green run:
+
+- Capability detection reads only the target derivation's own `system` and
+  `requiredSystemFeatures`. A dependency that needs a different system, or
+  extra features, is not analysed: the run says such a target is buildable
+  and the build then fails.
+- It reads the Nix configuration of whoever runs it (`nix config show`), so
+  a trusted-user setting, an `--option` on another command, or a system-wide
+  `nix.conf` the caller cannot see is invisible here.
+- Configured builders are assumed reachable. A builder that is down, out of
+  space or misconfigured turns into a build failure — which is a failure,
+  never a silent skip.
+- Nothing is overridden: no `--builders`, no `--option`, no `--max-jobs`, so
+  substitutes, caches and builder settings stay exactly as configured.
+
+Per-target logs go to a temporary directory that is removed when the run
+ends, and the tail of every failed build's log is printed with the summary;
+`--log-dir DIR` keeps them instead.
 
 ## Runtime dependencies
 

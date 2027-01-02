@@ -69,7 +69,7 @@ func TestCompletionMessageReportsACommittedRun(t *testing.T) {
 }
 
 func TestCompletionMessageNeverClaimsACommitThatFailed(t *testing.T) {
-	commitErr := errors.New("nothing to commit; no changes found\ngit status --porcelain: exit status 1")
+	commitErr := failingGit(1, "nothing to commit, working tree clean\n", "commit", "-F", ".git/KOMMIT_MSG.txt")
 	header, body := completionMessage(runOutcome{err: commitErr}, completedAt)
 
 	if want := "kommit-complete-exit-1-2026-02-14T10-30-05Z"; header != want {
@@ -79,16 +79,82 @@ func TestCompletionMessageNeverClaimsACommitThatFailed(t *testing.T) {
 		t.Errorf("body claims a commit that did not happen:\n%s", body)
 	}
 	for _, want := range []string{
-		"Commit: not confirmed\n",
-		"Error: nothing to commit; no changes found\n",
+		"Commit: not confirmed",
+		"Failure: git commit failed (exit status 1)\n",
 		"Push: not attempted\n",
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("body is missing %q:\n%s", want, body)
 		}
 	}
-	if strings.Contains(body, "git status --porcelain") {
-		t.Errorf("body repeats the whole error instead of its first line:\n%s", body)
+	if strings.Contains(body, "nothing to commit") {
+		t.Errorf("body repeats git's output instead of a fixed label:\n%s", body)
+	}
+}
+
+// A split run commits package by package, so a failure in a later package leaves
+// earlier commits in place and the body must not claim otherwise.
+func TestCompletionMessageReportsAPartialSplitRun(t *testing.T) {
+	err := commitFailureError(
+		failingGit(1, "- hook id: detect-secrets", "commit", "-F", "/repo/.git/KOMMIT_MSG.txt"),
+		"/repo/.git/KOMMIT_MSG.txt",
+	)
+	_, body := completionMessage(runOutcome{err: err}, completedAt)
+
+	if strings.Contains(body, "no commit was made") {
+		t.Errorf("body claims the run made no commit at all:\n%s", body)
+	}
+	for _, want := range []string{"Commit: not confirmed", "Failure: git commit failed (exit status 1)\n"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("body is missing %q:\n%s", want, body)
+		}
+	}
+}
+
+func TestCompletionMessageNamesRecognizedHookFailures(t *testing.T) {
+	output := "- hook id: detect-secrets\n- exit code: 1\n- hook id: sync-pi-extensions\n"
+	_, body := completionMessage(runOutcome{err: failingGit(1, output, "commit", "-F", ".git/KOMMIT_MSG.txt")}, completedAt)
+
+	if want := "Hooks: detect-secrets, sync-pi-extensions\n"; !strings.Contains(body, want) {
+		t.Errorf("body is missing %q:\n%s", want, body)
+	}
+}
+
+func TestCompletionMessageOmitsTheHooksLineWithoutRecognizedHooks(t *testing.T) {
+	for _, err := range []error{
+		failingGit(1, "- hook id: some-unknown-hook\n", "commit", "-F", ".git/KOMMIT_MSG.txt"),
+		failingGit(0, "", "commit", "-F", ".git/KOMMIT_MSG.txt"),
+		errors.New("nothing to commit; no changes found"),
+	} {
+		_, body := completionMessage(runOutcome{err: err}, completedAt)
+		if strings.Contains(body, "Hooks:") {
+			t.Errorf("body names hooks it cannot recognize:\n%s", body)
+		}
+		if strings.Contains(body, "some-unknown-hook") {
+			t.Errorf("body repeats unrecognized hook output:\n%s", body)
+		}
+	}
+}
+
+func TestCompletionMessageOmitsAnUnknownExitStatus(t *testing.T) {
+	_, body := completionMessage(runOutcome{err: failingGit(0, "", "commit", "-F", ".git/KOMMIT_MSG.txt")}, completedAt)
+
+	if want := "Failure: git commit failed\n"; !strings.Contains(body, want) {
+		t.Errorf("body is missing %q:\n%s", want, body)
+	}
+	if strings.Contains(body, "exit status") {
+		t.Errorf("body invents an exit status:\n%s", body)
+	}
+}
+
+func TestCompletionMessageReportsAnOpaqueFailureGenerically(t *testing.T) {
+	_, body := completionMessage(runOutcome{err: errors.New("nothing to commit for /home/alice/secret-project")}, completedAt)
+
+	if want := "Failure: kommit failed\n"; !strings.Contains(body, want) {
+		t.Errorf("body is missing %q:\n%s", want, body)
+	}
+	if strings.Contains(body, "alice") {
+		t.Errorf("body repeats kommit's own error text:\n%s", body)
 	}
 }
 
@@ -107,27 +173,32 @@ func TestCompletionMessageReportsAPushFailureOnACommittedRun(t *testing.T) {
 	}
 }
 
-func TestCompletionMessageBoundsTheReportedError(t *testing.T) {
-	long := strings.Join([]string{strings.Repeat("x", 2*maxErrorSummaryLen), "second line"}, "\n")
-	_, body := completionMessage(runOutcome{err: errors.New(long)}, completedAt)
+// A body stays bounded and free of everything a hook or git printed: secret
+// values, absolute paths, control sequences and unrecognized hook output.
+func TestCompletionMessageNeverCarriesArbitraryFailureText(t *testing.T) {
+	output := strings.Join([]string{
+		"\x1b]0;retitled-notification\x07",
+		"AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI-example-key",
+		"/home/alice/private/passwords.txt",
+		"- hook id: audit-our-passwords",
+		"- hook id: detect-secrets",
+	}, "\n")
+	err := commitFailureError(
+		failingGit(1, output, "commit", "-F", "/home/alice/repo/.git/KOMMIT_MSG.txt"),
+		"/home/alice/repo/.git/KOMMIT_MSG.txt",
+	)
+	_, body := completionMessage(runOutcome{err: err}, completedAt)
 
-	var reported string
-	found := false
-	for _, line := range strings.Split(body, "\n") {
-		if summary, ok := strings.CutPrefix(line, "Error: "); ok {
-			reported = summary
-			found = true
+	for _, unwanted := range []string{"wJalrXUtnFEMI", "alice", "passwords", "audit-our", "retitled", "\x1b", "KOMMIT_MSG"} {
+		if strings.Contains(body, unwanted) {
+			t.Errorf("body carries %q:\n%s", unwanted, body)
 		}
 	}
-	if !found {
-		t.Fatalf("body has no Error line:\n%s", body)
+	if want := "Hooks: detect-secrets\n"; !strings.Contains(body, want) {
+		t.Errorf("body is missing %q:\n%s", want, body)
 	}
-	runes := []rune(reported)
-	if len(runes) != maxErrorSummaryLen+len("...") {
-		t.Errorf("Error line is %d runes, want %d characters", len(runes), maxErrorSummaryLen+len("..."))
-	}
-	if !strings.HasSuffix(reported, "...") {
-		t.Errorf("a truncated Error line should say so: %q", reported)
+	if runes := []rune(body); len(runes) > 400 {
+		t.Errorf("body is %d runes, which is not bounded:\n%s", len(runes), body)
 	}
 }
 
@@ -174,6 +245,36 @@ func TestNotifyPublishesOneCompleteMessage(t *testing.T) {
 	}
 	if mode := info.Mode().Perm(); mode != messageFileMode {
 		t.Errorf("published message mode = %o, want %o", mode, messageFileMode)
+	}
+}
+
+// The published message carries the safe summary only, whatever the terminal
+// showed the invoking user.
+func TestNotifyPublishesOnlyTheSafeFailureSummary(t *testing.T) {
+	dir := t.TempDir()
+	output := "SECRET=example-value\n- hook id: detect-secrets\n/home/alice/repo/src/config.yaml"
+	err := commitFailureError(
+		failingGit(1, output, "commit", "-F", "/home/alice/repo/.git/KOMMIT_MSG.txt"),
+		"/home/alice/repo/.git/KOMMIT_MSG.txt",
+	)
+
+	if publishErr := notify(dir, cliOptions{}, runOutcome{err: err}, completedAt); publishErr != nil {
+		t.Fatalf("notify: %v", publishErr)
+	}
+
+	messages := readInbox(t, dir)
+	if len(messages) != 1 {
+		t.Fatalf("inbox holds %d messages, want 1: %v", len(messages), messages)
+	}
+	for name, body := range messages {
+		for _, unwanted := range []string{"example-value", "alice", "config.yaml", "KOMMIT_MSG"} {
+			if strings.Contains(body, unwanted) {
+				t.Errorf("message %q carries %q:\n%s", name, unwanted, body)
+			}
+		}
+		if want := "Hooks: detect-secrets\n"; !strings.Contains(body, want) {
+			t.Errorf("message %q is missing %q:\n%s", name, want, body)
+		}
 	}
 }
 
@@ -234,15 +335,20 @@ func TestNotifyGivesEachRunItsOwnHeader(t *testing.T) {
 	}
 }
 
-func TestNotifyIsSuppressedByNoNotify(t *testing.T) {
+func TestNotifyIsSuppressedBySilent(t *testing.T) {
 	dir := t.TempDir()
 
-	if err := notify(dir, cliOptions{noNotify: true}, runOutcome{committed: true, push: pushSucceeded}, completedAt); err != nil {
-		t.Fatalf("notify with --no-notify returned an error: %v", err)
+	for _, outcome := range []runOutcome{
+		{committed: true, push: pushSucceeded},
+		{err: errors.New("nothing to commit; no changes found")},
+	} {
+		if err := notify(dir, cliOptions{silent: true}, outcome, completedAt); err != nil {
+			t.Errorf("notify with --silent returned an error: %v", err)
+		}
 	}
 
 	if messages := readInbox(t, dir); len(messages) != 0 {
-		t.Errorf("--no-notify still published %v", messages)
+		t.Errorf("--silent still published %v", messages)
 	}
 }
 

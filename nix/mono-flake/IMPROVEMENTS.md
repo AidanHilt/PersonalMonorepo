@@ -1,97 +1,162 @@
 # nix/mono-flake — Improvements
 
-Known issues and cleanups found while documenting this flake, not yet
-scheduled or triaged. Each item notes where it lives, what's wrong, and
-why it matters. Nothing here is fixed by this document — it's a backlog.
+Backlog of known issues and decided cleanups, each independently
+actionable. Paths are relative to this flake's root. Nothing here is
+implemented by this document.
 
-## Darwin install flow (`darwin-install.sh`)
+## Future refactor: capability-oriented modules
 
-- **Hostname selection is cosmetic only.** The script lists hostnames
-  from `machines/aarch64-darwin` and prompts for a selection, but always
-  rebuilds with `selected_hostname=${hostnames[@]:0:1}` — the first
-  hostname in the list — regardless of what the user picked. On a repo
-  with more than one Darwin host, this silently installs the wrong
-  machine's config.
-- **Rebuild flake reference is pinned to `staging-cluster-k8s-work`,**
-  not `main`/`master`, in the final `darwin-rebuild switch --flake
-  github:AidanHilt/PersonalMonorepo/staging-cluster-k8s-work?dir=nix/mono-flake#...`
-  invocation.
-- **Branch default/comment mismatch.** The `branch="${1:-master}"` line
-  (used only for listing hostnames via the GitHub API, not for the
-  rebuild itself) is commented `# Default branch is main` but actually
-  defaults to `master`.
-- **No shebang, `zsh`-only syntax, Determinate Nix installer.** The file
-  has no `#!/...` line and uses `zsh` array/glob syntax
-  (`"${(f)$(...)}"`), so it silently requires being run under `zsh`. It
-  also unconditionally installs Nix via the [Determinate Nix
-  installer](https://install.determinate.systems/), which conflicts with
-  the previous README text ("do NOT install determinate nix, it
-  breaks... something") — that note was never reconciled with the
-  script's actual behavior, and it's unclear which is correct.
+Large, agreed in direction only — a sketch, not an implementation
+specification.
 
-## Discovery / lib-internal
+- Today a host selects behaviour by importing whole role files or
+  `shared-machine-configs/*.nix` bundles. Target: features are discovered
+  automatically, enabled by declarative host options, and each enabled
+  feature pulls in the features it depends on. One shared capability
+  interface per feature, with platform-specific files behind it, keeps
+  Linux/Darwin differences out of the host's own configuration.
+- The `machines/<system>/<name>/` layout stays exactly as it is:
+  discovery keeps keying off a directory containing `configuration.nix`,
+  and per-host files are neither generated nor moved.
 
-- `lib-internal/discovery.nix`'s `getAllHosts` calls
-  `builtins.discovery.getConfigsForSystem`, which is not a real Nix
-  builtin — this function is dead and broken. Nothing in `flake.nix` or
-  `lib-internal/configs.nix` calls it (they call
-  `discovery.getConfigsForSystem` directly), so it has no live impact,
-  but it's misleading dead code.
+## Final refactor: size and comment compliance
 
-## Input pinning / overlays
+- **Last, after the refactors above.** Inventory every file in this flake
+  against the two rules that apply to it, then bring it into compliance
+  without changing behaviour.
+- Size: a file over 500 lines should be split out somehow; any
+  `IMPLEMENTERS.md` may run to 750. Splitting wins over trimming, so
+  explanatory content that no longer fits moves into the appropriate
+  `README.md`/`IMPLEMENTERS.md` rather than being deleted.
+- Comments: avoid wherever possible, cap them at roughly one percent of
+  the code produced, and keep any that survive as a terse present-tense
+  statement of domain fact — no change history, rationale, ticket
+  references or multi-line narrative blocks. A comment that carries
+  operational knowledge (a procedure, a hash that must be re-verified, a
+  slice marker another file depends on) becomes documentation instead of
+  being removed.
+- Classify before editing: hand-written documentation, generated files
+  (`cog.toml`'s sync section, the `agentic-ai-stack` lock files, the
+  `application-health`/`rke2-status` markers), machine-generated hardware
+  config under `machines/`, and pure data are judged by what actually
+  applies to them. Generated content is fixed at its generator, never
+  hand-edited.
 
-- `flake.nix`: `inputs.scripts` is pinned to
-  `github:aidanhilt/PersonalMonorepo/project-lockstep/release-mgmt?dir=nix/scripts`
-  (a non-`main` branch), while `inputs.personalMonorepo` tracks `main`
-  and `globals.personalMonorepoBranch` is hardcoded to `"main"`. These
-  three should probably agree.
-- `kernel70Nixpkgs` and `nix-cachyos-kernel` are pinned to bare commit
-  SHAs rather than a branch/tag, making them harder to bump
-  intentionally (Renovate/manual bumps may not notice them the same way).
-- `lib-internal/packages.nix`'s `config.permittedInsecurePackages` lists
-  two exact version strings (`lima-full-1.2.2`,
-  `lima-additional-guestagents-1.2.2`); these will silently stop working
-  the moment `nixos-lima` bumps its lima version, with no indication of
-  why until the build fails.
+## Secrets
 
-## Branch naming inconsistency
+- **Post-quantum encryption — deferred, research only.** Not implemented:
+  stored secrets stay classical, with `ssh-ed25519` host and user keys as
+  every recipient in `secrets/secrets.nix`. What a later attempt should
+  start from:
+  - `age` itself supports hybrid post-quantum recipients in recent
+    releases (X25519 combined with ML-KEM), so the recipient type a
+    migration would target exists — see the release notes at
+    <https://github.com/FiloSottile/age/releases>.
+  - `agenix` runs the `age` from the pinned nixpkgs, so three things are
+    unverified against agenix's own sources rather than assumed: whether a
+    host's `age` is new enough, whether the `secrets.nix` manifest and
+    `agenix -e`/`agenix -r` accept the new recipient form, and what
+    provisioning a new identity on both NixOS and Darwin would take. Treat
+    agenix's post-quantum material as draft, not a supported path
+    (<https://github.com/ryantm/agenix>).
+  - Every recipient needs a new identity, and that is a rotation rather
+    than a rekey: existing `*.age` files stay decryptable to today's
+    classical keys, and repository history keeps that ciphertext whatever
+    happens next. Whether host keys remain the right trust root belongs to
+    the same decision, as does what `nixos-key-retrieval` becomes in it.
+  - Transport is separate. SSH and TLS sessions that carry these files are
+    classical until their own migration, so encrypting secrets at rest does
+    not close the gap by itself.
+  - Secret creation tooling (below) is still wanted regardless, and should
+    not be built twice — settle the recipient story first.
+- **Secret creation tooling.** Creating a brand-new secret *file* is
+  fully manual: add an entry (name + `publicKeys`) to
+  `secrets/secrets.nix`, then run `agenix -e <file>.age` from
+  `nix/mono-flake/secrets/`. Only adding a host's key and rekeying the
+  existing files is scripted (`nixos-key-retrieval`). Improve the tooling
+  so creating a secret is one command.
+- **WSL recipients outlive the removed WSL host.** The WSL machine and its
+  keys are gone from `secrets/secrets.nix`, but `agenix -r` has not been
+  run: every `*.age` file under `secrets/` is still encrypted to
+  `wsl-user` and `wsl-system`, so the old WSL install can still decrypt
+  all of them, and repository history keeps that ciphertext either way.
+  Revoking that access is a human-authorized rekey of every secret
+  (`agenix -r` from `nix/mono-flake/secrets/`), together with a decision
+  on whether the old WSL keypair should be considered burned.
 
-- `modules/roles/nixos/server/gitops-updater.nix` configures comin's
-  local branch `main` to track the remote branch named `"master"`, and
-  local branch `testing` to track `globals.personalMonorepoBranch`
-  (`"main"`). Combined with `_update.nix`'s own mixed `main`/`master`
-  defaults (remote default branch prompt defaults to `"main"`, but the
-  non-interactive fallback inside the "if ! -z UPDATE__REMOTE_URL"
-  branch defaults to `"master"`), the `main`/`master` naming is
-  inconsistent enough across the flake to cause real confusion about
-  which branch a given host is actually tracking.
+## Kubeconfig provisioning
 
-## Darwin guided setup
+- **Replace `sync-kubeconfig` with an automated service.**
+  `modules/roles/universal/kubernetes-admin.nix` embeds a
+  `writeShellScriptBin "sync-kubeconfig"` that resolves
+  `${KUBECONFIG:-$HOME/.kube/config}`, creates the file's parent directory
+  if absent, copies the agenix-decrypted
+  `config.age.secrets.kubeconfig.path` over that file and `chmod 600`s it.
+  Nothing invokes it automatically, so a rotated kubeconfig reaches a
+  machine only when someone remembers to run it by hand. Deliver the
+  secret through a service instead.
+- Open questions to settle before implementing: what triggers the delivery
+  (system activation, a timer, an explicit command), and what a re-run does
+  to a kubeconfig the user has since edited; whether the service ships on
+  both NixOS and Darwin, since the module is a universal role; the
+  destination and permission model, given the current script overwrites
+  `$KUBECONFIG` wholesale and forces mode 600; whether existing contexts and
+  files are preserved rather than replaced; and how it coordinates with the
+  rest of the secret path — `update-kubeconfig` writes
+  `secrets/kubeconfig.age`, and the decrypted file is mode 400 owned by
+  `machine-config.username`. See also the post-quantum assessment above,
+  which covers this kubeconfig flow.
 
-- `modules/roles/darwin/_guided-setup.nix`'s `finish-setup` script runs
-  `darwin-rebuild switch --flake ~/PersonalMonorepo/nix/mac-setup`, but
-  the flake actually lives at `nix/mono-flake` in this repo — `nix/mac-setup`
-  doesn't exist. This step of `finish-setup` will fail as written.
+## Rclone sync group
 
-## Secrets / credentials in-repo
+- **Consolidate interactive commands and scheduled jobs.** The same rclone
+  invocations are spelled out in three places:
+  `modules/roles/universal/_rclone-constants.nix` builds the interactive
+  wrappers (`sync-atils-config`, `sync-wallpapers`, `sync-keepass`,
+  `sync-download-all`) with
+  `writeShellScriptBin`, and defines several of them twice — once in `let`,
+  once in the returned attribute set;
+  `modules/roles/nixos/rclone.nix` repeats them inline as systemd oneshot
+  services with 5-minute timers, running as root;
+  `modules/roles/darwin/rclone.nix` repeats them again as launchd agents
+  calling rclone directly. Per-remit settings (remote, local directory,
+  flag set) therefore live three times, and the copies have already drifted:
+  the NixOS unit syncs `drive:ATILS` to `$ATILS_CONFIG_DIRECTORY/contexts`
+  with `--exclude=` and `--resync` while the Darwin agent syncs `drive:Atils`
+  to `~/.atils` without them.
+- Consider deriving the interactive wrappers, the systemd timers/services and
+  the launchd agents from one per-remit definition, as a shared module or
+  function. The shape is not decided here, and neither the wrapper names nor
+  the remote/destination drift is resolved by this entry.
 
-- `modules/shared-machine-configs/bootstrap-image.nix` (used by the
-  `iso-image-*` hosts) sets `services.openssh.settings.PermitRootLogin =
-  "yes"`, `PermitEmptyPasswords = "yes"`, and
-  `security.pam.services.login.allowNullPassword = true`. This is almost
-  certainly intentional for an unattended installer image that only root
-  SSH keys can reach, but it's worth a second pair of eyes confirming
-  that's the intent and that the image is never left running longer than
-  the install.
+## Inputs and pinning
 
-## Secrets tooling gaps
+- **One source/revision for the monorepo inputs.** Resolved: `scripts` and
+  `pf2tools-nix` are relative path inputs into this repository
+  (`path:../scripts`, `path:../pf2tools-nix`), so whatever tree is evaluated
+  supplies all three flakes at one revision. The `personalMonorepo` input is
+  gone and `_update.nix` no longer overrides anything — see IMPLEMENTERS.md,
+  "Sibling inputs". The one hardcoded copy left is
+  `globals.personalMonorepoBranch` in `flake.nix`, which comin's `testing`
+  branch and the staging bootstrap manifests read; that is tracked in
+  "Branch naming" below.
+- `nix-cachyos-kernel` is pinned to a bare commit SHA rather than a
+  branch or tag, making deliberate bumps harder to spot and to review.
 
-- There is no script for adding a **new** agenix secret file (as opposed
-  to adding a host's key / rekeying existing files, which
-  `nixos-key-retrieval` handles). It's a fully manual process: add an
-  entry to `secrets/secrets.nix`, then `agenix -e <file>.age` from
-  `nix/mono-flake/secrets/`.
-- `app-creator-add-secret` (`nix/scripts`) is easy to mistake for an
-  agenix tool because of its name's proximity to this area, but it
-  targets the Kubernetes `vault-config` Helm chart, not agenix/
-  `secrets.nix`. Worth a naming or doc nudge to reduce confusion.
+
+## Branch naming
+
+- **Standardize on `main`.** Done for comin and the `update` fallback:
+  `modules/roles/nixos/server/gitops-updater.nix` has comin's local
+  `main` branch tracking remote `main`, and
+  `modules/roles/universal/_update.nix` defaults to `main` interactively
+  and non-interactively. Each deployed homelab node now follows remote
+  `main` on its next comin poll.
+  Remaining: the local `testing` branch tracks
+  `globals.personalMonorepoBranch` — currently
+  `project-rockhard/backup-audit`, not `main` — so decide whether it stays
+  a deliberate non-`main` rollout channel or converges on `main` too.
+  Evaluate the live GitOps impact before changing it: what comin tracks
+  determines what every homelab node deploys.
+
+

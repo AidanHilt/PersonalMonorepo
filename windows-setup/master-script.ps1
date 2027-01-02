@@ -5,7 +5,6 @@ $scriptNames = @(
   "disable-system-sounds.ps1",
   "disable-startup-apps.ps1",
   "windows-explorer-settings.ps1",
-  "wsl-setup.ps1",
   "desktop-background.ps1",
   "windows-terminal.ps1",
   "smb-setup.ps1"
@@ -17,7 +16,6 @@ $scriptDescriptions = @(
   "Disables all system sounds",
   "Disables certain settings from starting on login",
   "Shows operating system-protected files",
-  "Sets up WSL, as well as the WSL-based backup solution",
   "Opens up the desktop background settings for modification",
   "Configures windows terminal",
   "Sets us up to mount homeshare SMB share. Make sure your password manager is ready"

@@ -45,6 +45,7 @@ in
         missing = pkgs.lib.concatStringsSep " " missingModules;
         approvalHelper = self.packages.${system}.approval-helper;
         voiceHelper = self.packages.${system}.voice-launch-helper;
+        soundAlertHelper = self.packages.${system}.sound-alert-helper;
       }
       ''
         set -eu
@@ -67,11 +68,11 @@ in
 
         [ -z "$missing" ] ||
           fail "helpers/ carries $missing without a go.mod -- every directory there must be a Go helper module (flake.nix rejects it at evaluation time)"
-        expected="approval-helper voice-launch-helper"
+        expected="approval-helper sound-alert-helper voice-launch-helper"
         [ "$discovered" = "$expected" ] ||
           fail "helpers/ discovery yields '$discovered', expected '$expected' (directories: $(ls -1 "$helpers" | tr '\n' ' '))"
 
-        for pair in "$approvalHelper:approval-helper" "$voiceHelper:voice-launch-helper"; do
+        for pair in "$approvalHelper:approval-helper" "$soundAlertHelper:sound-alert-helper" "$voiceHelper:voice-launch-helper"; do
           drv="''${pair%%:*}"
           bin="''${pair#*:}"
           [ -x "$drv/bin/$bin" ] ||
@@ -94,7 +95,7 @@ in
         grep -Fq 'is not a Go helper module' "$flake" ||
           fail "flake.nix no longer rejects a malformed directory under helpers/ with an actionable error"
 
-        for package in approval-helper voice-launch-helper; do
+        for package in approval-helper sound-alert-helper voice-launch-helper; do
           grep -Eq "packages[.][$][{]system[}][.]$package;" "$package_checks" ||
             fail "checks/nix/package-checks.nix no longer names the $package package, dropping its tests from the aggregate"
         done

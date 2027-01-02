@@ -1,0 +1,32 @@
+{
+  dnsHosts = {
+    # =================
+    # Personal Machines
+    # =================
+    "192.168.86.40" = [ "big-boi-desktop.lan" ];
+    "192.168.86.41" = [ "devbox.lan" ];
+
+    # ===================
+    # 3-node prod cluster
+    # ===================
+    "192.168.86.2" = [ "*.prod-cluster-node-lb.lan" ];
+    "192.168.86.3" = [ "*.prod-cluster-lb.lan" ];
+
+    "192.168.86.4" = [ "optiplex-node.lan" ];
+    "192.168.86.5" = [ "gaming-pc-node.lan" ];
+    "192.168.86.6" = [ "laptop-node.lan" ];
+
+    # =========================
+    # Load Balancers (wildcard)
+    # =========================
+    "172.18.255.200" = [ "*.qa-cluster-lb.lan" ];
+    "192.168.86.201" = [
+      "staging-cluster-lb.lan"
+      "*.staging-cluster-lb.lan"
+    ];
+    "192.168.86.202" = [
+      "api.staging-cluster-lb.lan"
+      "*.api.staging-cluster-lb.lan"
+    ];
+  };
+}

@@ -10,10 +10,6 @@
 
 let
   platformPackages = if pkgs.stdenv.hostPlatform.isDarwin then [ ] else [ pkgs.ghostty.terminfo ];
-
-  # Local package (see ../../../packages/helmfmt.nix) rather than an overlay,
-  # since this role is its only consumer.
-  helmfmtPackage = pkgs.callPackage ../../../packages/helmfmt.nix { };
 in
 
 {
@@ -35,7 +31,7 @@ in
       coreutils
       dotenvx
       go
-      helmfmtPackage
+      local.helmfmt
       kubebuilder
       kubeconform
       nodejs_24

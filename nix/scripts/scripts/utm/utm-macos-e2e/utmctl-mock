@@ -1,0 +1,53 @@
+# Stands in for utmctl's provisioning start: records argv, reads the password
+# from stdin into a harness file, and flips the fixture VM to started. The
+# harness prepends the interpreter line.
+set -o pipefail
+
+{
+  printf 'ACTION utmctl-start\n'
+  for arg in "$@"; do
+    printf 'ARG %s\n' "$arg"
+  done
+} >>"$FAKE_UTM_LOG"
+
+cat >"$FAKE_UTMCTL_STDIN_FILE"
+
+if [[ -n "${FAKE_UTMCTL_STATUS:-}" ]]; then
+  printf 'fixture utmctl: forced failure\n' >&2
+  exit "$FAKE_UTMCTL_STATUS"
+fi
+
+if [[ "${1:-}" != "start" ]]; then
+  printf 'fixture utmctl: unexpected subcommand %s\n' "${1:-}" >&2
+  exit 91
+fi
+id="${2:-}"
+if [[ -z "$id" ]]; then
+  printf 'fixture utmctl: no virtual machine id to start\n' >&2
+  exit 91
+fi
+
+index=""
+line_number=0
+while IFS= read -r line; do
+  if [[ "${line%%$'\t'*}" == "$id" ]]; then
+    index="$line_number"
+  fi
+  line_number=$((line_number + 1))
+done <"$FAKE_UTM_VMS_FILE"
+if [[ -z "$index" ]]; then
+  printf 'fixture utmctl: no virtual machine with id %s\n' "$id" >&2
+  exit 91
+fi
+
+: >"$FAKE_UTM_VMS_FILE.next"
+line_number=0
+while IFS= read -r line; do
+  if [[ "$line_number" == "$index" ]]; then
+    printf '%s\t%s\t%s\n' "${line%%$'\t'*}" "$(printf '%s' "$line" | cut -f2)" started >>"$FAKE_UTM_VMS_FILE.next"
+  else
+    printf '%s\n' "$line" >>"$FAKE_UTM_VMS_FILE.next"
+  fi
+  line_number=$((line_number + 1))
+done <"$FAKE_UTM_VMS_FILE"
+mv -f "$FAKE_UTM_VMS_FILE.next" "$FAKE_UTM_VMS_FILE"

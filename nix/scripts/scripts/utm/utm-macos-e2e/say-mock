@@ -1,0 +1,17 @@
+# Stands in for /usr/bin/say: records every invocation, and answers the voice
+# listing. The harness prepends the interpreter line.
+set -o pipefail
+
+{
+  printf 'ACTION say\n'
+  for arg in "$@"; do
+    printf 'ARG %s\n' "$arg"
+  done
+} >>"$FAKE_SAY_LOG"
+
+if [[ "${1:-}" == "-v" && "${2:-}" == "?" ]]; then
+  printf 'Daniel              en_GB    # Hello, my name is Daniel.\n'
+  exit 0
+fi
+
+exit 0

@@ -1,0 +1,280 @@
+# Stands in for osascript: dispatches on the action tag in the script UTM is
+# handed, and keeps its fake VMs in FAKE_UTM_VMS_FILE. The harness prepends the
+# interpreter line, so this file is a body, not an executable.
+set -o pipefail
+
+script=""
+argv=()
+while [[ "$#" -gt 0 ]]; do
+  case "$1" in
+  -e)
+    script="$2"
+    shift 2
+    ;;
+  *)
+    argv+=("$1")
+    shift
+    ;;
+  esac
+done
+
+action=""
+first_line="${script%%$'\n'*}"
+case "$first_line" in
+'-- utm-macos-test:'*) action="${first_line#-- utm-macos-test:}" ;;
+esac
+
+{
+  printf 'ACTION %s\n' "$action"
+  for arg in ${argv[@]+"${argv[@]}"}; do
+    printf 'ARG %s\n' "$arg"
+  done
+} >>"$FAKE_UTM_LOG"
+if [[ -n "${FAKE_UTM_SCRIPT_LOG:-}" ]]; then
+  printf '%s\n' "$script" >>"$FAKE_UTM_SCRIPT_LOG"
+fi
+
+vm_field() {
+  local line="$1" index="$2"
+  local -a parts=()
+  IFS=$'\t' read -r -a parts <<<"$line"
+  printf '%s' "${parts[$index]:-}"
+}
+
+read_vms() {
+  local line
+  VMS=()
+  if [[ -f "$FAKE_UTM_VMS_FILE" ]]; then
+    while IFS= read -r line; do
+      [[ -z "$line" ]] && continue
+      VMS+=("$line")
+    done <"$FAKE_UTM_VMS_FILE"
+  fi
+}
+
+write_vms() {
+  local line
+  : >"$FAKE_UTM_VMS_FILE"
+  for line in ${VMS[@]+"${VMS[@]}"}; do
+    printf '%s\n' "$line" >>"$FAKE_UTM_VMS_FILE"
+  done
+}
+
+vm_index_by_id() {
+  local want="$1" i
+  for i in "${!VMS[@]}"; do
+    if [[ "$(vm_field "${VMS[$i]}" 0)" == "$want" ]]; then
+      printf '%s' "$i"
+      return 0
+    fi
+  done
+  return 1
+}
+
+vm_set_status() {
+  local index="$1" status="$2"
+  VMS[$index]="$(printf '%s\t%s\t%s' "$(vm_field "${VMS[$index]}" 0)" "$(vm_field "${VMS[$index]}" 1)" "$status")"
+  write_vms
+}
+
+next_id() {
+  local count=0
+  if [[ -s "$FAKE_UTM_COUNTER_FILE" ]]; then
+    read -r count <"$FAKE_UTM_COUNTER_FILE"
+  fi
+  count=$((count + 1))
+  printf '%s\n' "$count" >"$FAKE_UTM_COUNTER_FILE"
+  printf 'fixture-vm-%s' "$count"
+}
+
+pop_line() {
+  local file="$1" line
+  if [[ ! -s "$file" ]]; then
+    return 1
+  fi
+  line="$(head -n 1 "$file")"
+  tail -n +2 "$file" >"$file.next"
+  mv -f "$file.next" "$file"
+  printf '%s' "$line"
+}
+
+case "$action" in
+host-info)
+  if [[ -n "${FAKE_UTM_HOST_REPLY:-}" ]]; then
+    printf '%s\n' "$FAKE_UTM_HOST_REPLY"
+  else
+    printf '%s\n' "$FAKE_UTM_ARCH" "$FAKE_UTM_CPUS" "$FAKE_UTM_PRODUCT" "$FAKE_UTM_OS_VERSION"
+  fi
+  ;;
+utm-version)
+  if [[ -z "${FAKE_UTM_UTM_VERSION:-}" ]]; then
+    printf 'fixture UTM: UTM is not installed\n' >&2
+    exit 1
+  fi
+  printf '%s\n' "$FAKE_UTM_UTM_VERSION"
+  ;;
+list-vms)
+  read_vms
+  if [[ -n "${FAKE_UTM_LIST_FAIL_IF_ID:-}" ]] && vm_index_by_id "$FAKE_UTM_LIST_FAIL_IF_ID" >/dev/null; then
+    printf 'fixture UTM: the virtual machine inventory could not be read\n' >&2
+    exit 1
+  fi
+  for line in ${VMS[@]+"${VMS[@]}"}; do
+    printf '%s\t%s\n' "$(vm_field "$line" 0)" "$(vm_field "$line" 1)"
+  done
+  ;;
+vm-status)
+  read_vms
+  index="$(vm_index_by_id "${argv[0]:-}")" || {
+    printf 'fixture UTM: no virtual machine with id %s\n' "${argv[0]:-}" >&2
+    exit 1
+  }
+  printf '%s\n' "$(vm_field "${VMS[$index]}" 2)"
+  ;;
+create-template-vm)
+  read_vms
+  id="$(next_id)"
+  VMS+=("$(printf '%s\t%s\t%s' "$id" "${argv[0]}" stopped)")
+  write_vms
+  printf '%s\n' "$id"
+  ;;
+install)
+  ;;
+install-state)
+  if printf '%s\n' "$script" | grep -q -E '^  [^ ].*of installState'; then
+    printf 'fixture UTM: the install state record is dereferenced outside the UTM tell block\n' >&2
+    exit 1
+  fi
+  if ! state="$(pop_line "$FAKE_UTM_SEQUENCE_FILE")"; then
+    printf 'fixture UTM: the install state sequence is exhausted\n' >&2
+    exit 1
+  fi
+  if [[ "$state" == "fail" ]]; then
+    printf 'fixture UTM: UTM does not understand the query install command\n' >&2
+    exit 1
+  fi
+  printf '%s\t%s\n' "${state%%:*}" "${state#*:}"
+  ;;
+duplicate)
+  read_vms
+  index="$(vm_index_by_id "${argv[0]:-}")" || {
+    printf 'fixture UTM: no virtual machine with id %s\n' "${argv[0]:-}" >&2
+    exit 1
+  }
+  clone_name="${argv[1]:-}"
+  if [[ -n "${FAKE_UTM_DUPLICATE_NAME:-}" ]]; then
+    clone_name="$FAKE_UTM_DUPLICATE_NAME"
+  fi
+  if [[ "${FAKE_UTM_DUPLICATE_IGNORED:-}" != "1" ]]; then
+    id="${FAKE_UTM_DUPLICATE_ID:-}"
+    if [[ -z "$id" ]]; then
+      id="$(next_id)"
+    fi
+    VMS+=("$(printf '%s\t%s\t%s' "$id" "$clone_name" "${FAKE_UTM_DUPLICATE_STATUS:-stopped}")")
+  fi
+  if [[ -n "${FAKE_UTM_DUPLICATE_EXTRA:-}" ]]; then
+    while IFS= read -r extra; do
+      if [[ -n "$extra" ]]; then
+        VMS+=("$extra")
+      fi
+    done <<<"$FAKE_UTM_DUPLICATE_EXTRA"
+  fi
+  if [[ "${FAKE_UTM_DUPLICATE_RENAME_SOURCE:-}" == "1" ]]; then
+    VMS[$index]="$(printf '%s\t%s\t%s' "$(vm_field "${VMS[$index]}" 0)" "renamed-$(vm_field "${VMS[$index]}" 1)" "$(vm_field "${VMS[$index]}" 2)")"
+  fi
+  write_vms
+  if [[ "${FAKE_UTM_DUPLICATE_FAIL_AFTER:-}" == "1" ]]; then
+    printf 'fixture UTM: the duplicate did not report completion\n' >&2
+    exit 1
+  fi
+  ;;
+set-share)
+  read_vms
+  vm_index_by_id "${argv[0]:-}" >/dev/null || {
+    printf 'fixture UTM: no virtual machine with id %s\n' "${argv[0]:-}" >&2
+    exit 1
+  }
+  : >"$FAKE_UTM_SHARES_FILE"
+  printf '%s\t%s\n' "${argv[0]}" "${argv[1]}" >"$FAKE_UTM_SHARES_FILE"
+  ;;
+query-share)
+  if [[ ! -f "$FAKE_UTM_SHARES_FILE" ]]; then
+    exit 0
+  fi
+  while IFS=$'\t' read -r share_vm share_path; do
+    if [[ "$share_vm" == "${argv[0]:-}" ]]; then
+      printf '%s\n' "$share_path"
+    fi
+  done <"$FAKE_UTM_SHARES_FILE"
+  ;;
+show-window | input-command-space | input-keystroke | input-scan-code)
+  read_vms
+  index="$(vm_index_by_id "${argv[0]:-}")" || {
+    printf 'fixture UTM: no virtual machine with id %s\n' "${argv[0]:-}" >&2
+    exit 1
+  }
+  if [[ "$(vm_field "${VMS[$index]}" 2)" != "started" ]]; then
+    printf 'fixture UTM: virtual machine %s is not started, so it has no display\n' "${argv[0]:-}" >&2
+    exit 1
+  fi
+  if [[ "${FAKE_UTM_NO_DISPLAY:-}" == "1" ]]; then
+    printf 'fixture UTM: the guest has no Apple display available, so input is unavailable\n' >&2
+    exit 1
+  fi
+  if [[ "$action" == "show-window" ]]; then
+    exit 0
+  fi
+  if [[ -n "${FAKE_UTM_GUEST_SCRIPT:-}" && -f "$FAKE_UTM_SHARES_FILE" ]]; then
+    IFS=$'\t' read -r _share_vm share_path <"$FAKE_UTM_SHARES_FILE"
+    if [[ -n "$share_path" && -d "$share_path" ]]; then
+      bash "$FAKE_UTM_GUEST_SCRIPT" "$share_path" "${argv[0]:-}"
+    fi
+  fi
+  ;;
+start)
+  read_vms
+  index="$(vm_index_by_id "${argv[0]:-}")" || exit 1
+  if [[ "${FAKE_UTM_START_IGNORED:-}" != "1" ]]; then
+    vm_set_status "$index" started
+  fi
+  ;;
+query-ip)
+  if ! ip="$(pop_line "$FAKE_UTM_IP_SEQUENCE_FILE")"; then
+    printf 'fixture UTM: the IP sequence is exhausted\n' >&2
+    exit 1
+  fi
+  case "$ip" in
+  fail)
+    printf 'fixture UTM: the guest did not answer the IP query\n' >&2
+    exit 1
+    ;;
+  none) ;;
+  *) printf '%s\n' "${ip//,/$'\n'}" ;;
+  esac
+  ;;
+stop)
+  read_vms
+  index="$(vm_index_by_id "${argv[0]:-}")" || exit 1
+  if [[ "${FAKE_UTM_STOP_IGNORED:-}" != "1" ]]; then
+    vm_set_status "$index" stopped
+  fi
+  ;;
+delete)
+  read_vms
+  index="$(vm_index_by_id "${argv[0]:-}")" || exit 1
+  if [[ "${FAKE_UTM_DELETE_IGNORED:-}" != "1" ]]; then
+    kept=()
+    for i in "${!VMS[@]}"; do
+      if [[ "$i" != "$index" ]]; then
+        kept+=("${VMS[$i]}")
+      fi
+    done
+    VMS=(${kept[@]+"${kept[@]}"})
+    write_vms
+  fi
+  ;;
+*)
+  printf 'fixture UTM: unexpected action %s\n' "$action" >&2
+  exit 90
+  ;;
+esac

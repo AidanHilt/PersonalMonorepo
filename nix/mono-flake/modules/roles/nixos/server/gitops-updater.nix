@@ -19,7 +19,7 @@
         name = "origin";
         url = globals.personalMonorepoURL;
         branches = {
-          main.name = "master";
+          main.name = "main";
           testing = {
             name = globals.personalMonorepoBranch;
             operation = "switch";

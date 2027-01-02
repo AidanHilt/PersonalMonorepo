@@ -1,29 +1,13 @@
 #!/bin/bash
 # Harness for agent-plan-create, run as the flake check
-# "agent-plan-create-test" (see mkTest in nix/scripts/flake.nix).
-#
-# It runs the REAL built script ($SCRIPT_PACKAGE/bin/agent-plan-create) and
-# asserts on what that script actually writes to disk; nothing is stubbed and
-# no permission logic is reimplemented here. Only the ambient environment is
-# faked:
-#
-#   - PI_CODING_AGENT_DIR points at a throwaway tree, so the template lookup
-#     and slot allocation read and write a fixture agents dir instead of the
-#     live ~/.pi/agent/agents.
-#   - cwd is a throwaway "repo": a directory holding a .git entry. That entry
-#     is only a marker for the script's find_repo_root -- no git command is
-#     ever run, here or by the script.
-#
-# The plan directory is redirected through the scripts' test-only
-# AGENT_PLAN_DIR override: /tmp/pi-agent-plans is the LIVE directory for this
-# machine's dispatches, its files are 0600 and owned by whoever dispatched, and
-# a build user can neither read nor displace them. The plan file is written
-# under the throwaway tree below instead, and "the plan lands in that
-# directory, with its path on stdout" is still the contract being tested.
-#
-# Nothing here invokes Nix, Git, agent-validate, or a project formatter or
-# linter. Assertion helpers always return 0 and only count failures, so one
-# broken expectation cannot hide the rest under the builder's errexit.
+# "agent-plan-create-test" (see mkTest in nix/scripts/flake.nix). It runs the
+# REAL built script against a throwaway agents dir and plan dir and asserts on
+# what that script writes; nothing is stubbed and no permission logic is
+# reimplemented here. It never invokes Nix, Git, agent-validate, or a formatter
+# or linter. See README.md for what is faked, and why the fixture cannot touch
+# the live /tmp/pi-agent-plans.
+
+#include agent-plan-create-test-support
 
 # A placeholder's <name> is a pkgs attribute path, with "_" in a segment
 # falling back to "-" -- so yq_go is pkgs.yq-go (mikefarah/yq), which is what
@@ -58,119 +42,6 @@ if [[ -z "${SCRIPT_PACKAGE:-}" ]]; then
   printf '%s\n' 'agent-plan-create: SCRIPT_PACKAGE is empty; this harness needs the built script' >&2
   exit 1
 fi
-
-# --- assertion helpers -----------------------------------------------------
-
-fail() {
-  failures=$((failures + 1))
-  printf 'FAIL: %s\n' "$*" >&2
-  return 0
-}
-
-assert_line_once() {
-  # assert_line_once <file> <literal line fragment> <label>: the fragment must
-  # occur on exactly one line, so a rule merged twice is a failure.
-  local file="$1" needle="$2" label="$3" count
-  count="$(grep -c -F -- "$needle" "$file" || true)"
-  if [[ "$count" != "1" ]]; then
-    fail "$label: expected exactly one line containing '$needle' in $file, got $count"
-  fi
-  return 0
-}
-
-assert_no_explicit_key() {
-  # assert_no_explicit_key <file> <label>: YAML's explicit-key form ('? key')
-  # is what mikefarah/yq emits for keys longer than 128 chars, and the pi
-  # permission system cannot parse it -- it falls through to deny.
-  local file="$1" label="$2"
-  if grep -q '^[[:space:]]*? ' "$file"; then
-    fail "$label: '$file' contains a YAML explicit-key ('? ') line; the permission system cannot parse that"
-  fi
-  return 0
-}
-
-assert_allow_rule_count() {
-  # assert_allow_rule_count <file> <expected> <label>
-  local file="$1" expected="$2" label="$3" count
-  count="$(grep -c -E -- ':[[:space:]]*allow[[:space:]]*$' "$file" || true)"
-  if [[ "$count" != "$expected" ]]; then
-    fail "$label: expected $expected allow rule line(s) in $file, got $count"
-    printf '%s\n' '--- file ---' >&2
-    cat "$file" >&2
-  fi
-  return 0
-}
-
-line_number_of() {
-  # Prints the 1-based line number of the first line containing <literal>, or
-  # nothing when absent.
-  local file="$1" needle="$2"
-  grep -n -F -m 1 -- "$needle" "$file" | cut -d: -f1 || true
-  return 0
-}
-
-assert_exact_line_once() {
-  # assert_exact_line_once <file> <literal line> <label>: the WHOLE line must
-  # equal <literal>, so a longer line that merely contains it does not count --
-  # the plan's title "# Plan" is a substring of its own "## Planning paths"
-  # heading, which a substring assertion would double-count.
-  local file="$1" needle="$2" label="$3" count
-  count="$(grep -c -x -F -- "$needle" "$file" || true)"
-  if [[ "$count" != "1" ]]; then
-    fail "$label: expected exactly one line equal to '$needle' in $file, got $count"
-  fi
-  return 0
-}
-
-assert_before() {
-  # assert_before <file> <first-literal> <second-literal> <label>: merge order
-  # is part of the contract (last match wins, so the specific rules must land
-  # after the broad ones).
-  local file="$1" first="$2" second="$3" label="$4"
-  local first_line second_line
-  first_line="$(line_number_of "$file" "$first")"
-  second_line="$(line_number_of "$file" "$second")"
-  if [[ -z "$first_line" || -z "$second_line" ]]; then
-    fail "$label: could not locate both rules in $file (first=$first_line second=$second_line)"
-    return 0
-  fi
-  if [[ "$first_line" -ge "$second_line" ]]; then
-    fail "$label: expected '$first' (line $first_line) before '$second' (line $second_line) in $file"
-  fi
-  return 0
-}
-
-assert_frontmatter_scalar() {
-  # assert_frontmatter_scalar <file> <key> <expected> <label>: reads one
-  # `key: value` pair out of the frontmatter block only (the body may carry
-  # anything), tolerating the optional double quotes yq may put around a
-  # scalar.
-  local file="$1" key="$2" expected="$3" label="$4" actual
-  actual="$(awk -v key="$key" '
-    NR == 1 { next }
-    $0 == "---" { exit }
-    index($0, key ":") == 1 { sub("^[^:]*:[ ]*", ""); print; exit }
-  ' "$file")"
-  actual="${actual%\"}"
-  actual="${actual#\"}"
-  if [[ "$actual" != "$expected" ]]; then
-    fail "$label: expected '${key}: ${expected}' in $file, got '${actual}'"
-  fi
-  return 0
-}
-
-assert_nothing_allocated() {
-  # assert_nothing_allocated <label> <definitions-before> <plans-before>: an
-  # argument error must neither leak a slot nor leave a plan file behind.
-  local label="$1" definitions_before="$2" plans_before="$3"
-  if [[ "$(definitions_count)" != "$definitions_before" ]]; then
-    fail "$label: no dispatch slot may be allocated, found $(definitions_count) definition(s) (was $definitions_before)"
-  fi
-  if [[ "$(plan_files_count)" != "$plans_before" ]]; then
-    fail "$label: no plan file may be written, found $(plan_files_count) plan file(s) (was $plans_before)"
-  fi
-  return 0
-}
 
 # --- fixture ---------------------------------------------------------------
 
@@ -210,6 +81,11 @@ mkdir -p "$FIXTURE_REPO/.git" "$AGENTS_DIR" "$PLAN_DIR"
 # must leave that value (and the lock) strictly alone.
 TEMPLATE_MODEL="ollama-cloud/deepseek-v4.1-flash"
 
+# The turn budget the fixture template carries. --max-turns has to land on top
+# of an existing value, because omitting it is the path that must leave that
+# value strictly alone.
+TEMPLATE_MAX_TURNS=160
+
 # A minimal dispatch template, shaped like the global IMPLEMENT.md: a
 # frontmatter block carrying a model, its lock, and an existing permission rule
 # (which the merge must leave alone), plus a body.
@@ -218,6 +94,7 @@ printf '%s\n' \
   'name: IMPLEMENT' \
   'description: fixture dispatch template' \
   "model: ${TEMPLATE_MODEL}" \
+  "max_turns: ${TEMPLATE_MAX_TURNS}" \
   'locked: true' \
   'permission:' \
   '  bash:' \
@@ -225,57 +102,10 @@ printf '%s\n' \
   '---' \
   'Fixture body.' >"$AGENTS_DIR/IMPLEMENT.md"
 
-definitions_count() {
-  # Prints how many per-dispatch definitions exist. Every slot definition is
-  # named IMPLEMENT-<n>.md, so the template (IMPLEMENT.md) is the only match
-  # to exclude.
-  local count=0 f
-  for f in "$AGENTS_DIR"/IMPLEMENT-*.md; do
-    if [[ "$f" != "$AGENTS_DIR/IMPLEMENT.md" ]]; then
-      count=$((count + 1))
-    fi
-  done
-  printf '%s\n' "$count"
-}
-
-plan_files_count() {
-  # Prints how many dispatch plan files exist in the fixture plan dir.
-  local count=0 f
-  for f in "$PLAN_DIR"/IMPLEMENT-*.md; do
-    count=$((count + 1))
-  done
-  printf '%s\n' "$count"
-}
-
-latest_definition() {
-  # Prints the per-dispatch definition with the highest slot number: a run
-  # takes the first free slot, so that is the one the most recent successful
-  # invocation allocated.
-  local f name n latest="" latest_n=0
-  for f in "$AGENTS_DIR"/IMPLEMENT-*.md; do
-    name="${f##*/}"
-    [[ "$name" =~ ^IMPLEMENT-([0-9]+)\.md$ ]] || continue
-    n="${BASH_REMATCH[1]}"
-    if [[ "$n" -gt "$latest_n" ]]; then
-      latest_n="$n"
-      latest="$f"
-    fi
-  done
-  printf '%s\n' "$latest"
-}
-
-invoke_plan_create() {
-  # invoke_plan_create <args...>: run the real script from the fixture repo,
-  # with the throwaway PI_CODING_AGENT_DIR and AGENT_PLAN_DIR and the
-  # placeholder-provided tools on PATH. The caller captures stdout/stderr.
-  (
-    cd "$FIXTURE_REPO" || exit 1
-    PI_CODING_AGENT_DIR="$AGENTS_ROOT" \
-      AGENT_PLAN_DIR="$PLAN_DIR" \
-      PATH="$TOOL_PATH:$PATH" \
-      "$AGENT_PLAN_CREATE" "$@"
-  )
-}
+# A pristine copy of the template: no run may ever rewrite the base template
+# itself, only a per-dispatch copy of it.
+TEMPLATE_COPY="$ROOT/IMPLEMENT.template.md"
+cp -- "$AGENTS_DIR/IMPLEMENT.md" "$TEMPLATE_COPY"
 
 # --- scenarios -------------------------------------------------------------
 
@@ -450,6 +280,8 @@ scenario_model_default() {
     "model default: omitting --model keeps the template's model"
   assert_frontmatter_scalar "$definition" locked true \
     "model default: omitting --model keeps the template's lock"
+  assert_frontmatter_scalar "$definition" max_turns "$TEMPLATE_MAX_TURNS" \
+    "model default: omitting --max-turns keeps the template's limit"
   assert_line_once "$definition" '"agent-validate": allow' \
     "model default: the validate rule is still merged"
   assert_line_once "$definition" 'some-other-command' \
@@ -525,32 +357,106 @@ scenario_model_invalid() {
   assert_nothing_allocated "model invalid" "$definitions_before" "$plans_before"
 }
 
-# --model with no value is an argument error too, and like the allow-list
-# rejection it must not allocate anything.
-scenario_model_requires_value() {
-  local out="$ROOT/model-missing-value.out" err="$ROOT/model-missing-value.err" status=0
+# A flag that takes a value has to reject its absence, and an argument error
+# must not allocate anything.
+scenario_flag_requires_value() {
+  local flag="$1" label="$2" status=0 out err
   local definitions_before plans_before
+  out="$ROOT/$label-missing-value.out"
+  err="$ROOT/$label-missing-value.err"
   definitions_before="$(definitions_count)"
   plans_before="$(plan_files_count)"
 
   if invoke_plan_create --paths "$FIXTURE_REPO/notes.md" \
     --context context --steps steps --out-of-scope scope \
-    --model >"$out" 2>"$err"; then
+    "$flag" >"$out" 2>"$err"; then
     status=0
   else
     status=$?
   fi
 
   if [[ "$status" -eq 0 ]]; then
-    fail "model missing value: --model with no value must exit non-zero"
+    fail "$label missing value: $flag with no value must exit non-zero"
   fi
   # The script's status/error lines come from printing-and-output, which
   # echoes to stdout, so the message may be on either stream.
-  if ! grep -q -F -- "--model" "$out" "$err"; then
-    fail "model missing value: the error must name --model; output was:"
+  if ! grep -q -F -- "$flag" "$out" "$err"; then
+    fail "$label missing value: the error must name $flag; output was:"
     cat "$out" "$err" >&2
   fi
-  assert_nothing_allocated "model missing value" "$definitions_before" "$plans_before"
+  assert_nothing_allocated "$label missing value" "$definitions_before" "$plans_before"
+}
+
+# Every form that is not a positive integer must be rejected before a slot
+# exists: 0 is not an unlimited mode, and a value too large to survive as a
+# YAML int is not a limit either.
+scenario_max_turns_invalid() {
+  local bad out="$ROOT/max-turns-invalid.out" err="$ROOT/max-turns-invalid.err" status
+  local definitions_before plans_before
+
+  for bad in 0 -1 1.5 1e3 +5 007 abc 2147483648 99999999999999999999; do
+    definitions_before="$(definitions_count)"
+    plans_before="$(plan_files_count)"
+    status=0
+    if invoke_plan_create --paths "$FIXTURE_REPO/notes.md" \
+      --context context --steps steps --out-of-scope scope \
+      --max-turns "$bad" >"$out" 2>"$err"; then
+      status=0
+    else
+      status=$?
+    fi
+    if [[ "$status" -eq 0 ]]; then
+      fail "max turns invalid ($bad): a rejected --max-turns must exit non-zero"
+    fi
+    assert_nothing_allocated "max turns invalid ($bad)" "$definitions_before" "$plans_before"
+  done
+}
+
+# An explicit limit is written as a plain YAML integer and nothing else: the
+# model, the lock and every permission rule have to survive it, it has to
+# compose with --model and --allow-bash, and no other file may change.
+scenario_max_turns_override() {
+  local turns="$1" label="$2" definition
+  local out="$ROOT/max-turns-$label.out" err="$ROOT/max-turns-$label.err" status=0
+
+  if invoke_plan_create --paths "$FIXTURE_REPO/notes.md" \
+    --context context --steps steps --out-of-scope scope \
+    --model "ollama-cloud/glm-5.3-flash" --max-turns "$turns" \
+    --allow-bash "git status" >"$out" 2>"$err"; then
+    status=0
+  else
+    status=$?
+  fi
+
+  if [[ "$status" -ne 0 ]]; then
+    fail "max turns ($label): agent-plan-create exited $status; output was:"
+    cat "$out" "$err" >&2
+    return 0
+  fi
+
+  definition="$(latest_definition)"
+  if [[ -z "$definition" || ! -f "$definition" ]]; then
+    fail "max turns ($label): no per-dispatch definition was allocated"
+    return 0
+  fi
+  assert_frontmatter_scalar "$definition" max_turns "$turns" \
+    "max turns ($label): the requested limit is written into the definition"
+  assert_exact_line_once "$definition" "max_turns: $turns" \
+    "max turns ($label): the limit is emitted as an unquoted YAML integer"
+  assert_frontmatter_scalar "$definition" model "ollama-cloud/glm-5.3-flash" \
+    "max turns ($label): a --model given alongside still lands"
+  assert_frontmatter_scalar "$definition" locked true \
+    "max turns ($label): the lock survives the rewrite"
+  assert_line_once "$definition" '"agent-validate": allow' \
+    "max turns ($label): the validate rule is still merged"
+  assert_line_once "$definition" '"git status": allow' \
+    "max turns ($label): a --allow-bash rule given alongside still lands"
+
+  if ! cmp -s -- "$TEMPLATE_COPY" "$AGENTS_DIR/IMPLEMENT.md"; then
+    fail "max turns ($label): the base template was modified"
+  fi
+  assert_frontmatter_scalar "$DEFINITION" max_turns "$TEMPLATE_MAX_TURNS" \
+    "max turns ($label): an earlier slot keeps the template's limit"
 }
 
 scenario_allow_bash_requires_value
@@ -561,7 +467,11 @@ scenario_model_override "$TEMPLATE_MODEL" "template"
 scenario_model_override "bbd-local/qwen3.5-35b-a3b" "bbd-local"
 scenario_model_override "ollama-cloud/glm-5.3-flash" "glm"
 scenario_model_invalid
-scenario_model_requires_value
+scenario_flag_requires_value --model model
+scenario_max_turns_override 250 "250"
+scenario_max_turns_override 2147483647 "bound"
+scenario_max_turns_invalid
+scenario_flag_requires_value --max-turns max-turns
 
 if [[ "$failures" -ne 0 ]]; then
   printf '%s assertion(s) failed\n' "$failures" >&2

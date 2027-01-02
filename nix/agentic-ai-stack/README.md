@@ -189,7 +189,11 @@ session runs is replayed beyond a start-up scan, subagent children never watch
 the same file. The directory is validated rather than trusted — owned by the
 session's own uid, group `pi`, `rwx` for owner and group, nothing for others —
 and one that fails is corrected only when the session owns it and it is empty,
-otherwise refused and reported. The fix for a refusal is
+otherwise refused and reported. The group check needs the sandbox account to
+be a member of `pi` itself, which the mono-flake's `pi` user role declares
+explicitly: the observed macOS sandbox account has primary group `staff`
+and does not otherwise belong to `pi`. A host rebuild applies the membership and only a
+session started afterwards inherits it. The fix for a refusal is
 `sudo rm -rf /tmp/pi-agent-messages` and letting the next session create it;
 never `chown`/`chmod` one by hand.
 
@@ -208,10 +212,13 @@ provider: each turn goes to the primary model, and while that provider reports
 its usage window exhausted every request in the window — continuation and
 tool-follow-up turns included — goes to the fallback with no contact with the
 primary endpoint. The window opens on the retry that follows a usage-limit
-response and lasts as long as the provider states; the first user turn after it
-closes probes the primary exactly once, so there is at most one failed probe per
-window. A side without credentials stops being a candidate, so the router runs
-primary-only or fallback-only instead of failing.
+response — the provider's `ChatGPT usage limit ...` and `The usage limit has been
+reached` messages alike, never a generic rate-limit error — and lasts as long as
+the provider states. While the window is open a `fallback <model> until <time>`
+status entry names the fallback and when the window refills. The first user turn
+after the window closes probes the primary exactly once, so there is at most one
+failed probe per window. A side without credentials stops being a candidate, so
+the router runs primary-only or fallback-only instead of failing.
 
 ## Credentials / secrets
 
@@ -376,6 +383,67 @@ and after a session dies mid-recording quit the app
 (`osascript -e 'quit app "Picrophone"'`) and clear stale sockets under
 `/tmp/picrophone` before retrying. `/tmp/picrophone-ext.log` keeps a trace of
 launches and each playback child's exit status — never the spoken text.
+
+## Sound alerts (`sound_play system-ping`)
+
+The pinned `@john95ac/pi-sound-notify-custom` extension keeps its upstream
+behaviour for everything except the one reserved `sound_play` file name
+`system-ping`, which raises a FIXED alert instead of playing a file from the
+sound directory:
+
+- macOS: through the host-side `sound-alert-helper`, run as **you**. It takes
+  one bounded, token-authenticated request on a per-session socket and runs the
+  fixed `/usr/bin/afplay` once per sound of the fixed built-in sequence
+  `/System/Library/Sounds/Ping.aiff`, `/System/Library/Sounds/Submarine.aiff`,
+  `/System/Library/Sounds/Submarine.aiff`, in that order, waiting for each to
+  finish and stopping at the first one that fails. No filename, executable,
+  argument or text can travel, so the alert cannot be turned into arbitrary
+  playback.
+- Linux: the terminal bell, rung only when the request comes from an
+  interactive terminal; otherwise `system-ping` reports unavailable. Nothing is
+  written into a piped or redirected output.
+- Anywhere else: unavailable. There is no fallback to audio from inside the
+  sandbox — a sandboxed `afplay` is silent as `pi`.
+
+`sound_play system-ping` reports what was ASKED for, never that you heard it:
+`requested the fixed system alert -- the host helper returned success, which
+says nothing about whether it was audible`.
+
+Automatic event sounds are off by default. The launcher writes
+`/var/lib/pi/.pi/agent/sound/sounds.json` as `{"enabled": true,
+"album_visible": false, "events": {}}` — but only when that file does not
+exist. An existing file is never rewritten, so a configuration you left there
+(or the album the upstream package's own `postinstall` copies on a hand-managed
+install) still decides which events play. Everything else upstream does is
+unchanged: the other `sound_play` values, `sound_list`, `sound_config`,
+`sound_album_select`, the `/sound-*` commands and all 29 event hooks. The
+extension reads that one fixed path (the `pi` account's home) rather than
+`PI_CODING_AGENT_DIR`, so all personas share one sound configuration, and
+editing it takes effect on the next event.
+
+Two limits worth knowing. The token authenticates a REQUEST, not a process:
+anything else running as `pi` reads the same environment and could raise the
+alert itself. And the grant is exactly one socket — the helper's `0700`
+directory and `0600` socket carry two ACL entries for `pi` (`search` on the
+directory, `write` on the socket), and the generated profile adds connect on
+that one path, nothing wider. A `nix run .#shell` session starts no helper, so
+`sound_play system-ping` reports unavailable there.
+
+**Not verified on hardware.** To accept it by hand on a macOS host:
+
+1. `nix run .#start-agent -- --profile work`, then have the session run
+   `sound_play system-ping` — you should hear Ping, then Submarine twice, and
+   the session should stay responsive (the helper waits for playback; the tool
+   does not block the turn on it).
+2. `sound_play` with an ordinary file name, `sound_list`, `sound_config`
+   (`show`) and `/sound-help` still behave exactly as upstream.
+3. `sound_config show` reports `"events": {}` before you configure anything,
+   and a `sounds.json` you edit yourself keeps winning across relaunches.
+4. `ps -o user,command -p <helper pid>` shows the helper running as **you** for
+   the session's lifetime, and it is gone once the session exits; the socket
+   directory under `/tmp/pi-sound-*` is gone with it.
+5. On a Linux host: the same request in an interactive terminal rings the bell,
+   and with stdout piped it reports unavailable instead.
 
 ## Agent skills (build-time, pinned)
 

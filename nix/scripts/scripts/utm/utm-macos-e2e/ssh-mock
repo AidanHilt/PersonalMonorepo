@@ -1,0 +1,47 @@
+# Stands in for ssh in the end-to-end harness: records argv, then replays one
+# probe record from FAKE_SSH_SEQUENCE_FILE (records separated by a '---' line;
+# 'fail' as a record's first line fails the connection; the last record is
+# reused once the file is exhausted). The harness prepends the interpreter line.
+set -o pipefail
+
+{
+  printf 'ACTION ssh\n'
+  for arg in "$@"; do
+    printf 'ARG %s\n' "$arg"
+  done
+} >>"$FAKE_UTM_LOG"
+
+block=""
+consumed=0
+if [[ -s "$FAKE_SSH_SEQUENCE_FILE" ]]; then
+  while IFS= read -r line; do
+    consumed=$((consumed + 1))
+    if [[ "$line" == "---" ]]; then
+      break
+    fi
+    block+="$line"$'\n'
+  done <"$FAKE_SSH_SEQUENCE_FILE"
+  if [[ "$consumed" -gt 0 ]]; then
+    tail -n "+$((consumed + 1))" "$FAKE_SSH_SEQUENCE_FILE" >"$FAKE_SSH_SEQUENCE_FILE.next"
+    mv -f "$FAKE_SSH_SEQUENCE_FILE.next" "$FAKE_SSH_SEQUENCE_FILE"
+  fi
+fi
+
+if [[ -z "$block" ]]; then
+  if [[ -f "$FAKE_SSH_LAST_FILE" ]]; then
+    block="$(cat "$FAKE_SSH_LAST_FILE")"
+  else
+    exit 1
+  fi
+else
+  printf '%s' "$block" >"$FAKE_SSH_LAST_FILE"
+fi
+
+case "${block%%$'\n'*}" in
+fail)
+  printf 'ssh: connect to host fixture port 22: Connection refused\n' >&2
+  exit 255
+  ;;
+esac
+
+printf '%s' "$block" | tail -n +2

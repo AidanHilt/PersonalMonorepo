@@ -55,19 +55,14 @@
     "personalMonorepo": {
       "flake": false,
       "locked": {
-        "lastModified": 1798586321,
-        "narHash": "sha256-bW4E/pL6O9G7P1BOHo6OpBL8wKfcOs0g6pkIshjayLQ=",
-        "owner": "aidanhilt",
-        "repo": "PersonalMonorepo",
-        "rev": "bbcd377a71636021cab2d238d4b7c9897cd28ec8",
-        "type": "github"
+        "path": "../..",
+        "type": "path"
       },
       "original": {
-        "owner": "aidanhilt",
-        "ref": "project-rockhard/backup-audit",
-        "repo": "PersonalMonorepo",
-        "type": "github"
-      }
+        "path": "../..",
+        "type": "path"
+      },
+      "parent": []
     },
     "root": {
       "inputs": {

@@ -8,7 +8,7 @@ let
 
   isLinux = pkgs.stdenv.hostPlatform.isLinux;
 
-  npmDepsHash = "sha256-26q7Z/aOwRD53ECG8EGliIPcWL1IDtBoOXj5u+1b3X4=";
+  npmDepsHash = "sha256-mZhbFcgeYWBWHKgyB2turchSQc5PG7Tmx+EjPHBxkG8="; # pragma: allowlist secret
 
   nativeRuntimeLibs = [
     pkgs.stdenv.cc.cc.lib
