@@ -10,7 +10,7 @@ scenario_guest_bootstrap_endpoint() {
   local out="$E2E_ROOT/bootstrap.out" status share trigger_line wait_line record_line write_line
   local pk_mid='PRIVATE' pk_last='KEY'
   e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
-  status="$(e2e_run "$out" $'p\n' -- run --branch utm-test --keep-share)"
+  status="$(e2e_run "$out" $'p\ny\n' -- run --branch utm-test --keep-share)"
   e2e_assert_status "$status" 0 "the fixed guest bootstrap"
   share="$(e2e_share_dir)"
   if [[ -z "$share" ]]; then
@@ -58,26 +58,26 @@ scenario_endpoint_record_refusals() {
     'unspecified:is not a usable IPv4 address' \
     'malformed:is not a usable IPv4 address'; do
     e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
-    status="$(e2e_run "$out" $'p\n' FAKE_UTM_GUEST_MODE="${mode%%:*}" -- run --branch utm-test)"
+    status="$(e2e_run "$out" $'p\ny\n' FAKE_UTM_GUEST_MODE="${mode%%:*}" -- run --branch utm-test)"
     e2e_assert_status "$status" 1 "endpoint record: ${mode%%:*}"
     e2e_assert_output_contains "$out" "${mode#*:}" "endpoint record: ${mode%%:*}: the refusal"
     e2e_assert_no_action ssh "endpoint record: ${mode%%:*}: nothing connects"
   done
 
   e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
-  status="$(e2e_run "$out" $'p\n' FAKE_UTM_GUEST_MODE=partial -- run --branch utm-test)"
+  status="$(e2e_run "$out" $'p\ny\n' FAKE_UTM_GUEST_MODE=partial -- run --branch utm-test)"
   e2e_assert_status "$status" 1 "endpoint record: a write that never finished"
   e2e_assert_output_contains "$out" "no usable endpoint record" "endpoint record: a write that never finished: the timeout"
   e2e_assert_no_action ssh "endpoint record: a write that never finished: nothing connects"
 
   e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
-  status="$(e2e_run "$out" $'p\n' FAKE_UTM_GUEST_MODE=none -- run --branch utm-test)"
+  status="$(e2e_run "$out" $'p\ny\n' FAKE_UTM_GUEST_MODE=none -- run --branch utm-test)"
   e2e_assert_status "$status" 1 "endpoint record: the guest never starts"
   e2e_assert_output_contains "$out" "never started the fixed bootstrap" "endpoint record: the guest never starts: the share is never used"
   e2e_assert_output_contains "$out" "no address or key was accepted from any other source" "endpoint record: the guest never starts: no fallback"
 
   e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
-  status="$(e2e_run "$out" $'p\n' FAKE_UTM_GUEST_MODE=failed-phase -- run --branch utm-test)"
+  status="$(e2e_run "$out" $'p\ny\n' FAKE_UTM_GUEST_MODE=failed-phase -- run --branch utm-test)"
   e2e_assert_status "$status" 1 "endpoint record: the bootstrap fails first"
   e2e_assert_output_contains "$out" "stopped at 'failed-installer-fetch'" "endpoint record: the bootstrap fails first: the phase is reported"
   e2e_assert_no_action ssh "endpoint record: the bootstrap fails first: nothing connects"
@@ -90,7 +90,7 @@ scenario_endpoint_record_refusals() {
 scenario_monitor_probe_command() {
   local out="$E2E_ROOT/probe.out" status cmd share_dir run_dir share_name run_name probe_out probe_status
   e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
-  status="$(e2e_run "$out" $'p\n' -- run --branch utm-test --run-id run-4)"
+  status="$(e2e_run "$out" $'p\ny\n' -- run --branch utm-test --run-id run-4)"
   e2e_assert_status "$status" 0 "the run whose monitor command is replayed"
   cmd="$(e2e_last_ssh_arg)"
   case "$cmd" in

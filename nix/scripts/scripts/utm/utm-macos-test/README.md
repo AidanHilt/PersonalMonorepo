@@ -156,9 +156,11 @@ deletes anything.
 `provision-vm` only boots the clone. Everything after that is `utm-macos-e2e`:
 it bridges the clone's one network interface to a host interface before that
 first boot, registers a private per-run shared directory with the clone, waits
-60 seconds once, types a fixed bootstrap into the guest's GUI Terminal through
-UTM's input commands, and monitors the run over SSH that trusts only the guest's
-own host public key and the address the guest published through that share.
+60 seconds once, opens the guest's Terminal and has it open System Settings at
+Full Disk Access, waits for you to grant Terminal access there and reopen it,
+types a fixed bootstrap into the guest's GUI Terminal through UTM's input
+commands, and monitors the run over SSH that trusts only the guest's own host
+public key and the address the guest published through that share.
 
 The bootstrap is what asks the guest's own `sshd` for its host key: it opens one
 bare TCP connection to `127.0.0.1:22` — no data sent, nothing authenticated, no
@@ -198,6 +200,25 @@ The guest side of the install is
 `nix/mono-flake-refactor/darwin-install.sh` plus the `utm-test-finish` wrapper,
 whose `finish-setup.ok` marker is the run's only success evidence; see
 [`docs/UTM-TESTING.md`](../../../mono-flake-refactor/docs/UTM-TESTING.md).
+
+## The manual Full Disk Access step
+
+A fresh clone's Terminal is denied the paths the installer and Home Manager
+activation write to: a real run reached the installer and failed creating
+`~/Library/Application Support/Firefox` with `Operation not permitted`, and
+granting Terminal Full Disk Access in the guest by hand (then quitting and
+reopening Terminal) made the same test succeed. Only a human at the VM window
+can make that grant, so `utm-macos-e2e run` asks for it rather than working
+around it. It types
+`open 'x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles'`
+into the guest's Terminal, speaks and prints exactly `Enable Terminal Full Disk
+Access`, and waits on the host terminal for the prompt `Enabled and reopened?`,
+whose default is no. Turn Terminal on in that list, quit Terminal, reopen it,
+then answer `y`. A refusal, an empty answer or an end of input stops the run
+before the bootstrap is typed and before anything connects over SSH. The grant
+is per clone, so expect the prompt on every fresh clone; nothing here
+pre-authorizes, bypasses or scripts the privacy setting, and UTM accepting the
+keystrokes is not evidence that the pane opened or that access was granted.
 
 ## UTM capability caveats
 
@@ -256,18 +277,22 @@ after all on screen. UTM reports input as unavailable when the guest has no
 Apple display, which surfaces as a failed automation call and stops the run
 instead of typing into nothing.
 
-**The host half has been run for real twice.** On macOS 27.3.1 with UTM 5.0.9,
-`create-template` created and installed the template and recorded it as the
-stopped, never-booted baseline; the run that followed failed at the clone step,
-which is why `duplicate` is no longer read for a return value. A later run
+**The host half has been run for real three times.** On macOS 27.3.1 with UTM
+5.0.9, `create-template` created and installed the template and recorded it as
+the stopped, never-booted baseline; the run that followed failed at the clone
+step, which is why `duplicate` is no longer read for a return value. A later run
 provisioned a fresh clone, read its address back from UTM, and then failed on
 its first guest keystroke: UTM refused the raw Command/Space scan-code sequence
 with "One or more required parameters are missing or invalid". The dictionary's
-own modified keystroke replaced it, and nothing about the guest keyboard has
-been confirmed on real hardware since — the scan codes, the settle timing and
-every later step are unverified. The fixture harness proves the payloads and
-the state machine rather than that UTM accepts them, so a sequence UTM's
-dictionary takes still says nothing about what the guest receives. Before
+own modified keystroke replaced it. The third, bridged run reached the guest's
+installer, which failed creating `~/Library/Application Support/Firefox` with
+`Operation not permitted` until Terminal was granted Full Disk Access by hand
+(see [The manual Full Disk Access
+step](#the-manual-full-disk-access-step)) — so guest input, the shared
+directory and the bootstrap are exercised on real hardware, while the endpoint
+record and the SSH monitor still are not. The fixture harness proves the
+payloads and the state machine rather than that UTM accepts them, so a sequence
+UTM's dictionary takes still says nothing about what the guest receives. Before
 trusting a run, compile every snippet `utm_automation_script` emits on that host,
 then run the workflow for real. To inspect what an installed UTM actually
 accepts, read its bundled dictionary:

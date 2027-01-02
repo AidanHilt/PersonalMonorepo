@@ -350,6 +350,31 @@ utm_guest_open_terminal() {
   return 0
 }
 
+# A fresh clone's Terminal is denied the paths the installer and Home Manager
+# activation need until a human grants it Full Disk Access in the guest.
+UTM_GUEST_FULL_DISK_ACCESS_PANE="x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
+#shellcheck disable=SC2034
+UTM_GUEST_FULL_DISK_ACCESS_MESSAGE="Enable Terminal Full Disk Access"
+#shellcheck disable=SC2034
+UTM_GUEST_FULL_DISK_ACCESS_PROMPT="Enabled and reopened?"
+
+#shellcheck disable=SC2329
+utm_guest_open_full_disk_access() {
+  local vm_id="$1" settle="$2"
+  print_status "Asking the guest to open System Settings at Full Disk Access; UTM accepting the keystroke does not open the pane and grants nothing"
+  utm_guest_type_line "$vm_id" "open '$UTM_GUEST_FULL_DISK_ACCESS_PANE'" "$settle" || return 1
+  return 0
+}
+
+#shellcheck disable=SC2329
+utm_guest_type_line() {
+  local vm_id="$1" text="$2" settle="$3"
+  utm_automation input-keystroke "$vm_id" "$text" || return 1
+  sleep "$settle"
+  utm_guest_press_return "$vm_id" || return 1
+  return 0
+}
+
 # Return arrives as a set-1 make code and its break code in one call, so a
 # failed run never leaves the key held down.
 #shellcheck disable=SC2329
@@ -389,8 +414,6 @@ utm_guest_type_command() {
     return 1
     ;;
   esac
-  utm_automation input-keystroke "$vm_id" "$command_to_type" || return 1
-  sleep "$settle"
-  utm_guest_press_return "$vm_id" || return 1
+  utm_guest_type_line "$vm_id" "$command_to_type" "$settle" || return 1
   return 0
 }

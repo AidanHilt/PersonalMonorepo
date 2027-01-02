@@ -1416,6 +1416,21 @@ them:
   (`UTM_MACOS_E2E_SETTLE_SECONDS`, default 3) is a separate setting and stays in
   force between the GUI actions. Both are whole seconds and validated, and
   neither may grow into a readiness claim without an actual detector.
+- **The Full Disk Access step is manual and gates the bootstrap.** A fresh
+  clone's Terminal is denied the paths the installer and Home Manager
+  activation write to until a human grants it Full Disk Access in the guest, so
+  `utm_guest_open_full_disk_access` types the fixed
+  `open 'x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles'`
+  into the guest Terminal and `run.sh` speaks and prints
+  `UTM_GUEST_FULL_DISK_ACCESS_MESSAGE` — exactly five words — then requires
+  `utm_confirm` to answer `UTM_GUEST_FULL_DISK_ACCESS_PROMPT`, whose default is
+  no. A refusal, an empty answer or an end of input exits before the bootstrap
+  is typed and before anything connects; `utm_guest_open_terminal` then brings
+  Terminal back, so the bootstrap is typed into a terminal rather than the
+  settings app it replaced. Nothing here grants, pre-authorizes or bypasses the
+  privacy setting, and UTM accepting a keystroke is never read as evidence that
+  the pane opened or that access was granted. `utm-macos-e2e-readiness-cases`
+  covers the typed order, the speech and `--no-say`, and each refusal.
 - **The monitor's bounds are wall-clock, and a change must keep them so.**
   `utm_monitor_wait` sets `MONITOR_DEADLINE` from `SECONDS`, re-checks it round
   every probe, shortens each sleep to the remaining budget, and hands `ssh` a

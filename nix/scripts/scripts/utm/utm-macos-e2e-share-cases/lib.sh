@@ -8,7 +8,7 @@
 scenario_share_association_refused() {
   local out="$E2E_ROOT/share.out" status
   e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
-  status="$(e2e_run "$out" $'p\n' FAKE_UTM_SHARE_ECHO="$E2E_ROOT/other" -- run --branch utm-test)"
+  status="$(e2e_run "$out" $'p\ny\n' FAKE_UTM_SHARE_ECHO="$E2E_ROOT/other" -- run --branch utm-test)"
   e2e_assert_status "$status" 1 "share association mismatch"
   e2e_assert_output_contains "$out" "share association cannot be verified" "share association mismatch: the error"
   e2e_assert_actions $'host-info\nutm-version\nroute\nlist-vms\nvm-status\nduplicate\nlist-vms\nvm-status\nvm-status\nquery-network\nset-bridge\nquery-network\nset-share\nquery-share' "share association mismatch: nothing boots"
@@ -21,7 +21,7 @@ scenario_share_association_refused() {
 scenario_guest_input_and_share_readback() {
   local out="$E2E_ROOT/readback.out" status
   e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
-  status="$(e2e_run "$out" $'p\n' FAKE_UTM_SHARE_DROP=1 -- run --branch utm-test)"
+  status="$(e2e_run "$out" $'p\ny\n' FAKE_UTM_SHARE_DROP=1 -- run --branch utm-test)"
   e2e_assert_status "$status" 1 "registry readback without the share"
   e2e_assert_output_contains "$out" "0 shared director(ies)" "registry readback without the share: the readback is reported"
   e2e_assert_actions $'host-info\nutm-version\nroute\nlist-vms\nvm-status\nduplicate\nlist-vms\nvm-status\nvm-status\nquery-network\nset-bridge\nquery-network\nset-share\nquery-share' "registry readback without the share: nothing boots"
@@ -30,7 +30,7 @@ scenario_guest_input_and_share_readback() {
   fi
 
   e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
-  status="$(e2e_run "$out" $'p\n' FAKE_UTM_NO_DISPLAY=1 -- run --branch utm-test)"
+  status="$(e2e_run "$out" $'p\ny\n' FAKE_UTM_NO_DISPLAY=1 -- run --branch utm-test)"
   e2e_assert_status "$status" 1 "no guest display available"
   e2e_assert_output_contains "$out" "UTM automation (show-window) failed" "no guest display available: the automation failure is reported"
   e2e_assert_output_contains "$out" "no Apple display available" "no guest display available: UTM's own reason is reported"
@@ -44,7 +44,7 @@ scenario_guest_input_and_share_readback() {
 scenario_command_space_refused() {
   local out="$E2E_ROOT/command-space.out" status
   e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
-  status="$(e2e_run "$out" $'p\n' FAKE_UTM_INPUT_FAIL=input-command-space -- run --branch utm-test)"
+  status="$(e2e_run "$out" $'p\ny\n' FAKE_UTM_INPUT_FAIL=input-command-space -- run --branch utm-test)"
   e2e_assert_status "$status" 1 "Command-space refused"
   e2e_assert_output_contains "$out" "UTM automation (input-command-space) failed" "Command-space refused: the automation failure is reported"
   e2e_assert_output_contains "$out" "one or more required parameters are missing or invalid" "Command-space refused: UTM's own reason is reported"
@@ -60,7 +60,7 @@ scenario_share_readback_identity() {
   ln -sfn "$E2E_ROOT" "$E2E_ROOT/alias"
 
   e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
-  status="$(e2e_run "$out" $'p\n' FAKE_UTM_SHARE_SUBST="$E2E_ROOT=$E2E_ROOT/alias" -- run --branch utm-test --keep-share)"
+  status="$(e2e_run "$out" $'p\ny\n' FAKE_UTM_SHARE_SUBST="$E2E_ROOT=$E2E_ROOT/alias" -- run --branch utm-test --keep-share)"
   e2e_assert_status "$status" 0 "a readback through an ancestor alias"
   e2e_assert_output_contains "$out" "by the physical path UTM reports" "a readback through an ancestor alias: the identity check ran"
   share="$(e2e_share_dir)"
@@ -73,7 +73,7 @@ scenario_share_readback_identity() {
   e2e_assert_no_arg "ssh-keyscan" "a readback through an ancestor alias: ssh-keyscan is never used"
 
   e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
-  status="$(e2e_run "$out" $'p\n' -- run --branch utm-test --share-root "$E2E_ROOT/alias/share-root//" --keep-share)"
+  status="$(e2e_run "$out" $'p\ny\n' -- run --branch utm-test --share-root "$E2E_ROOT/alias/share-root//" --keep-share)"
   e2e_assert_status "$status" 0 "a root aliased with repeated and trailing separators"
   share="$(e2e_share_dir)"
   registered="$(e2e_registered_share)"
@@ -82,13 +82,13 @@ scenario_share_readback_identity() {
   fi
 
   e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
-  status="$(e2e_run "$out" $'p\n' FAKE_UTM_SHARE_SUBST="@SHARE@=@SHARE@//" -- run --branch utm-test --keep-share)"
+  status="$(e2e_run "$out" $'p\ny\n' FAKE_UTM_SHARE_SUBST="@SHARE@=@SHARE@//" -- run --branch utm-test --keep-share)"
   e2e_assert_status "$status" 0 "a readback with trailing separators"
   e2e_assert_output_contains "$out" "by the physical path UTM reports" "a readback with trailing separators: the identity check ran"
 
   e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
   e2e_managed_share "$E2E_SHARE_ROOT/utm-macos-e2e.other0"
-  status="$(e2e_run "$out" $'p\n' FAKE_UTM_SHARE_SUBST="@SHARE@=$E2E_SHARE_ROOT/utm-macos-e2e.other0" -- run --branch utm-test)"
+  status="$(e2e_run "$out" $'p\ny\n' FAKE_UTM_SHARE_SUBST="@SHARE@=$E2E_SHARE_ROOT/utm-macos-e2e.other0" -- run --branch utm-test)"
   e2e_assert_status "$status" 1 "a readback naming another directory"
   e2e_assert_output_contains "$out" "is not the same physical directory" "a readback naming another directory: the refusal"
   e2e_assert_no_action utmctl-start "a readback naming another directory: nothing boots"
@@ -98,14 +98,14 @@ scenario_share_readback_identity() {
   e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
   e2e_managed_share "$E2E_ROOT/symlink-target"
   ln -s "$E2E_ROOT/symlink-target" "$E2E_SHARE_ROOT/utm-macos-e2e.link01"
-  status="$(e2e_run "$out" $'p\n' FAKE_UTM_SHARE_SUBST="@SHARE@=$E2E_SHARE_ROOT/utm-macos-e2e.link01" -- run --branch utm-test)"
+  status="$(e2e_run "$out" $'p\ny\n' FAKE_UTM_SHARE_SUBST="@SHARE@=$E2E_SHARE_ROOT/utm-macos-e2e.link01" -- run --branch utm-test)"
   e2e_assert_status "$status" 1 "a readback whose leaf is a symlink"
   e2e_assert_output_contains "$out" "as a symbolic link" "a readback whose leaf is a symlink: the refusal"
   e2e_assert_no_action utmctl-start "a readback whose leaf is a symlink: nothing boots"
   e2e_assert_dir_exists "$E2E_ROOT/symlink-target" "a readback whose leaf is a symlink: the target survives"
 
   e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
-  status="$(e2e_run "$out" $'p\n' FAKE_UTM_SHARE_SUBST="@SHARE@=$E2E_SHARE_ROOT/utm-macos-e2e.gone00" -- run --branch utm-test)"
+  status="$(e2e_run "$out" $'p\ny\n' FAKE_UTM_SHARE_SUBST="@SHARE@=$E2E_SHARE_ROOT/utm-macos-e2e.gone00" -- run --branch utm-test)"
   e2e_assert_status "$status" 1 "a readback naming a directory that is not there"
   e2e_assert_output_contains "$out" "which does not exist" "a readback naming a directory that is not there: the refusal"
   e2e_assert_no_action utmctl-start "a readback naming a directory that is not there: nothing boots"

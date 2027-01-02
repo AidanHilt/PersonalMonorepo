@@ -261,12 +261,15 @@ The `nix/scripts` flake drives this host: `utm-macos-test` creates the
 image-less template, clones it and performs the clone's single first boot
 through `utmctl` (auto-login and Remote Login for `test`), and
 `utm-macos-e2e run` bridges the fresh clone's network to a host interface,
-writes a fixed bootstrap into a private per-run shared directory, types it into
-the guest's Terminal through UTM's input commands, and monitors the run over SSH
+writes a fixed bootstrap into a private per-run shared directory, opens the
+guest's Full Disk Access pane, waits for a human to confirm on the host that
+Terminal was enabled there and reopened, types the bootstrap into the guest's
+Terminal through UTM's input commands, and monitors the run over SSH
 pinned to the guest host key and address the share publishes.
-Nothing in the guest baseline is prepared by hand, and no IPSW is selected or
-supplied. Neither script has been acceptance-tested against macOS 27 and UTM
-5.0.9.
+Nothing in the guest baseline is prepared by hand except that privacy grant,
+which no script can make for you and which this workflow never bypasses, and no
+IPSW is selected or supplied. Neither script has been acceptance-tested against
+macOS 27 and UTM 5.0.9.
 
 Setting `DARWIN_INSTALL_UTM_RUN_ID` opts the installer into UTM test-run mode,
 which is refused for any flake directory other than `nix/mono-flake-refactor`:

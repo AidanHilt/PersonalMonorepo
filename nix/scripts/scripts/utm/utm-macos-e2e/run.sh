@@ -46,7 +46,7 @@ MONITOR_SAY="${UTM_MACOS_E2E_SAY:-/usr/bin/say}"
 MONITOR_POLL_SECONDS="${UTM_MACOS_E2E_MONITOR_POLL_SECONDS:-15}"
 MONITOR_TIMEOUT_SECONDS="${UTM_MACOS_E2E_MONITOR_TIMEOUT_SECONDS:-14400}"
 
-args_description "Run one end-to-end disposable macOS test of this repository's Darwin bootstrap. 'run' clones the never-booted UTM template, bridges the stopped clone's one network interface to a host interface before it first boots, registers a fresh private per-run shared directory with that clone, provisions the clone's first boot with utmctl (auto-login and Remote Login for user 'test'), waits 60 seconds once, types a fixed bootstrap into the guest's GUI Terminal, and then monitors the run over SSH that trusts only the guest's own host key. That bootstrap asks the guest's own sshd for its host key with a bare TCP connection to its own loopback, and publishes that key together with the address the guest's default route gives it through the per-run share; this host never reads UTM's address for a bridged clone, never uses ssh-keyscan and never trusts on first use. 'status' prints the tail of a run's host log. 'cleanup' removes a finished run's shared directory. Needs macOS 27 or newer on the host and UTM 5.0.9 or newer. The guest prompts stay interactive; nothing here answers them for you, and no password or private key is ever stored, logged or shared."
+args_description "Run one end-to-end disposable macOS test of this repository's Darwin bootstrap. 'run' clones the never-booted UTM template, bridges the stopped clone's one network interface to a host interface before it first boots, registers a fresh private per-run shared directory with that clone, provisions the clone's first boot with utmctl (auto-login and Remote Login for user 'test'), waits 60 seconds once, asks the guest to open System Settings at Full Disk Access, speaks 'Enable Terminal Full Disk Access', requires you to confirm on this host that Terminal was enabled there and reopened, brings Terminal back, types a fixed bootstrap into it, and then monitors the run over SSH that trusts only the guest's own host key. That bootstrap asks the guest's own sshd for its host key with a bare TCP connection to its own loopback, and publishes that key together with the address the guest's default route gives it through the per-run share; this host never reads UTM's address for a bridged clone, never uses ssh-keyscan and never trusts on first use. 'status' prints the tail of a run's host log. 'cleanup' removes a finished run's shared directory. Needs macOS 27 or newer on the host and UTM 5.0.9 or newer. The guest prompts stay interactive; nothing here answers them for you, and no password or private key is ever stored, logged or shared."
 args_example "$(basename "$0") run --branch utm-test"
 args_example "$(basename "$0") status --run-id utm-20250101T000000Z"
 args_example "$(basename "$0") cleanup --share-dir /var/folders/xy/T/utm-macos-e2e.abc123"
@@ -272,6 +272,13 @@ cmd_run() {
   local command_to_type=""
   command_to_type="$(cat "$SHARE_DIR/bootstrap-command")" || fail "The shared directory carries no bootstrap command"
   utm_guest_open_terminal "$ST_TEST_ID" "$PROVISION_SETTLE_SECONDS" || fail "The guest Terminal could not be opened through UTM's input commands"
+  utm_guest_open_full_disk_access "$ST_TEST_ID" "$PROVISION_SETTLE_SECONDS" || fail "The fixed Full Disk Access command could not be typed into the guest"
+  utm_monitor_say "$UTM_GUEST_FULL_DISK_ACCESS_MESSAGE"
+  if ! utm_confirm "$UTM_GUEST_FULL_DISK_ACCESS_PROMPT"; then
+    utm_monitor_log_error "Full Disk Access for the guest's Terminal was not confirmed, so the fixed bootstrap was not typed and nothing connected to the guest; enable Terminal in the guest's Full Disk Access list, quit Terminal, reopen it, and start a new run"
+    exit 1
+  fi
+  utm_guest_open_terminal "$ST_TEST_ID" "$PROVISION_SETTLE_SECONDS" || fail "The guest Terminal could not be brought back through UTM's input commands after the Full Disk Access step, so the bootstrap was not typed"
   utm_guest_type_command "$ST_TEST_ID" "$command_to_type" "$PROVISION_SETTLE_SECONDS" || fail "The fixed guest bootstrap command could not be typed into the guest"
   utm_monitor_say "Bootstrap script running"
   wait_for_guest_endpoint || exit 1

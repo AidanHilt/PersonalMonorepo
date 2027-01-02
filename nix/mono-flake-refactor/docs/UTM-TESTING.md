@@ -124,16 +124,20 @@ state machine are consistent, not that UTM accepts them.
    stops before the guest boots.
 5. `run` waits 60 seconds once — a fixed delay that says nothing about whether
    the guest's desktop is ready — then activates UTM for the VM's display window
-   and types exactly `bash '<share>/bootstrap.sh'` into the guest's Terminal
-   with UTM's input commands. The bootstrap installs the two public keys into
-   the `test` user's `authorized_keys`, opens one bare TCP connection to its own
-   `127.0.0.1:22` (bounded, no data) which is what asks a socket-activated
-   `sshd` to create its host key, waits boundedly for that key and for a usable
-   IPv4 address on the guest's own default-route interface, publishes both as
-   one record back through the share (atomic `tmp` plus rename, carrying this
-   run's id and clone id as a marker), fetches `darwin-install.sh` for the
-   branch under test, and runs it with `DARWIN_INSTALL_UTM_RUN_ID` set. It never
-   carries a private key, a password or a token.
+   and launches Terminal in the guest. It then has the guest open System
+   Settings at Full Disk Access and stops for the manual step below; only after
+   you confirm that step does it type exactly `bash '<share>/bootstrap.sh'`
+   into the guest's Terminal, which it brings back up first so the keystrokes
+   cannot land in the settings app. The bootstrap installs the two public keys
+   into the `test` user's `authorized_keys`, opens one bare TCP connection to
+   its own `127.0.0.1:22` (bounded, no data) which is what asks a
+   socket-activated `sshd` to create its host key, waits boundedly for that key
+   and for a usable IPv4 address on the guest's own default-route interface,
+   publishes both as one record back through the share (atomic `tmp` plus
+   rename, carrying this run's id and clone id as a marker), fetches
+   `darwin-install.sh` for the branch under test, and runs it with
+   `DARWIN_INSTALL_UTM_RUN_ID` set. It never carries a private key, a password
+   or a token.
 6. `run` reads that record from the share, refuses anything stale, malformed,
    symlinked, not ssh-ed25519, loopback, link-local or otherwise unusable,
    writes a per-run `known_hosts` with that one key against the address the
@@ -144,17 +148,41 @@ state machine are consistent, not that UTM accepts them.
    else. UTM's own `query ip` view is not consulted on this path: it has been
    observed to keep reporting a stale shared-network address for a clone that
    is really on the bridged network.
-7. Every failure — a missing share, a share association that cannot be
-   verified, a clone whose network cannot be bridged and read back, a guest
-   that never starts the bootstrap, an unpublished or unusable endpoint record,
-   a bootstrap phase that starts with `failed-`, a finish phase of
-   `setup-failed`, SSH that never answers, or the deadline — is reported as a
-   failure. Monitoring is bounded by a wall-clock deadline that also covers
+7. Every failure — a missing share, an unconfirmed Full Disk Access step, a
+   share association that cannot be verified, a clone whose network cannot be
+   bridged and read back, a guest that never starts the bootstrap, an
+   unpublished or unusable endpoint record, a bootstrap phase that starts with
+   `failed-`, a finish phase of `setup-failed`, SSH that never answers, or the
+   deadline — is reported as a failure. Monitoring is bounded by a wall-clock deadline that also covers
    time spent inside `ssh`, so a run always ends. Each poll's remote command
    prints the guest's phases and then whatever logs exist, so a missing
    `finish-setup.log` never hides a phase the guest has already reported: a run
    that failed at `failed-installer-fetch` is reported at once rather than
    waited on for hours, while a connection that really fails is still an error.
+
+## The manual Full Disk Access step
+
+macOS denies a fresh clone's Terminal the paths the installer and Home Manager
+activation write to. A real run on macOS 27.3.1 reached the installer and failed
+creating `~/Library/Application Support/Firefox` with `Operation not permitted`
+while a control directory in the same home was writable; granting the guest
+Terminal Full Disk Access by hand, quitting and reopening Terminal, made the
+same test succeed. That grant is a privacy setting only a human at the VM window
+can make, and this workflow never pre-authorizes, bypasses or scripts it.
+
+So the run does the part it can: it opens the guest's Terminal, types
+`open 'x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles'`
+into it, speaks and prints exactly **Enable Terminal Full Disk Access**, and
+waits on the *host* terminal for the prompt `Enabled and reopened?` (default
+no). Turn Terminal on in that list, quit Terminal, reopen it, then answer `y`.
+A refusal, an empty answer or an end of input aborts the run before the
+bootstrap is typed and before anything connects over SSH, so a clone that never
+received the grant costs no further work. UTM accepting the keystrokes proves
+neither that the pane opened nor that access was granted; the prompt is the only
+claim about it, and it comes from you.
+
+This step is per clone, not per template: a fresh clone starts with nothing
+granted, so expect it on every run of `utm-macos-e2e run`.
 
 ## The interactive finish step
 
@@ -248,7 +276,12 @@ sides: an explicit interface with the default route never consulted, the
 default-route interface itself, a loopback route, a missing route tool, an
 unreadable route, a route that names no interface, an implausible interface
 name, two and zero network interfaces, a refused configuration update, and a
-readback that disagrees on mode and on interface. The endpoint record is
+readback that disagrees on mode and on interface. The manual Full Disk Access
+step is covered from its own side: the order the guest is typed at (Terminal,
+the fixed System Settings command, Terminal again, the bootstrap), the spoken
+and printed five-word instruction, `--no-say`, and the accepted, refused, empty
+and end-of-input answers to its confirmation — each refusal shown to leave the
+bootstrap untyped and nothing connected. The endpoint record is
 covered as stale, malformed, loopback, link-local, unspecified, addressless,
 symlinked and half-written, together with the generated guest bootstrap's own
 ordering, and the monitor's remote command is extracted from the recorded SSH

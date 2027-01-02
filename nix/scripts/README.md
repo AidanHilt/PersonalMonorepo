@@ -136,10 +136,26 @@ host-side network setup.
 Before that first boot `run` registers a private per-run shared directory with
 the clone as its only shared directory and writes the fixed guest bootstrap and
 the repository's two admin public keys into it. It then waits 60 seconds once, a
-fixed delay that says nothing about whether the guest's desktop is ready, and
-types a single `bash '<share>/bootstrap.sh'` into the guest's GUI Terminal
-through UTM's input commands. That bootstrap installs the keys, opens one bare
-TCP connection to its **own** loopback `sshd` — which is what asks a
+fixed delay that says nothing about whether the guest's desktop is ready, opens
+the guest's Terminal and asks it to open System Settings at Full Disk Access,
+and then types a single `bash '<share>/bootstrap.sh'` into the guest's GUI
+Terminal through UTM's input commands once you confirm the manual step below.
+Full Disk Access is the one thing a run cannot supply for itself: a fresh
+clone's Terminal is denied `~/Library/Application Support/Firefox` and the other
+paths the installer and Home Manager activation write to (`Operation not
+permitted`), so on every fresh clone the run asks the guest to open that pane
+with `open 'x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles'`,
+speaks and prints exactly `Enable Terminal Full Disk Access`, and waits for a
+confirmation on the *host* terminal. Turn Terminal on in that list, quit
+Terminal, reopen it, and answer the prompt `Enabled and reopened?` — the default
+is no. A refusal, an empty answer or an end of input aborts the run before the
+bootstrap is typed and before anything connects over SSH, and the run never
+grants, pre-authorizes or bypasses the privacy setting itself; UTM accepting
+those keystrokes is not evidence that the pane opened or that access was
+granted.
+
+That bootstrap installs the keys into the guest user's `authorized_keys`, opens
+one bare TCP connection to its **own** loopback `sshd` — which is what asks a
 socket-activated `sshd` to create a host key, and which sends and trusts
 nothing — waits boundedly for that key and for the IPv4 address the guest's own
 default route gives it, and publishes both as one record through the share by

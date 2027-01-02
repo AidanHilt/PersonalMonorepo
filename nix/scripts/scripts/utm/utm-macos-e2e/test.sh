@@ -177,7 +177,7 @@ scenario_ssh_key_selection() {
   printf '%s\n' "$HYPERION_KEY" >"$matching.pub"
 
   e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
-  status="$(e2e_run "$out" $'p\n' -- run --branch utm-test --ssh-key "$matching")"
+  status="$(e2e_run "$out" $'p\ny\n' -- run --branch utm-test --ssh-key "$matching")"
   e2e_assert_status "$status" 0 "a key the guest authorizes"
   e2e_assert_arg "IdentitiesOnly=yes" "a key the guest authorizes: only that identity is offered"
   e2e_assert_arg "$matching" "a key the guest authorizes: the key path"
@@ -213,9 +213,9 @@ scenario_ssh_key_selection() {
 scenario_happy_path() {
   local out="$E2E_ROOT/happy.out" status share known_hosts
   e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
-  status="$(e2e_run "$out" $'GuestPass-77\n' -- run --branch utm-test --run-id run-1 --keep-share)"
+  status="$(e2e_run "$out" $'GuestPass-77\ny\n' -- run --branch utm-test --run-id run-1 --keep-share)"
   e2e_assert_status "$status" 0 "run"
-  e2e_assert_actions $'host-info\nutm-version\nroute\nlist-vms\nvm-status\nduplicate\nlist-vms\nvm-status\nvm-status\nquery-network\nset-bridge\nquery-network\nset-share\nquery-share\nutmctl-start\nvm-status\nshow-window\ninput-command-space\ninput-keystroke\ninput-scan-code\ninput-keystroke\ninput-scan-code\nssh\nssh\nssh' "run: the whole sequence in order"
+  e2e_assert_actions $'host-info\nutm-version\nroute\nlist-vms\nvm-status\nduplicate\nlist-vms\nvm-status\nvm-status\nquery-network\nset-bridge\nquery-network\nset-share\nquery-share\nutmctl-start\nvm-status\nshow-window\ninput-command-space\ninput-keystroke\ninput-scan-code\ninput-keystroke\ninput-scan-code\nshow-window\ninput-command-space\ninput-keystroke\ninput-scan-code\ninput-keystroke\ninput-scan-code\nssh\nssh\nssh' "run: the whole sequence in order"
   e2e_assert_arg "fixture-vm-1" "run: the clone id is the only id driven"
   e2e_assert_no_arg "--ipsw-path" "run: no restore image is ever selected"
   e2e_assert_arg "--provision-password-stdin" "run: the password arrives on stdin"
@@ -242,8 +242,8 @@ scenario_happy_path() {
   e2e_script_has 'input keystroke of vm text typedText' "run: keystrokes go through the dictionary's own command"
   e2e_script_has 'input keystroke of vm text " " with modifiers {command}' "run: Spotlight is opened through the dictionary's own modified keystroke"
   e2e_script_has 'input scan code of vm codes codeList' "run: scan codes go through the dictionary's own command"
-  e2e_assert_action_records input-command-space $'ACTION input-command-space\nARG fixture-vm-1' "run: Command-space is one dedicated action on the clone and nothing else"
-  e2e_assert_action_records input-scan-code $'ACTION input-scan-code\nARG fixture-vm-1\nARG 28\nARG 156\n\nACTION input-scan-code\nARG fixture-vm-1\nARG 28\nARG 156' "run: both Returns are pressed and released in one call each"
+  e2e_assert_action_records input-command-space $'ACTION input-command-space\nARG fixture-vm-1\n\nACTION input-command-space\nARG fixture-vm-1' "run: Command-space is one dedicated action on the clone and nothing else"
+  e2e_assert_action_records input-scan-code $'ACTION input-scan-code\nARG fixture-vm-1\nARG 28\nARG 156\n\nACTION input-scan-code\nARG fixture-vm-1\nARG 28\nARG 156\n\nACTION input-scan-code\nARG fixture-vm-1\nARG 28\nARG 156\n\nACTION input-scan-code\nARG fixture-vm-1\nARG 28\nARG 156' "run: every Return is pressed and released in one call"
   e2e_assert_no_arg "91" "run: no raw Left Command scan code is sent"
   e2e_assert_no_arg "57" "run: no raw Space scan code is sent"
   e2e_script_has 'activate' "run: UTM is activated for the guest display"
@@ -280,29 +280,29 @@ scenario_happy_path() {
 scenario_monitor_outcomes() {
   local out="$E2E_ROOT/monitor.out" status started elapsed
   e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_FAIL"
-  status="$(e2e_run "$out" $'p\n' -- run --branch utm-test)"
+  status="$(e2e_run "$out" $'p\ny\n' -- run --branch utm-test)"
   e2e_assert_status "$status" 1 "bootstrap failure"
   e2e_assert_output_contains "$out" "installer-failed" "bootstrap failure: the guest phase is reported"
   e2e_assert_output_contains "$out" "failed in the guest" "bootstrap failure: the failure is announced"
 
   e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_FINISH_FAIL"
-  status="$(e2e_run "$out" $'p\n' -- run --branch utm-test)"
+  status="$(e2e_run "$out" $'p\ny\n' -- run --branch utm-test)"
   e2e_assert_status "$status" 1 "finish failure"
   e2e_assert_output_contains "$out" "setup-failed" "finish failure: the guest phase is reported"
 
   e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_STALE_MARKER"
-  status="$(e2e_run "$out" $'p\n' -- run --branch utm-test)"
+  status="$(e2e_run "$out" $'p\ny\n' -- run --branch utm-test)"
   e2e_assert_status "$status" 1 "a marker that is not this run's"
   e2e_assert_output_contains "$out" "does not carry 'run=" "a marker that is not this run's: the refusal"
 
   e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_MARKER_OVERRIDES_FAILURE"
-  status="$(e2e_run "$out" $'p\n' -- run --branch utm-test)"
+  status="$(e2e_run "$out" $'p\ny\n' -- run --branch utm-test)"
   e2e_assert_status "$status" 1 "a success marker over a failed phase"
   e2e_assert_output_contains "$out" "never overrides a failed or unfinished phase" "a success marker over a failed phase: the refusal"
 
   e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_STUCK"
   started=$SECONDS
-  status="$(e2e_run "$out" $'p\n' UTM_MACOS_E2E_MONITOR_TIMEOUT_SECONDS=2 -- run --branch utm-test)"
+  status="$(e2e_run "$out" $'p\ny\n' UTM_MACOS_E2E_MONITOR_TIMEOUT_SECONDS=2 -- run --branch utm-test)"
   elapsed=$((SECONDS - started))
   e2e_assert_status "$status" 3 "a run that never finishes"
   e2e_assert_output_contains "$out" "No finish marker appeared within 2 seconds" "a run that never finishes: the deadline is reported"
@@ -312,7 +312,7 @@ scenario_monitor_outcomes() {
 
   e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_DOWN"
   started=$SECONDS
-  status="$(e2e_run "$out" $'p\n' UTM_MACOS_E2E_MONITOR_TIMEOUT_SECONDS=2 -- run --branch utm-test)"
+  status="$(e2e_run "$out" $'p\ny\n' UTM_MACOS_E2E_MONITOR_TIMEOUT_SECONDS=2 -- run --branch utm-test)"
   elapsed=$((SECONDS - started))
   e2e_assert_status "$status" 3 "unreachable guest"
   e2e_assert_output_contains "$out" "host-key verification is never weakened" "unreachable guest: no weakening"
@@ -331,9 +331,9 @@ scenario_recreate_and_status() {
   e2e_assert_actions $'host-info\nutm-version\nroute\nlist-vms' "recreate refused: nothing deleted or cloned"
 
   e2e_fixture "$VMS_WITH_TEST" "$STATE_WITH_TEST" "$SSH_OK"
-  status="$(e2e_run "$out" $'y\np\n' -- run --branch utm-test --run-id run-2)"
+  status="$(e2e_run "$out" $'y\np\ny\n' -- run --branch utm-test --run-id run-2)"
   e2e_assert_status "$status" 0 "recreate accepted"
-  e2e_assert_actions $'host-info\nutm-version\nroute\nlist-vms\nvm-status\nstop\nvm-status\ndelete\nlist-vms\nlist-vms\nvm-status\nduplicate\nlist-vms\nvm-status\nvm-status\nquery-network\nset-bridge\nquery-network\nset-share\nquery-share\nutmctl-start\nvm-status\nshow-window\ninput-command-space\ninput-keystroke\ninput-scan-code\ninput-keystroke\ninput-scan-code\nssh\nssh\nssh' "recreate accepted: one fresh clone is bridged and provisioned"
+  e2e_assert_actions $'host-info\nutm-version\nroute\nlist-vms\nvm-status\nstop\nvm-status\ndelete\nlist-vms\nlist-vms\nvm-status\nduplicate\nlist-vms\nvm-status\nvm-status\nquery-network\nset-bridge\nquery-network\nset-share\nquery-share\nutmctl-start\nvm-status\nshow-window\ninput-command-space\ninput-keystroke\ninput-scan-code\ninput-keystroke\ninput-scan-code\nshow-window\ninput-command-space\ninput-keystroke\ninput-scan-code\ninput-keystroke\ninput-scan-code\nssh\nssh\nssh' "recreate accepted: one fresh clone is bridged and provisioned"
 
   e2e_fixture "" "$STATE_BASELINE" "$SSH_OK"
   mkdir -p "$E2E_STATE_DIR/runs"
@@ -435,7 +435,7 @@ scenario_cleanup() {
   e2e_assert_dir_exists "$kept" "cleanup of one run: another run's directory is untouched"
 
   e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
-  status="$(e2e_run "$out" $'p\n' -- run --branch utm-test)"
+  status="$(e2e_run "$out" $'p\ny\n' -- run --branch utm-test)"
   e2e_assert_status "$status" 0 "run without keeping the share"
   e2e_assert_no_entries "$E2E_SHARE_ROOT" "utm-macos-e2e." "run: the shared directory is removed after success"
   e2e_assert_no_entries "$E2E_SHARE_ROOT" "ssh." "run: the per-run known_hosts directory is removed after success"
@@ -456,6 +456,7 @@ scenario_guest_bootstrap_endpoint
 scenario_endpoint_record_refusals
 scenario_monitor_probe_command
 scenario_provisioning_and_gui_wait
+scenario_full_disk_access_gate
 scenario_monitor_outcomes
 scenario_recreate_and_status
 scenario_clone_identification
