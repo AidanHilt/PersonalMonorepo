@@ -154,6 +154,19 @@ on run argv
 end run
 APPLESCRIPT
     ;;
+  input-command-space)
+    cat <<'APPLESCRIPT'
+-- utm-macos-test:input-command-space
+on run argv
+  if (count of argv) is not 1 then error "input-command-space takes a virtual machine id and nothing else" number 1732
+  set targetId to item 1 of argv
+  tell application "UTM"
+    set vm to (first virtual machine whose id is targetId)
+    input keystroke of vm text " " with modifiers {command}
+  end tell
+end run
+APPLESCRIPT
+    ;;
   input-scan-code)
     cat <<'APPLESCRIPT'
 -- utm-macos-test:input-scan-code

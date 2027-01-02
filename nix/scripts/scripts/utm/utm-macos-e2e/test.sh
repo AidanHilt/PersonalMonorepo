@@ -193,7 +193,7 @@ scenario_happy_path() {
   e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
   status="$(e2e_run "$out" $'GuestPass-77\n' -- run --branch utm-test --run-id run-1 --keep-share)"
   e2e_assert_status "$status" 0 "run"
-  e2e_assert_actions $'host-info\nutm-version\nlist-vms\nvm-status\nduplicate\nlist-vms\nvm-status\nset-share\nquery-share\nutmctl-start\nvm-status\nquery-ip\nshow-window\ninput-scan-code\ninput-keystroke\ninput-scan-code\ninput-keystroke\ninput-scan-code\nssh\nssh\nssh' "run: the whole sequence in order"
+  e2e_assert_actions $'host-info\nutm-version\nlist-vms\nvm-status\nduplicate\nlist-vms\nvm-status\nset-share\nquery-share\nutmctl-start\nvm-status\nquery-ip\nshow-window\ninput-command-space\ninput-keystroke\ninput-scan-code\ninput-keystroke\ninput-scan-code\nssh\nssh\nssh' "run: the whole sequence in order"
   e2e_assert_arg "fixture-vm-1" "run: the clone id is the only id driven"
   e2e_assert_no_arg "--ipsw-path" "run: no restore image is ever selected"
   e2e_assert_arg "--provision-password-stdin" "run: the password arrives on stdin"
@@ -209,7 +209,12 @@ scenario_happy_path() {
   e2e_script_has 'set shareList to registry of vm' "run: the registry is read back from the VM"
   e2e_script_has 'set out to out & (POSIX path of (shareEntry as text)) & linefeed' "run: the registry entries are read back as one POSIX path per line"
   e2e_script_has 'input keystroke of vm text typedText' "run: keystrokes go through the dictionary's own command"
+  e2e_script_has 'input keystroke of vm text " " with modifiers {command}' "run: Spotlight is opened through the dictionary's own modified keystroke"
   e2e_script_has 'input scan code of vm codes codeList' "run: scan codes go through the dictionary's own command"
+  e2e_assert_action_records input-command-space $'ACTION input-command-space\nARG fixture-vm-1' "run: Command-space is one dedicated action on the clone and nothing else"
+  e2e_assert_action_records input-scan-code $'ACTION input-scan-code\nARG fixture-vm-1\nARG 28\nARG 156\n\nACTION input-scan-code\nARG fixture-vm-1\nARG 28\nARG 156' "run: both Returns are pressed and released in one call each"
+  e2e_assert_no_arg "91" "run: no raw Left Command scan code is sent"
+  e2e_assert_no_arg "57" "run: no raw Space scan code is sent"
   e2e_script_has 'activate' "run: UTM is activated for the guest display"
   e2e_script_lacks 'registry entry' "run: no registry-entry object is addressed"
   e2e_script_lacks 'shared directories of' "run: no nonexistent shared-directories property is read"
@@ -347,7 +352,7 @@ scenario_recreate_and_status() {
   e2e_fixture "$VMS_WITH_TEST" "$STATE_WITH_TEST" "$SSH_OK"
   status="$(e2e_run "$out" $'y\np\n' -- run --branch utm-test --run-id run-2)"
   e2e_assert_status "$status" 0 "recreate accepted"
-  e2e_assert_actions $'host-info\nutm-version\nlist-vms\nvm-status\nstop\nvm-status\ndelete\nlist-vms\nlist-vms\nvm-status\nduplicate\nlist-vms\nvm-status\nset-share\nquery-share\nutmctl-start\nvm-status\nquery-ip\nshow-window\ninput-scan-code\ninput-keystroke\ninput-scan-code\ninput-keystroke\ninput-scan-code\nssh\nssh\nssh' "recreate accepted: one fresh clone is provisioned"
+  e2e_assert_actions $'host-info\nutm-version\nlist-vms\nvm-status\nstop\nvm-status\ndelete\nlist-vms\nlist-vms\nvm-status\nduplicate\nlist-vms\nvm-status\nset-share\nquery-share\nutmctl-start\nvm-status\nquery-ip\nshow-window\ninput-command-space\ninput-keystroke\ninput-scan-code\ninput-keystroke\ninput-scan-code\nssh\nssh\nssh' "recreate accepted: one fresh clone is provisioned"
 
   e2e_fixture "" "$STATE_BASELINE" "$SSH_OK"
   mkdir -p "$E2E_STATE_DIR/runs"
@@ -462,6 +467,7 @@ scenario_ssh_key_selection
 scenario_happy_path
 scenario_share_and_key_failures
 scenario_guest_input_and_share_readback
+scenario_command_space_refused
 scenario_share_readback_identity
 scenario_share_root_restrictions
 scenario_monitor_outcomes

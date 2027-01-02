@@ -9,9 +9,8 @@
 UTMCTL="${UTM_MACOS_UTMCTL:-/Applications/UTM.app/Contents/MacOS/utmctl}"
 GUEST_USER="${UTM_MACOS_GUEST_USER:-test}"
 UTM_GUEST_PASSWORD="${UTM_GUEST_PASSWORD:-}"
-UTM_SCAN_CODE_LEFT_COMMAND="91"
-UTM_SCAN_CODE_SPACE="57"
 UTM_SCAN_CODE_RETURN="28"
+UTM_SCAN_CODE_RETURN_RELEASE="156"
 GUEST_KEY_HYPERION="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIImw5CsGmsR1WTunv5bvNcozmoUSgJf76RMvy6SZtA2R aidan@hyperion"
 GUEST_KEY_BIG_BOI="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICWRZws+JjItD7G/MgDqvcj6OCLzizV87AcYJvxEHXys aidan@big-boi-desktop"
 GUEST_MAX_KEY_BYTES="65536"
@@ -229,13 +228,20 @@ utm_guest_open_terminal() {
   print_status "Opening the display window of $(utm_describe_vm "$vm_id") and launching Terminal in the guest"
   utm_automation show-window "$vm_id" || return 1
   sleep "$settle"
-  utm_automation input-scan-code "$vm_id" "$UTM_SCAN_CODE_LEFT_COMMAND" "$UTM_SCAN_CODE_SPACE" || return 1
+  utm_automation input-command-space "$vm_id" || return 1
   sleep "$settle"
   utm_automation input-keystroke "$vm_id" "Terminal" || return 1
   sleep "$settle"
-  utm_automation input-scan-code "$vm_id" "$UTM_SCAN_CODE_RETURN" || return 1
+  utm_guest_press_return "$vm_id" || return 1
   sleep "$settle"
   return 0
+}
+
+# Return arrives as a set-1 make code and its break code in one call, so a
+# failed run never leaves the key held down.
+#shellcheck disable=SC2329
+utm_guest_press_return() {
+  utm_automation input-scan-code "$1" "$UTM_SCAN_CODE_RETURN" "$UTM_SCAN_CODE_RETURN_RELEASE"
 }
 
 # 0 prints the exact command typed into the guest Terminal, 1 refuses the path.
@@ -272,6 +278,6 @@ utm_guest_type_command() {
   esac
   utm_automation input-keystroke "$vm_id" "$command_to_type" || return 1
   sleep "$settle"
-  utm_automation input-scan-code "$vm_id" "$UTM_SCAN_CODE_RETURN" || return 1
+  utm_guest_press_return "$vm_id" || return 1
   return 0
 }

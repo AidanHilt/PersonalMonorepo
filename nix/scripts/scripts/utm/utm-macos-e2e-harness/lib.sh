@@ -75,6 +75,30 @@ $actual"
   return 0
 }
 
+# One recorded call per line group: the ACTION line and the ARG lines that
+# followed it, groups separated by a blank line.
+#shellcheck disable=SC2329
+e2e_action_records() {
+  awk -v want="ACTION $1" '
+    /^ACTION / { inblock = ($0 == want); if (inblock && seen) printf "\n"; if (inblock) seen = 1 }
+    inblock { print }
+  ' "$E2E_LOG"
+}
+
+#shellcheck disable=SC2329
+e2e_assert_action_records() {
+  local action="$1" expected="$2" label="$3" actual
+  actual="$(e2e_action_records "$action")"
+  if [[ "$actual" != "$expected" ]]; then
+    e2e_fail "$label: recorded $action calls differ
+--- expected ---
+$expected
+--- actual ---
+$actual"
+  fi
+  return 0
+}
+
 #shellcheck disable=SC2329
 e2e_assert_arg() {
   local value="$1" label="$2"

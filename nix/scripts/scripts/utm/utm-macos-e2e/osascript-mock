@@ -2,8 +2,10 @@
 # FAKE_UTM_VMS_FILE, one recorded share per VM in FAKE_UTM_SHARES_FILE, and a
 # simulated guest (FAKE_UTM_GUEST_SCRIPT) invoked on every input event.
 # FAKE_UTM_SHARE_SUBST rewrites the path query-share reports, as FROM=TO with
-# @SHARE@ standing for the recorded path. The harness prepends the interpreter
-# line, so this file is a body.
+# @SHARE@ standing for the recorded path. FAKE_UTM_INPUT_FAIL names one input
+# action the guest keyboard rejects, and a scan-code list is accepted only as
+# press/release pairs. The harness prepends the interpreter line, so this file
+# is a body.
 set -o pipefail
 
 script=""
@@ -198,7 +200,7 @@ query-share)
     fi
   done <"$FAKE_UTM_SHARES_FILE"
   ;;
-show-window | input-keystroke | input-scan-code)
+show-window | input-command-space | input-keystroke | input-scan-code)
   read_vms
   index="$(vm_index_by_id "${argv[0]:-}")" || {
     printf 'fixture UTM: no virtual machine with id %s\n' "${argv[0]:-}" >&2
@@ -212,8 +214,22 @@ show-window | input-keystroke | input-scan-code)
     printf 'fixture UTM: the guest has no Apple display available, so input is unavailable\n' >&2
     exit 1
   fi
+  if [[ -n "${FAKE_UTM_INPUT_FAIL:-}" && "$action" == "$FAKE_UTM_INPUT_FAIL" ]]; then
+    printf 'fixture UTM: one or more required parameters are missing or invalid\n' >&2
+    exit 1
+  fi
   if [[ "$action" == "show-window" ]]; then
     exit 0
+  fi
+  if [[ "$action" == "input-scan-code" ]]; then
+    code_index=1
+    while [[ "$code_index" -lt "${#argv[@]}" ]]; do
+      if [[ "$((${argv[$code_index]} + 128))" != "${argv[$((code_index + 1))]:-}" ]]; then
+        printf 'fixture UTM: scan code %s is not released by %s\n' "${argv[$code_index]}" "${argv[$((code_index + 1))]:-nothing}" >&2
+        exit 1
+      fi
+      code_index=$((code_index + 2))
+    done
   fi
   if [[ -n "${FAKE_UTM_GUEST_SCRIPT:-}" && -f "$FAKE_UTM_SHARES_FILE" ]]; then
     IFS=$'\t' read -r _share_vm share_path <"$FAKE_UTM_SHARES_FILE"

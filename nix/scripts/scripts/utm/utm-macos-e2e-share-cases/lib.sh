@@ -1,6 +1,7 @@
 #!/bin/bash
-# Scenarios for the per-run shared directory: the readback forms a real host
-# returns, and the roots a share may never be created under.
+# Scenarios for the per-run shared directory and the guest input driven through
+# it: the readback forms a real host returns, the roots a share may never be
+# created under, and a guest keyboard that refuses the Spotlight keystroke.
 #shellcheck disable=SC2154
 
 #shellcheck disable=SC2329
@@ -24,6 +25,20 @@ scenario_guest_input_and_share_readback() {
   e2e_assert_no_action input-keystroke "no guest display available: nothing is typed"
   e2e_assert_no_action input-scan-code "no guest display available: no scan code is sent"
   e2e_assert_no_action ssh "no guest display available: nothing connects"
+}
+
+#shellcheck disable=SC2329
+scenario_command_space_refused() {
+  local out="$E2E_ROOT/command-space.out" status
+  e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
+  status="$(e2e_run "$out" $'p\n' FAKE_UTM_INPUT_FAIL=input-command-space -- run --branch utm-test)"
+  e2e_assert_status "$status" 1 "Command-space refused"
+  e2e_assert_output_contains "$out" "UTM automation (input-command-space) failed" "Command-space refused: the automation failure is reported"
+  e2e_assert_output_contains "$out" "one or more required parameters are missing or invalid" "Command-space refused: UTM's own reason is reported"
+  e2e_assert_output_contains "$out" "could not be opened through UTM's input commands" "Command-space refused: the run stops there"
+  e2e_assert_no_action input-keystroke "Command-space refused: nothing is typed"
+  e2e_assert_no_action input-scan-code "Command-space refused: no scan code is sent"
+  e2e_assert_no_action ssh "Command-space refused: nothing connects"
 }
 
 #shellcheck disable=SC2329

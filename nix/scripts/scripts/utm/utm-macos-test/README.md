@@ -206,9 +206,24 @@ and `utm-macos-monitor` the strictly verified SSH monitor. They follow UTM
   which `query-share` converts to POSIX paths and returns one per line. That
   coercion yields the resolved physical path with a trailing separator, so the
   share's registration is verified by filesystem identity rather than by string;
-- `input keystroke of <vm> text <text>` and `input scan code of <vm> codes
-  <codes>` for the guest's GUI, reached after `activate`;
+- `input keystroke of <vm> text <text> [with modifiers <list>]` and `input
+  scan code of <vm> codes <codes>` for the guest's GUI, reached after
+  `activate`;
 - `start`, `query ip`, `stop`, `delete` and `status`.
+
+Guest keys have to match what UTM's input implementation actually accepts. Its
+scan codes are PC AT set 1 make codes, a key is held from its make code until
+its break code arrives, and an extended key carries the `0xE0` prefix: Left
+Command is `0xE05B`, not `0x5B`. Command-modified input is offered at a higher
+level as well — `input keystroke of <vm> text " " with modifiers {command}` —
+where UTM presses and releases the modifier itself. Spotlight is opened through
+that form by a dedicated `input-command-space` action that takes the VM id and
+nothing else, so no caller can supply its own modifier or extra input; sending
+raw Command and Space scan codes instead is what the first real clone rejected
+with "One or more required parameters are missing or invalid". Return is sent
+as press `28` and release `156` inside a single `input scan code` call at both
+places the workflow needs it, so a run that fails partway never leaves the key
+held down.
 
 There is no `show window` command in that dictionary, so `show-window` verifies
 by id that the requested VM is `started` and then activates UTM, relying on the
@@ -218,16 +233,21 @@ after all on screen. UTM reports input as unavailable when the guest has no
 Apple display, which surfaces as a failed automation call and stops the run
 instead of typing into nothing.
 
-**The host half has been run for real exactly once.** On macOS 27.3.1 with UTM
-5.0.9, `create-template` created and installed the template and recorded it as
-the stopped, never-booted baseline; the run that followed failed at the clone
-step, which is why `duplicate` is no longer read for a return value. Nothing
-after the clone — provisioning, directory sharing, guest input, the monitor —
-has been exercised on real hardware, and the corrected clone step has not been
-re-tested there. The fixture harness proves the payloads and the state machine
-rather than that UTM accepts them. Before trusting a run, compile every snippet
-`utm_automation_script` emits on that host, then run the workflow for real. To
-inspect what an installed UTM actually accepts, read its bundled dictionary:
+**The host half has been run for real twice.** On macOS 27.3.1 with UTM 5.0.9,
+`create-template` created and installed the template and recorded it as the
+stopped, never-booted baseline; the run that followed failed at the clone step,
+which is why `duplicate` is no longer read for a return value. A later run
+provisioned a fresh clone, read its address back from UTM, and then failed on
+its first guest keystroke: UTM refused the raw Command/Space scan-code sequence
+with "One or more required parameters are missing or invalid". The dictionary's
+own modified keystroke replaced it, and nothing about the guest keyboard has
+been confirmed on real hardware since — the scan codes, the settle timing and
+every later step are unverified. The fixture harness proves the payloads and
+the state machine rather than that UTM accepts them, so a sequence UTM's
+dictionary takes still says nothing about what the guest receives. Before
+trusting a run, compile every snippet `utm_automation_script` emits on that host,
+then run the workflow for real. To inspect what an installed UTM actually
+accepts, read its bundled dictionary:
 
 ```sh
 grep -e 'query install' -e 'guest size' -e 'shared directories' \
