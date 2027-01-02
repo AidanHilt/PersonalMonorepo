@@ -69,6 +69,9 @@ in
       ]
     )
     ++ check "firefox is configured" true homeManagerUser.programs.firefox.enable
+    ++ check "the firefox profiles rewrite runs after the link generation" true (
+      lib.elem "linkGeneration" homeManagerUser.home.activation.firefoxProfile.after
+    )
     ++ check "vim is configured" true homeManagerUser.programs.vim.enable
     ++ check "vscode is configured" true homeManagerUser.programs.vscode.enable
     ++ check "git trusts the test user's checkout" true (

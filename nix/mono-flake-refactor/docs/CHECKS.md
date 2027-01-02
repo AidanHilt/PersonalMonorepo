@@ -63,7 +63,9 @@ directly with `nix build .#checks.<system>.<name>`:
   `utm-test-finish` wrapper against a stubbed `finish-setup`. The assertions
   (`tests/utm-test-host.nix`) run in evaluation: hostname, primary user, Home
   Manager wired to `test`, no `age.secrets`, no rclone agents, no SMB map,
-  `nix.linux-builder` off with no GC daemon, the retained Home Manager modules,
+  `nix.linux-builder` off with no GC daemon, the retained Home Manager modules
+  (including the Darwin firefox `profiles.ini` rewrite ordered after
+  `linkGeneration`),
   the git checkout path, the Hyperion and Big Boy Desktop public keys on the
   test user, nix-darwin leaving `/etc/ssh/sshd_config` alone while supplying
   `sshd_config.d` drop-ins (Remote Login stays the template's own server), the
@@ -143,7 +145,8 @@ directly with `nix build .#checks.<system>.<name>`:
 - `migrated-home` — evaluates the migrated Home Manager roles (see "Migrated
   Home Manager roles" in [IMPLEMENTERS.md](../IMPLEMENTERS.md)) in a real
   `nixosSystem` and a real `darwinSystem` with option checking left on,
-  compares each role with the old module it replaces, and runs the
+  compares each role with the old module it replaces, checks the Darwin firefox
+  `profiles.ini` rewrite is ordered after `linkGeneration`, and runs the
   `updateConfig` activation block against a temporary home: an absent file is
   seeded, an existing one is preserved, and a dry run writes nothing.
 - `helmfmt` — `pkgs.local.helmfmt`. Only the hosts that install the

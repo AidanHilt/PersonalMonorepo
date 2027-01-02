@@ -577,8 +577,9 @@ activation block survives it.
   `machine-config.configSwitches.workMachine`, which the work MacBook never
   set (`configSwitches.work` instead): the work host sets
   `machine.identity.workMachine` when it migrates. The Darwin profiles.ini
-  rewrite now hangs off `writeBoundary` rather than the old misspelled
-  `writeBoundry`.
+  rewrite hangs off `linkGeneration` rather than the old misspelled
+  `writeBoundry`, so it runs after Home Manager has linked the generated
+  `profiles.ini` and can turn that read-only store symlink into a writable copy.
 - `git` — still reads `machine-config.git.{email,username}` with the old
   fallbacks, until a group carries a git identity.
 - `updateConfig` — off by default, enabled by the applicable non-server hosts

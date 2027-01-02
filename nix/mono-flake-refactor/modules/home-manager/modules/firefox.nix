@@ -27,7 +27,7 @@ in
 
 {
   home.activation.firefoxProfile = lib.mkIf (pkgs.system == "aarch64-darwin") (
-    lib.hm.dag.entryAfter [ "writeBoundry" ] ''
+    lib.hm.dag.entryAfter [ "writeBoundary" "linkGeneration" ] ''
       run mv $HOME/Library/Application\ Support/Firefox/profiles.ini $HOME/Library/Application\ Support/Firefox/profiles.hm
       run cp $HOME/Library/Application\ Support/Firefox/profiles.hm $HOME/Library/Application\ Support/Firefox/profiles.ini
       run rm -f $HOME/Library/Application\ Support/Firefox/profiles.ini.bak

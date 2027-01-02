@@ -11,7 +11,7 @@ let
 
   firefox = {
     home.activation.firefoxProfile = lib.mkIf isDarwin (
-      lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+      lib.hm.dag.entryAfter [ "writeBoundary" "linkGeneration" ] ''
         run mv $HOME/Library/Application\ Support/Firefox/profiles.ini $HOME/Library/Application\ Support/Firefox/profiles.hm
         run cp $HOME/Library/Application\ Support/Firefox/profiles.hm $HOME/Library/Application\ Support/Firefox/profiles.ini
         run rm -f $HOME/Library/Application\ Support/Firefox/profiles.ini.bak

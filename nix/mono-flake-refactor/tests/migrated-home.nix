@@ -409,6 +409,9 @@ in
       (check "Darwin rewrites the firefox profiles file" true (
         lib.hasInfix "profiles.hm" darwinUser.home.activation.firefoxProfile.data
       ))
+      (check "Darwin rewrites the firefox profiles file after the link generation" true (
+        lib.elem "linkGeneration" darwinUser.home.activation.firefoxProfile.after
+      ))
       (check "the identity userBase default is the Darwin one" "/Users"
         darwinUser.roles.firefox.identity.userBase
       )
