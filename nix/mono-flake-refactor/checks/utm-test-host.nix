@@ -57,6 +57,7 @@ else
       done
       case "$url" in
       *"$MOCK_EXPECT_PATH"*) cat "$MOCK_HOSTS_JSON" ;;
+      *nixos.org/nix/install* | *Homebrew/install*) ;;
       *)
         echo "mock-curl: unexpected URL: $url" >&2
         exit 1
@@ -119,6 +120,7 @@ else
       grep -qxF 'flake dir: nix/mono-flake-refactor' refactor.out
       grep -qxF 'host: work-macbook' refactor.out
       grep -qxF 'reference: github:AidanHilt/PersonalMonorepo/utm-test?dir=nix/mono-flake-refactor#work-macbook' refactor.out
+      want_text '--extra-experimental-features nix-command flakes' refactor.out
 
       export MOCK_EXPECT_PATH='contents/nix/mono-flake-refactor/machines/aarch64-darwin?ref=project-rockhard/backup-audit'
       printf '2\n' | run_installer project-rockhard/backup-audit nix/mono-flake-refactor >slash-branch.out
@@ -257,6 +259,65 @@ else
         echo "a missing checkout still created the run directory" >&2
         exit 1
       fi
+
+      # --- the privileged rebuild, with sudo and nix both mocked --------------
+
+      echo "utm-test-host-check: the darwin-rebuild invocation"
+      cat >mock-sudo <<'SUDO'
+      #!${pkgs.bash}/bin/bash
+      set -e
+      {
+        printf 'call\n'
+        for arg in "$@"; do
+          printf 'arg %s\n' "$arg"
+        done
+      } >>"$MOCK_SUDO_LOG"
+      SUDO
+      chmod +x mock-sudo
+      export MOCK_SUDO_LOG=$PWD/sudo.log
+
+      last_sudo_call() {
+        awk '{ if ($0 == "call") { block = "" } else { block = block $0 "\n" } } END { printf "%s", block }' "$MOCK_SUDO_LOG"
+      }
+
+      want_sudo_call() {
+        local expected actual
+        expected="$(printf '%s\n' "$@")"
+        actual="$(last_sudo_call)"
+        if [ "$actual" != "$expected" ]; then
+          printf 'utm-test-host-check: the privileged call differs\nexpected:\n%s\nactual:\n%s\n' "$expected" "$actual" >&2
+          exit 1
+        fi
+      }
+
+      run_installer_live() {
+        DARWIN_INSTALL_DRY_RUN=0 \
+          DARWIN_INSTALL_CURL=$PWD/mock-curl \
+          DARWIN_INSTALL_JQ=${pkgs.jq}/bin/jq \
+          DARWIN_INSTALL_SUDO=$PWD/mock-sudo \
+          DARWIN_INSTALL_UTM_RUN_ID= \
+          bash ${script} "$@"
+      }
+
+      export HOME=$PWD/install-home
+      mkdir -p "$HOME/Library/Application Support"
+      export MOCK_EXPECT_PATH='contents/nix/mono-flake-refactor/machines/aarch64-darwin?ref=utm-test'
+      printf '2\n' | run_installer_live utm-test nix/mono-flake-refactor >install.out
+      want_text 'finish-setup' install.out
+      if grep -q 'utm run:' install.out; then
+        echo "an install without a run id planned a UTM run" >&2
+        exit 1
+      fi
+      want_sudo_call \
+        'arg /nix/var/nix/profiles/default/bin/nix' \
+        'arg --extra-experimental-features' \
+        'arg nix-command flakes' \
+        'arg run' \
+        'arg nix-darwin#darwin-rebuild' \
+        'arg --' \
+        'arg switch' \
+        'arg --flake' \
+        'arg github:AidanHilt/PersonalMonorepo/utm-test?dir=nix/mono-flake-refactor#utm-macos-test'
 
       cp ./*.out $out/
     ''

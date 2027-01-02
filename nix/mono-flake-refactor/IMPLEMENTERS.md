@@ -255,7 +255,13 @@ default), the second is the flake directory (`nix/mono-flake` by default), and
 the GitHub host listing and the `darwin-rebuild` reference are both built from
 that same pair. Branch and flake directory are rejected if they contain
 anything outside `A-Za-z0-9._/-`. The script assumes `/usr/bin/jq` exists in
-the VM and does not install it.
+the VM and does not install it. Its privileged rebuild
+(`nix-darwin#darwin-rebuild -- switch --flake <reference>`) passes
+`--extra-experimental-features 'nix-command flakes'`, because a fresh Nix
+install does not enable either for root and `nix run` needs both to resolve
+the flake installable. `DARWIN_INSTALL_SUDO`/`DARWIN_INSTALL_CURL`/
+`DARWIN_INSTALL_JQ`/`DARWIN_INSTALL_GIT` are the test seams the
+`utm-test-host` fixture uses; the shipped flow leaves them unset.
 
 The `nix/scripts` flake drives this host: `utm-macos-test` creates the
 image-less template, clones it and performs the clone's single first boot

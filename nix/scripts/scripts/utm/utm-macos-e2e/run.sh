@@ -296,7 +296,7 @@ cmd_run() {
   utm_monitor_wait || monitor_rc=$?
   case "$monitor_rc" in
   0) utm_monitor_say "Run $RUN_ID succeeded. The finish step returned zero in the guest." ;;
-  1) utm_monitor_say "Run $RUN_ID failed in the guest. Inspect the virtual machine window and the host log." ;;
+  1) utm_monitor_say "Install failed" ;;
   3) utm_monitor_say "Run $RUN_ID timed out while still running in the guest." ;;
   esac
   utm_monitor_log "Host log for run $RUN_ID: $RUN_LOG"

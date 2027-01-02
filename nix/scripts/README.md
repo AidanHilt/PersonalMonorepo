@@ -171,7 +171,8 @@ in the shared directory. A record that is stale, malformed, loopback,
 link-local or otherwise unusable is refused rather than pinned. No password,
 private key or host fact is printed, so the output is safe to keep in a
 host-command `.out`. The monitor speaks its stages with `say`, using Daniel
-when that voice is installed.
+when that voice is installed; a run that ends in a guest failure is announced
+with exactly `Install failed`, and the diagnosis stays in the run log.
 
 Monitoring is bounded by a real wall clock: `--monitor-timeout-seconds` (default
 14400) is a deadline that also covers time spent inside `ssh`, each connection

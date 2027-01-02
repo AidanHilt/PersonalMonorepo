@@ -55,7 +55,8 @@ directly with `nix build .#checks.<system>.<name>`:
   within what the Bash 3.2 that ships with macOS supports, so no zsh-specific
   codes are excluded any more. Only error-severity findings gate, and
   warning/style-level advice is not enforced. Its behaviour is covered by the
-  `utm-test-host` fixture's dry runs; the interactive flow still ends in a
+  `utm-test-host` fixture's dry runs and its one mock-`sudo` install run; the
+  interactive flow still ends in a
   `darwin-rebuild` switch, which belongs to a real machine.
 - `utm-test-host` — asserts the `utm-macos-test` host evaluates to what the VM
   test needs, then drives `darwin-install.sh` in dry-run mode and the test-only
@@ -74,7 +75,12 @@ directly with `nix build .#checks.<system>.<name>`:
   rejection of a branch or flake directory that would corrupt the URL; with
   `DARWIN_INSTALL_UTM_RUN_ID` set they also cover a fresh checkout, an invalid
   run id, the wrong flake directory, a non-checkout path, a checkout on another
-  branch (both via `pkgs.git`), and a matching checkout to reuse. The wrapper
+  branch (both via `pkgs.git`), and a matching checkout to reuse. One further
+  run goes through the install path itself with `sudo` mocked, asserting the
+  privileged call is exactly `nix --extra-experimental-features 'nix-command
+  flakes' run nix-darwin#darwin-rebuild -- switch --flake <reference>`, which
+  the dry run also prints; the mock `sudo` never executes, so nothing is
+  installed or activated. The wrapper
   then runs against a stubbed `finish-setup`: success (marker, phase, log,
   `--no-reboot`, no stray files), failure (exit status propagated, no marker, a
   stale marker from an earlier run removed), an invalid run id, and a missing

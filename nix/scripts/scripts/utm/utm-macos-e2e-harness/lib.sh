@@ -186,6 +186,48 @@ e2e_assert_no_entries() {
   return 0
 }
 
+# The texts spoken, in order. The voice listing is not speech, and a message is
+# everything after the voice selection.
+#shellcheck disable=SC2329
+e2e_spoken_messages() {
+  awk '
+    function flush() {
+      if (!active || count == 0) return
+      if (count == 2 && first == "-v" && second == "?") return
+      print last
+    }
+    /^ACTION say$/ { flush(); active = 1; count = 0; first = ""; second = ""; last = ""; next }
+    /^ACTION / { flush(); active = 0; count = 0; next }
+    active && /^ARG / {
+      count += 1
+      value = substr($0, 5)
+      if (count == 1) first = value
+      if (count == 2) second = value
+      last = value
+    }
+    END { flush() }
+  ' "$E2E_SAY_LOG"
+}
+
+#shellcheck disable=SC2329
+e2e_assert_last_spoken() {
+  local expected="$1" label="$2" actual=""
+  actual="$(e2e_spoken_messages | tail -n 1)"
+  if [[ "$actual" != "$expected" ]]; then
+    e2e_fail "$label: expected the last spoken text to be '$expected', got '$actual'"
+  fi
+  return 0
+}
+
+#shellcheck disable=SC2329
+e2e_assert_nothing_spoken() {
+  local label="$1"
+  if [[ -s "$E2E_SAY_LOG" ]]; then
+    e2e_fail "$label: nothing is spoken, the say log holds: $(cat -- "$E2E_SAY_LOG")"
+  fi
+  return 0
+}
+
 #shellcheck disable=SC2329
 e2e_share_dir() {
   local found=""

@@ -4,6 +4,7 @@ set -e
 curl_bin="${DARWIN_INSTALL_CURL:-/usr/bin/curl}"
 jq_bin="${DARWIN_INSTALL_JQ:-/usr/bin/jq}"
 git_bin="${DARWIN_INSTALL_GIT:-/usr/bin/git}"
+sudo_bin="${DARWIN_INSTALL_SUDO:-/usr/bin/sudo}"
 dry_run="${DARWIN_INSTALL_DRY_RUN:-0}"
 utm_run_id="${DARWIN_INSTALL_UTM_RUN_ID:-}"
 
@@ -144,8 +145,17 @@ printf '\nYou selected: %s\n' "$selected_hostname"
 
 flake_ref="github:$repo_owner/$repo_name/$branch?dir=$flake_dir#$selected_hostname"
 
+nix_command=(
+  /nix/var/nix/profiles/default/bin/nix
+  --extra-experimental-features "nix-command flakes"
+  run nix-darwin#darwin-rebuild
+  --
+  switch --flake "$flake_ref"
+)
+
 if [ "$dry_run" = "1" ]; then
   printf 'flake dir: %s\nbranch: %s\nhost: %s\nreference: %s\n' "$flake_dir" "$branch" "$selected_hostname" "$flake_ref"
+  printf 'rebuild: %s\n' "${nix_command[*]}"
   if [ -n "$utm_run_id" ]; then
     printf 'utm run: %s\nutm checkout: %s %s\nutm finish: %s %s\n' \
       "$utm_run_id" "$utm_checkout_dir" "$utm_checkout_state_seen" "$utm_finish" "$utm_run_id"
@@ -154,7 +164,7 @@ if [ "$dry_run" = "1" ]; then
 fi
 
 if [ -f /etc/auto_master ]; then
-  /usr/bin/sudo /bin/mv /etc/auto_master /etc/auto_master.before-nix-darwin
+  "$sudo_bin" /bin/mv /etc/auto_master /etc/auto_master.before-nix-darwin
 fi
 
 if [ ! -d "$HOME/Library/Application Support/Firefox" ]; then
@@ -165,7 +175,7 @@ if [ ! -f "$HOME/Library/Application Support/Firefox/profiles.ini" ]; then
   /usr/bin/touch "$HOME/Library/Application Support/Firefox/profiles.ini"
 fi
 
-/usr/bin/sudo /nix/var/nix/profiles/default/bin/nix run nix-darwin#darwin-rebuild -- switch --flake "$flake_ref"
+"$sudo_bin" "${nix_command[@]}"
 
 if [ -n "$utm_run_id" ]; then
   if [ ! -x "$utm_finish" ]; then

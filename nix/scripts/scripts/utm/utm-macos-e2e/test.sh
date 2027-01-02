@@ -278,12 +278,20 @@ scenario_happy_path() {
 }
 
 scenario_monitor_outcomes() {
-  local out="$E2E_ROOT/monitor.out" status started elapsed
+  local out="$E2E_ROOT/monitor.out" status started elapsed spoken
   e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_FAIL"
   status="$(e2e_run "$out" $'p\ny\n' -- run --branch utm-test)"
   e2e_assert_status "$status" 1 "bootstrap failure"
   e2e_assert_output_contains "$out" "installer-failed" "bootstrap failure: the guest phase is reported"
-  e2e_assert_output_contains "$out" "failed in the guest" "bootstrap failure: the failure is announced"
+  e2e_assert_output_contains "$out" "Install failed" "bootstrap failure: the failure is announced"
+  e2e_assert_last_spoken "Install failed" "bootstrap failure: the announcement is exactly 'Install failed'"
+
+  e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_FAIL"
+  status="$(e2e_run "$out" $'p\ny\n' -- run --branch utm-test --no-say)"
+  e2e_assert_status "$status" 1 "--no-say on a bootstrap failure"
+  e2e_assert_output_contains "$out" "Install failed" "--no-say: the failure is still reported"
+  e2e_assert_output_contains "$out" "installer-failed" "--no-say: the guest error stays reported"
+  e2e_assert_nothing_spoken "--no-say on a bootstrap failure"
 
   e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_FINISH_FAIL"
   status="$(e2e_run "$out" $'p\ny\n' -- run --branch utm-test)"
@@ -317,6 +325,11 @@ scenario_monitor_outcomes() {
   e2e_assert_status "$status" 3 "unreachable guest"
   e2e_assert_output_contains "$out" "host-key verification is never weakened" "unreachable guest: no weakening"
   e2e_assert_output_contains "$out" "timed out" "unreachable guest: the timeout is announced"
+  spoken="$(e2e_spoken_messages | tail -n 1)"
+  case "$spoken" in
+  "Run utm-"*"timed out while still running in the guest.") ;;
+  *) e2e_fail "unreachable guest: the timeout speech is unchanged, got '$spoken'" ;;
+  esac
   if [[ "$elapsed" -gt 25 ]]; then
     e2e_fail "unreachable guest: the deadline did not bound the wait (${elapsed}s)"
   fi

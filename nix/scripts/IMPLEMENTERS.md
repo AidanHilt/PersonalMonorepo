@@ -1454,7 +1454,10 @@ them:
   `ok=invalid` means it does not. `ok=yes` is only a success when the phases
   also read `installer-succeeded` and `setup-succeeded`; a marker never
   overrides a failed phase. `utm-test-finish` (in the mono flake) is what
-  writes that marker, so the two must change together.
+  writes that marker, so the two must change together. A run that ends with
+  `monitor_rc=1` speaks exactly `Install failed`: the guest phases and logs it
+  printed are the diagnosis, so that announcement carries none of its own.
+  The success and timeout announcements keep their own wording.
 - **Cleanup takes the authorized root as an argument and proves ownership.**
   `utm_share_cleanup <root> <dir>` accepts only `utm-macos-e2e.XXXXXX` (with a
   two-line run marker) or `ssh.XXXXXX` (with its single pinned known_hosts)

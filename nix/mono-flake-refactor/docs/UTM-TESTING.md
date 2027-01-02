@@ -12,7 +12,9 @@ Two halves meet here. The **host** half is the `nix/scripts` flake's
 macOS 27 or newer and UTM 5.0.9 or newer. Only `create-template` has been run
 against them so far.
 The **guest** half is this flake: `darwin-install.sh` and the test-only
-`utm-test-finish` wrapper it `exec`s.
+`utm-test-finish` wrapper it `exec`s. The installer's privileged rebuild passes
+`--extra-experimental-features 'nix-command flakes'` on the command line, so it
+does not depend on the guest root's own Nix configuration enabling them.
 
 From the agent sandbox, host-side commands go through the host command handoff
 (`agent-command-suggest` / `agent-command-run`), never a direct SSH call.
@@ -256,6 +258,12 @@ installed wrapper — then runs, without network or VM:
 
 - the installer's existing normal-mode dry runs, plus an assert that no run
   output is produced without a run id;
+- one install run with a mock `sudo` and the flake directory under test, which
+  asserts the privileged rebuild is exactly `nix
+  --extra-experimental-features 'nix-command flakes' run
+  nix-darwin#darwin-rebuild -- switch --flake <reference>` for the selected
+  branch, flake directory and host — the dry run prints the same command, and
+  nothing is installed, rebuilt or activated because `sudo` never executes;
 - UTM dry runs for a fresh checkout, an invalid run id, the wrong flake
   directory, a non-checkout path, a checkout on another branch and a matching
   checkout to reuse;
