@@ -108,7 +108,7 @@ utm-macos-test vm-ip            # print the address UTM reports for it
 utm-macos-test recreate         # destroy + recreate it, one confirmation
 utm-macos-test destroy
 
-utm-macos-e2e run --branch utm-test   # provision, type the bootstrap, monitor
+utm-macos-e2e run --branch utm-test   # bridge, provision, type, monitor
 utm-macos-e2e status --run-id <id>    # the tail of one run's host log
 utm-macos-e2e cleanup --share-dir <dir>
 ```
@@ -122,23 +122,37 @@ reports the VM stopped, so a baseline is a macOS install that has never booted.
 only, read once with no echo and never stored or logged. A failure is recorded
 and never retried; the clone is destroyed instead.
 
-`run` then registers a private per-run shared directory with the clone as its
-only shared directory, writes the fixed guest bootstrap and the repository's
-two admin public keys into it, and — once UTM reports the guest's address —
-opens a bare TCP connection to port 22 there, which is what asks a
-socket-activated `sshd` to create its host key. That scan sends no data,
-authenticates nothing, and no address, banner or key is trusted from it. A
-socket that never accepts is reported after a bounded number of attempts and
-the run stops before anything is typed. It then waits 60 seconds once, a fixed
-delay that says nothing about whether the guest's desktop is ready, types a
-single `bash '<share>/bootstrap.sh'` into the guest's GUI Terminal through
-UTM's input commands, and waits for the guest to publish its own ssh-ed25519
-host public key back through that share. The guest side of that wait is bounded
-too: the bootstrap polls its own `/etc/ssh/ssh_host_ed25519_key.pub` for a
-minute before it reports `failed-no-host-key`. SSH trusts exactly that key:
-`StrictHostKeyChecking=yes` against a per-run `known_hosts` holding one pinned
-address, with no `ssh-keyscan`, no fingerprint prompt and no fallback — and no
-private key or password ever placed in the shared directory. No password,
+`run` picks the host interface a clone is bridged to — `--bridge-interface`,
+otherwise whatever carries the host's own default route — and refuses before
+touching anything if that cannot be read or is loopback. It then clones the
+template and, while the clone is still stopped, sets its one network interface
+to bridged mode on that interface and requires UTM's own readback to show
+bridged mode on that interface; a configuration this workflow does not
+understand, or a readback that disagrees, stops the run before the guest ever
+boots. Only the clone is changed: the template, this host's DNS and this host's
+network configuration are never touched, there is no restore image and no
+host-side network setup.
+
+Before that first boot `run` registers a private per-run shared directory with
+the clone as its only shared directory and writes the fixed guest bootstrap and
+the repository's two admin public keys into it. It then waits 60 seconds once, a
+fixed delay that says nothing about whether the guest's desktop is ready, and
+types a single `bash '<share>/bootstrap.sh'` into the guest's GUI Terminal
+through UTM's input commands. That bootstrap installs the keys, opens one bare
+TCP connection to its **own** loopback `sshd` — which is what asks a
+socket-activated `sshd` to create a host key, and which sends and trusts
+nothing — waits boundedly for that key and for the IPv4 address the guest's own
+default route gives it, and publishes both as one record through the share by
+temporary file and rename. It reports `failed-sshd-trigger`, `failed-no-host-key`
+or `failed-no-guest-address` rather than publishing a partial record. UTM's own
+address view of a bridged clone is deliberately not used: it has been observed
+to keep reporting a stale shared-network address for a clone that is in fact on
+the bridged network. SSH trusts exactly the key in that record: pinning the
+address it published, `StrictHostKeyChecking=yes` against a per-run
+`known_hosts` holding that one entry, with no `ssh-keyscan`, no ARP lookup, no
+fingerprint prompt and no fallback — and no private key or password ever placed
+in the shared directory. A record that is stale, malformed, loopback,
+link-local or otherwise unusable is refused rather than pinned. No password,
 private key or host fact is printed, so the output is safe to keep in a
 host-command `.out`. The monitor speaks its stages with `say`, using Daniel
 when that voice is installed.
@@ -147,11 +161,15 @@ Monitoring is bounded by a real wall clock: `--monitor-timeout-seconds` (default
 14400) is a deadline that also covers time spent inside `ssh`, each connection
 is capped at the remaining budget, and every poll interval must be a positive
 whole number of seconds. A run therefore always ends in success, a reported
-guest failure, or a timeout — never in an endless wait. Success requires the
-guest's `finish-setup.ok` to carry this run's own marker **and** the guest's
-phases to read `installer-succeeded` and `setup-succeeded`; a success marker
-never overrides a failed or unfinished phase, and a stale or foreign marker is
-refused rather than read as success.
+guest failure, or a timeout — never in an endless wait. Each poll sends one
+remote command that prints the guest's phases and then whatever logs exist;
+an optional log that does not exist yet never turns a readable phase into a
+transport failure, so a guest that has already reported `failed-installer-fetch`
+is reported at once instead of being waited on, while a connection that really
+fails is still an error. Success requires the guest's `finish-setup.ok` to carry
+this run's own marker **and** the guest's phases to read `installer-succeeded`
+and `setup-succeeded`; a success marker never overrides a failed or unfinished
+phase, and a stale or foreign marker is refused rather than read as success.
 
 Cleanup only ever removes the per-run directories this workflow creates
 directly under its own root (a `utm-macos-e2e.XXXXXX` share carrying its

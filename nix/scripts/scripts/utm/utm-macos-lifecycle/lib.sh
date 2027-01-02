@@ -1,12 +1,143 @@
 #!/bin/bash
-# Starting a managed UTM guest, reading back the IP address UTM reports for it,
-# and reaching its sshd's TCP socket, for the orchestration that runs a test
-# inside the guest.
+# Bridging a fresh clone's network to one host interface before it first boots,
+# starting a managed UTM guest, and reading back the IP address UTM reports for
+# it, for the orchestration that runs a test inside the guest.
 #include utm-macos-automation
 #include utm-macos-test-support
 #include printing-and-output
 
 UTM_REPLY="${UTM_REPLY:-}"
+UTM_BRIDGE_INTERFACE_COUNT="${UTM_BRIDGE_INTERFACE_COUNT:-0}"
+UTM_BRIDGE_MODE="${UTM_BRIDGE_MODE:-}"
+UTM_BRIDGE_HOST_INTERFACE="${UTM_BRIDGE_HOST_INTERFACE:-}"
+
+# A host interface this workflow will name to UTM: plain ASCII, starting with a
+# letter, and never loopback.
+#shellcheck disable=SC2329
+utm_bridge_interface_is_plausible() {
+  local name="$1"
+  case "$name" in
+  '' | [0-9._-]* | *[!A-Za-z0-9._-]* | lo | lo0) return 1 ;;
+  esac
+  [[ "${#name}" -le 32 ]]
+}
+
+# 0 prints the interface carrying the host's default route, 1 none could be read.
+#shellcheck disable=SC2329
+utm_bridge_interface_from_route() {
+  local tool="$1" output="" line="" found=""
+  if [[ ! -x "$tool" ]]; then
+    print_error "No route tool at '$tool', so the host interface carrying the default route cannot be read; pass --bridge-interface to name the interface a clone is bridged to, and nothing was changed" >&2
+    return 1
+  fi
+  if ! output="$("$tool" -n get default 2>&1)"; then
+    print_error "The host's default route could not be read ('$tool -n get default' reported: $output); pass --bridge-interface to name the interface a clone is bridged to, and nothing was changed" >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    case "$line" in
+    *"interface: "*)
+      found="${line#*interface: }"
+      found="$(utm_trim "$found")"
+      break
+      ;;
+    esac
+  done <<<"$output"
+  if [[ -z "$found" ]]; then
+    print_error "The host's default route names no interface ('$tool -n get default' answered '$output'); pass --bridge-interface to name the interface a clone is bridged to, and nothing was changed" >&2
+    return 1
+  fi
+  printf '%s' "$found"
+}
+
+# 0 prints the host interface a fresh clone is bridged to: the one the caller
+# named when it named one, otherwise the one carrying the default route. Nothing
+# has been cloned or changed when this refuses.
+#shellcheck disable=SC2329
+utm_bridge_select_interface() {
+  local chosen="$1" route_tool="$2" interface=""
+  if [[ -n "$chosen" ]]; then
+    if ! utm_bridge_interface_is_plausible "$chosen"; then
+      print_error "The bridged interface '$chosen' is not a host interface name this workflow will configure a clone with (plain ASCII, no loopback); nothing was cloned or changed" >&2
+      return 1
+    fi
+    printf '%s' "$chosen"
+    return 0
+  fi
+  if ! interface="$(utm_bridge_interface_from_route "$route_tool")"; then
+    return 1
+  fi
+  if ! utm_bridge_interface_is_plausible "$interface"; then
+    print_error "The host's default route is carried by '$interface', which this workflow will not bridge to; pass --bridge-interface to name the interface a clone is bridged to, and nothing was cloned or changed" >&2
+    return 1
+  fi
+  printf '%s' "$interface"
+}
+
+# Reads a VM's network interfaces from UTM into UTM_BRIDGE_INTERFACE_COUNT and,
+# for a single interface, UTM_BRIDGE_MODE and UTM_BRIDGE_HOST_INTERFACE.
+#shellcheck disable=SC2329
+utm_bridge_read_network() {
+  local id="$1" line mode host count=0
+  UTM_BRIDGE_INTERFACE_COUNT=0
+  UTM_BRIDGE_MODE=""
+  UTM_BRIDGE_HOST_INTERFACE=""
+  if ! utm_automation query-network "$id"; then
+    return 1
+  fi
+  while IFS=$'\t' read -r mode host; do
+    [[ -z "$mode" ]] && continue
+    count=$((count + 1))
+    #shellcheck disable=SC2034
+    UTM_BRIDGE_MODE="$mode"
+    #shellcheck disable=SC2034
+    UTM_BRIDGE_HOST_INTERFACE="$host"
+  done <<<"$UTM_REPLY"
+  #shellcheck disable=SC2034
+  UTM_BRIDGE_INTERFACE_COUNT="$count"
+  return 0
+}
+
+# 0 the one network interface of a stopped clone is bridged to `iface`, by UTM's
+# own readback; 1 refused, with nothing provisioned.
+#shellcheck disable=SC2329
+utm_bridge_configure_clone() {
+  local id="$1" iface="$2"
+  if ! utm_require_stopped "$id" "the clone to bridge"; then
+    return 1
+  fi
+  if ! utm_bridge_interface_is_plausible "$iface"; then
+    print_error "The bridged interface '$iface' is not a host interface name this workflow will configure a clone with; $(utm_describe_vm "$id") was not changed and nothing was provisioned"
+    return 1
+  fi
+  if ! utm_bridge_read_network "$id"; then
+    print_error "UTM's network configuration for $(utm_describe_vm "$id") could not be read, so it was not changed and nothing was provisioned"
+    return 1
+  fi
+  if [[ "$UTM_BRIDGE_INTERFACE_COUNT" -ne 1 ]]; then
+    print_error "UTM reports $UTM_BRIDGE_INTERFACE_COUNT network interface(s) for $(utm_describe_vm "$id") where this workflow bridges exactly one; refusing to change a configuration it does not understand, and nothing was provisioned"
+    return 1
+  fi
+  print_status "Bridging $(utm_describe_vm "$id") to the host interface $iface before its first boot"
+  if ! utm_automation set-bridge "$id" "$iface"; then
+    print_error "UTM did not accept a bridged network on the host interface $iface for $(utm_describe_vm "$id"); nothing was provisioned, and the template and this host's own network configuration are untouched"
+    return 1
+  fi
+  if ! utm_bridge_read_network "$id"; then
+    print_error "UTM accepted the bridged network for $(utm_describe_vm "$id") but its configuration could not be read back; nothing was provisioned"
+    return 1
+  fi
+  if [[ "$UTM_BRIDGE_INTERFACE_COUNT" -ne 1 ]]; then
+    print_error "UTM reads back $UTM_BRIDGE_INTERFACE_COUNT network interface(s) for $(utm_describe_vm "$id") after it was bridged; nothing was provisioned"
+    return 1
+  fi
+  if [[ "$UTM_BRIDGE_MODE" != "bridged" || "$UTM_BRIDGE_HOST_INTERFACE" != "$iface" ]]; then
+    print_error "UTM reads $(utm_describe_vm "$id") back as mode '$UTM_BRIDGE_MODE' on interface '${UTM_BRIDGE_HOST_INTERFACE:-none}' instead of mode 'bridged' on '$iface'; nothing was provisioned"
+    return 1
+  fi
+  print_status "Verified by UTM's readback that $(utm_describe_vm "$id") is bridged to $iface"
+  return 0
+}
 
 #shellcheck disable=SC2329
 utm_vm_start() {
@@ -43,37 +174,6 @@ utm_vm_query_ipv4() {
       return 0
     fi
   done <<<"$UTM_REPLY"
-  return 1
-}
-
-# 0 the address accepted a TCP connection, 1 it did not, 2 the probe cannot run.
-# Scan mode sends no data: this only asks a socket-activated sshd to create its
-# host key, so nothing is authenticated, read as a banner or trusted.
-#shellcheck disable=SC2329
-utm_vm_tcp_probe() {
-  local tool="$1" address="$2" port="$3" seconds="$4" output=""
-  if [[ ! -x "$tool" ]]; then
-    print_error "No TCP probe tool at '$tool', so the guest's sshd could not be asked for a host key; nothing was typed into the guest and no address, banner or key was read or trusted" >&2
-    return 2
-  fi
-  case "$address" in
-  '' | *[!0-9.]*)
-    print_error "The guest address '$address' is not a dotted IPv4 address; refusing to probe it" >&2
-    return 2
-    ;;
-  esac
-  case "$port" in
-  '' | *[!0-9]*)
-    print_error "The port '$port' is not a port number; refusing to probe it" >&2
-    return 2
-    ;;
-  esac
-  if output="$("$tool" -z -w "$seconds" "$address" "$port" 2>&1)"; then
-    return 0
-  fi
-  if [[ -n "$output" ]]; then
-    print_status "The TCP probe of $address port $port reported: $output" >&2
-  fi
   return 1
 }
 

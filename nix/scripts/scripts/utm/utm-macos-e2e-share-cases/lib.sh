@@ -5,13 +5,26 @@
 #shellcheck disable=SC2154
 
 #shellcheck disable=SC2329
+scenario_share_association_refused() {
+  local out="$E2E_ROOT/share.out" status
+  e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
+  status="$(e2e_run "$out" $'p\n' FAKE_UTM_SHARE_ECHO="$E2E_ROOT/other" -- run --branch utm-test)"
+  e2e_assert_status "$status" 1 "share association mismatch"
+  e2e_assert_output_contains "$out" "share association cannot be verified" "share association mismatch: the error"
+  e2e_assert_actions $'host-info\nutm-version\nroute\nlist-vms\nvm-status\nduplicate\nlist-vms\nvm-status\nvm-status\nquery-network\nset-bridge\nquery-network\nset-share\nquery-share' "share association mismatch: nothing boots"
+  if [[ -s "$E2E_STDIN" ]]; then
+    e2e_fail "share association mismatch: a password was read anyway"
+  fi
+}
+
+#shellcheck disable=SC2329
 scenario_guest_input_and_share_readback() {
   local out="$E2E_ROOT/readback.out" status
   e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
   status="$(e2e_run "$out" $'p\n' FAKE_UTM_SHARE_DROP=1 -- run --branch utm-test)"
   e2e_assert_status "$status" 1 "registry readback without the share"
   e2e_assert_output_contains "$out" "0 shared director(ies)" "registry readback without the share: the readback is reported"
-  e2e_assert_actions $'host-info\nutm-version\nlist-vms\nvm-status\nduplicate\nlist-vms\nvm-status\nset-share\nquery-share' "registry readback without the share: nothing boots"
+  e2e_assert_actions $'host-info\nutm-version\nroute\nlist-vms\nvm-status\nduplicate\nlist-vms\nvm-status\nvm-status\nquery-network\nset-bridge\nquery-network\nset-share\nquery-share' "registry readback without the share: nothing boots"
   if [[ -s "$E2E_STDIN" ]]; then
     e2e_fail "registry readback without the share: a password was read anyway"
   fi

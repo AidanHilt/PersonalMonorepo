@@ -116,33 +116,139 @@ while IFS= read -r key; do
   fi
 done <"$share/authorized-keys.pub"
 say_log "authorized_keys: added $added key(s); existing entries untouched"
-host_key="/etc/ssh/ssh_host_ed25519_key.pub"
-host_key_checks=60
-host_key_check_seconds=1
-host_key_check=0
-while [ ! -f "$host_key" ] || [ ! -r "$host_key" ]; do
-  if [ "$host_key_check" -ge "$host_key_checks" ]; then
-    phase failed-no-host-key
-    say_log "no readable $host_key after $host_key_checks checks over $host_key_check_seconds second(s) each; Remote Login did not create an Ed25519 host key"
+sshd_trigger_port=22
+sshd_trigger_checks=60
+sshd_trigger_seconds=1
+sshd_trigger_check=0
+phase sshd-triggering
+while :; do
+  if (exec 3<>"/dev/tcp/127.0.0.1/$sshd_trigger_port") 2>/dev/null; then
+    break
+  fi
+  if [ "$sshd_trigger_check" -ge "$sshd_trigger_checks" ]; then
+    phase failed-sshd-trigger
+    say_log "no TCP connection to 127.0.0.1:$sshd_trigger_port after $sshd_trigger_checks attempt(s) over $sshd_trigger_seconds second(s) each; Remote Login is not listening, so its sshd has no reason to create a host key"
     exit 1
   fi
-  host_key_check=$((host_key_check + 1))
-  sleep "$host_key_check_seconds"
+  sshd_trigger_check=$((sshd_trigger_check + 1))
+  sleep "$sshd_trigger_seconds"
 done
-host_line="$(head -n 1 "$host_key")"
-case "$host_line" in
-ssh-ed25519\ AAAA*) ;;
-*)
-  phase failed-host-key-algorithm
-  say_log "the guest host public key is not ssh-ed25519"
+
+# The address to publish is the one this guest's own default route leaves by;
+# nothing here reads UTM's view of the guest's address.
+default_route_interface() {
+  local output="" line=""
+  output="$(route -n get default 2>/dev/null)" || return 1
+  while IFS= read -r line; do
+    case "$line" in
+    *"interface: "*)
+      printf '%s' "${line##*interface: }"
+      return 0
+      ;;
+    esac
+  done <<<"$output"
+  return 1
+}
+
+guest_ipv4() {
+  local iface="" output="" line=""
+  iface="$(default_route_interface)" || return 1
+  case "$iface" in
+  '' | *[!A-Za-z0-9._-]*) return 1 ;;
+  esac
+  output="$(ifconfig "$iface" 2>/dev/null)" || return 1
+  set -f
+  while IFS= read -r line; do
+    set -- $line
+    if [ "${1:-}" = "inet" ] && [ -n "${2:-}" ]; then
+      printf '%s' "${2}"
+      return 0
+    fi
+  done <<<"$output"
+  return 1
+}
+
+ipv4_usable() {
+  local addr="$1" octet="" count=0 first=""
+  local IFS=.
+  set -f
+  for octet in $addr; do
+    count=$((count + 1))
+    case "$octet" in
+    '' | *[!0-9]*) return 1 ;;
+    esac
+    if [ "${#octet}" -gt 3 ] || [ "$octet" -gt 255 ]; then
+      return 1
+    fi
+  done
+  if [ "$count" -ne 4 ]; then
+    return 1
+  fi
+  first="${addr%%.*}"
+  case "$first" in
+  0 | 127) return 1 ;;
+  esac
+  if [ "$first" -ge 224 ]; then
+    return 1
+  fi
+  case "$addr" in
+  169.254.*) return 1 ;;
+  esac
+  return 0
+}
+
+host_key="/etc/ssh/ssh_host_ed25519_key.pub"
+endpoint_checks=60
+endpoint_check_seconds=1
+endpoint_check=0
+host_line=""
+address=""
+phase endpoint-waiting
+while :; do
+  if [ -z "$host_line" ] && [ -f "$host_key" ] && [ -r "$host_key" ]; then
+    key_candidate="$(head -n 1 "$host_key" 2>/dev/null)"
+    case "$key_candidate" in
+    ssh-ed25519\ AAAA*) host_line="$key_candidate" ;;
+    '') ;;
+    *)
+      phase failed-host-key-algorithm
+      say_log "the guest host public key is not ssh-ed25519"
+      exit 1
+      ;;
+    esac
+  fi
+  if [ -z "$address" ]; then
+    address_candidate="$(guest_ipv4)" || address_candidate=""
+    if [ -n "$address_candidate" ] && ipv4_usable "$address_candidate"; then
+      address="$address_candidate"
+    fi
+  fi
+  if [ -n "$host_line" ] && [ -n "$address" ]; then
+    break
+  fi
+  if [ "$endpoint_check" -ge "$endpoint_checks" ]; then
+    break
+  fi
+  endpoint_check=$((endpoint_check + 1))
+  sleep "$endpoint_check_seconds"
+done
+if [ -z "$host_line" ]; then
+  phase failed-no-host-key
+  say_log "no readable $host_key after $endpoint_checks check(s) over $endpoint_check_seconds second(s) each; Remote Login did not create an Ed25519 host key"
   exit 1
-  ;;
-esac
+fi
+if [ -z "$address" ]; then
+  phase failed-no-guest-address
+  say_log "no usable IPv4 address on the guest's default-route interface after $endpoint_checks check(s) over $endpoint_check_seconds second(s) each, so the host has no address to pin; UTM's own address view is never used instead"
+  exit 1
+fi
+# guest-endpoint.tmp and guest-endpoint.out are the names the host reads.
 {
   cat "$share/run-marker" || exit 1
+  printf 'address=%s\n' "$address"
   printf '%s\n' "$host_line"
-} >"$share/guest-host-key.tmp" || { phase failed-host-key-write; exit 1; }
-mv -f "$share/guest-host-key.tmp" "$share/guest-host-key.out" || { phase failed-host-key-write; exit 1; }
+} >"$share/guest-endpoint.tmp" || { phase failed-endpoint-write; exit 1; }
+mv -f "$share/guest-endpoint.tmp" "$share/guest-endpoint.out" || { phase failed-endpoint-write; exit 1; }
 phase installer-fetching
 if ! curl -fsSL "https://raw.githubusercontent.com/AidanHilt/PersonalMonorepo/$branch/$flake_dir/darwin-install.sh" >"$share/darwin-install.sh"; then
   phase failed-installer-fetch

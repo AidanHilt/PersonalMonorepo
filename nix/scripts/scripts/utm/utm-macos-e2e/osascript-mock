@@ -92,15 +92,42 @@ next_id() {
   printf 'fixture-vm-%s' "$count"
 }
 
-pop_line() {
-  local file="$1" line
-  if [[ ! -s "$file" ]]; then
-    return 1
+network_field() {
+  local want="$1" field="$2" vm mode host
+  if [[ -f "$FAKE_UTM_NETWORKS_FILE" ]]; then
+    while IFS=$'\t' read -r vm mode host; do
+      if [[ "$vm" == "$want" ]]; then
+        case "$field" in
+        mode)
+          printf '%s' "$mode"
+          return 0
+          ;;
+        host)
+          printf '%s' "$host"
+          return 0
+          ;;
+        esac
+      fi
+    done <"$FAKE_UTM_NETWORKS_FILE"
   fi
-  line="$(head -n 1 "$file")"
-  tail -n +2 "$file" >"$file.next"
-  mv -f "$file.next" "$file"
-  printf '%s' "$line"
+  case "$field" in
+  mode) printf 'shared' ;;
+  host) printf '' ;;
+  esac
+}
+
+network_set() {
+  local want="$1" mode="$2" host="$3" vm oldmode oldhost
+  : >"$FAKE_UTM_NETWORKS_FILE.next"
+  if [[ -f "$FAKE_UTM_NETWORKS_FILE" ]]; then
+    while IFS=$'\t' read -r vm oldmode oldhost; do
+      [[ -z "$vm" ]] && continue
+      [[ "$vm" == "$want" ]] && continue
+      printf '%s\t%s\t%s\n' "$vm" "$oldmode" "$oldhost" >>"$FAKE_UTM_NETWORKS_FILE.next"
+    done <"$FAKE_UTM_NETWORKS_FILE"
+  fi
+  printf '%s\t%s\t%s\n' "$want" "$mode" "$host" >>"$FAKE_UTM_NETWORKS_FILE.next"
+  mv -f "$FAKE_UTM_NETWORKS_FILE.next" "$FAKE_UTM_NETWORKS_FILE"
 }
 
 case "$action" in
@@ -243,19 +270,46 @@ start)
   index="$(vm_index_by_id "${argv[0]:-}")" || exit 1
   vm_set_status "$index" started
   ;;
-query-ip)
-  if ! ip="$(pop_line "$FAKE_UTM_IP_SEQUENCE_FILE")"; then
-    printf 'fixture UTM: the IP sequence is exhausted\n' >&2
+query-network)
+  read_vms
+  vm_index_by_id "${argv[0]:-}" >/dev/null || {
+    printf 'fixture UTM: no virtual machine with id %s\n' "${argv[0]:-}" >&2
+    exit 1
+  }
+  interface_count="${FAKE_UTM_NETWORK_COUNT:-1}"
+  interface_mode="$(network_field "${argv[0]:-}" mode)"
+  interface_host="$(network_field "${argv[0]:-}" host)"
+  index=0
+  while [[ "$index" -lt "$interface_count" ]]; do
+    printf '%s\t%s\n' "$interface_mode" "$interface_host"
+    index=$((index + 1))
+  done
+  ;;
+set-bridge)
+  read_vms
+  vm_index_by_id "${argv[0]:-}" >/dev/null || {
+    printf 'fixture UTM: no virtual machine with id %s\n' "${argv[0]:-}" >&2
+    exit 1
+  }
+  if [[ "${FAKE_UTM_NETWORK_COUNT:-1}" -ne 1 ]]; then
+    printf 'fixture UTM: virtual machine %s has %s network interfaces, and this workflow configures exactly one\n' "${argv[0]:-}" "${FAKE_UTM_NETWORK_COUNT:-1}" >&2
     exit 1
   fi
-  case "$ip" in
-  fail)
-    printf 'fixture UTM: the guest did not answer the IP query\n' >&2
+  if [[ -n "${FAKE_UTM_BRIDGE_FAIL:-}" ]]; then
+    printf 'fixture UTM: the configuration update was refused\n' >&2
     exit 1
-    ;;
-  none) ;;
-  *) printf '%s\n' "${ip//,/$'\n'}" ;;
+  fi
+  bridge_mode="bridged"
+  bridge_host="${argv[1]:-}"
+  case "${FAKE_UTM_BRIDGE_READBACK:-}" in
+  mode) bridge_mode="shared" ;;
+  iface) bridge_host="en9" ;;
   esac
+  network_set "${argv[0]:-}" "$bridge_mode" "$bridge_host"
+  ;;
+query-ip)
+  printf 'fixture UTM: the end-to-end run must never query UTM for a bridged clone address\n' >&2
+  exit 92
   ;;
 stop)
   read_vms

@@ -125,6 +125,11 @@ utm_monitor_connect_timeout() {
   printf '%s' "$half"
 }
 
+# The remote command reports the guest's phases and, after them, the tail of each
+# log. Only ssh's own status says whether the remote command ran at all, so an
+# optional log that does not exist yet must never turn a readable set of phases
+# into a transport failure: each tail tolerates a missing file, and a genuine
+# failure still comes back as ssh's nonzero status.
 #shellcheck disable=SC2329
 utm_monitor_probe_command() {
   local share_dir="$1" run_dir="$2" run_id="$3"
@@ -132,7 +137,7 @@ utm_monitor_probe_command() {
     print_error "The SSH monitor needs the guest share directory, the guest run directory and the run id"
     return 1
   fi
-  printf "b=\$(cat '%s/bootstrap.phase' 2>/dev/null); f=\$(cat '%s/phase' 2>/dev/null); o=no; if [ -f '%s/finish-setup.ok' ]; then if grep -qxF 'run=%s' '%s/finish-setup.ok' && grep -qxF 'completed=finish-setup' '%s/finish-setup.ok'; then o=yes; else o=invalid; fi; fi; printf 'bootstrap=%%s\\nfinish=%%s\\nok=%%s\\n' \"\${b:-unknown}\" \"\${f:-unknown}\" \"\$o\"; tail -n 6 '%s/bootstrap.log' 2>/dev/null; tail -n 6 '%s/finish-setup.log' 2>/dev/null\n" \
+  printf "b=\$(cat '%s/bootstrap.phase' 2>/dev/null); f=\$(cat '%s/phase' 2>/dev/null); o=no; if [ -f '%s/finish-setup.ok' ]; then if grep -qxF 'run=%s' '%s/finish-setup.ok' && grep -qxF 'completed=finish-setup' '%s/finish-setup.ok'; then o=yes; else o=invalid; fi; fi; printf 'bootstrap=%%s\\nfinish=%%s\\nok=%%s\\n' \"\${b:-unknown}\" \"\${f:-unknown}\" \"\$o\"; tail -n 6 '%s/bootstrap.log' 2>/dev/null || true; tail -n 6 '%s/finish-setup.log' 2>/dev/null || true\n" \
     "$share_dir" "$run_dir" "$run_dir" "$run_id" "$run_dir" "$run_dir" "$share_dir" "$run_dir"
 }
 

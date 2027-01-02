@@ -1,7 +1,7 @@
 #!/bin/bash
-# The per-run shared directory that carries the guest bootstrap and the guest's
-# SSH host public key back to the host. Nothing here exits: callers decide what
-# a failure means.
+# The per-run shared directory that carries the guest bootstrap into the guest
+# and the guest's endpoint record back out. Nothing here exits: callers decide
+# what a failure means.
 #include utm-macos-automation
 #include utm-macos-test-support
 #include printing-and-output
@@ -10,9 +10,6 @@ SHARE_DIR="${SHARE_DIR:-}"
 SHARE_ROOT="${SHARE_ROOT:-}"
 SHARE_AUTHORIZED_ROOT="${SHARE_AUTHORIZED_ROOT:-}"
 SHARE_RUN_ID="${SHARE_RUN_ID:-}"
-SHARE_GUEST_KEY_FILE="guest-host-key.out"
-SHARE_GUEST_KEY_TMP="guest-host-key.tmp"
-SHARE_MAX_KEY_BYTES="4096"
 SHARE_MAX_KNOWN_HOSTS_BYTES="4096"
 
 #shellcheck disable=SC2329
@@ -248,92 +245,6 @@ utm_share_register() {
     return 1
   fi
   print_status "Verified that $SHARE_DIR is the clone's only shared directory, by the physical path UTM reports"
-  return 0
-}
-
-#shellcheck disable=SC2329
-utm_share_guest_key_path() {
-  printf '%s/%s' "$SHARE_DIR" "$SHARE_GUEST_KEY_FILE"
-}
-
-# 0 prints the guest bootstrap phase the guest publishes next to its logs, 1 no
-# phase yet, 2 refused.
-#shellcheck disable=SC2329
-utm_share_read_bootstrap_phase() {
-  local dir="$1"
-  local file="$dir/bootstrap.phase" phase=""
-  if [[ -L "$file" ]]; then
-    print_error "The guest bootstrap phase file $file is a symbolic link; refusing to read it" >&2
-    return 2
-  fi
-  if [[ ! -e "$file" ]]; then
-    return 1
-  fi
-  if [[ ! -f "$file" || ! -O "$file" ]]; then
-    print_error "The guest bootstrap phase file $file is not a regular file owned by the invoking user; refusing to read it" >&2
-    return 2
-  fi
-  IFS= read -r phase <"$file" || true
-  printf '%s\n' "$phase"
-  return 0
-}
-
-# 0 prints the guest's ssh-ed25519 host key line, 1 nothing usable yet, 2 refused.
-# Diagnostics go to stderr, so a caller may capture the key on stdout.
-#shellcheck disable=SC2329
-utm_share_read_guest_key() {
-  local clone_id="$1" file="$2" size marker_run marker_clone key_line algo blob extra=""
-  if [[ -L "$file" ]]; then
-    print_error "The guest host-key file $file is a symbolic link; refusing to read it" >&2
-    return 2
-  fi
-  if [[ ! -e "$file" ]]; then
-    return 1
-  fi
-  if [[ ! -f "$file" || ! -O "$file" ]]; then
-    print_error "The guest host-key file $file is not a regular file owned by the invoking user; refusing to read it" >&2
-    return 2
-  fi
-  size="$(wc -c <"$file")" || return 2
-  size="$(utm_trim "$size")"
-  if ! [[ "$size" =~ ^[0-9]+$ ]] || [[ "$size" -gt "$SHARE_MAX_KEY_BYTES" ]]; then
-    print_error "The guest host-key file $file is an implausible $size bytes; refusing to trust it" >&2
-    return 2
-  fi
-  if [[ -e "$SHARE_DIR/$SHARE_GUEST_KEY_TMP" ]]; then
-    print_status "The guest is still writing $SHARE_GUEST_KEY_TMP; waiting for its rename to complete" >&2
-    return 1
-  fi
-  marker_run=""
-  marker_clone=""
-  key_line=""
-  extra=""
-  {
-    IFS= read -r marker_run || true
-    IFS= read -r marker_clone || true
-    IFS= read -r key_line || true
-    IFS= read -r extra || true
-  } <"$file"
-  if [[ "$marker_run" != "run_id=$SHARE_RUN_ID" || "$marker_clone" != "clone=$clone_id" ]]; then
-    print_error "The guest host-key file $file carries the marker '$marker_run / $marker_clone', not this run of $(utm_describe_vm "$clone_id"); refusing a stale record" >&2
-    return 2
-  fi
-  if [[ -n "$extra" ]]; then
-    print_error "The guest host-key file $file carries more than the three expected lines; refusing to parse it" >&2
-    return 2
-  fi
-  algo="${key_line%% *}"
-  blob="${key_line#* }"
-  blob="${blob%% *}"
-  if [[ "$algo" != "ssh-ed25519" ]]; then
-    print_error "The guest reported host key algorithm '$algo'; this workflow only accepts ssh-ed25519" >&2
-    return 2
-  fi
-  if ! [[ "$blob" =~ ^[A-Za-z0-9+/]+={0,2}$ ]] || [[ "${#blob}" -lt 68 || "${#blob}" -gt 120 ]]; then
-    print_error "The guest reported a malformed ssh-ed25519 host key body; refusing to trust it" >&2
-    return 2
-  fi
-  printf 'ssh-ed25519 %s\n' "$blob"
   return 0
 }
 

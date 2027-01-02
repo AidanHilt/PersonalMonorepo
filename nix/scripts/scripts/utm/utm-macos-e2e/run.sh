@@ -10,6 +10,7 @@ set -euo pipefail
 #include utm-macos-lifecycle
 #include utm-macos-guest
 #include utm-macos-share
+#include utm-macos-endpoint
 #include utm-macos-monitor
 
 readonly DEFAULT_TEST_NAME="utm-macos-test"
@@ -22,13 +23,8 @@ readonly STATE_FILE="${STATE_DIR}/state"
 readonly RUN_LOG_DIR="${STATE_DIR}/runs"
 readonly PROVISION_SETTLE_SECONDS="${UTM_MACOS_E2E_SETTLE_SECONDS:-3}"
 readonly GUI_SETTLE_SECONDS="${UTM_MACOS_E2E_GUI_SETTLE_SECONDS:-60}"
-readonly PROBE_POLL_SECONDS="${UTM_MACOS_E2E_PROBE_POLL_SECONDS:-5}"
-readonly PROBE_POLL_ATTEMPTS="${UTM_MACOS_E2E_PROBE_POLL_ATTEMPTS:-12}"
-readonly PROBE_CONNECT_SECONDS="${UTM_MACOS_E2E_PROBE_CONNECT_SECONDS:-3}"
-readonly KEY_POLL_SECONDS="${UTM_MACOS_E2E_KEY_POLL_SECONDS:-5}"
-readonly KEY_POLL_ATTEMPTS="${UTM_MACOS_E2E_KEY_POLL_ATTEMPTS:-120}"
-readonly IP_POLL_SECONDS="${UTM_MACOS_E2E_IP_POLL_SECONDS:-5}"
-readonly IP_POLL_ATTEMPTS="${UTM_MACOS_E2E_IP_POLL_ATTEMPTS:-120}"
+readonly ENDPOINT_POLL_SECONDS="${UTM_MACOS_E2E_ENDPOINT_POLL_SECONDS:-5}"
+readonly ENDPOINT_POLL_ATTEMPTS="${UTM_MACOS_E2E_ENDPOINT_POLL_ATTEMPTS:-120}"
 readonly STOP_POLL_SECONDS="${UTM_MACOS_E2E_STOP_POLL_SECONDS:-2}"
 readonly STOP_POLL_ATTEMPTS="${UTM_MACOS_E2E_STOP_POLL_ATTEMPTS:-30}"
 
@@ -42,16 +38,15 @@ NO_SAY="false"
 SHARE_DIR_IN=""
 SHARE_ROOT="${UTM_MACOS_E2E_SHARE_ROOT:-${TMPDIR:-/tmp}/utm-macos-e2e}"
 GUEST_SHARE_ROOT="${UTM_MACOS_E2E_GUEST_SHARE_ROOT:-/Volumes/My Shared Files}"
-GUEST_IP=""
-GUEST_KEY=""
+BRIDGE_INTERFACE="${UTM_MACOS_E2E_BRIDGE_INTERFACE:-}"
+ROUTE_TOOL="${UTM_MACOS_E2E_ROUTE:-/sbin/route}"
 RUN_LOG=""
 MONITOR_SSH="${UTM_MACOS_E2E_SSH:-/usr/bin/ssh}"
-PROBE_TOOL="${UTM_MACOS_E2E_PROBE:-/usr/bin/nc}"
 MONITOR_SAY="${UTM_MACOS_E2E_SAY:-/usr/bin/say}"
 MONITOR_POLL_SECONDS="${UTM_MACOS_E2E_MONITOR_POLL_SECONDS:-15}"
 MONITOR_TIMEOUT_SECONDS="${UTM_MACOS_E2E_MONITOR_TIMEOUT_SECONDS:-14400}"
 
-args_description "Run one end-to-end disposable macOS test of this repository's Darwin bootstrap. 'run' clones the never-booted UTM template, registers a fresh private per-run shared directory with that clone, provisions the clone's first boot with utmctl (auto-login and Remote Login for user 'test'), asks the guest's sshd for its host key with a bare TCP connection to port 22, waits 60 seconds once, types a fixed bootstrap into the guest's GUI Terminal, and then monitors the run over SSH that trusts only the guest's own host key, read from the per-run share. 'status' prints the tail of a run's host log. 'cleanup' removes a finished run's shared directory. Needs macOS 27 or newer on the host and UTM 5.0.9 or newer. The guest prompts stay interactive; nothing here answers them for you, and no password or private key is ever stored, logged or shared."
+args_description "Run one end-to-end disposable macOS test of this repository's Darwin bootstrap. 'run' clones the never-booted UTM template, bridges the stopped clone's one network interface to a host interface before it first boots, registers a fresh private per-run shared directory with that clone, provisions the clone's first boot with utmctl (auto-login and Remote Login for user 'test'), waits 60 seconds once, types a fixed bootstrap into the guest's GUI Terminal, and then monitors the run over SSH that trusts only the guest's own host key. That bootstrap asks the guest's own sshd for its host key with a bare TCP connection to its own loopback, and publishes that key together with the address the guest's default route gives it through the per-run share; this host never reads UTM's address for a bridged clone, never uses ssh-keyscan and never trusts on first use. 'status' prints the tail of a run's host log. 'cleanup' removes a finished run's shared directory. Needs macOS 27 or newer on the host and UTM 5.0.9 or newer. The guest prompts stay interactive; nothing here answers them for you, and no password or private key is ever stored, logged or shared."
 args_example "$(basename "$0") run --branch utm-test"
 args_example "$(basename "$0") status --run-id utm-20250101T000000Z"
 args_example "$(basename "$0") cleanup --share-dir /var/folders/xy/T/utm-macos-e2e.abc123"
@@ -61,6 +56,7 @@ args_value "" "--branch" BRANCH "BRANCH" "Pushed branch the guest bootstrap inst
 args_value "" "--run-id" RUN_ID "ID" "Identifier for this run (run/status); default is a UTC timestamp"
 args_value "" "--flake-dir" FLAKE_DIR "DIR" "Flake directory the installer is pointed at (default $DEFAULT_FLAKE_DIR)"
 args_value "" "--share-root" SHARE_ROOT "DIR" "Host directory the per-run shared directory is created under"
+args_value "" "--bridge-interface" BRIDGE_INTERFACE "IFACE" "Host interface the clone's network is bridged to (default: the interface carrying the host's default route)"
 args_value "" "--guest-share-root" GUEST_SHARE_ROOT "DIR" "Directory UTM mounts shared directories under inside the guest"
 args_value "" "--ssh-key" SSH_KEY "PATH" "Private key ssh offers to the guest (default: your agent and ~/.ssh keys)"
 args_value "" "--share-dir" SHARE_DIR_IN "DIR" "Shared directory to remove (cleanup)"
@@ -156,41 +152,20 @@ ensure_fresh_clone() {
   return 0
 }
 
-# Waits, boundedly, for the guest to accept a TCP connection on port 22. A
-# socket-activated sshd only creates its host key when something connects, and
-# this scan is that connection; nothing is authenticated, read or trusted.
-wait_for_guest_ssh_socket() {
-  local attempt=0 rc=0
-  while [[ "$attempt" -lt "$PROBE_POLL_ATTEMPTS" ]]; do
+# Waits, boundedly, for the guest to publish one record carrying both the host
+# public key it generated and the address its own default route gave it. No
+# address is taken from UTM's view of a bridged clone, from ARP, from
+# ssh-keyscan or from trust on first use.
+wait_for_guest_endpoint() {
+  local attempt=0 rc=0 phase="" saw_phase="false" saw_activity="false"
+  local file="$SHARE_DIR/$SHARE_GUEST_ENDPOINT_FILE" tmp="$SHARE_DIR/$SHARE_GUEST_ENDPOINT_TMP"
+  while [[ "$attempt" -lt "$ENDPOINT_POLL_ATTEMPTS" ]]; do
     rc=0
-    utm_vm_tcp_probe "$PROBE_TOOL" "$GUEST_IP" 22 "$PROBE_CONNECT_SECONDS" || rc=$?
-    case "$rc" in
-    0)
-      utm_monitor_log "The guest at $GUEST_IP accepted a TCP connection on port 22 after $((attempt + 1)) attempt(s); that bare scan is what asks a socket-activated sshd for a host key, and nothing was authenticated or trusted from it"
-      return 0
-      ;;
-    2) return 1 ;;
-    esac
-    if [[ "$attempt" -eq 0 ]]; then
-      utm_monitor_log "Waiting for the guest at $GUEST_IP to accept a TCP connection on port 22, so its sshd creates the host key this run verifies"
-    fi
-    sleep "$PROBE_POLL_SECONDS"
-    attempt=$((attempt + 1))
-  done
-  utm_monitor_log_error "The guest at $GUEST_IP never accepted a TCP connection on port 22 in $PROBE_POLL_ATTEMPTS attempt(s), so its sshd has no host key to verify and SSH could only fail; no guest keystroke was typed, and host-key verification is never weakened to work around it"
-  return 1
-}
-
-wait_for_guest_key() {
-  local file="$SHARE_DIR/guest-host-key.out" tmp="$SHARE_DIR/$SHARE_GUEST_KEY_TMP" attempt=0 rc=0
-  local phase="" saw_phase="false" saw_activity="false"
-  while [[ "$attempt" -lt "$KEY_POLL_ATTEMPTS" ]]; do
-    rc=0
-    if phase="$(utm_share_read_bootstrap_phase "$SHARE_DIR")"; then
+    if phase="$(utm_endpoint_read_bootstrap_phase "$SHARE_DIR")"; then
       saw_phase="true"
       case "$phase" in
       failed-*)
-        utm_monitor_log_error "The guest bootstrap stopped at '$phase' before it published a host key, so nothing connected to the guest; inspect the VM window and $SHARE_DIR/bootstrap.log"
+        utm_monitor_log_error "The guest bootstrap stopped at '$phase' before it published an endpoint, so nothing connected to the guest; inspect the VM window and $SHARE_DIR/bootstrap.log"
         return 1
         ;;
       esac
@@ -204,22 +179,22 @@ wait_for_guest_key() {
       saw_activity="true"
     fi
     rc=0
-    GUEST_KEY="$(utm_share_read_guest_key "$ST_TEST_ID" "$file")" || rc=$?
+    utm_endpoint_read_guest_endpoint "$RUN_ID" "$ST_TEST_ID" "$SHARE_DIR" || rc=$?
     case "$rc" in
     0) return 0 ;;
     2) return 1 ;;
     esac
     if [[ "$attempt" -eq 0 ]]; then
-      utm_monitor_log "Waiting for the guest to publish its ssh-ed25519 host public key through $SHARE_DIR"
+      utm_monitor_log "Waiting for the guest to publish its own ssh-ed25519 host public key and the IPv4 address of its default-route interface through $SHARE_DIR"
     fi
-    sleep "$KEY_POLL_SECONDS"
+    sleep "$ENDPOINT_POLL_SECONDS"
     attempt=$((attempt + 1))
   done
   if [[ "$saw_phase" != "true" && "$saw_activity" != "true" ]]; then
-    utm_monitor_log_error "The guest never started the fixed bootstrap: no bootstrap.phase and no host key appeared in $SHARE_DIR after $KEY_POLL_ATTEMPTS checks. The shared directory is probably not mounted in the guest or the Terminal never opened, nothing connected to the guest, and no key was accepted from any other source"
+    utm_monitor_log_error "The guest never started the fixed bootstrap: no bootstrap.phase and no endpoint record appeared in $SHARE_DIR after $ENDPOINT_POLL_ATTEMPTS checks. The shared directory is probably not mounted in the guest or the Terminal never opened, nothing connected to the guest, and no address or key was accepted from any other source"
     return 1
   fi
-  utm_monitor_log_error "The guest published no usable host key in $file after $KEY_POLL_ATTEMPTS checks (guest bootstrap phase '${phase:-unknown}'); nothing connected to the guest, and no key was accepted from any other source"
+  utm_monitor_log_error "The guest published no usable endpoint record in $file after $ENDPOINT_POLL_ATTEMPTS checks (guest bootstrap phase '${phase:-unknown}'); nothing connected to the guest, and no address or key was accepted from any other source"
   return 1
 }
 
@@ -238,13 +213,10 @@ cmd_run() {
   valid_identifier "$RUN_ID" || fail "Invalid run id '$RUN_ID': use 1-64 characters of A-Za-z0-9._-"
   require_seconds "$PROVISION_SETTLE_SECONDS" "The provision settle time"
   require_seconds "$GUI_SETTLE_SECONDS" "The pre-GUI settle time"
-  require_seconds "$PROBE_POLL_SECONDS" "The TCP probe poll interval"
-  require_positive_seconds "$PROBE_CONNECT_SECONDS" "The TCP probe connect timeout"
-  if ! utm_require_positive_integer "$PROBE_POLL_ATTEMPTS" "The TCP probe attempt count"; then
+  require_seconds "$ENDPOINT_POLL_SECONDS" "The endpoint poll interval"
+  if ! utm_require_positive_integer "$ENDPOINT_POLL_ATTEMPTS" "The endpoint attempt count"; then
     exit 1
   fi
-  require_seconds "$KEY_POLL_SECONDS" "The host-key poll interval"
-  require_seconds "$IP_POLL_SECONDS" "The address poll interval"
   require_seconds "$STOP_POLL_SECONDS" "The stop poll interval"
   require_positive_seconds "$MONITOR_POLL_SECONDS" "The monitor poll interval"
   require_positive_seconds "$MONITOR_TIMEOUT_SECONDS" "The monitor timeout"
@@ -264,7 +236,16 @@ cmd_run() {
   utm_monitor_say_init "$say_wanted"
   utm_monitor_log "Starting UTM macOS end-to-end run $RUN_ID on branch $BRANCH ($FLAKE_DIR); host log: $RUN_LOG"
   utm_monitor_log "Trust model: UTM, this host, the invoking user and the private per-run shared directory are trusted. The guest host key is accepted only from that share, never from ssh-keyscan or from an address, and every SSH connection pins it with StrictHostKeyChecking=yes. There is no fingerprint prompt."
+  if ! BRIDGE_INTERFACE="$(utm_bridge_select_interface "$BRIDGE_INTERFACE" "$ROUTE_TOOL")"; then
+    utm_monitor_log_error "No host interface could be chosen to bridge the clone's network to, so nothing was cloned, provisioned or typed into a guest, and the template and this host's own network configuration are untouched"
+    exit 1
+  fi
+  utm_monitor_log "Bridged networking: the fresh clone is bridged to the host interface $BRIDGE_INTERFACE before its first boot, and this host's own DNS and network configuration are not changed"
   ensure_fresh_clone || exit 1
+  if ! utm_bridge_configure_clone "$ST_TEST_ID" "$BRIDGE_INTERFACE"; then
+    utm_monitor_log_error "The fresh clone could not be shown to be bridged to $BRIDGE_INTERFACE, so it was never provisioned and no guest keystroke was typed; the template and this host's own network configuration are untouched"
+    exit 1
+  fi
   utm_share_create "$SHARE_ROOT" "$RUN_ID" || exit 1
   utm_share_bind_clone "$ST_TEST_ID" || exit 1
   printf '%s\n' "$RUN_ID" >"$SHARE_DIR/run-id" || exit 1
@@ -284,12 +265,6 @@ cmd_run() {
   fi
   ST_TEST_PROVISION="done"
   save_state
-  GUEST_IP="$(utm_vm_wait_ipv4 "$ST_TEST_ID" "test VM" "$IP_POLL_SECONDS" "$IP_POLL_ATTEMPTS")" || {
-    utm_monitor_log_error "UTM reported no IPv4 address for test VM $ST_TEST_NAME ($ST_TEST_ID); the guest may still be booting. Retry the run, and never weaken SSH host verification to work around a missing address"
-    exit 1
-  }
-  utm_monitor_log "UTM reports the guest endpoint $GUEST_IP"
-  wait_for_guest_ssh_socket || exit 1
   utm_monitor_log "Waiting $GUI_SETTLE_SECONDS seconds once before the first guest keystroke: the guest's desktop cannot be detected from here, so this fixed delay is not evidence that it is ready"
   if [[ "$GUI_SETTLE_SECONDS" -gt 0 ]]; then
     sleep "$GUI_SETTLE_SECONDS"
@@ -299,14 +274,15 @@ cmd_run() {
   utm_guest_open_terminal "$ST_TEST_ID" "$PROVISION_SETTLE_SECONDS" || fail "The guest Terminal could not be opened through UTM's input commands"
   utm_guest_type_command "$ST_TEST_ID" "$command_to_type" "$PROVISION_SETTLE_SECONDS" || fail "The fixed guest bootstrap command could not be typed into the guest"
   utm_monitor_say "Bootstrap script running"
-  wait_for_guest_key || exit 1
+  wait_for_guest_endpoint || exit 1
+  utm_monitor_log "The guest published its endpoint $UTM_GUEST_ADDRESS and its own host public key through $SHARE_DIR; both come from the guest itself, and UTM's address view of a bridged clone is never consulted"
   local known_hosts_dir=""
   known_hosts_dir="$(mktemp -d "$SHARE_ROOT/ssh.XXXXXX")" || fail "Could not create a private directory for the per-run known_hosts"
   chmod 700 "$known_hosts_dir" || exit 1
   MONITOR_KNOWN_HOSTS="$known_hosts_dir/known_hosts"
-  utm_share_write_known_hosts "$known_hosts_dir" "$GUEST_IP" "$GUEST_KEY" || exit 1
+  utm_share_write_known_hosts "$known_hosts_dir" "$UTM_GUEST_ADDRESS" "$UTM_GUEST_KEY" || exit 1
   MONITOR_KEY="$SSH_KEY"
-  MONITOR_TARGET="$GUEST_USER@$GUEST_IP"
+  MONITOR_TARGET="$GUEST_USER@$UTM_GUEST_ADDRESS"
   MONITOR_RUN_ID="$RUN_ID"
   MONITOR_PROBE="$(utm_monitor_probe_command "$guest_share" "/Users/$GUEST_USER/utm-test-runs/$RUN_ID" "$RUN_ID")" || exit 1
   local monitor_rc=0

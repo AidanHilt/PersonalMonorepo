@@ -260,9 +260,10 @@ the VM and does not install it.
 The `nix/scripts` flake drives this host: `utm-macos-test` creates the
 image-less template, clones it and performs the clone's single first boot
 through `utmctl` (auto-login and Remote Login for `test`), and
-`utm-macos-e2e run` writes a fixed bootstrap into a private per-run shared
-directory, types it into the guest's Terminal through UTM's input commands, and
-monitors the run over SSH pinned to the guest host key the share publishes.
+`utm-macos-e2e run` bridges the fresh clone's network to a host interface,
+writes a fixed bootstrap into a private per-run shared directory, types it into
+the guest's Terminal through UTM's input commands, and monitors the run over SSH
+pinned to the guest host key and address the share publishes.
 Nothing in the guest baseline is prepared by hand, and no IPSW is selected or
 supplied. Neither script has been acceptance-tested against macOS 27 and UTM
 5.0.9.

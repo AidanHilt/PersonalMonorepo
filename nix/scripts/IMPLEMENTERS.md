@@ -1359,10 +1359,11 @@ scheduler and the summary. The user-facing contract is
 
 ## The UTM macOS test VM (`utm-macos-*`)
 
-Ten libs and two runnable leaves under `scripts/utm/`: the implementation libs,
-plus the harness libs the two leaves' `test.sh` include (the end-to-end leaf
-keeps extra scenarios in `utm-macos-e2e-share-cases` and
-`utm-macos-e2e-readiness-cases`). The user-facing contract is
+Eleven libs and two runnable leaves under `scripts/utm/`: the implementation
+libs, plus the harness libs the two leaves' `test.sh` include (the end-to-end
+leaf keeps extra scenarios in `utm-macos-e2e-share-cases`,
+`utm-macos-e2e-readiness-cases`, `utm-macos-e2e-bridge-cases` and
+`utm-macos-e2e-endpoint-cases`). The user-facing contract is
 [README.md](README.md#a-throwaway-macos-test-vm)
 and the leaf README beside `utm-macos-test/run.sh`; what matters when changing
 them:
@@ -1370,26 +1371,48 @@ them:
 - **Every lib is `#include`d, never sourced, and nothing in a lib exits.**
   `utm-macos-automation` is one AppleScript snippet per action (tagged in its
   first line, which the fixture `osascript` dispatches on), `utm-macos-test-support`
-  the state file, host facts and ownership checks, `utm-macos-lifecycle` start,
-  IPv4 readback and the bare TCP probe of the guest's sshd socket,
+  the state file, host facts and ownership checks, `utm-macos-lifecycle` the
+  bridged-network configuration of a stopped clone, start and IPv4 readback,
   `utm-macos-guest` first-boot provisioning plus the keystrokes that run the
-  bootstrap, `utm-macos-share` the per-run shared directory, and
-  `utm-macos-monitor` the SSH monitor.
-- **The guest's host key is asked for, not assumed, and never taken from the
-  network.** A socket-activated `sshd` creates its host key only when something
-  connects, so the run opens a bare TCP connection to port 22 on the address UTM
-  reported (`utm_vm_tcp_probe`: scan mode, a bounded connect timeout, a bounded
-  number of attempts) before it types anything. That scan carries no data and
-  authenticates nothing, and the probe tool is an absolute path with
-  `UTM_MACOS_E2E_PROBE` overriding it only so the harness can run without a
-  network. Trust stays where it was: the key is read from the private per-run
-  share and pinned with `StrictHostKeyChecking=yes`. The guest bootstrap polls
-  `/etc/ssh/ssh_host_ed25519_key.pub` for a bounded minute before it reports
-  `failed-no-host-key`, and missing or unreadable must still end in that phase.
+  bootstrap, `utm-macos-share` the per-run shared directory, `utm-macos-endpoint`
+  the records the guest publishes into it, and `utm-macos-monitor` the SSH
+  monitor.
+- **A function whose stdout is captured must print its diagnostics to stderr.**
+  `print_error`, `print_status` and `print_warning` all write to stdout, so a
+  lib function called as `value="$(f ...)"` loses everything it reports unless
+  it appends `>&2` — exactly as `utm_bridge_*`, `utm_vm_wait_ipv4` and
+  `utm_endpoint_read_*` do. A refusal that silently disappears is worse than a
+  wrong exit status, because the run log then blames the caller.
+- **Only the fresh clone is bridged, and only before its first boot.**
+  `utm_bridge_select_interface` takes `--bridge-interface` /
+  `UTM_MACOS_E2E_BRIDGE_INTERFACE` when given, otherwise reads the interface
+  carrying the host's default route (`route -n get default`, with
+  `UTM_MACOS_E2E_ROUTE` pointing the harness at a fixture), and refuses
+  anything that is not a plausible non-loopback interface name before a clone
+  exists. `utm_bridge_configure_clone` then requires the clone to be stopped,
+  requires exactly one network interface by UTM's own readback, sets bridged
+  mode plus the host interface, writes the configuration back, and requires the
+  readback to agree. The template, the host's DNS and the host's own network
+  configuration are never touched.
+- **The guest's host key is asked for by the guest itself, and never taken from
+  the network.** UTM has been observed to keep reporting a stale shared-network
+  address for a clone that is really on the bridged network, so UTM's address
+  view is not used on this path at all. The fixed bootstrap opens one bare TCP
+  connection to `127.0.0.1:22` (`/dev/tcp`, bounded, no data) which is what asks
+  a socket-activated `sshd` to create its host key; it then waits boundedly for
+  both `/etc/ssh/ssh_host_ed25519_key.pub` and a usable IPv4 address on the
+  guest's own default-route interface, and publishes them as one record through
+  the share by temporary file and rename. That record carries the share's
+  two-line run marker, so a stale or foreign one is refused, and the reader
+  rejects missing, malformed, loopback, link-local, unspecified and reserved
+  addresses outright. Trust stays where it was: the key comes from the private
+  per-run share and is pinned with `StrictHostKeyChecking=yes`. Missing or
+  unreadable must still end in `failed-sshd-trigger`, `failed-no-host-key` or
+  `failed-no-guest-address`, never in a partial record.
 - **The wait before the guest's GUI is one fixed delay, not a readiness test.**
-  `UTM_MACOS_E2E_GUI_SETTLE_SECONDS` (default 60) is slept once, after the probe
-  and before the first keystroke, and the log line says it is not evidence that
-  the desktop is ready; the per-action settle
+  `UTM_MACOS_E2E_GUI_SETTLE_SECONDS` (default 60) is slept once, after
+  provisioning and before the first keystroke, and the log line says it is not
+  evidence that the desktop is ready; the per-action settle
   (`UTM_MACOS_E2E_SETTLE_SECONDS`, default 3) is a separate setting and stays in
   force between the GUI actions. Both are whole seconds and validated, and
   neither may grow into a readiness claim without an actual detector.
@@ -1401,6 +1424,15 @@ them:
   fractional poll interval or timeout is refused, not clamped: the previous
   shape, which advanced a counter by the poll interval, could not terminate
   when the interval was zero.
+- **The monitored command's exit status means "it ran", nothing else.**
+  `utm_monitor_probe_command` prints the guest's phases and then the tails of
+  the two logs; each tail tolerates a missing file (`2>/dev/null || true`).
+  Without that, a run whose guest had already reported `failed-installer-fetch`
+  looked like a transport failure until `finish-setup.log` existed, and the
+  monitor waited for hours on a dead run. A connection that really fails still
+  comes back as ssh's own nonzero status, which is the only signal the monitor
+  reads as an error. `utm-macos-e2e-endpoint-cases` replays the generated command
+  under a real shell to keep this true.
 - **Success needs two independent pieces of evidence.** The guest command
   prints `bootstrap=`, `finish=` and `ok=` where `ok=yes` means
   `finish-setup.ok` carries this run's `run=<id>` and `completed=finish-setup`,

@@ -42,6 +42,23 @@ unverified:
 - `utmctl start --provision-password-stdin --provision-auto-login
   --provision-ssh` is likewise unproven, and needs a macOS 27 **guest** image
   as well as a macOS 27 host;
+- bridged networking is configured the same way: the run reads the clone's
+  `configuration`, requires exactly one `network interfaces` entry, sets its
+  `mode` to `bridged` and its `host interface` to the chosen host interface,
+  writes it back with `update configuration`, and verifies both by reading the
+  configuration again. Whether a real UTM accepts that write on a stopped
+  clone, and whether it reports `host interface` for a `shared` interface at
+  all (the readback tolerates a missing value), are mock-only claims. What the
+  mock does prove is the surrounding discipline: the interface comes from the
+  host's default route or an explicit override, a loopback or unreadable route
+  is refused before anything is cloned, exactly one network interface is
+  required, and a readback that disagrees stops the run before the guest boots;
+- the address the guest publishes is the one its own default route gives it,
+  read with `route -n get default` and `ifconfig` inside the guest. That is
+  ordinary macOS tooling, but no real guest has been asked for it. UTM's own
+  `query ip` is deliberately not part of the path: on this host it kept
+  reporting a stale shared-network address (`192.168.64.34`) for clones that
+  had in fact taken a bridged address from the Wi-Fi network;
 - whether the guest's GUI Terminal is reachable at all after provisioning (the
   display window has to be open for input to be delivered) is a real-hardware
   question.
@@ -73,14 +90,24 @@ state machine are consistent, not that UTM accepts them.
    The first real run left exactly such an orphan — UTM had created a stopped
    `utm-macos-test` that the state never recorded. It stays there until someone
    removes it in UTM; the installed template is not the thing to delete.
-3. `utm-macos-e2e run` verifies the SSH key it may offer, then does the clone's
-   single first boot through `utmctl start --provision-username test
-   --provision-password-stdin --provision-auto-login --provision-ssh`. The
-   password is read once with no echo, passed on stdin only, and never stored,
-   logged or passed in argv. Provisioning is what creates the `test` user (the
-   host's `machine-config.username`), enables auto-login and turns Remote Login
-   on, so no part of the guest baseline is prepared by hand and a failed
-   provisioning is never retried — the clone is destroyed instead.
+3. `utm-macos-e2e run` chooses the host interface to bridge the clone to — the
+   interface carrying the host's default route, or `--bridge-interface` — and
+   refuses before anything is cloned if it cannot be read or is loopback. It
+   then verifies the SSH key it may offer, and, while the fresh clone is still
+   stopped, sets that clone's one network interface to bridged mode on that
+   interface through UTM's AppleScript dictionary and requires UTM's own
+   readback to agree; a configuration it does not understand, or a readback
+   that disagrees, stops the run before the guest boots. Only the clone is
+   changed: the template, this host's DNS and this host's own network
+   configuration are never touched, and there is no host-side network setup.
+   Then comes the clone's single first boot through `utmctl start
+   --provision-username test --provision-password-stdin --provision-auto-login
+   --provision-ssh`. The password is read once with no echo, passed on stdin
+   only, and never stored, logged or passed in argv. Provisioning is what
+   creates the `test` user (the host's `machine-config.username`), enables
+   auto-login and turns Remote Login on, so no part of the guest baseline is
+   prepared by hand and a failed provisioning is never retried — the clone is
+   destroyed instead.
 4. `run` creates a private per-run shared directory (`0700`) under a root that
    must not resolve inside `$HOME` or inside the checkout the run was started
    from, writes the fixed guest bootstrap and this repository's two admin public
@@ -95,27 +122,39 @@ state machine are consistent, not that UTM accepts them.
    directory, it must exist, it must not be a symlink at the share's leaf, and it
    must resolve to that same private, invoking-user-owned directory, or the run
    stops before the guest boots.
-5. `run` activates UTM for the VM's display window and types exactly
-   `bash '<share>/bootstrap.sh'` into the guest's Terminal with UTM's input
-   commands. The bootstrap installs the two public keys into the `test` user's
-   `authorized_keys`, publishes the guest's **own** ssh-ed25519 host public key
-   back through the share (atomic `tmp` plus rename, carrying this run's id and
-   clone id as a marker), fetches `darwin-install.sh` for the branch under test,
-   and runs it with `DARWIN_INSTALL_UTM_RUN_ID` set. It never carries a private
-   key, a password or a token.
-6. `run` reads that host key from the share, refuses anything stale, malformed,
-   symlinked or not ssh-ed25519, writes a per-run `known_hosts` with that one
-   key against the exact IPv4 address UTM reported, and monitors over SSH with
-   `StrictHostKeyChecking=yes`, `GlobalKnownHostsFile=/dev/null`,
-   `UpdateHostKeys=no`, `BatchMode=yes` and no password or keyboard-interactive
-   authentication. There is no `ssh-keyscan`, no fingerprint prompt and no
-   fallback to an address or a key from anywhere else.
+5. `run` waits 60 seconds once — a fixed delay that says nothing about whether
+   the guest's desktop is ready — then activates UTM for the VM's display window
+   and types exactly `bash '<share>/bootstrap.sh'` into the guest's Terminal
+   with UTM's input commands. The bootstrap installs the two public keys into
+   the `test` user's `authorized_keys`, opens one bare TCP connection to its own
+   `127.0.0.1:22` (bounded, no data) which is what asks a socket-activated
+   `sshd` to create its host key, waits boundedly for that key and for a usable
+   IPv4 address on the guest's own default-route interface, publishes both as
+   one record back through the share (atomic `tmp` plus rename, carrying this
+   run's id and clone id as a marker), fetches `darwin-install.sh` for the
+   branch under test, and runs it with `DARWIN_INSTALL_UTM_RUN_ID` set. It never
+   carries a private key, a password or a token.
+6. `run` reads that record from the share, refuses anything stale, malformed,
+   symlinked, not ssh-ed25519, loopback, link-local or otherwise unusable,
+   writes a per-run `known_hosts` with that one key against the address the
+   guest published, and monitors over SSH with `StrictHostKeyChecking=yes`,
+   `GlobalKnownHostsFile=/dev/null`, `UpdateHostKeys=no`, `BatchMode=yes` and no
+   password or keyboard-interactive authentication. There is no `ssh-keyscan`,
+   no fingerprint prompt and no fallback to an address or a key from anywhere
+   else. UTM's own `query ip` view is not consulted on this path: it has been
+   observed to keep reporting a stale shared-network address for a clone that
+   is really on the bridged network.
 7. Every failure — a missing share, a share association that cannot be
-   verified, a guest that never starts the bootstrap, an unpublished or
-   unusable host key, a bootstrap phase that starts with `failed-`, a finish
-   phase of `setup-failed`, SSH that never answers, or the deadline — is
-   reported as a failure. Monitoring is bounded by a wall-clock deadline that
-   also covers time spent inside `ssh`, so a run always ends.
+   verified, a clone whose network cannot be bridged and read back, a guest
+   that never starts the bootstrap, an unpublished or unusable endpoint record,
+   a bootstrap phase that starts with `failed-`, a finish phase of
+   `setup-failed`, SSH that never answers, or the deadline — is reported as a
+   failure. Monitoring is bounded by a wall-clock deadline that also covers
+   time spent inside `ssh`, so a run always ends. Each poll's remote command
+   prints the guest's phases and then whatever logs exist, so a missing
+   `finish-setup.log` never hides a phase the guest has already reported: a run
+   that failed at `failed-installer-fetch` is reported at once rather than
+   waited on for hours, while a connection that really fails is still an error.
 
 ## The interactive finish step
 
@@ -204,6 +243,17 @@ readback through an aliased ancestor and through doubled and trailing
 separators, and as another existing directory, a symlink leaf and a path that is
 not there, checking that each refusal happens before the guest boots with
 nothing removed; it also drives a share root that aliases or `..`-escapes into
-`$HOME` and into a repository checkout. `finish-setup`'s own `--no-reboot`
+`$HOME` and into a repository checkout. Bridged networking is covered from both
+sides: an explicit interface with the default route never consulted, the
+default-route interface itself, a loopback route, a missing route tool, an
+unreadable route, a route that names no interface, an implausible interface
+name, two and zero network interfaces, a refused configuration update, and a
+readback that disagrees on mode and on interface. The endpoint record is
+covered as stale, malformed, loopback, link-local, unspecified, addressless,
+symlinked and half-written, together with the generated guest bootstrap's own
+ordering, and the monitor's remote command is extracted from the recorded SSH
+call and replayed by a real shell against fixture directories — with no
+`finish-setup.log` at all — so a phase the guest already reported cannot be
+mistaken for a transport failure. `finish-setup`'s own `--no-reboot`
 behaviour, and the unchanged default reboot prompt, are covered by the
 `nix/scripts` flake's `finish-setup-test` harness.

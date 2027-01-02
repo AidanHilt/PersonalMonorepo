@@ -210,6 +210,48 @@ on run argv
 end run
 APPLESCRIPT
     ;;
+  query-network)
+    cat <<'APPLESCRIPT'
+-- utm-macos-test:query-network
+on run argv
+  set targetId to item 1 of argv
+  tell application "UTM"
+    set cfg to configuration of (first virtual machine whose id is targetId)
+    set nets to (network interfaces of cfg)
+  end tell
+  set out to ""
+  repeat with nic in nets
+    set nicMode to (mode of nic as text)
+    set nicHost to ""
+    try
+      set nicHost to (host interface of nic as text)
+    end try
+    set out to out & nicMode & tab & nicHost & linefeed
+  end repeat
+  return out
+end run
+APPLESCRIPT
+    ;;
+  set-bridge)
+    cat <<'APPLESCRIPT'
+-- utm-macos-test:set-bridge
+on run argv
+  set targetId to item 1 of argv
+  set ifaceName to item 2 of argv
+  tell application "UTM"
+    set vm to (first virtual machine whose id is targetId)
+    set cfg to configuration of vm
+    set nets to (network interfaces of cfg)
+    if (count of nets) is not 1 then error "virtual machine " & targetId & " has " & ((count of nets) as text) & " network interfaces, and this workflow configures exactly one" number 1741
+    set nic to item 1 of nets
+    set mode of nic to bridged
+    set host interface of nic to ifaceName
+    set item 1 of network interfaces of cfg to nic
+    update configuration of vm with cfg
+  end tell
+end run
+APPLESCRIPT
+    ;;
   stop)
     cat <<'APPLESCRIPT'
 -- utm-macos-test:stop

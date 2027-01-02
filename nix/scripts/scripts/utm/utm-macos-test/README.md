@@ -79,8 +79,10 @@ Defaults: template name `utm-macos-template`, test VM name `utm-macos-test`,
   nothing else**, so a caller can capture it directly. IPv6 addresses are
   ignored. It refuses to query a VM UTM does not report as `started`, and
   reports either "no address yet" or "this UTM cannot be queried" — never a
-  guessed address, and never by weakening SSH host verification. This is the
-  interface the orchestration in `utm-macos-e2e` uses.
+  guessed address, and never by weakening SSH host verification. `utm-macos-e2e`
+  deliberately does **not** use it: a bridged clone is known to have reported a
+  stale shared-network address here, so that run waits for the address the
+  guest publishes itself.
 - **`destroy`** deletes the disposable test VM only.
 - **`recreate`** validates the template, then deletes the test VM (stopping it
   first if needed) and clones a fresh one, under a single confirmation. The
@@ -152,28 +154,31 @@ deletes anything.
 ## What the guest does after the first boot
 
 `provision-vm` only boots the clone. Everything after that is `utm-macos-e2e`:
-it registers a private per-run shared directory with the clone, waits for UTM
-to report the clone's address, opens a bare TCP connection to port 22 on that
-address, waits 60 seconds once, types a fixed bootstrap into the guest's GUI
-Terminal through UTM's input commands, and monitors the run over SSH that
-trusts only the guest's own host public key read back through that share.
+it bridges the clone's one network interface to a host interface before that
+first boot, registers a private per-run shared directory with the clone, waits
+60 seconds once, types a fixed bootstrap into the guest's GUI Terminal through
+UTM's input commands, and monitors the run over SSH that trusts only the guest's
+own host public key and the address the guest published through that share.
 
-The TCP connection is not SSH and is not a readiness test. A socket-activated
-`sshd` only creates its host key when something connects, so that one scan —
-no data sent, nothing authenticated, no banner read — is what asks for the key;
-no address, banner or key is trusted from it. A port that never accepts is
-reported after a bounded number of attempts and the run stops before typing
-anything, because SSH could only fail from there. The 60-second wait that
-follows is a fixed delay, logged as one: the guest's desktop cannot be detected
-from the host, so it is not evidence that the desktop, or anything else in the
-guest, is ready. The shorter settle between the individual GUI actions
-(3 seconds) is a separate setting and is unchanged.
+The bootstrap is what asks the guest's own `sshd` for its host key: it opens one
+bare TCP connection to `127.0.0.1:22` — no data sent, nothing authenticated, no
+banner read — because a socket-activated `sshd` only creates its host key when
+something connects. Doing it from inside the guest is deliberate: this host
+never needs the guest's address in advance, and UTM's own address view for a
+bridged clone has been observed to stay on a stale shared-network address. The
+60-second wait that follows is a fixed delay, logged as one: the guest's desktop
+cannot be detected from the host, so it is not evidence that the desktop, or
+anything else in the guest, is ready. The shorter settle between the individual
+GUI actions (3 seconds) is a separate setting and is unchanged.
 
-The guest's own side of that handshake is bounded too: the bootstrap polls
-`/etc/ssh/ssh_host_ed25519_key.pub` for a minute before it writes
-`failed-no-host-key`, so a key that appears a moment after the keystrokes is
-still published through the share, while a missing or unreadable key still
-fails the run explicitly.
+The guest's own side of that handshake is bounded too: the localhost connection
+is attempted for a bounded minute before it writes `failed-sshd-trigger`, and
+the bootstrap then polls `/etc/ssh/ssh_host_ed25519_key.pub` and its own default
+route's address for a bounded minute before it writes `failed-no-host-key` or
+`failed-no-guest-address`. It publishes the two together, atomically, so a key
+that appears a moment after the keystrokes is still published through the
+share, while a missing key or an address that is loopback, link-local or
+malformed still fails the run explicitly.
 
 The share is created and registered by its **physical** path: repeated and
 trailing separators and `.` and `..` components are collapsed and symlinked

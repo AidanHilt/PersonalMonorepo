@@ -1,13 +1,18 @@
 # Simulates the guest's side of one input event: publishing, or refusing to
-# publish, its ssh-ed25519 host public key through the per-run shared
-# directory. FAKE_UTM_GUEST_MODE selects the behaviour; 'delayed' publishes only
-# from FAKE_UTM_GUEST_DELAY_EVENTS input events onward, counted in
+# publish, the one endpoint record that carries its address and its ssh-ed25519
+# host public key through the per-run shared directory. FAKE_UTM_GUEST_ADDRESS_FILE
+# holds the address it claims. FAKE_UTM_GUEST_MODE selects the behaviour; 'delayed'
+# publishes only from FAKE_UTM_GUEST_DELAY_EVENTS input events onward, counted in
 # FAKE_UTM_GUEST_COUNTER_FILE.
 set -o pipefail
 
 share="${1:-}"
 mode="${FAKE_UTM_GUEST_MODE:-write}"
 key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIImw5CsGmsR1WTunv5bvNcozmoUSgJf76RMvy6SZtA2R aidan@hyperion"
+address="192.168.64.2"
+if [[ -n "${FAKE_UTM_GUEST_ADDRESS_FILE:-}" && -s "${FAKE_UTM_GUEST_ADDRESS_FILE}" ]]; then
+  IFS= read -r address <"${FAKE_UTM_GUEST_ADDRESS_FILE}"
+fi
 
 if [[ -z "$share" || ! -d "$share" ]]; then
   printf 'fixture guest: no shared directory\n' >&2
@@ -15,14 +20,15 @@ if [[ -z "$share" || ! -d "$share" ]]; then
 fi
 
 publish() {
-  if [[ -f "$share/guest-host-key.out" ]]; then
+  if [[ -f "$share/guest-endpoint.out" ]]; then
     exit 0
   fi
   {
     cat "$share/run-marker" || exit 1
+    printf 'address=%s\n' "$address"
     printf '%s\n' "$key"
-  } >"$share/guest-host-key.tmp" || exit 1
-  mv -f "$share/guest-host-key.tmp" "$share/guest-host-key.out" || exit 1
+  } >"$share/guest-endpoint.tmp" || exit 1
+  mv -f "$share/guest-endpoint.tmp" "$share/guest-endpoint.out" || exit 1
 }
 
 count=0
@@ -49,28 +55,52 @@ delayed)
   publish
   ;;
 stale)
-  printf 'run_id=some-other-run\nclone=stale-clone\n%s\n' "$key" >"$share/guest-host-key.out"
+  printf 'run_id=some-other-run\nclone=stale-clone\naddress=%s\n%s\n' "$address" "$key" >"$share/guest-endpoint.out"
   ;;
 badkey)
   {
     cat "$share/run-marker" || exit 1
+    printf 'address=%s\n' "$address"
     printf 'ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ fixture\n'
-  } >"$share/guest-host-key.out"
+  } >"$share/guest-endpoint.out"
+  ;;
+no-address)
+  {
+    cat "$share/run-marker" || exit 1
+    printf '%s\n' "$key"
+  } >"$share/guest-endpoint.out"
+  ;;
+loopback)
+  address=127.0.0.1
+  publish
+  ;;
+link-local)
+  address=169.254.10.5
+  publish
+  ;;
+unspecified)
+  address=0.0.0.0
+  publish
+  ;;
+malformed)
+  address=192.168.64
+  publish
   ;;
 partial)
   {
     cat "$share/run-marker" || exit 1
+    printf 'address=%s\n' "$address"
     printf '%s\n' "$key"
-  } >"$share/guest-host-key.tmp"
+  } >"$share/guest-endpoint.tmp"
   ;;
 failed-phase)
   printf 'failed-installer-fetch\n' >"$share/bootstrap.phase"
   ;;
 symlink)
-  if [[ -e "$share/guest-host-key.out" || -L "$share/guest-host-key.out" ]]; then
+  if [[ -e "$share/guest-endpoint.out" || -L "$share/guest-endpoint.out" ]]; then
     exit 0
   fi
-  ln -s /etc/hosts "$share/guest-host-key.out"
+  ln -s /etc/hosts "$share/guest-endpoint.out"
   ;;
 none) ;;
 *)

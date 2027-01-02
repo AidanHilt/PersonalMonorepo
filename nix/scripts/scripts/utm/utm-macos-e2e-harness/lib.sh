@@ -10,7 +10,8 @@ E2E_LOG="${E2E_LOG:-}"
 E2E_SCRIPT_LOG="${E2E_SCRIPT_LOG:-}"
 E2E_VMS="${E2E_VMS:-}"
 E2E_COUNTER="${E2E_COUNTER:-}"
-E2E_IP="${E2E_IP:-}"
+E2E_NETWORKS="${E2E_NETWORKS:-}"
+E2E_GUEST_ADDRESS="${E2E_GUEST_ADDRESS:-}"
 E2E_SHARES="${E2E_SHARES:-}"
 E2E_STDIN="${E2E_STDIN:-}"
 E2E_SAY_LOG="${E2E_SAY_LOG:-}"
@@ -19,7 +20,6 @@ E2E_SSH_LAST="${E2E_SSH_LAST:-}"
 E2E_STATE_DIR="${E2E_STATE_DIR:-}"
 E2E_STATE_FILE="${E2E_STATE_FILE:-}"
 E2E_SHARE_ROOT="${E2E_SHARE_ROOT:-}"
-E2E_PROBE_COUNTER="${E2E_PROBE_COUNTER:-}"
 E2E_GUEST_COUNTER="${E2E_GUEST_COUNTER:-}"
 E2E_TIMEOUT="${E2E_TIMEOUT:-}"
 E2E_RUN_LIMIT_SECONDS="${E2E_RUN_LIMIT_SECONDS:-60}"
@@ -210,6 +210,20 @@ e2e_known_hosts_dir() {
   printf '%s' "$found"
 }
 
+# The last argument the fixture ssh was given, which is the remote command the
+# monitor sends. A remote command may span several lines, so lines that are not
+# their own ARG line continue the argument above them.
+#shellcheck disable=SC2329
+e2e_last_ssh_arg() {
+  awk '
+    /^ACTION / { inssh = ($0 == "ACTION ssh"); pending = ""; next }
+    !inssh { next }
+    /^ARG / { if (pending != "") last = pending; pending = substr($0, 5); next }
+    { pending = pending "\n" $0 }
+    END { if (pending != "") last = pending; print last }
+  ' "$E2E_LOG"
+}
+
 # The physical form of a directory, for asserting what a run registered.
 #shellcheck disable=SC2329
 e2e_physical_path() {
@@ -276,6 +290,7 @@ e2e_clone_refused() {
   e2e_assert_no_action delete "$label: nothing is deleted"
   e2e_assert_no_action utmctl-start "$label: nothing is provisioned"
   e2e_assert_no_action set-share "$label: nothing is shared"
+  e2e_assert_no_action set-bridge "$label: nothing is bridged"
   if grep -q '^test_id=' "$E2E_STATE_FILE" 2>/dev/null; then
     e2e_fail "$label: a clone was recorded"
   fi
@@ -299,7 +314,8 @@ e2e_init() {
   E2E_SCRIPT_LOG="$E2E_ROOT/scripts.log"
   E2E_VMS="$E2E_ROOT/vms"
   E2E_COUNTER="$E2E_ROOT/counter"
-  E2E_IP="$E2E_ROOT/ip"
+  E2E_NETWORKS="$E2E_ROOT/networks"
+  E2E_GUEST_ADDRESS="$E2E_ROOT/guest-address"
   E2E_SHARES="$E2E_ROOT/shares"
   E2E_STDIN="$E2E_ROOT/utmctl-stdin"
   E2E_SAY_LOG="$E2E_ROOT/say.log"
@@ -308,7 +324,6 @@ e2e_init() {
   E2E_STATE_DIR="$E2E_ROOT/state"
   E2E_STATE_FILE="$E2E_STATE_DIR/state"
   E2E_SHARE_ROOT="$E2E_ROOT/share-root"
-  E2E_PROBE_COUNTER="$E2E_ROOT/probe-counter"
   E2E_GUEST_COUNTER="$E2E_ROOT/guest-counter"
   trap e2e_cleanup EXIT
   mkdir -p "$E2E_STATE_DIR" "$E2E_SHARE_ROOT"
@@ -317,25 +332,20 @@ e2e_init() {
   e2e_stub utmctl "$SCRIPT_SOURCE_DIR/utmctl-mock"
   e2e_stub ssh "$SCRIPT_SOURCE_DIR/ssh-mock"
   e2e_stub say "$SCRIPT_SOURCE_DIR/say-mock"
-  e2e_stub probe "$SCRIPT_SOURCE_DIR/probe-mock"
+  e2e_stub route "$SCRIPT_SOURCE_DIR/route-mock"
   cp -- "$SCRIPT_SOURCE_DIR/guest-mock" "$E2E_ROOT/guest-mock"
   export UTM_MACOS_E2E_OSASCRIPT="$E2E_ROOT/osascript"
   export UTM_MACOS_UTMCTL="$E2E_ROOT/utmctl"
   export UTM_MACOS_E2E_SSH="$E2E_ROOT/ssh"
   export UTM_MACOS_E2E_SAY="$E2E_ROOT/say"
-  export UTM_MACOS_E2E_PROBE="$E2E_ROOT/probe"
+  export UTM_MACOS_E2E_ROUTE="$E2E_ROOT/route"
   export UTM_MACOS_E2E_STATE_DIR="$E2E_STATE_DIR"
   export UTM_MACOS_E2E_SHARE_ROOT="$E2E_SHARE_ROOT"
   export UTM_MACOS_E2E_GUEST_SHARE_ROOT="/Volumes/My Shared Files"
   export UTM_MACOS_E2E_SETTLE_SECONDS=0
   export UTM_MACOS_E2E_GUI_SETTLE_SECONDS=0
-  export UTM_MACOS_E2E_PROBE_POLL_SECONDS=0
-  export UTM_MACOS_E2E_PROBE_POLL_ATTEMPTS=2
-  export UTM_MACOS_E2E_PROBE_CONNECT_SECONDS=1
-  export UTM_MACOS_E2E_KEY_POLL_SECONDS=0
-  export UTM_MACOS_E2E_KEY_POLL_ATTEMPTS=2
-  export UTM_MACOS_E2E_IP_POLL_SECONDS=0
-  export UTM_MACOS_E2E_IP_POLL_ATTEMPTS=2
+  export UTM_MACOS_E2E_ENDPOINT_POLL_SECONDS=0
+  export UTM_MACOS_E2E_ENDPOINT_POLL_ATTEMPTS=2
   export UTM_MACOS_E2E_STOP_POLL_SECONDS=0
   export UTM_MACOS_E2E_STOP_POLL_ATTEMPTS=2
   export UTM_MACOS_E2E_MONITOR_POLL_SECONDS=1
@@ -344,13 +354,13 @@ e2e_init() {
   export FAKE_UTM_SCRIPT_LOG="$E2E_SCRIPT_LOG"
   export FAKE_UTM_VMS_FILE="$E2E_VMS"
   export FAKE_UTM_COUNTER_FILE="$E2E_COUNTER"
-  export FAKE_UTM_IP_SEQUENCE_FILE="$E2E_IP"
+  export FAKE_UTM_NETWORKS_FILE="$E2E_NETWORKS"
+  export FAKE_UTM_GUEST_ADDRESS_FILE="$E2E_GUEST_ADDRESS"
   export FAKE_UTM_SHARES_FILE="$E2E_SHARES"
   export FAKE_UTMCTL_STDIN_FILE="$E2E_STDIN"
   export FAKE_SAY_LOG="$E2E_SAY_LOG"
   export FAKE_SSH_SEQUENCE_FILE="$E2E_SSH_SEQ"
   export FAKE_SSH_LAST_FILE="$E2E_SSH_LAST"
-  export FAKE_UTM_PROBE_COUNTER_FILE="$E2E_PROBE_COUNTER"
   export FAKE_UTM_GUEST_COUNTER_FILE="$E2E_GUEST_COUNTER"
   export FAKE_UTM_GUEST_SCRIPT="$E2E_ROOT/guest-mock"
   export FAKE_UTM_ARCH="arm64"
@@ -362,23 +372,22 @@ e2e_init() {
 
 #shellcheck disable=SC2329
 e2e_fixture() {
-  local vms="$1" state="$2" ssh_records="$3" ip="${4:-192.168.64.2}"
+  local vms="$1" state="$2" ssh_records="$3" address="${4:-192.168.64.2}"
   : >"$E2E_LOG"
   : >"$E2E_SCRIPT_LOG"
   : >"$E2E_VMS"
   : >"$E2E_COUNTER"
-  : >"$E2E_IP"
+  : >"$E2E_NETWORKS"
   : >"$E2E_SHARES"
   : >"$E2E_STDIN"
   : >"$E2E_SAY_LOG"
   : >"$E2E_SSH_SEQ"
-  : >"$E2E_PROBE_COUNTER"
   : >"$E2E_GUEST_COUNTER"
   rm -f "$E2E_SSH_LAST" "$E2E_STATE_FILE"
   rm -rf "${E2E_SHARE_ROOT:?}"/*
   if [[ -n "$vms" ]]; then printf '%s\n' "$vms" >"$E2E_VMS"; fi
   if [[ -n "$state" ]]; then printf '%s\n' "$state" >"$E2E_STATE_FILE"; fi
-  printf '%s\n' "$ip" >"$E2E_IP"
+  printf '%s\n' "$address" >"$E2E_GUEST_ADDRESS"
   local record
   while IFS= read -r record; do
     case "$record" in

@@ -8,6 +8,8 @@ set -uo pipefail
 #include utm-macos-e2e-harness
 #include utm-macos-e2e-share-cases
 #include utm-macos-e2e-readiness-cases
+#include utm-macos-e2e-bridge-cases
+#include utm-macos-e2e-endpoint-cases
 
 readonly E2E_TIMEOUT="${PKG_coreutils}/bin/timeout"
 
@@ -124,7 +126,7 @@ scenario_gates() {
   status="$(e2e_run "$out" "" -- run --branch utm-test --share-root "$HOME/utm-share")"
   e2e_assert_status "$status" 1 "share root inside home"
   e2e_assert_output_contains "$out" "inside your home directory" "share root inside home: the error"
-  e2e_assert_actions $'host-info\nutm-version\nlist-vms\nvm-status\nduplicate\nlist-vms\nvm-status' "share root inside home: nothing shared"
+  e2e_assert_actions $'host-info\nutm-version\nroute\nlist-vms\nvm-status\nduplicate\nlist-vms\nvm-status\nvm-status\nquery-network\nset-bridge\nquery-network' "share root inside home: nothing shared"
 }
 
 scenario_timing_knobs() {
@@ -143,9 +145,9 @@ scenario_timing_knobs() {
   e2e_assert_status "$status" 1 "zero monitor timeout"
   e2e_assert_output_contains "$out" "must be a positive whole number of seconds" "zero monitor timeout: the error"
 
-  status="$(e2e_run "$out" "" UTM_MACOS_E2E_KEY_POLL_SECONDS=soon -- run --branch utm-test)"
-  e2e_assert_status "$status" 1 "non-numeric key poll interval"
-  e2e_assert_output_contains "$out" "must be a whole number of seconds" "non-numeric key poll interval: the error"
+  status="$(e2e_run "$out" "" UTM_MACOS_E2E_ENDPOINT_POLL_SECONDS=soon -- run --branch utm-test)"
+  e2e_assert_status "$status" 1 "non-numeric endpoint poll interval"
+  e2e_assert_output_contains "$out" "must be a whole number of seconds" "non-numeric endpoint poll interval: the error"
 }
 
 scenario_ssh_key_selection() {
@@ -191,11 +193,11 @@ scenario_ssh_key_selection() {
 }
 
 scenario_happy_path() {
-  local out="$E2E_ROOT/happy.out" status share known_hosts pk_mid='PRIVATE' pk_last='KEY' pk_dashes='-----'
+  local out="$E2E_ROOT/happy.out" status share known_hosts
   e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
   status="$(e2e_run "$out" $'GuestPass-77\n' -- run --branch utm-test --run-id run-1 --keep-share)"
   e2e_assert_status "$status" 0 "run"
-  e2e_assert_actions $'host-info\nutm-version\nlist-vms\nvm-status\nduplicate\nlist-vms\nvm-status\nset-share\nquery-share\nutmctl-start\nvm-status\nquery-ip\ntcp-probe\nshow-window\ninput-command-space\ninput-keystroke\ninput-scan-code\ninput-keystroke\ninput-scan-code\nssh\nssh\nssh' "run: the whole sequence in order"
+  e2e_assert_actions $'host-info\nutm-version\nroute\nlist-vms\nvm-status\nduplicate\nlist-vms\nvm-status\nvm-status\nquery-network\nset-bridge\nquery-network\nset-share\nquery-share\nutmctl-start\nvm-status\nshow-window\ninput-command-space\ninput-keystroke\ninput-scan-code\ninput-keystroke\ninput-scan-code\nssh\nssh\nssh' "run: the whole sequence in order"
   e2e_assert_arg "fixture-vm-1" "run: the clone id is the only id driven"
   e2e_assert_no_arg "--ipsw-path" "run: no restore image is ever selected"
   e2e_assert_arg "--provision-password-stdin" "run: the password arrives on stdin"
@@ -206,6 +208,15 @@ scenario_happy_path() {
   e2e_assert_output_contains "$out" "Trust model" "run: the trust assumption is stated"
   e2e_assert_output_lacks "$out" "GuestPass-77" "run: the password is absent from stdout"
   e2e_assert_output_contains "$out" "is the clone's only shared directory" "run: the share readback is exact"
+  e2e_assert_action_records set-bridge $'ACTION set-bridge\nARG fixture-vm-1\nARG en0' "run: the clone's one network interface is bridged to the host's default-route interface"
+  e2e_assert_action_records query-network $'ACTION query-network\nARG fixture-vm-1\n\nACTION query-network\nARG fixture-vm-1' "run: only the clone's network is read, once before it is bridged and once after"
+  e2e_script_has 'set mode of nic to bridged' "run: the clone's network interface is set to bridged mode"
+  e2e_script_has 'set host interface of nic to ifaceName' "run: the bridged network names the chosen host interface"
+  e2e_script_has 'update configuration of vm with cfg' "run: the bridged configuration is written back to the VM"
+  e2e_assert_no_action query-ip "run: UTM's address view is never consulted for a bridged clone"
+  e2e_assert_no_action tcp-probe "run: the host never probes the guest's sshd"
+  e2e_assert_output_contains "$out" "bridged to the host interface en0" "run: the bridged interface is reported"
+  e2e_assert_output_contains "$out" "The guest published its endpoint 192.168.64.2" "run: the address comes from the guest itself"
   e2e_script_has 'set vm to (first virtual machine whose id is targetId)' "run: the share and input snippets address the VM by id"
   e2e_script_has 'update registry vm with {(POSIX file sharePath)}' "run: the share is registered on the VM's registry"
   e2e_script_has 'set shareList to registry of vm' "run: the registry is read back from the VM"
@@ -215,7 +226,6 @@ scenario_happy_path() {
   e2e_script_has 'input scan code of vm codes codeList' "run: scan codes go through the dictionary's own command"
   e2e_assert_action_records input-command-space $'ACTION input-command-space\nARG fixture-vm-1' "run: Command-space is one dedicated action on the clone and nothing else"
   e2e_assert_action_records input-scan-code $'ACTION input-scan-code\nARG fixture-vm-1\nARG 28\nARG 156\n\nACTION input-scan-code\nARG fixture-vm-1\nARG 28\nARG 156' "run: both Returns are pressed and released in one call each"
-  e2e_assert_action_records tcp-probe $'ACTION tcp-probe\nARG -z\nARG -w\nARG 1\nARG 192.168.64.2\nARG 22' "run: the guest endpoint is probed once over bare TCP on port 22"
   e2e_assert_no_arg "91" "run: no raw Left Command scan code is sent"
   e2e_assert_no_arg "57" "run: no raw Space scan code is sent"
   e2e_script_has 'activate' "run: UTM is activated for the guest display"
@@ -234,30 +244,8 @@ scenario_happy_path() {
   e2e_assert_file_contains "$share/bootstrap-command" "bootstrap.sh" "run: the typed command names the fixed bootstrap"
   e2e_assert_file_contains "$share/run-marker" "run_id=run-1" "run: the share carries this run's marker"
   e2e_assert_file_contains "$share/run-marker" "clone=fixture-vm-1" "run: the share is bound to the clone"
-  e2e_assert_file_contains "$share/guest-host-key.out" "ssh-ed25519" "run: the guest published its host key"
-  if ! grep -q -F "keys-installing" "$share/bootstrap.sh" || ! grep -q -F "installer-fetching" "$share/bootstrap.sh"; then
-    e2e_fail "run: the guest bootstrap does not separate key installation from the installer"
-  else
-    local keys_line installer_line
-    keys_line="$(grep -n "keys-installing" "$share/bootstrap.sh" | cut -d: -f1)"
-    installer_line="$(grep -n "installer-fetching" "$share/bootstrap.sh" | cut -d: -f1)"
-    if [[ -z "$keys_line" || -z "$installer_line" || "$keys_line" -ge "$installer_line" ]]; then
-      e2e_fail "run: the guest bootstrap runs the installer before installing the authorized keys"
-    fi
-  fi
-  if grep -q -F "BEGIN OPENSSH $pk_mid $pk_last" "$share/bootstrap.sh"; then
-    e2e_fail "run: the guest bootstrap carries private key material"
-  fi
-  if ! grep -q -F "host_key_checks=" "$share/bootstrap.sh" || ! grep -q -F 'while [ ! -f ' "$share/bootstrap.sh"; then
-    e2e_fail "run: the guest bootstrap does not wait boundedly for the guest's host key"
-  else
-    local wait_line phase_line
-    wait_line="$(grep -n -F "host_key_checks=" "$share/bootstrap.sh" | cut -d: -f1)"
-    phase_line="$(grep -n -F "phase failed-no-host-key" "$share/bootstrap.sh" | cut -d: -f1)"
-    if [[ -z "$wait_line" || -z "$phase_line" || "$wait_line" -ge "$phase_line" ]]; then
-      e2e_fail "run: the guest bootstrap reports a missing host key before waiting for one"
-    fi
-  fi
+  e2e_assert_file_contains "$share/guest-endpoint.out" "address=192.168.64.2" "run: the guest published the address it answers on"
+  e2e_assert_file_contains "$share/guest-endpoint.out" "ssh-ed25519" "run: the guest published its own host key"
   e2e_assert_arg "StrictHostKeyChecking=yes" "run: SSH host keys are strictly checked"
   e2e_assert_no_arg "StrictHostKeyChecking=no" "run: SSH host checking is never disabled"
   e2e_assert_no_arg "ssh-keyscan" "run: ssh-keyscan is never used"
@@ -269,44 +257,6 @@ scenario_happy_path() {
   e2e_assert_file_contains "$E2E_SAY_LOG" "ARG Daniel" "run: the closest Daniel voice is used"
   e2e_assert_output_contains "$out" "carries run=run-1 and completed=finish-setup" "run: the completion marker is reported"
   e2e_assert_output_contains "$out" "succeeded" "run: success is announced"
-}
-
-scenario_share_and_key_failures() {
-  local out="$E2E_ROOT/share.out" status mode
-  e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
-  status="$(e2e_run "$out" $'p\n' FAKE_UTM_SHARE_ECHO="$E2E_ROOT/other" -- run --branch utm-test)"
-  e2e_assert_status "$status" 1 "share association mismatch"
-  e2e_assert_output_contains "$out" "share association cannot be verified" "share association mismatch: the error"
-  e2e_assert_actions $'host-info\nutm-version\nlist-vms\nvm-status\nduplicate\nlist-vms\nvm-status\nset-share\nquery-share' "share association mismatch: nothing boots"
-  if [[ -s "$E2E_STDIN" ]]; then
-    e2e_fail "share association mismatch: a password was read anyway"
-  fi
-
-  for mode in 'stale:refusing a stale record' 'badkey:only accepts ssh-ed25519' 'symlink:is a symbolic link'; do
-    e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
-    status="$(e2e_run "$out" $'p\n' FAKE_UTM_GUEST_MODE="${mode%%:*}" -- run --branch utm-test)"
-    e2e_assert_status "$status" 1 "guest host key: ${mode%%:*}"
-    e2e_assert_output_contains "$out" "${mode#*:}" "guest host key: ${mode%%:*}: the refusal"
-    e2e_assert_no_action ssh "guest host key: ${mode%%:*}: nothing connects"
-  done
-
-  e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
-  status="$(e2e_run "$out" $'p\n' FAKE_UTM_GUEST_MODE=partial -- run --branch utm-test)"
-  e2e_assert_status "$status" 1 "guest host key: partial write"
-  e2e_assert_output_contains "$out" "no usable host key" "guest host key: partial write: the timeout"
-  e2e_assert_no_action ssh "guest host key: partial write: nothing connects"
-
-  e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
-  status="$(e2e_run "$out" $'p\n' FAKE_UTM_GUEST_MODE=none -- run --branch utm-test)"
-  e2e_assert_status "$status" 1 "guest host key: none"
-  e2e_assert_output_contains "$out" "never started the fixed bootstrap" "guest host key: none: the share is never used"
-  e2e_assert_output_contains "$out" "no key was accepted from any other source" "guest host key: none: no fallback"
-
-  e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
-  status="$(e2e_run "$out" $'p\n' FAKE_UTM_GUEST_MODE=failed-phase -- run --branch utm-test)"
-  e2e_assert_status "$status" 1 "early bootstrap failure"
-  e2e_assert_output_contains "$out" "stopped at 'failed-installer-fetch'" "early bootstrap failure: the phase is reported"
-  e2e_assert_no_action ssh "early bootstrap failure: nothing connects"
 }
 
 scenario_monitor_outcomes() {
@@ -360,12 +310,12 @@ scenario_recreate_and_status() {
   status="$(e2e_run "$out" $'n\n' -- run --branch utm-test)"
   e2e_assert_status "$status" 1 "recreate refused"
   e2e_assert_output_contains "$out" "Refused; nothing was changed" "recreate refused: the refusal"
-  e2e_assert_actions $'host-info\nutm-version\nlist-vms' "recreate refused: nothing deleted or cloned"
+  e2e_assert_actions $'host-info\nutm-version\nroute\nlist-vms' "recreate refused: nothing deleted or cloned"
 
   e2e_fixture "$VMS_WITH_TEST" "$STATE_WITH_TEST" "$SSH_OK"
   status="$(e2e_run "$out" $'y\np\n' -- run --branch utm-test --run-id run-2)"
   e2e_assert_status "$status" 0 "recreate accepted"
-  e2e_assert_actions $'host-info\nutm-version\nlist-vms\nvm-status\nstop\nvm-status\ndelete\nlist-vms\nlist-vms\nvm-status\nduplicate\nlist-vms\nvm-status\nset-share\nquery-share\nutmctl-start\nvm-status\nquery-ip\ntcp-probe\nshow-window\ninput-command-space\ninput-keystroke\ninput-scan-code\ninput-keystroke\ninput-scan-code\nssh\nssh\nssh' "recreate accepted: one fresh clone is provisioned"
+  e2e_assert_actions $'host-info\nutm-version\nroute\nlist-vms\nvm-status\nstop\nvm-status\ndelete\nlist-vms\nlist-vms\nvm-status\nduplicate\nlist-vms\nvm-status\nvm-status\nquery-network\nset-bridge\nquery-network\nset-share\nquery-share\nutmctl-start\nvm-status\nshow-window\ninput-command-space\ninput-keystroke\ninput-scan-code\ninput-keystroke\ninput-scan-code\nssh\nssh\nssh' "recreate accepted: one fresh clone is bridged and provisioned"
 
   e2e_fixture "" "$STATE_BASELINE" "$SSH_OK"
   mkdir -p "$E2E_STATE_DIR/runs"
@@ -478,12 +428,16 @@ scenario_gates
 scenario_timing_knobs
 scenario_ssh_key_selection
 scenario_happy_path
-scenario_share_and_key_failures
+scenario_share_association_refused
 scenario_guest_input_and_share_readback
 scenario_command_space_refused
 scenario_share_readback_identity
 scenario_share_root_restrictions
-scenario_probe_and_gui_wait
+scenario_bridge_configuration
+scenario_guest_bootstrap_endpoint
+scenario_endpoint_record_refusals
+scenario_monitor_probe_command
+scenario_provisioning_and_gui_wait
 scenario_monitor_outcomes
 scenario_recreate_and_status
 scenario_clone_identification

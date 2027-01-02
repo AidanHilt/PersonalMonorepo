@@ -1,0 +1,35 @@
+# Stands in for /sbin/route in the end-to-end harness: records argv and answers
+# the default-route lookup from FAKE_UTM_ROUTE_REPLY (a whole reply) or from
+# FAKE_UTM_ROUTE_INTERFACE (an interface name, default en0), fails with
+# FAKE_UTM_ROUTE_STATUS, and answers without an interface line when
+# FAKE_UTM_ROUTE_NO_INTERFACE is set. The harness prepends the interpreter line.
+set -o pipefail
+
+{
+  printf 'ACTION route\n'
+  for arg in "$@"; do
+    printf 'ARG %s\n' "$arg"
+  done
+} >>"$FAKE_UTM_LOG"
+
+if [[ "$#" -ne 3 || "${1:-}" != "-n" || "${2:-}" != "get" || "${3:-}" != "default" ]]; then
+  printf 'fixture route: expected exactly -n get default, got: %s\n' "$*" >&2
+  exit 91
+fi
+
+if [[ -n "${FAKE_UTM_ROUTE_STATUS:-}" ]]; then
+  printf 'route: writing to routing socket: not in table\n' >&2
+  exit "$FAKE_UTM_ROUTE_STATUS"
+fi
+
+if [[ -n "${FAKE_UTM_ROUTE_REPLY:-}" ]]; then
+  printf '%s\n' "$FAKE_UTM_ROUTE_REPLY"
+  exit 0
+fi
+
+printf '%s\n' '   route to: default' 'destination: default' '       mask: default' '    gateway: 192.168.86.1'
+if [[ "${FAKE_UTM_ROUTE_NO_INTERFACE:-}" != "1" ]]; then
+  printf '  interface: %s\n' "${FAKE_UTM_ROUTE_INTERFACE:-en0}"
+fi
+printf '%s\n' '      flags: <UP,GATEWAY,DONE,STATIC,PRCLONING,GLOBAL>'
+exit 0
