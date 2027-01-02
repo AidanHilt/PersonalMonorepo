@@ -28,7 +28,11 @@ step, because UTM's `duplicate` returns no reference to the new VM and the
 AppleScript read one anyway. The clone step now identifies its clone from UTM's
 inventory (see the second step under
 [What the run does, in order](#what-the-run-does-in-order)), and that correction
-has not been re-tested on real hardware. Still unverified:
+has not been re-tested on real hardware. The per-run share's registration is
+read back and compared by physical path, which the mock proves for aliased,
+doubled-separator and trailing-separator replies; the `/var` → `/private/var`
+alias a real host returns is reproduced with a symlinked ancestor. Still
+unverified:
 
 - the clone step, registry-backed directory sharing, `input … keystroke` and
   `input … scan code` are written against UTM 5.0.9's documented dictionary and
@@ -77,13 +81,20 @@ state machine are consistent, not that UTM accepts them.
    host's `machine-config.username`), enables auto-login and turns Remote Login
    on, so no part of the guest baseline is prepared by hand and a failed
    provisioning is never retried — the clone is destroyed instead.
-4. `run` creates a private per-run shared directory (`0700`, under a root that
-   must not be inside `$HOME`), writes the fixed guest bootstrap and this
-   repository's two admin public keys (`aidan@hyperion`,
-   `aidan@big-boi-desktop`) into it, and registers it as the clone's **only**
-   shared directory through the virtual machine's registry. The readback must
-   show
-   exactly that one path or the run stops before the guest boots.
+4. `run` creates a private per-run shared directory (`0700`) under a root that
+   must not resolve inside `$HOME` or inside the checkout the run was started
+   from, writes the fixed guest bootstrap and this repository's two admin public
+   keys (`aidan@hyperion`, `aidan@big-boi-desktop`) into it, and registers it as
+   the clone's **only** shared directory through the virtual machine's registry.
+   Root and share are prepared by their physical paths, so repeated and trailing
+   separators and `.`/`..` components are collapsed and symlinked ancestors
+   resolved before anything is created. UTM reads the registry back as file
+   objects whose POSIX paths come back through `/private` and with a trailing
+   separator; the run canonicalizes that entry and compares it to the directory
+   it created as one filesystem identity. The readback must name exactly one
+   directory, it must exist, it must not be a symlink at the share's leaf, and it
+   must resolve to that same private, invoking-user-owned directory, or the run
+   stops before the guest boots.
 5. `run` activates UTM for the VM's display window and types exactly
    `bash '<share>/bootstrap.sh'` into the guest's Terminal with UTM's input
    commands. The bootstrap installs the two public keys into the `test` user's
@@ -165,8 +176,9 @@ failure or `--keep-share` keeps them for diagnosis, and `utm-macos-e2e cleanup
 `ssh.XXXXXX` known_hosts directory (which must carry its single pinned entry)
 directly under the workflow's own root, after checking ownership, private mode
 and name shape, and it refuses — with nothing removed — anything else,
-including a directory the user happens to own. Removing something already gone
-is a no-op.
+including a directory the user happens to own. Containment is decided on
+physical paths, so a root or a directory named through an alias is still treated
+as the directory it really is. Removing something already gone is a no-op.
 
 ## What the checks cover
 
@@ -187,6 +199,11 @@ installed wrapper — then runs, without network or VM:
 
 Everything host-side is covered by the `nix/scripts` flake instead:
 `utm-macos-test-test` and `utm-macos-e2e-test`, both mocked, both part of that
-flake's `agent-validate` aggregate. `finish-setup`'s own `--no-reboot`
+flake's `agent-validate` aggregate. The end-to-end harness replays the share
+readback through an aliased ancestor and through doubled and trailing
+separators, and as another existing directory, a symlink leaf and a path that is
+not there, checking that each refusal happens before the guest boots with
+nothing removed; it also drives a share root that aliases or `..`-escapes into
+`$HOME` and into a repository checkout. `finish-setup`'s own `--no-reboot`
 behaviour, and the unchanged default reboot prompt, are covered by the
 `nix/scripts` flake's `finish-setup-test` harness.

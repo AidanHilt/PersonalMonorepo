@@ -155,7 +155,23 @@ deletes anything.
 it registers a private per-run shared directory with the clone, types a fixed
 bootstrap into the guest's GUI Terminal through UTM's input commands, and
 monitors the run over SSH that trusts only the guest's own host public key read
-back through that share. The guest side of the install is
+back through that share.
+
+The share is created and registered by its **physical** path: repeated and
+trailing separators and `.` and `..` components are collapsed and symlinked
+ancestors resolved before anything is created, and the directory UTM reads back
+is compared to the one this run created as a filesystem identity rather than as
+a string. macOS reports POSIX paths through `/private` and adds a trailing
+separator — `/var/folders/...` reads back as `/private/var/folders/.../` — which
+is an alias of the same directory, not a mismatch. Before the guest is booted
+the readback must name exactly one directory, that entry must exist, it must not
+be a symlink at the share's own leaf, it must resolve to the per-run directory,
+and that directory must still be the private one the invoking user owns. A
+share root is refused when it physically resolves inside your home directory or
+inside the checkout the run was started from, aliases and `..` included, and
+nothing is created there.
+
+The guest side of the install is
 `nix/mono-flake-refactor/darwin-install.sh` plus the `utm-test-finish` wrapper,
 whose `finish-setup.ok` marker is the run's only success evidence; see
 [`docs/UTM-TESTING.md`](../../../mono-flake-refactor/docs/UTM-TESTING.md).
@@ -187,7 +203,9 @@ and `utm-macos-monitor` the strictly verified SSH monitor. They follow UTM
 - `update registry <vm> with {(POSIX file <path>)}`, where the direct object is
   the virtual machine itself — the dictionary has no registry-entry object —
   and `registry of <vm>` to read the shares back as a list of file objects,
-  which `query-share` converts to POSIX paths and returns one per line;
+  which `query-share` converts to POSIX paths and returns one per line. That
+  coercion yields the resolved physical path with a trailing separator, so the
+  share's registration is verified by filesystem identity rather than by string;
 - `input keystroke of <vm> text <text>` and `input scan code of <vm> codes
   <codes>` for the guest's GUI, reached after `activate`;
 - `start`, `query ip`, `stop`, `delete` and `status`.

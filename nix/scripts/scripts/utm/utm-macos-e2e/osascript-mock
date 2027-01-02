@@ -1,7 +1,9 @@
 # Stands in for osascript in the end-to-end harness: fake VMs in
 # FAKE_UTM_VMS_FILE, one recorded share per VM in FAKE_UTM_SHARES_FILE, and a
-# simulated guest (FAKE_UTM_GUEST_SCRIPT) invoked on every input event. The
-# harness prepends the interpreter line, so this file is a body.
+# simulated guest (FAKE_UTM_GUEST_SCRIPT) invoked on every input event.
+# FAKE_UTM_SHARE_SUBST rewrites the path query-share reports, as FROM=TO with
+# @SHARE@ standing for the recorded path. The harness prepends the interpreter
+# line, so this file is a body.
 set -o pipefail
 
 script=""
@@ -183,6 +185,15 @@ query-share)
   fi
   while IFS=$'\t' read -r share_vm share_path; do
     if [[ "$share_vm" == "${argv[0]:-}" ]]; then
+      if [[ -n "${FAKE_UTM_SHARE_SUBST:-}" ]]; then
+        from="${FAKE_UTM_SHARE_SUBST%%=*}"
+        to="${FAKE_UTM_SHARE_SUBST#*=}"
+        from="${from//@SHARE@/"$share_path"}"
+        to="${to//@SHARE@/"$share_path"}"
+        if [[ -n "$from" ]]; then
+          share_path="${share_path//"$from"/"$to"}"
+        fi
+      fi
       printf '%s\n' "$share_path"
     fi
   done <"$FAKE_UTM_SHARES_FILE"

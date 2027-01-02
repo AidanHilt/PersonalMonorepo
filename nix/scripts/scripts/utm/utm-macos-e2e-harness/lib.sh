@@ -21,6 +21,7 @@ E2E_STATE_FILE="${E2E_STATE_FILE:-}"
 E2E_SHARE_ROOT="${E2E_SHARE_ROOT:-}"
 E2E_TIMEOUT="${E2E_TIMEOUT:-}"
 E2E_RUN_LIMIT_SECONDS="${E2E_RUN_LIMIT_SECONDS:-60}"
+E2E_RUN_CWD="${E2E_RUN_CWD:-}"
 SCRIPT_UNDER_TEST="${SCRIPT_UNDER_TEST:-}"
 SCRIPT_SOURCE_DIR="${SCRIPT_SOURCE_DIR:-}"
 
@@ -183,6 +184,24 @@ e2e_known_hosts_dir() {
   printf '%s' "$found"
 }
 
+# The physical form of a directory, for asserting what a run registered.
+#shellcheck disable=SC2329
+e2e_physical_path() {
+  (
+    cd -P -- "$1" >/dev/null 2>&1 || exit 1
+    pwd -P
+  )
+}
+
+# The path the fixture UTM last recorded for a VM's shared directories.
+#shellcheck disable=SC2329
+e2e_registered_share() {
+  local _vm path
+  [[ -f "$E2E_SHARES" ]] || return 1
+  IFS=$'\t' read -r _vm path <"$E2E_SHARES"
+  printf '%s' "$path"
+}
+
 # A directory shaped exactly like the one a run leaves behind: private, named
 # for the workflow, and carrying the two-line marker the run writes.
 #shellcheck disable=SC2329
@@ -249,7 +268,7 @@ e2e_init() {
     exit 1
   fi
   E2E_SCRIPT="${SCRIPT_UNDER_TEST}/bin/utm-macos-e2e"
-  E2E_ROOT="$(mktemp -d)"
+  E2E_ROOT="$(e2e_physical_path "$(mktemp -d)")"
   E2E_LOG="$E2E_ROOT/calls.log"
   E2E_SCRIPT_LOG="$E2E_ROOT/scripts.log"
   E2E_VMS="$E2E_ROOT/vms"
@@ -333,7 +352,8 @@ e2e_fixture() {
 }
 
 # Every run is under a hard wall-clock cap of its own, so a script that never
-# returns fails its scenario here instead of hanging the build.
+# returns fails its scenario here instead of hanging the build. E2E_RUN_CWD
+# sets the directory the leaf is started from.
 #shellcheck disable=SC2329
 e2e_run() {
   local out="$1" input="$2" status=0
@@ -352,7 +372,10 @@ e2e_run() {
   fi
   : >"$E2E_LOG"
   : >"$E2E_SCRIPT_LOG"
-  if printf '%s' "$input" | env ${overrides[@]+"${overrides[@]}"} "$E2E_TIMEOUT" -k 5 "$E2E_RUN_LIMIT_SECONDS" "$E2E_SCRIPT" "$@" >"$out" 2>&1; then
+  if (
+    cd -- "${E2E_RUN_CWD:-$PWD}" || exit 1
+    printf '%s' "$input" | env ${overrides[@]+"${overrides[@]}"} "$E2E_TIMEOUT" -k 5 "$E2E_RUN_LIMIT_SECONDS" "$E2E_SCRIPT" "$@"
+  ) >"$out" 2>&1; then
     status=0
   else
     status=$?

@@ -7,6 +7,8 @@
 #include printing-and-output
 
 SHARE_DIR="${SHARE_DIR:-}"
+SHARE_ROOT="${SHARE_ROOT:-}"
+SHARE_AUTHORIZED_ROOT="${SHARE_AUTHORIZED_ROOT:-}"
 SHARE_RUN_ID="${SHARE_RUN_ID:-}"
 SHARE_GUEST_KEY_FILE="guest-host-key.out"
 SHARE_GUEST_KEY_TMP="guest-host-key.tmp"
@@ -58,29 +60,106 @@ utm_share_require() {
 }
 
 #shellcheck disable=SC2329
-utm_share_root_is_allowed() {
-  local root="$1"
-  case "$root" in
-  "${HOME:-/nonexistent}" | "${HOME:-/nonexistent}"/*)
-    print_error "The shared-directory root '$root' is inside your home directory; the per-run share must never expose a home directory, this repository or private keys, so point it at a temporary directory"
+utm_share_join_path() {
+  local base="$1" comp
+  local -a parts=()
+  IFS='/' read -r -a parts <<<"$2"
+  for comp in ${parts[@]+"${parts[@]}"}; do
+    case "$comp" in
+    '' | .) continue ;;
+    ..)
+      if [[ "$base" != "/" ]]; then
+        base="${base%/*}"
+        if [[ -z "$base" ]]; then
+          base="/"
+        fi
+      fi
+      ;;
+    *) base="${base%/}/$comp" ;;
+    esac
+  done
+  printf '%s' "$base"
+}
+
+# Prints the physical form of `$1`; fails when an existing ancestor cannot be entered.
+#shellcheck disable=SC2329
+utm_share_physical_path() {
+  local path="$1" rest="" physical=""
+  if [[ "$path" != /* ]]; then
     return 1
-    ;;
-  esac
+  fi
+  while [[ ! -e "$path" && ! -L "$path" ]]; do
+    if [[ "$path" == "/" ]]; then
+      return 1
+    fi
+    rest="/${path##*/}$rest"
+    path="${path%/*}"
+    if [[ -z "$path" ]]; then
+      path="/"
+    fi
+  done
+  physical="$(cd -P -- "$path" >/dev/null 2>&1 && pwd -P)" || return 1
+  utm_share_join_path "$physical" "$rest"
+}
+
+# 0 prints the physical form of `$1` when it is an absolute path of plain ASCII.
+#shellcheck disable=SC2329
+utm_share_canonical_path() {
+  local path="$1" physical=""
+  utm_share_path_is_safe "$path" || return 1
+  physical="$(utm_share_physical_path "$path")" || return 1
+  utm_share_path_is_safe "$physical" || return 1
+  printf '%s' "$physical"
+}
+
+#shellcheck disable=SC2329
+utm_share_repository_root() {
+  local dir=""
+  dir="$(utm_share_physical_path "$PWD")" || return 0
+  while [[ "$dir" != "/" ]]; do
+    if [[ -e "$dir/.git" ]]; then
+      printf '%s' "$dir"
+      return 0
+    fi
+    dir="${dir%/*}"
+    if [[ -z "$dir" ]]; then
+      dir="/"
+    fi
+  done
+  return 0
+}
+
+# 0 when `root`, already physical, may host a per-run share.
+#shellcheck disable=SC2329
+utm_share_root_is_allowed() {
+  local root="$1" home="" repo=""
+  if [[ -n "${HOME:-}" ]]; then
+    home="$(utm_share_physical_path "$HOME")" || home="${HOME%/}"
+    home="${home%/}"
+    if [[ -n "$home" ]]; then
+      case "$root" in
+      "$home" | "$home"/*)
+        print_error "The shared-directory root '$root' is inside your home directory; the per-run share must never expose a home directory, this repository or private keys, so point it at a temporary directory"
+        return 1
+        ;;
+      esac
+    fi
+  fi
+  repo="$(utm_share_repository_root)"
+  if [[ -n "$repo" ]]; then
+    case "$root" in
+    "$repo" | "$repo"/*)
+      print_error "The shared-directory root '$root' is inside the repository this workflow was started from ('$repo'); the per-run share must never expose a home directory, this repository or private keys, so point it at a temporary directory"
+      return 1
+      ;;
+    esac
+  fi
   return 0
 }
 
 #shellcheck disable=SC2329
-utm_share_strip_slashes() {
-  local path="$1"
-  while [[ "$path" == */ && "$path" != "/" ]]; do
-    path="${path%/}"
-  done
-  printf '%s' "$path"
-}
-
-#shellcheck disable=SC2329
 utm_share_create() {
-  local root="$1" run_id="$2"
+  local root="$1" run_id="$2" physical=""
   if [[ -z "$root" ]]; then
     print_error "No shared-directory root was given; nothing was created"
     return 1
@@ -89,22 +168,31 @@ utm_share_create() {
     print_error "The shared-directory root '$root' contains characters this workflow will not type into a guest or share; choose a path without spaces"
     return 1
   fi
-  if ! utm_share_root_is_allowed "$root"; then
+  if ! physical="$(utm_share_canonical_path "$root")"; then
+    print_error "The shared-directory root '$root' does not resolve to a directory of plain ASCII path characters, so no per-run share can be created there"
     return 1
   fi
-  mkdir -p -- "$root" || {
-    print_error "Could not create the shared-directory root '$root'"
+  if ! utm_share_root_is_allowed "$physical"; then
+    return 1
+  fi
+  mkdir -p -- "$physical" || {
+    print_error "Could not create the shared-directory root '$physical'"
     return 1
   }
-  if [[ -L "$root" || ! -d "$root" || ! -O "$root" ]]; then
-    print_error "The shared-directory root '$root' is not a directory owned by the invoking user"
+  if [[ -L "$physical" || ! -d "$physical" || ! -O "$physical" ]]; then
+    print_error "The shared-directory root '$physical' is not a directory owned by the invoking user"
     return 1
   fi
-  SHARE_DIR="$(mktemp -d "$root/utm-macos-e2e.XXXXXX")" || {
-    print_error "Could not create a private per-run shared directory under '$root'"
+  SHARE_ROOT="$physical"
+  SHARE_DIR="$(mktemp -d "$physical/utm-macos-e2e.XXXXXX")" || {
+    print_error "Could not create a private per-run shared directory under '$physical'"
     return 1
   }
   chmod 700 "$SHARE_DIR" || return 1
+  if ! SHARE_DIR="$(utm_share_canonical_path "$SHARE_DIR")"; then
+    print_error "The per-run shared directory created under '$physical' does not resolve to a directory of plain ASCII path characters; refusing to share it"
+    return 1
+  fi
   if ! utm_share_require "$SHARE_DIR" "per-run shared directory"; then
     return 1
   fi
@@ -125,7 +213,7 @@ utm_share_bind_clone() {
 
 #shellcheck disable=SC2329
 utm_share_register() {
-  local clone_id="$1" line entries=0 found="false"
+  local clone_id="$1" line entries=0 reported="" physical=""
   print_status "Registering $SHARE_DIR as the only shared directory of $(utm_describe_vm "$clone_id")"
   utm_automation set-share "$clone_id" "$SHARE_DIR" || return 1
   utm_automation query-share "$clone_id" || return 1
@@ -133,16 +221,33 @@ utm_share_register() {
     line="$(utm_trim "$line")"
     [[ -z "$line" ]] && continue
     entries=$((entries + 1))
-    line="${line%/}"
-    if [[ "$line" == "${SHARE_DIR%/}" ]]; then
-      found="true"
-    fi
+    reported="$line"
   done <<<"$UTM_REPLY"
-  if [[ "$entries" -ne 1 || "$found" != "true" ]]; then
-    print_error "UTM reports $entries shared director(ies) for $(utm_describe_vm "$clone_id") and none is exactly $SHARE_DIR; refusing to boot a guest whose share association cannot be verified"
+  if [[ "$entries" -ne 1 ]]; then
+    print_error "UTM reports $entries shared director(ies) for $(utm_describe_vm "$clone_id") where this workflow registers exactly one; refusing to boot a guest whose share association cannot be verified"
     return 1
   fi
-  print_status "Verified that $SHARE_DIR is the clone's only shared directory"
+  if ! utm_share_require "$SHARE_DIR" "per-run shared directory"; then
+    return 1
+  fi
+  reported="${reported%/}"
+  if [[ ! -e "$reported" ]]; then
+    print_error "UTM reports the shared directory '$reported', which does not exist; refusing to boot a guest whose share association cannot be verified"
+    return 1
+  fi
+  if [[ -L "$reported" ]]; then
+    print_error "UTM reports the shared directory '$reported' as a symbolic link; this workflow registers the per-run directory itself, so refusing to boot a guest whose share association cannot be verified"
+    return 1
+  fi
+  if ! physical="$(utm_share_canonical_path "$reported")"; then
+    print_error "UTM reports the shared directory as '$reported', which is not an absolute path of plain ASCII characters that resolves to an existing directory; refusing to boot a guest whose share association cannot be verified"
+    return 1
+  fi
+  if [[ "$physical" != "$SHARE_DIR" ]]; then
+    print_error "UTM reports the shared directory as '$physical', which is not the same physical directory as '$SHARE_DIR'; refusing to boot a guest whose share association cannot be verified"
+    return 1
+  fi
+  print_status "Verified that $SHARE_DIR is the clone's only shared directory, by the physical path UTM reports"
   return 0
 }
 
@@ -252,24 +357,28 @@ utm_share_write_known_hosts() {
   return 0
 }
 
-# 0 when `dir` sits directly under the authorized root, printing nothing.
+# 0 when `dir` sits directly under the authorized root, printing nothing and
+# setting SHARE_AUTHORIZED_ROOT to that root's physical form.
 #shellcheck disable=SC2329
 utm_share_authorized_root() {
   local root="$1" dir="$2" want="" parent=""
-  want="$(utm_share_strip_slashes "$root")"
-  if [[ -z "$want" ]]; then
+  if [[ -z "$root" ]]; then
     print_error "Refusing to remove '$dir': no shared-directory root is configured, so no per-run directory can be shown to belong to this workflow"
     return 1
   fi
-  if [[ -L "$want" || ! -d "$want" ]]; then
-    print_error "Refusing to remove '$dir': the shared-directory root '$want' is not a directory, so containment cannot be shown"
+  if ! want="$(utm_share_canonical_path "$root")"; then
+    print_error "Refusing to remove '$dir': the shared-directory root '$root' is not an existing directory of plain ASCII path characters, so containment cannot be shown"
     return 1
   fi
-  parent="$(dirname -- "$dir")"
+  if ! parent="$(utm_share_physical_path "$(dirname -- "$dir")")"; then
+    print_error "Refusing to remove '$dir': its parent directory does not resolve to an existing directory, so containment cannot be shown"
+    return 1
+  fi
   if [[ "$parent" != "$want" ]]; then
     print_error "Refusing to remove '$dir': it is not directly under the workflow's shared-directory root '$want', and this workflow only ever removes the per-run directories it created there"
     return 1
   fi
+  SHARE_AUTHORIZED_ROOT="$want"
   return 0
 }
 
@@ -371,7 +480,7 @@ utm_share_cleanup() {
     return 1
     ;;
   esac
-  trash="$(utm_share_strip_slashes "$root")/.removing.$$"
+  trash="$SHARE_AUTHORIZED_ROOT/.removing.$$"
   if [[ -e "$trash" || -L "$trash" ]]; then
     print_error "Refusing to remove '$dir': a leftover '$trash' is in the way, so remove that by hand and run this again"
     return 1

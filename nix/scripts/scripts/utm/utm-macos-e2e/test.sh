@@ -5,6 +5,7 @@
 set -uo pipefail
 
 #include utm-macos-e2e-harness
+#include utm-macos-e2e-share-cases
 
 readonly E2E_TIMEOUT="${PKG_coreutils}/bin/timeout"
 
@@ -290,28 +291,6 @@ scenario_share_and_key_failures() {
   e2e_assert_no_action ssh "early bootstrap failure: nothing connects"
 }
 
-scenario_guest_input_and_share_readback() {
-  local out="$E2E_ROOT/readback.out" status
-  e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
-  status="$(e2e_run "$out" $'p\n' FAKE_UTM_SHARE_DROP=1 -- run --branch utm-test)"
-  e2e_assert_status "$status" 1 "registry readback without the share"
-  e2e_assert_output_contains "$out" "0 shared director(ies)" "registry readback without the share: the readback is reported"
-  e2e_assert_actions $'host-info\nutm-version\nlist-vms\nvm-status\nduplicate\nlist-vms\nvm-status\nset-share\nquery-share' "registry readback without the share: nothing boots"
-  if [[ -s "$E2E_STDIN" ]]; then
-    e2e_fail "registry readback without the share: a password was read anyway"
-  fi
-
-  e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
-  status="$(e2e_run "$out" $'p\n' FAKE_UTM_NO_DISPLAY=1 -- run --branch utm-test)"
-  e2e_assert_status "$status" 1 "no guest display available"
-  e2e_assert_output_contains "$out" "UTM automation (show-window) failed" "no guest display available: the automation failure is reported"
-  e2e_assert_output_contains "$out" "no Apple display available" "no guest display available: UTM's own reason is reported"
-  e2e_assert_output_contains "$out" "could not be opened through UTM's input commands" "no guest display available: the run refuses to continue"
-  e2e_assert_no_action input-keystroke "no guest display available: nothing is typed"
-  e2e_assert_no_action input-scan-code "no guest display available: no scan code is sent"
-  e2e_assert_no_action ssh "no guest display available: nothing connects"
-}
-
 scenario_monitor_outcomes() {
   local out="$E2E_ROOT/monitor.out" status started elapsed
   e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_FAIL"
@@ -483,6 +462,8 @@ scenario_ssh_key_selection
 scenario_happy_path
 scenario_share_and_key_failures
 scenario_guest_input_and_share_readback
+scenario_share_readback_identity
+scenario_share_root_restrictions
 scenario_monitor_outcomes
 scenario_recreate_and_status
 scenario_clone_identification
