@@ -92,16 +92,8 @@ delete_managed_test_vm() {
 
 clone_from_template() {
   local template_id="$ST_TEMPLATE_ID" template_name="$ST_TEMPLATE_NAME" id
-  print_status "Cloning $template_name ($template_id) to test VM '$TEST_NAME'"
-  if ! utm_automation duplicate "$template_id" "$TEST_NAME"; then
-    print_error "The test VM was not created; the template $template_name ($template_id) is unchanged"
-    return 1
-  fi
-  id="$(utm_trim "$UTM_REPLY")"
-  if [[ -z "$id" ]]; then
-    print_error "UTM did not report the id of the new VM; refusing to record it as managed"
-    return 1
-  fi
+  utm_clone_template "$template_id" "$template_name" "$TEST_NAME" || return 1
+  id="$UTM_CLONE_ID"
   ST_TEST_NAME="$TEST_NAME"
   ST_TEST_ID="$id"
   ST_TEST_PROVISION="pending"
@@ -176,19 +168,11 @@ cmd_create_vm() {
   load_state
   utm_state_require_baseline || exit 1
   require_automated_host "cloning the installed template"
-  utm_vm_list_load || exit 1
-  utm_verify_managed_vm "$ST_TEMPLATE_ID" "$ST_TEMPLATE_NAME" "template" || exit 1
   if [[ -n "$ST_TEST_ID" ]]; then
+    utm_vm_list_load || exit 1
     utm_verify_managed_vm "$ST_TEST_ID" "$ST_TEST_NAME" "test VM" || exit 1
     fail "Test VM $ST_TEST_NAME ($ST_TEST_ID) is already recorded; run '$(basename "$0") destroy' or '$(basename "$0") recreate' instead of creating a second one"
   fi
-  local existing="" rc=0
-  existing="$(utm_vm_id_by_name "$TEST_NAME")" || rc=$?
-  case "$rc" in
-  0) fail "A UTM virtual machine named '$TEST_NAME' already exists ($existing) but is not recorded in $STATE_FILE; refusing to touch it" ;;
-  2) fail "More than one UTM virtual machine is named '$TEST_NAME'; refusing to guess which one to clone over" ;;
-  esac
-  utm_require_stopped "$ST_TEMPLATE_ID" "template" || exit 1
   clone_from_template
 }
 

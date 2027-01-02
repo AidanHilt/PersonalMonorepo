@@ -121,7 +121,7 @@ scenario_gates() {
   status="$(e2e_run "$out" "" -- run --branch utm-test --share-root "$HOME/utm-share")"
   e2e_assert_status "$status" 1 "share root inside home"
   e2e_assert_output_contains "$out" "inside your home directory" "share root inside home: the error"
-  e2e_assert_actions $'host-info\nutm-version\nlist-vms\nvm-status\nduplicate' "share root inside home: nothing shared"
+  e2e_assert_actions $'host-info\nutm-version\nlist-vms\nvm-status\nduplicate\nlist-vms\nvm-status' "share root inside home: nothing shared"
 }
 
 scenario_timing_knobs() {
@@ -192,7 +192,7 @@ scenario_happy_path() {
   e2e_fixture "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK"
   status="$(e2e_run "$out" $'GuestPass-77\n' -- run --branch utm-test --run-id run-1 --keep-share)"
   e2e_assert_status "$status" 0 "run"
-  e2e_assert_actions $'host-info\nutm-version\nlist-vms\nvm-status\nduplicate\nset-share\nquery-share\nutmctl-start\nvm-status\nquery-ip\nshow-window\ninput-scan-code\ninput-keystroke\ninput-scan-code\ninput-keystroke\ninput-scan-code\nssh\nssh\nssh' "run: the whole sequence in order"
+  e2e_assert_actions $'host-info\nutm-version\nlist-vms\nvm-status\nduplicate\nlist-vms\nvm-status\nset-share\nquery-share\nutmctl-start\nvm-status\nquery-ip\nshow-window\ninput-scan-code\ninput-keystroke\ninput-scan-code\ninput-keystroke\ninput-scan-code\nssh\nssh\nssh' "run: the whole sequence in order"
   e2e_assert_arg "fixture-vm-1" "run: the clone id is the only id driven"
   e2e_assert_no_arg "--ipsw-path" "run: no restore image is ever selected"
   e2e_assert_arg "--provision-password-stdin" "run: the password arrives on stdin"
@@ -258,7 +258,7 @@ scenario_share_and_key_failures() {
   status="$(e2e_run "$out" $'p\n' FAKE_UTM_SHARE_ECHO="$E2E_ROOT/other" -- run --branch utm-test)"
   e2e_assert_status "$status" 1 "share association mismatch"
   e2e_assert_output_contains "$out" "share association cannot be verified" "share association mismatch: the error"
-  e2e_assert_actions $'host-info\nutm-version\nlist-vms\nvm-status\nduplicate\nset-share\nquery-share' "share association mismatch: nothing boots"
+  e2e_assert_actions $'host-info\nutm-version\nlist-vms\nvm-status\nduplicate\nlist-vms\nvm-status\nset-share\nquery-share' "share association mismatch: nothing boots"
   if [[ -s "$E2E_STDIN" ]]; then
     e2e_fail "share association mismatch: a password was read anyway"
   fi
@@ -296,7 +296,7 @@ scenario_guest_input_and_share_readback() {
   status="$(e2e_run "$out" $'p\n' FAKE_UTM_SHARE_DROP=1 -- run --branch utm-test)"
   e2e_assert_status "$status" 1 "registry readback without the share"
   e2e_assert_output_contains "$out" "0 shared director(ies)" "registry readback without the share: the readback is reported"
-  e2e_assert_actions $'host-info\nutm-version\nlist-vms\nvm-status\nduplicate\nset-share\nquery-share' "registry readback without the share: nothing boots"
+  e2e_assert_actions $'host-info\nutm-version\nlist-vms\nvm-status\nduplicate\nlist-vms\nvm-status\nset-share\nquery-share' "registry readback without the share: nothing boots"
   if [[ -s "$E2E_STDIN" ]]; then
     e2e_fail "registry readback without the share: a password was read anyway"
   fi
@@ -368,7 +368,7 @@ scenario_recreate_and_status() {
   e2e_fixture "$VMS_WITH_TEST" "$STATE_WITH_TEST" "$SSH_OK"
   status="$(e2e_run "$out" $'y\np\n' -- run --branch utm-test --run-id run-2)"
   e2e_assert_status "$status" 0 "recreate accepted"
-  e2e_assert_actions $'host-info\nutm-version\nlist-vms\nvm-status\nstop\nvm-status\ndelete\nlist-vms\nlist-vms\nvm-status\nduplicate\nset-share\nquery-share\nutmctl-start\nvm-status\nquery-ip\nshow-window\ninput-scan-code\ninput-keystroke\ninput-scan-code\ninput-keystroke\ninput-scan-code\nssh\nssh\nssh' "recreate accepted: one fresh clone is provisioned"
+  e2e_assert_actions $'host-info\nutm-version\nlist-vms\nvm-status\nstop\nvm-status\ndelete\nlist-vms\nlist-vms\nvm-status\nduplicate\nlist-vms\nvm-status\nset-share\nquery-share\nutmctl-start\nvm-status\nquery-ip\nshow-window\ninput-scan-code\ninput-keystroke\ninput-scan-code\ninput-keystroke\ninput-scan-code\nssh\nssh\nssh' "recreate accepted: one fresh clone is provisioned"
 
   e2e_fixture "" "$STATE_BASELINE" "$SSH_OK"
   mkdir -p "$E2E_STATE_DIR/runs"
@@ -380,6 +380,15 @@ scenario_recreate_and_status() {
   status="$(e2e_run "$out" "" -- status --run-id missing-run)"
   e2e_assert_status "$status" 1 "status of an unknown run"
   e2e_assert_output_contains "$out" "No host log for run" "status of an unknown run: the error"
+}
+
+scenario_clone_identification() {
+  e2e_clone_refused "clone reports nothing" "no new virtual machine named 'utm-macos-test' appeared" "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK" FAKE_UTM_DUPLICATE_IGNORED=1
+  e2e_clone_refused "an unrelated new VM" "no new virtual machine named 'utm-macos-test' appeared" "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK" FAKE_UTM_DUPLICATE_IGNORED=1 FAKE_UTM_DUPLICATE_EXTRA=$'other-2\tunrelated\tstopped'
+  e2e_clone_refused "two candidate clones" "UTM lists 2 new virtual machines named 'utm-macos-test'" "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK" FAKE_UTM_DUPLICATE_EXTRA=$'fixture-vm-9\tutm-macos-test\tstopped'
+  e2e_clone_refused "a running clone" "rather than stopped" "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK" FAKE_UTM_DUPLICATE_STATUS=started
+  e2e_clone_refused "a duplicate that errors after cloning" "whether 'utm-macos-test' was created is unknown" "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK" FAKE_UTM_DUPLICATE_FAIL_AFTER=1
+  e2e_clone_refused "an unreadable inventory after the duplicate" "could not be read back" "$VMS_TEMPLATE" "$STATE_BASELINE" "$SSH_OK" FAKE_UTM_LIST_FAIL_IF_ID=fixture-vm-1
 }
 
 scenario_cleanup() {
@@ -476,6 +485,7 @@ scenario_share_and_key_failures
 scenario_guest_input_and_share_readback
 scenario_monitor_outcomes
 scenario_recreate_and_status
+scenario_clone_identification
 scenario_cleanup
 
 e2e_report

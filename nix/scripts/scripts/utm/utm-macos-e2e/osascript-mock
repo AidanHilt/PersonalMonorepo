@@ -116,6 +116,10 @@ utm-version)
   ;;
 list-vms)
   read_vms
+  if [[ -n "${FAKE_UTM_LIST_FAIL_IF_ID:-}" ]] && vm_index_by_id "$FAKE_UTM_LIST_FAIL_IF_ID" >/dev/null; then
+    printf 'fixture UTM: the virtual machine inventory could not be read\n' >&2
+    exit 1
+  fi
   for line in ${VMS[@]+"${VMS[@]}"}; do
     printf '%s\t%s\n' "$(vm_field "$line" 0)" "$(vm_field "$line" 1)"
   done
@@ -130,14 +134,36 @@ vm-status)
   ;;
 duplicate)
   read_vms
-  vm_index_by_id "${argv[0]:-}" >/dev/null || {
+  index="$(vm_index_by_id "${argv[0]:-}")" || {
     printf 'fixture UTM: no virtual machine with id %s\n' "${argv[0]:-}" >&2
     exit 1
   }
-  id="$(next_id)"
-  VMS+=("$(printf '%s\t%s\t%s' "$id" "${argv[1]}" stopped)")
+  clone_name="${argv[1]:-}"
+  if [[ -n "${FAKE_UTM_DUPLICATE_NAME:-}" ]]; then
+    clone_name="$FAKE_UTM_DUPLICATE_NAME"
+  fi
+  if [[ "${FAKE_UTM_DUPLICATE_IGNORED:-}" != "1" ]]; then
+    id="${FAKE_UTM_DUPLICATE_ID:-}"
+    if [[ -z "$id" ]]; then
+      id="$(next_id)"
+    fi
+    VMS+=("$(printf '%s\t%s\t%s' "$id" "$clone_name" "${FAKE_UTM_DUPLICATE_STATUS:-stopped}")")
+  fi
+  if [[ -n "${FAKE_UTM_DUPLICATE_EXTRA:-}" ]]; then
+    while IFS= read -r extra; do
+      if [[ -n "$extra" ]]; then
+        VMS+=("$extra")
+      fi
+    done <<<"$FAKE_UTM_DUPLICATE_EXTRA"
+  fi
+  if [[ "${FAKE_UTM_DUPLICATE_RENAME_SOURCE:-}" == "1" ]]; then
+    VMS[$index]="$(printf '%s\t%s\t%s' "$(vm_field "${VMS[$index]}" 0)" "renamed-$(vm_field "${VMS[$index]}" 1)" "$(vm_field "${VMS[$index]}" 2)")"
+  fi
   write_vms
-  printf '%s\n' "$id"
+  if [[ "${FAKE_UTM_DUPLICATE_FAIL_AFTER:-}" == "1" ]]; then
+    printf 'fixture UTM: the duplicate did not report completion\n' >&2
+    exit 1
+  fi
   ;;
 set-share)
   read_vms

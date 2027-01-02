@@ -57,10 +57,11 @@ Defaults: template name `utm-macos-template`, test VM name `utm-macos-test`,
   separately, as is one still running at the poll limit. In every one of those
   cases no baseline is recorded, the template is never deleted or started, and
   an existing template is never overwritten.
-- **`create-vm`** clones the recorded baseline into the test VM and records the
-  clone's id as `pending`. It refuses a template without a recorded baseline, a
-  running template, and a test VM that is already recorded. `recreate` is the
-  way to start over.
+- **`create-vm`** clones the recorded baseline into the test VM, identifies the
+  clone from UTM's inventory (see [Clone
+  identification](#clone-identification)) and records its id as `pending`. It
+  refuses a template without a recorded baseline, a running template, and a test
+  VM that is already recorded. `recreate` is the way to start over.
 - **`provision-vm`** performs the clone's single first boot through `utmctl
   start --provision-username test --provision-password-stdin
   --provision-auto-login --provision-ssh`. The password is read once from the
@@ -84,6 +85,34 @@ Defaults: template name `utm-macos-template`, test VM name `utm-macos-test`,
 - **`recreate`** validates the template, then deletes the test VM (stopping it
   first if needed) and clones a fresh one, under a single confirmation. The
   replacement arrives `pending`, i.e. needing its own `provision-vm`.
+
+## Clone identification
+
+UTM 5.0.9's `duplicate` returns no clone reference
+(`UTMScriptingVirtualMachineImpl.clone` is an `@objc func` with no return value),
+so there is nothing to capture from the call; the clone is identified from UTM's
+inventory instead. Around the `duplicate`:
+
+1. before anything is duplicated, the recorded template is looked up by id and
+   name and required to be `stopped`, and the name the clone will get must not
+   already be in use; every pre-existing id is noted;
+2. after UTM accepts the `duplicate`, the inventory is read again, and exactly
+   one VM that was not there before must carry the requested name, with a
+   non-empty id that is neither the template's nor any pre-existing id, UTM must
+   report it `stopped`, and the template must still carry its own id and name;
+3. only then are the clone's name, id and `pending` provisioning state recorded.
+
+Anything else records nothing and touches no VM: a name collision, two
+candidates, a reused id, a running clone, an unreadable inventory and a renamed
+template are each refused with the reason.
+
+A `duplicate` that errors, or an inventory that cannot be read back after UTM
+accepted it, is an **unknown** outcome rather than a failed clone: UTM may well
+have created the VM. Both cases say so plainly and leave everything alone — the
+template, any orphan and the state file. Inspect UTM before retrying, and if a
+VM named like the clone is there, remove it in UTM yourself: nothing here adopts
+an unmanaged VM or deletes one on its own, and the installed template is never a
+target.
 
 ## State and ownership
 
@@ -152,7 +181,9 @@ and `utm-macos-monitor` the strictly verified SSH monitor. They follow UTM
   `progress` record whose properties are only readable **inside** the `tell
   application "UTM"` block: read outside it, UTM's record terms do not resolve
   and the query fails with `-1700` even though the query itself succeeded;
-- `duplicate ... with properties {configuration:{name:...}}`;
+- `duplicate ... with properties {configuration:{name:...}}`, which returns no
+  reference to the new VM: the clone is found in a fresh inventory read, as
+  described under [Clone identification](#clone-identification);
 - `update registry <vm> with {(POSIX file <path>)}`, where the direct object is
   the virtual machine itself — the dictionary has no registry-entry object —
   and `registry of <vm>` to read the shares back as a list of file objects,
@@ -169,16 +200,16 @@ after all on screen. UTM reports input as unavailable when the guest has no
 Apple display, which surfaces as a failed automation call and stops the run
 instead of typing into nothing.
 
-**None of this has been acceptance-tested against a real UTM 5.0.9 host and a
-macOS 27 guest.** The host this was written for runs macOS 26.6.2, which the
-workflow refuses, and the fixture harness proves the payloads and the state
-machine rather than that UTM accepts them. Treat every host-side claim here as
-unverified on real hardware. Before trusting a run, compile every snippet
-`utm_automation_script` emits on that host, then run the workflow for real:
-only fragmentary candidate syntax had been compiled when these snippets were
-corrected, so neither the assembled snippets nor the live display behaviour
-have been proven. To inspect what an installed UTM actually accepts, read its
-bundled dictionary:
+**The host half has been run for real exactly once.** On macOS 27.3.1 with UTM
+5.0.9, `create-template` created and installed the template and recorded it as
+the stopped, never-booted baseline; the run that followed failed at the clone
+step, which is why `duplicate` is no longer read for a return value. Nothing
+after the clone — provisioning, directory sharing, guest input, the monitor —
+has been exercised on real hardware, and the corrected clone step has not been
+re-tested there. The fixture harness proves the payloads and the state machine
+rather than that UTM accepts them. Before trusting a run, compile every snippet
+`utm_automation_script` emits on that host, then run the workflow for real. To
+inspect what an installed UTM actually accepts, read its bundled dictionary:
 
 ```sh
 grep -e 'query install' -e 'guest size' -e 'shared directories' \
@@ -193,9 +224,11 @@ failure rather than retrying.
 
 Two further notes for real hosts: cloning goes through `duplicate`, so the
 clone is byte-identical to the never-booted template and its first boot is
-macOS's own first boot; and `stop` is UTM's own stop, which for a booted macOS
-guest can take a while, which is why a stop is polled to `stopped` before the
-delete is attempted.
+macOS's own first boot; the clone is whatever UTM adds to its inventory under
+the requested name, so a clone UTM created without the workflow recording it is
+an orphan to remove in UTM by hand; and `stop` is UTM's own stop, which for a
+booted macOS guest can take a while, which is why a stop is polled to `stopped`
+before the delete is attempted.
 
 `query ip` is UTM's own guest query: it returns whatever addresses the guest
 reports, and on the Apple backend a guest can answer with nothing at all (still
@@ -225,9 +258,12 @@ trusted.
 environment, replays the install state and the guest IP addresses from scripted
 sequences, records the AppleScript text it is handed, and records every call so
 the harness can assert both the arguments and the order of the automation
-steps. `utmctl-mock` stands in for the first boot, recording argv and draining
-the password from stdin. Neither ever contacts UTM. The scaffolding it shares
-lives in the `utm-macos-test-harness` lib, which `test.sh` includes.
+steps. Its `duplicate` records a clone and prints nothing, the way UTM 5.0.9
+behaves; `FAKE_UTM_DUPLICATE_*` and `FAKE_UTM_LIST_FAIL_IF_ID` drive the variants
+of that call the clone identification has to refuse. `utmctl-mock` stands in for
+the first boot, recording argv and draining the password from stdin. Neither
+ever contacts UTM. The scaffolding it shares lives in the
+`utm-macos-test-harness` lib, which `test.sh` includes.
 
 ```sh
 nix build .#checks.aarch64-darwin.utm-macos-test-test
@@ -242,7 +278,11 @@ an install that
 stops before completing, an install whose state cannot be read (reported as an
 unknown status rather than a failed install, with the record dereferenced
 inside the `tell application "UTM"` block), the
-never-booted-baseline gate, cloning, first-boot provisioning (including that
+never-booted-baseline gate, cloning and the clone identification that follows it
+(a duplicate that reports nothing, an unrelated new VM, two VMs with the
+clone's name, a running clone, a clone reusing a recorded id, a `duplicate` that
+errors after creating the clone, an unreadable inventory after the duplicate, a
+renamed template), first-boot provisioning (including that
 the password reaches `utmctl` on stdin only and is absent from stdout, argv and
 an xtrace), a provisioning that must never be retried, `start-vm` and `vm-ip`
 (including an address that only appears on a later poll, an IPv6-only answer,

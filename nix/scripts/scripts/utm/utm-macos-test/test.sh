@@ -279,11 +279,28 @@ scenario_create_vm() {
   fixture "$VMS_TEMPLATE" "false:1" "$STATE_BASELINE"
   status="$(run_script "$out" "" -- create-vm --vm-name "utm-macos-test copy")"
   assert_status "$status" 0 "create-vm"
-  assert_actions $'host-info\nutm-version\nlist-vms\nvm-status\nduplicate' "create-vm"
+  assert_actions $'host-info\nutm-version\nlist-vms\nvm-status\nduplicate\nlist-vms\nvm-status' "create-vm"
   assert_arg "tmpl-1" "create-vm: the template id"
   assert_arg "utm-macos-test copy" "create-vm: the overridden name"
+  assert_script_contains 'duplicate (first virtual machine whose id is sourceId) with properties {configuration:{name:newName}}' "create-vm: the duplicate acts on the source id with the target name"
+  if grep -q 'set newVm' "$SCRIPT_LOG"; then
+    fail "create-vm: the duplicate's missing return value is captured"
+  fi
   assert_state_has "test_id=fixture-vm-1" "create-vm: recorded id"
   assert_state_has "test_provision=pending" "create-vm: the clone still needs its first boot"
+}
+
+scenario_clone_identification() {
+  assert_clone_refused "clone reports nothing" "no new virtual machine named 'utm-macos-test' appeared" "$VMS_TEMPLATE" "$STATE_BASELINE" FAKE_UTM_DUPLICATE_IGNORED=1
+  assert_clone_refused "an unrelated new VM" "no new virtual machine named 'utm-macos-test' appeared" "$VMS_TEMPLATE" "$STATE_BASELINE" FAKE_UTM_DUPLICATE_IGNORED=1 FAKE_UTM_DUPLICATE_EXTRA=$'other-2\tunrelated\tstopped'
+  assert_vm_ids "tmpl-1 other-2" "an unrelated new VM: the unrelated VM is untouched"
+  assert_clone_refused "two candidate clones" "UTM lists 2 new virtual machines named 'utm-macos-test'" "$VMS_TEMPLATE" "$STATE_BASELINE" FAKE_UTM_DUPLICATE_EXTRA=$'fixture-vm-9\tutm-macos-test\tstopped'
+  assert_clone_refused "a running clone" "rather than stopped" "$VMS_TEMPLATE" "$STATE_BASELINE" FAKE_UTM_DUPLICATE_STATUS=started
+  assert_clone_refused "a clone reusing a recorded id" "no new virtual machine named 'utm-macos-test' appeared" $'tmpl-1\tutm-macos-template\tstopped\nother-1\tother\tstopped' "$STATE_BASELINE" FAKE_UTM_DUPLICATE_ID=other-1
+  assert_clone_refused "a duplicate that errors after cloning" "whether 'utm-macos-test' was created is unknown" "$VMS_TEMPLATE" "$STATE_BASELINE" FAKE_UTM_DUPLICATE_FAIL_AFTER=1
+  assert_vm_ids "tmpl-1 fixture-vm-1" "a duplicate that errors after cloning: the orphan is left alone"
+  assert_clone_refused "an unreadable inventory after the duplicate" "could not be read back" "$VMS_TEMPLATE" "$STATE_BASELINE" FAKE_UTM_LIST_FAIL_IF_ID=fixture-vm-1
+  assert_clone_refused "a renamed template" "instead of 'utm-macos-template'" "$VMS_TEMPLATE" "$STATE_BASELINE" FAKE_UTM_DUPLICATE_RENAME_SOURCE=1
 }
 
 scenario_provision_vm() {
@@ -421,7 +438,7 @@ scenario_destroy_and_recreate() {
   fixture "$VMS_TEST_RUNNING" "false:1" "$STATE_TEST"
   status="$(run_script "$out" $'y\n' -- recreate)"
   assert_status "$status" 0 "recreate"
-  assert_actions $'host-info\nutm-version\nlist-vms\nvm-status\nvm-status\nstop\nvm-status\ndelete\nlist-vms\nduplicate' "recreate"
+  assert_actions $'host-info\nutm-version\nlist-vms\nvm-status\nvm-status\nstop\nvm-status\ndelete\nlist-vms\nlist-vms\nvm-status\nduplicate\nlist-vms\nvm-status' "recreate"
   assert_arg "test-1" "recreate: the deleted test VM"
   assert_arg "tmpl-1" "recreate: the cloned template"
   assert_vm_ids "tmpl-1 fixture-vm-1" "recreate: one fresh test VM"
@@ -441,6 +458,7 @@ scenario_create_template_protection
 scenario_install_outcomes
 scenario_legacy_state_fails_closed
 scenario_create_vm
+scenario_clone_identification
 scenario_provision_vm
 scenario_start_vm_and_ip
 scenario_destroy_and_recreate

@@ -142,26 +142,12 @@ ensure_fresh_clone() {
     utm_confirm "Recreate test VM '$ST_TEST_NAME' from template '$ST_TEMPLATE_NAME'?" || return 1
     delete_managed_test_vm || return 1
   fi
-  utm_vm_list_load || return 1
-  utm_verify_managed_vm "$ST_TEMPLATE_ID" "$ST_TEMPLATE_NAME" "template" || return 1
-  utm_require_stopped "$ST_TEMPLATE_ID" "template" || return 1
-  local existing="" rc=0
-  existing="$(utm_vm_id_by_name "$DEFAULT_TEST_NAME")" || rc=$?
-  case "$rc" in
-  0) fail "A UTM virtual machine named '$DEFAULT_TEST_NAME' already exists ($existing) but is not recorded in $STATE_FILE; refusing to touch it" ;;
-  2) fail "More than one UTM virtual machine is named '$DEFAULT_TEST_NAME'; refusing to guess which one to clone over" ;;
-  esac
-  utm_automation duplicate "$ST_TEMPLATE_ID" "$DEFAULT_TEST_NAME" || fail "The test VM was not created; the template $ST_TEMPLATE_NAME ($ST_TEMPLATE_ID) is unchanged"
-  local id
-  id="$(utm_trim "$UTM_REPLY")"
-  if [[ -z "$id" ]]; then
-    fail "UTM did not report the id of the new VM; refusing to record it as managed"
-  fi
+  utm_clone_template "$ST_TEMPLATE_ID" "$ST_TEMPLATE_NAME" "$DEFAULT_TEST_NAME" || return 1
   ST_TEST_NAME="$DEFAULT_TEST_NAME"
-  ST_TEST_ID="$id"
+  ST_TEST_ID="$UTM_CLONE_ID"
   ST_TEST_PROVISION="pending"
   save_state
-  utm_monitor_log "Cloned template $ST_TEMPLATE_NAME ($ST_TEMPLATE_ID) to test VM $ST_TEST_NAME ($id)"
+  utm_monitor_log "Cloned template $ST_TEMPLATE_NAME ($ST_TEMPLATE_ID) to test VM $ST_TEST_NAME ($ST_TEST_ID)"
   return 0
 }
 

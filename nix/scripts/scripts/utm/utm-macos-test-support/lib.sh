@@ -14,6 +14,7 @@ ST_TEST_ID="${ST_TEST_ID:-}"
 ST_TEST_PROVISION="${ST_TEST_PROVISION:-}"
 ST_STATE_LEGACY="${ST_STATE_LEGACY:-}"
 UTM_VM_LIST="${UTM_VM_LIST:-}"
+UTM_CLONE_ID="${UTM_CLONE_ID:-}"
 UTM_VERSION="${UTM_VERSION:-}"
 UTM_REPLY="${UTM_REPLY:-}"
 UTM_HOST_ARCH="${UTM_HOST_ARCH:-}"
@@ -299,6 +300,109 @@ utm_require_stopped() {
   esac
   print_error "$label '$id' is not stopped (UTM reports '$status'); shut it down in UTM and try again"
   return 1
+}
+
+#shellcheck disable=SC2329
+utm_vm_id_occurrences() {
+  local want="$1" count=0 id name
+  while IFS=$'\t' read -r id name; do
+    if [[ "$id" == "$want" ]]; then
+      count=$((count + 1))
+    fi
+  done <<<"$UTM_VM_LIST"
+  printf '%s' "$count"
+}
+
+# UTM's duplicate returns no clone reference, so the clone is identified from
+# the inventory: exactly one VM that the duplicate added, under the requested
+# name, stopped, and sharing no id with the template or anything pre-existing.
+#shellcheck disable=SC2329
+utm_clone_template() {
+  local source_id="$1" source_name="$2" target_name="$3"
+  local id name known=" " existing="" rc=0 candidate="" matches=0 actual="" status=""
+  UTM_CLONE_ID=""
+  if [[ -z "$source_id" || -z "$source_name" || -z "$target_name" ]]; then
+    print_error "Cloning needs a recorded template id and name plus a new VM name; nothing was changed"
+    return 1
+  fi
+  if ! utm_vm_list_load; then
+    print_error "UTM's virtual machine inventory could not be read, so '$target_name' was not cloned; nothing was changed"
+    return 1
+  fi
+  utm_verify_managed_vm "$source_id" "$source_name" "template" || return 1
+  utm_require_stopped "$source_id" "template" || return 1
+  existing="$(utm_vm_id_by_name "$target_name")" || rc=$?
+  case "$rc" in
+  0)
+    print_error "A UTM virtual machine named '$target_name' already exists ($existing) but is not recorded in ${STATE_FILE:-the state file}; refusing to touch it"
+    return 1
+    ;;
+  2)
+    print_error "More than one UTM virtual machine is named '$target_name'; refusing to guess which one to clone over"
+    return 1
+    ;;
+  esac
+  while IFS=$'\t' read -r id name; do
+    if [[ -n "$id" ]]; then
+      known="$known$id "
+    fi
+  done <<<"$UTM_VM_LIST"
+  print_status "Cloning template $source_name ($source_id) to '$target_name'"
+  if ! utm_automation duplicate "$source_id" "$target_name"; then
+    print_error "UTM did not report the duplicate of template $source_name ($source_id) as successful, so whether '$target_name' was created is unknown. Inspect UTM before doing anything else: if it lists a VM named '$target_name', remove that VM in UTM yourself. Nothing was recorded, deleted or started, and the template $source_name ($source_id) is unchanged"
+    return 1
+  fi
+  if ! utm_vm_list_load; then
+    print_error "UTM accepted the duplicate of template $source_name ($source_id) but its inventory could not be read back, so whether '$target_name' was created is unknown. Inspect UTM before doing anything else: nothing was recorded, deleted or started, and the template $source_name ($source_id) is unchanged"
+    return 1
+  fi
+  if ! actual="$(utm_vm_name_by_id "$source_id")"; then
+    print_error "The template $source_name ($source_id) is no longer listed after the duplicate, so '$target_name' was not recorded. Inspect UTM before doing anything else; nothing was deleted or started"
+    return 1
+  fi
+  if [[ "$actual" != "$source_name" ]]; then
+    print_error "The template $source_id is now named '$actual' instead of '$source_name', so '$target_name' was not recorded. Inspect UTM before doing anything else; nothing was deleted or started"
+    return 1
+  fi
+  while IFS=$'\t' read -r id name; do
+    if [[ -z "$id" || "$name" != "$target_name" ]]; then
+      continue
+    fi
+    case "$known" in
+    *" $id "*) continue ;;
+    esac
+    matches=$((matches + 1))
+    candidate="$id"
+  done <<<"$UTM_VM_LIST"
+  case "$matches" in
+  0)
+    print_error "UTM reported the duplicate of template $source_name ($source_id) as successful, but no new virtual machine named '$target_name' appeared in its inventory, so the outcome is unknown. Inspect UTM before doing anything else; nothing was recorded, deleted or started"
+    return 1
+    ;;
+  1) ;;
+  *)
+    print_error "UTM lists $matches new virtual machines named '$target_name' after the duplicate; refusing to guess which one is the clone. Inspect UTM, remove the extras there, and delete ${STATE_FILE:-the state file} if the clone is one of them; nothing was recorded, deleted or started"
+    return 1
+    ;;
+  esac
+  if [[ "$candidate" == "$source_id" ]]; then
+    print_error "UTM reported the new virtual machine '$target_name' under the template's own id ($source_id); refusing to treat the template as the clone. Nothing was recorded, deleted or started"
+    return 1
+  fi
+  if [[ "$(utm_vm_id_occurrences "$candidate")" != "1" ]]; then
+    print_error "UTM lists id $candidate more than once after the duplicate, so the new virtual machine '$target_name' cannot be identified; nothing was recorded, deleted or started"
+    return 1
+  fi
+  if ! status="$(utm_vm_status "$candidate")"; then
+    print_error "The status of the new virtual machine '$target_name' ($candidate) could not be read, so it was not recorded; inspect UTM before doing anything else, and nothing was deleted or started"
+    return 1
+  fi
+  if [[ "$status" != "stopped" ]]; then
+    print_error "The new virtual machine '$target_name' ($candidate) is '$status' rather than stopped, so it was not recorded as the clone; inspect it in UTM, and no virtual machine was deleted or started"
+    return 1
+  fi
+  UTM_CLONE_ID="$candidate"
+  return 0
 }
 
 #shellcheck disable=SC2329

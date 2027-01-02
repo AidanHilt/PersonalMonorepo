@@ -93,8 +93,7 @@ on run argv
   set sourceId to item 1 of argv
   set newName to item 2 of argv
   tell application "UTM"
-    set newVm to (duplicate (first virtual machine whose id is sourceId) with properties {configuration:{name:newName}})
-    return id of newVm as text
+    duplicate (first virtual machine whose id is sourceId) with properties {configuration:{name:newName}}
   end tell
 end run
 APPLESCRIPT

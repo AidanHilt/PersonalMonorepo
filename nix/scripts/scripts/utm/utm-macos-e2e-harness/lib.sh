@@ -217,6 +217,26 @@ e2e_stub() {
   chmod 0755 "$E2E_ROOT/$name"
 }
 
+# A refused clone: nothing is recorded, deleted, shared or provisioned, and the
+# outcome is never reported as "the VM was not created".
+#shellcheck disable=SC2329
+e2e_clone_refused() {
+  local label="$1" needle="$2" vms="$3" state="$4" ssh_records="$5" out="$E2E_ROOT/clone.out" status
+  shift 5
+  e2e_fixture "$vms" "$state" "$ssh_records"
+  status="$(e2e_run "$out" "" "$@" -- run --branch utm-test)"
+  e2e_assert_status "$status" 1 "$label"
+  e2e_assert_output_contains "$out" "$needle" "$label: the refusal"
+  e2e_assert_output_lacks "$out" "was not created" "$label: no claim that the clone was not created"
+  e2e_assert_no_action delete "$label: nothing is deleted"
+  e2e_assert_no_action utmctl-start "$label: nothing is provisioned"
+  e2e_assert_no_action set-share "$label: nothing is shared"
+  if grep -q '^test_id=' "$E2E_STATE_FILE" 2>/dev/null; then
+    e2e_fail "$label: a clone was recorded"
+  fi
+  return 0
+}
+
 #shellcheck disable=SC2329
 e2e_cleanup() {
   rm -rf -- "$E2E_ROOT"

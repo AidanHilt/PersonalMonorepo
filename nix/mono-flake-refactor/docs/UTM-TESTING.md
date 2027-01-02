@@ -9,7 +9,8 @@ mean, and what is still unverified.
 Two halves meet here. The **host** half is the `nix/scripts` flake's
 `utm-macos-test` (create, clone, provision, destroy) and `utm-macos-e2e`
 (register the per-run share, type the bootstrap, monitor over SSH); it needs
-macOS 27 or newer and UTM 5.0.9 or newer and has never been run against either.
+macOS 27 or newer and UTM 5.0.9 or newer. Only `create-template` has been run
+against them so far.
 The **guest** half is this flake: `darwin-install.sh` and the test-only
 `utm-test-finish` wrapper it `exec`s.
 
@@ -18,14 +19,22 @@ From the agent sandbox, host-side commands go through the host command handoff
 
 ## Unverified on real hardware
 
-The host these were written on runs macOS 26.6.2, which both host scripts
-refuse, and no UTM 5.0.9 is installed anywhere in this repository's reach. So:
+These were written on a host running macOS 26.6.2, which both host scripts
+refuse, so nothing host-side could run there. One real attempt has since been
+made on macOS 27.3.1 with UTM 5.0.9: `create-template` created the VM, installed
+macOS from Apple's own latest compatible image, and recorded the stopped,
+never-booted baseline. The end-to-end run that followed failed at the clone
+step, because UTM's `duplicate` returns no reference to the new VM and the
+AppleScript read one anyway. The clone step now identifies its clone from UTM's
+inventory (see the second step under
+[What the run does, in order](#what-the-run-does-in-order)), and that correction
+has not been re-tested on real hardware. Still unverified:
 
-- the image-less `create-template` path, registry-backed directory sharing,
-  `input … keystroke` and `input … scan code` are written against UTM 5.0.9's
-  documented dictionary and proven only against a mock. The dictionary has no
-  `show window` command, so the display is whatever UTM's own first-boot
-  `start` opened and the workflow only activates UTM before typing;
+- the clone step, registry-backed directory sharing, `input … keystroke` and
+  `input … scan code` are written against UTM 5.0.9's documented dictionary and
+  proven only against a mock. The dictionary has no `show window` command, so
+  the display is whatever UTM's own first-boot `start` opened and the workflow
+  only activates UTM before typing;
 - `utmctl start --provision-password-stdin --provision-auto-login
   --provision-ssh` is likewise unproven, and needs a macOS 27 **guest** image
   as well as a macOS 27 host;
@@ -46,7 +55,20 @@ state machine are consistent, not that UTM accepts them.
    install finished and UTM reports it `stopped`: a macOS install that has
    never booted.
 2. `utm-macos-test create-vm` clones that baseline into `utm-macos-test`, and
-   the state records the clone as `pending`.
+   the state records the clone as `pending`. `utm-macos-e2e run` recreates its
+   own clone the same way. UTM's `duplicate` returns no reference to the new VM,
+   so the clone is identified from UTM's inventory: exactly one VM that was not
+   listed before must appear under the requested name, stopped, with an id of
+   its own that is not the template's. Only then is anything recorded. A
+   `duplicate` that errors, or an inventory that cannot be read back afterwards,
+   leaves the outcome **unknown** rather than reporting a failed clone: inspect
+   UTM before retrying, and remove any VM the duplicate left behind in UTM by
+   hand. Nothing here adopts an unmanaged VM or deletes one on its own, and the
+   template is never a target.
+
+   The first real run left exactly such an orphan — UTM had created a stopped
+   `utm-macos-test` that the state never recorded. It stays there until someone
+   removes it in UTM; the installed template is not the thing to delete.
 3. `utm-macos-e2e run` verifies the SSH key it may offer, then does the clone's
    single first boot through `utmctl start --provision-username test
    --provision-password-stdin --provision-auto-login --provision-ssh`. The

@@ -146,6 +146,25 @@ assert_file_is() {
   return 0
 }
 
+# A refused clone: nothing is recorded, deleted or started, and the outcome is
+# never reported as "the VM was not created".
+#shellcheck disable=SC2329
+assert_clone_refused() {
+  local label="$1" needle="$2" vms="$3" state="$4" out="$ROOT/clone.out" status
+  shift 4
+  fixture "$vms" "false:1" "$state"
+  status="$(run_script "$out" "" "$@" -- create-vm)"
+  assert_status "$status" 1 "$label"
+  assert_output_contains "$out" "$needle" "$label: the refusal"
+  assert_output_lacks "$out" "was not created" "$label: no claim that the clone was not created"
+  assert_no_action delete "$label: nothing is deleted"
+  assert_no_action start "$label: nothing is started"
+  if grep -q -e '^test_id=' -e '^test_provision=' "$STATE_FILE" 2>/dev/null; then
+    fail "$label: a clone was recorded"
+  fi
+  return 0
+}
+
 #shellcheck disable=SC2329
 harness_cleanup() {
   rm -rf -- "$ROOT"
