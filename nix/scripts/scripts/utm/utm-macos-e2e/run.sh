@@ -239,7 +239,7 @@ cmd_run() {
   guest_share="$GUEST_SHARE_ROOT/$(basename "$SHARE_DIR")"
   utm_guest_share_payload "$SHARE_DIR" "$guest_share/bootstrap.sh" || exit 1
   utm_share_register "$ST_TEST_ID" || exit 1
-  utm_monitor_say "Provisioning the virtual machine now. You will be asked for its password once, and it is never written anywhere."
+  utm_monitor_say "Enter password"
   if ! utm_guest_provision "$ST_TEST_ID"; then
     ST_TEST_PROVISION="failed"
     save_state
@@ -257,7 +257,7 @@ cmd_run() {
   command_to_type="$(cat "$SHARE_DIR/bootstrap-command")" || fail "The shared directory carries no bootstrap command"
   utm_guest_open_terminal "$ST_TEST_ID" "$PROVISION_SETTLE_SECONDS" || fail "The guest Terminal could not be opened through UTM's input commands"
   utm_guest_type_command "$ST_TEST_ID" "$command_to_type" "$PROVISION_SETTLE_SECONDS" || fail "The fixed guest bootstrap command could not be typed into the guest"
-  utm_monitor_say "The bootstrap is running in the virtual machine. Answer the installer prompts there; the password you typed is the one sudo asks for."
+  utm_monitor_say "Bootstrap script running"
   wait_for_guest_key || exit 1
   local known_hosts_dir=""
   known_hosts_dir="$(mktemp -d "$SHARE_ROOT/ssh.XXXXXX")" || fail "Could not create a private directory for the per-run known_hosts"
